@@ -307,6 +307,7 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
     </div>
     <div class="kill-drawer" id="kill-drawer" hidden>
       <div style="font-family:var(--mono);font-size:12px;font-weight:800;color:var(--red)">🛑 KANAL-SPERRE (SOFORT-STOPP)</div>
+      <div id="kill-drawer-active" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center" hidden></div>
       <div id="kill-drawer-btns" style="display:flex;flex-wrap:wrap;gap:8px">
         <button class="btn small primary" type="button" data-stop-name="all" data-stop-label="Alle Aktionen">🛑 Alle Aktionen</button>
         <button class="btn small" type="button" data-close-kill="1">✕</button>
@@ -314,7 +315,7 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
     </div>
     <nav class="tabs" role="tablist">
       <button role="tab" data-tab="heute" aria-selected="true"><span id="t-tab-1">1. AKTIONEN</span> <span class="pill" id="open-count" hidden>0</span></button>
-      <button role="tab" data-tab="business" aria-selected="false" id="t-tab-2">2. BUSINESS</button>
+      <button role="tab" data-tab="business" aria-selected="false" id="t-tab-2">2. GOALS</button>
       <button role="tab" data-tab="chat" aria-selected="false" id="t-tab-3">3. CHAT</button>
       <button role="tab" data-tab="radar" aria-selected="false" id="t-tab-4">4. RADAR</button>
     </nav>
@@ -761,8 +762,7 @@ function renderRegister(){
     <span class="job-chip">Queue-Worker: <b>${qStat.fehler ? "PRÜFEN" : (qStat.aktualisiert ? `OK (${esc(fmtCardTime(qStat.aktualisiert))})` : "—")}</b></span>
   `;
 
-  if(!areas.length){
-    $("#register-list").innerHTML = `
+  const onboardingHtml = totalGoals === 0 ? `
       <div style="padding:14px;background:var(--bg);border:1px dashed var(--ink);display:grid;gap:8px">
         <div style="font-size:15px;font-weight:800">${curLang==="en" ? "🚀 Welcome to your Octo System" : "🚀 Willkommen in deinem Octo-System"}</div>
         <div style="font-size:13px;color:var(--muted);line-height:1.5">
@@ -774,11 +774,14 @@ function renderRegister(){
           <button class="btn small primary" type="button" onclick="startOnboardingTalk()">💬 ${curLang==="en" ? "Start Onboarding Talk" : "Onboarding-Talk starten"}</button>
           <button class="btn small" type="button" onclick="startNewJobChat()">🎯 ${curLang==="en" ? "Add a Goal directly" : "Direkt ein Goal anlegen"}</button>
         </div>
-      </div>`;
+      </div>` : "";
+
+  if(!areas.length){
+    $("#register-list").innerHTML = onboardingHtml;
     return;
   }
 
-  $("#register-list").innerHTML = areas.map(a => {
+  $("#register-list").innerHTML = onboardingHtml + areas.map(a => {
     const badgeCls = a.errCount ? "rot" : (a.waitCount ? "gelb" : "gruen");
     const statusTxt = a.errCount ? `${a.errCount} FEHLER` : (a.waitCount ? `${a.waitCount} WARTET` : `${a.workers.length} WORKER`);
     const nextLbl = a.nextRun ? a.nextRun.slice(5, 16) : "—";
@@ -896,7 +899,7 @@ function renderRegister(){
 function setRegFilter(k){ regStageFilter = k; renderRegister(); }
 
 async function loadAll(){
-  const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg] = await Promise.all([
+  const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg, stoppsRaw] = await Promise.all([
     getJson("/api/c/meldungen?order=erstellt&dir=desc&limit=120"),
     getJson("/api/c/karten?order=erstellt&dir=desc&limit=40"),
     getJson("/api/d/system/geschaeft"),
@@ -916,6 +919,7 @@ async function loadAll(){
     getJson("/api/d/system/usage"),
     getJson("/api/d/system/usage_limits"),
     getJson("/api/board-config"),
+    getJson("/api/c/stopps"),
   ]);
   const jobsDoc = null, zielDoc = null, regDoc = null;
   if(boardCfg && Array.isArray(boardCfg.stopps) && boardCfg.stopps.length){
@@ -924,6 +928,29 @@ async function loadAll(){
       kd.innerHTML = boardCfg.stopps.map(s => `<button class="btn small ${s.name==='all'?'primary':''}" type="button" data-stop-name="${esc(s.name)}" data-stop-label="${esc(s.label)}">🛑 ${esc(s.label)}</button>`).join("")
         + `<button class="btn small" type="button" data-close-kill="1">✕</button>`;
     }
+  }
+  const activeStopps = unwrapList(stoppsRaw).filter(s =>
+    s && !s.aufgehoben && s.aktiv !== false && !["aufgehoben", "inactive", "done"].includes(String(s.status || "").toLowerCase())
+  );
+  const stopBtn = $("#stop-btn");
+  if(stopBtn){
+    if(activeStopps.length){
+      stopBtn.textContent = curLang === "en" ? `⛔ STOPPED (${activeStopps.length})` : `⛔ NOT-AUS AKTIV (${activeStopps.length})`;
+      stopBtn.style.background = "var(--red)";
+      stopBtn.style.color = "#fff";
+    } else {
+      stopBtn.textContent = T().stop;
+      stopBtn.style.background = "";
+      stopBtn.style.color = "";
+    }
+  }
+  const kdAct = $("#kill-drawer-active");
+  if(kdAct){
+    kdAct.hidden = activeStopps.length === 0;
+    kdAct.innerHTML = activeStopps.map(s =>
+      `<span class="zone rot" style="font-size:11px">⛔ ${esc(s.name || s.id)}</span>` +
+      `<button class="btn small" type="button" style="border-color:var(--green);color:var(--green);font-weight:700" onclick="releaseStop('${esc(String(s.id).replace(/'/g,""))}','${esc(String(s.name||"all").replace(/'/g,""))}')">▶ ${curLang==="en"?"Resume":"Not-Aus aufheben"}</button>`
+    ).join("");
   }
   syncChatConfig(chatCfg);
   renderLiveToast(toastDoc);
@@ -1761,9 +1788,28 @@ async function triggerStop(name, label){
       alert(`FEHLER: ${label} konnte NICHT gestoppt werden (HTTP ${res.status})!`);
       return;
     }
-    alert(`✓ ${label} gestoppt (${at}).`);
+    showInstantToast("🛑 Not-Aus aktiviert", `${label} gestoppt (${at})`, "error");
+    await loadAll();
   } catch(err){
     alert(`FEHLER: Netzwerkfehler beim Stoppen von ${label} (${err && err.message || err})!`);
+  }
+}
+async function releaseStop(docId, name){
+  if(!confirm(`Not-Aus (${name}) wirklich wieder aufheben?`)) return;
+  const at = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  try {
+    const res = await fetch(`/api/d/stopps/${encodeURIComponent(docId)}`, {
+      method: "PATCH", headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({aufgehoben: true, aktiv: false, status: "aufgehoben", aufgehoben_at: at})
+    });
+    if(!res.ok){
+      alert(`FEHLER: Not-Aus konnte nicht aufgehoben werden (HTTP ${res.status})!`);
+      return;
+    }
+    showInstantToast("▶ Not-Aus aufgehoben", `${name} läuft wieder`, "ok");
+    await loadAll();
+  } catch(err){
+    alert(`FEHLER: Netzwerkfehler beim Aufheben (${err && err.message || err})!`);
   }
 }
 let activeChatCtx = null;
