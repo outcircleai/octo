@@ -669,6 +669,24 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
         if frage.startswith("[TRAINING"):
             return
 
+        # Enforce global Not-Aus (stopps/*) before running any agent turn
+        try:
+            stop_docs = [d.to_dict() or {} for d in db.collection("stopps").stream()]
+            _core_dir = str(pathlib.Path(__file__).resolve().parent)
+            if _core_dir not in sys.path:
+                sys.path.insert(0, _core_dir)
+            import octo_kernel
+            if octo_kernel.is_stopped(octo_kernel.active_stopps_from_docs(stop_docs), "all"):
+                db.collection("chat").document(doc_id).update({
+                    "status": "erledigt", "arm": "Brain",
+                    "antwort": "⛔ **NOT-AUS aktiv (`stopps/all`).** Alle Agenten-Läufe sind pausiert, bis du den Not-Aus im Header wieder aufhebst.",
+                    "antwort_zeit": now_iso(),
+                })
+                print(f"[octo-chat-daemon] blocked chat/{doc_id} by NOT-AUS", flush=True)
+                return
+        except Exception:
+            pass
+
         with tlock:
             model = str(c.get("model") or "gemini-4-neon").strip()
             effort = str(c.get("effort") or "medium").strip()
@@ -746,12 +764,24 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 task_txt = tm.group(1).strip()[:300]
                 raw_ans = re.sub(r"<TASK>.*?</TASK>", "", raw_ans, flags=re.S).strip()
                 if task_txt:
-                    qid = f"q-{int(time.time() * 1000)}"
-                    db.collection("queue").document(qid).set({
-                        "id": qid, "type": "chat_task", "status": "pending", "created_at": now_iso(),
-                        "payload": {"task": task_txt, "card_id": c.get("card_id", ""), "source_chat_id": doc_id},
-                    })
-                    subprocess.run(["systemctl", "--user", "start", "--no-block", "octo-queue-worker.service"], check=False)
+                    if CORE_CFG.get("allow_auto_chat_tasks"):
+                        qid = f"q-{int(time.time() * 1000)}"
+                        db.collection("queue").document(qid).set({
+                            "id": qid, "type": "chat_task", "status": "pending", "created_at": now_iso(),
+                            "payload": {"task": task_txt, "card_id": c.get("card_id", ""), "source_chat_id": doc_id},
+                        })
+                        subprocess.run(["systemctl", "--user", "start", "--no-block", "octo-queue-worker.service"], check=False)
+                    else:
+                        tid = f"task-{int(time.time() * 1000)}"
+                        db.collection("meldungen").document(tid).set({
+                            "id": tid, "arm": "Ops", "thema": f"Auftrag freigeben: {task_txt[:70]}",
+                            "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "chat-task-proposal",
+                            "karte": {
+                                "typ": "text", "text": f"Vorgeschlagener Auftrag aus Chat:\n\n{task_txt}",
+                                "knoepfe": ["ja", "nein"], "warum": "Sicherheitsschranke: Chat-Tasks erst nach 1-Klick ausführen",
+                                "haengt_daran": "Startet den Auftrag nach deiner Freigabe",
+                            },
+                        })
 
             raw_ans = rewrite_local_images(raw_ans)
             ans = raw_ans[:24000] or f"Konnte gerade keine Antwort erzeugen ({res.get('error') or 'Timeout'}) — bitte kurz wiederholen."

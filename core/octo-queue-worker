@@ -16,8 +16,13 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
+CORE_DIR = pathlib.Path(__file__).resolve().parent
+if str(CORE_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR))
+import octo_kernel
+
 HOME = pathlib.Path.home()
-TAFEL = str(pathlib.Path(__file__).resolve().parent / "octo-store")
+TAFEL = str(CORE_DIR / "octo-store")
 POST_CARD = str(HOME / ".local/bin/octo-post-card")
 OCTO_MAIL = str(HOME / ".local/bin/octo-mail")
 AGY = str(HOME / ".local/bin/agy")
@@ -39,18 +44,19 @@ def _load_instance_cfg() -> dict:
 INSTANCE_CFG = _load_instance_cfg()
 CORE_CFG = INSTANCE_CFG.get("core") or {}
 OCTO_HOME = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("workspace_dir") or ""))) if CORE_CFG.get("workspace_dir") else (
-    pathlib.Path(os.path.expanduser(os.environ["OCTO_HOME"])) if os.environ.get("OCTO_HOME") else (
-        HOME / "projects/octo" if (HOME / "projects/octo").is_dir() else HOME / "octo"
-    )
+    pathlib.Path(os.path.expanduser(os.environ["OCTO_HOME"])) if os.environ.get("OCTO_HOME") else HOME / ".local/share/octo/workspace"
 )
 AGY_SETTINGS = str(OCTO_HOME / "queue-agy-settings.json")
-GOLDEN_FILE = OCTO_HOME / "goals/inbox/golden_tests.jsonl"
+GOLDEN_FILE = OCTO_HOME / "golden_tests.jsonl"
 STYLE_MEMORY_FILE = OCTO_HOME / "style_memory.jsonl"
 STYLE_GUIDE_FILE = OCTO_HOME / "style_guide_learned.md"
 FEEDBACK_LOG = OCTO_HOME / "queue_feedback.log"
 AUTONOMY_FILE = OCTO_HOME / "autonomy.json"
+LEARNED_RULES_JSON = OCTO_HOME / "learned_rules.json"
 LEARNED_RULES_FILE = OCTO_HOME / "learned_rules.md"
 RETRY_FILE = OCTO_HOME / "retry_state.json"
+LOCK_FILE = OCTO_HOME / "queue_worker.lock"
+LEDGER = octo_kernel.EffectLedger(OCTO_HOME / "ledger")
 ORG_NAME = str(CORE_CFG.get("org_name") or INSTANCE_CFG.get("title") or "Octo")
 OWNER_NAME = str(CORE_CFG.get("owner_name") or "Owner")
 BOARD_URL = str(INSTANCE_CFG.get("url") or "Octo Board")
@@ -163,13 +169,17 @@ def save_json(path: pathlib.Path, data) -> None:
 
 
 def parse_learned_rules() -> list[dict]:
+    if LEARNED_RULES_JSON.exists():
+        data = load_json(LEARNED_RULES_JSON, [])
+        if isinstance(data, list):
+            return [r for r in data if isinstance(r, dict) and r.get("when") and r.get("then")]
     out: list[dict] = []
     if not LEARNED_RULES_FILE.exists():
         return out
     for ln in LEARNED_RULES_FILE.read_text(encoding="utf-8").splitlines():
         m = re.match(r"^- \*\*(?:\[([a-z0-9-]+)\]\s*)?WENN:\*\*\s*(.+?)\s*→\s*\*\*DANN:\*\*\s*(.+)$", ln.strip())
         if m:
-            out.append({"job": (m.group(1) or "mail-triage").strip(), "when": m.group(2).strip(), "then": m.group(3).strip()})
+            out.append({"job": (m.group(1) or "general").strip(), "when": m.group(2).strip(), "then": m.group(3).strip()})
     return out
 
 
@@ -191,20 +201,19 @@ def sync_job_rules() -> None:
         pass
 
 
-def record_learned_rule(when_txt: str, then_txt: str, job_key: str = "mail-triage") -> str:
+def record_learned_rule(when_txt: str, then_txt: str, job_key: str = "general") -> str:
     w = re.sub(r"\s+", " ", (when_txt or "").strip())[:140]
     t = re.sub(r"\s+", " ", (then_txt or "").strip())[:200]
-    jk = (job_key or "mail-triage").strip()
+    jk = (job_key or "general").strip()
     if not w or not t:
         return ""
-    header = (
-        f"# Gelernte Regeln — {ORG_NAME} (KI-Gedächtnis, max. 20 Zeilen)\n\n"
-        "Die KI liest diese Liste bei jedem Mail-Lauf vollständig mit.\n"
-        "Neue Situationen landen als `WENN → DANN`-Karte auf dem Board (ohne den Routine-Zähler zurückzusetzen).\n\n"
-    )
     existing = [r for r in parse_learned_rules() if not (r["job"] == jk and r["when"].lower() == w.lower())]
-    existing.append({"job": jk, "when": w, "then": t})
-    existing = existing[-20:]
+    existing.append({"job": jk, "when": w, "then": t, "updated_at": now_iso()})
+    save_json(LEARNED_RULES_JSON, existing)
+    header = (
+        f"# Gelernte Regeln — {ORG_NAME} ({len(existing)} aktive Regeln)\n\n"
+        "Strukturierte Quelle: `learned_rules.json` (kein stilles Abschneiden).\n\n"
+    )
     body = "\n".join(f"- **[{r['job']}] WENN:** {r['when']} → **DANN:** {r['then']}" for r in existing) + "\n"
     LEARNED_RULES_FILE.parent.mkdir(parents=True, exist_ok=True)
     LEARNED_RULES_FILE.write_text(header + body, encoding="utf-8")
@@ -213,6 +222,7 @@ def record_learned_rule(when_txt: str, then_txt: str, job_key: str = "mail-triag
     except Exception:
         pass
     sync_job_rules()
+    LEDGER.append_event("rule_learned", {"job_key": jk, "when": w, "then": t})
     return f"rule_saved({len(existing)})"
 
 
@@ -235,32 +245,25 @@ def autonomy_key_for_card(m: dict) -> str:
     return clean or "ops"
 
 
-def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_situation: bool = False) -> dict:
-    """2-class Earned Autonomy tracker: 5/5 clean routines -> Autopilot ready; new situations don't reset streak."""
+def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_situation: bool = False, verifier_only: bool = False) -> dict:
+    """Earned Autonomy tracker powered by octo_kernel (separates verifier_green from human_clean)."""
     state = load_json(AUTONOMY_FILE, {})
     max_st = JOB_MAX_STAGE.get(job_key, 3)
-    entry = state.get(job_key) or {"stage": 1, "streak": 0, "max_stage": max_st, "golden_tests": 0, "learned_rules": 0}
-    entry["max_stage"] = max_st
-    entry["golden_tests"] = entry.get("golden_tests", 0) + 1
-    demoted = False
-    promo_ready = False
-
-    if is_new_situation and approved:
-        entry["learned_rules"] = entry.get("learned_rules", 0) + 1
+    if verifier_only:
+        ev = "verifier_green"
+    elif is_new_situation and approved:
+        ev = "new_situation"
     elif approved and not has_correction:
-        entry["streak"] = entry.get("streak", 0) + 1
-        if entry["stage"] < max_st and entry["streak"] >= ROUTINE_TARGET:
-            promo_ready = True
+        ev = "human_approved"
     else:
-        entry["streak"] = 0
-        if entry["stage"] == 3:
-            entry["stage"] = 2
-            demoted = True
+        ev = "human_corrected"
 
-    entry["updated_at"] = now_iso()
-    state[job_key] = entry
+    entry, promo_ready, demoted = octo_kernel.update_autonomy_state(
+        state, job_key, ev, max_stage=max_st, routine_target=ROUTINE_TARGET
+    )
     save_json(AUTONOMY_FILE, state)
     tafel("set", "system/autonomy", json.dumps(state, ensure_ascii=False))
+    LEDGER.append_event("autonomy_update", {"job_key": job_key, "event": ev, "stage": entry["stage"], "streak": entry["streak"]})
 
     if demoted:
         tafel("set", f"meldungen/alert-demote-{job_key}", json.dumps({
@@ -274,33 +277,13 @@ def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_s
             },
         }, ensure_ascii=False))
 
-    stage_change = {
-        ("mail-triage", 3): (
-            "Spur A (eindeutig gelernte Routine-Mails aus learned_rules.md & routing.md) läuft künftig im Autopilot (archiviert & labelt ohne Karte).",
-            "Neue Absender, Leads, Rückfragen und Antwort-Entwürfe bleiben IMMER 1-Klick. Bei einem Fehler fällt mail-triage sofort zurück auf 1-Klick.",
-        ),
-    }
     if promo_ready:
-        next_stage = 3 if (job_key == "mail-triage" and entry["stage"] < 3) else entry["stage"] + 1
-        change = stage_change.get((job_key, next_stage))
-        if change:
-            what_changes, stays_click = change
-            post_board_card(f"promo-{job_key}-s{next_stage}", {
-                "arm": "Ops",
-                "thema": f"Autopilot bereit: '{job_key}' → Stufe {next_stage}",
-                "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "autonomy-promo",
-                "karte": {
-                    "typ": "text",
-                    "text": (
-                        f"Job '{job_key}' lief {entry['streak']}× in Folge sauber ohne Korrektur ({entry['golden_tests']} geprüfte Fälle).\n\n"
-                        f"Was ändert sich real nach deinem Klick:\n{what_changes}\n\n"
-                        f"Was bleibt sicher 1-Klick:\n{stays_click}"
-                    ),
-                    "knoepfe": ["ja", "nein"],
-                    "warum": "5/5 saubere Routinen erreicht (echte Betriebsart-Umstellung)",
-                    "haengt_daran": what_changes,
-                },
-            })
+        next_stage = min(max_st, int(entry.get("stage") or 1) + 1)
+        if next_stage > int(entry.get("stage") or 1):
+            promo_id = f"promo-{job_key}-s{next_stage}"
+            if LEDGER.claim_effect(f"promo_card:{promo_id}:{entry.get('human_clean', 0)}", {"job_key": job_key, "next_stage": next_stage}):
+                card = octo_kernel.build_promotion_card(job_key, entry, next_stage, JOB_POLICY.get(job_key), now_iso())
+                post_board_card(promo_id, card)
     return entry
 
 
@@ -404,8 +387,14 @@ def check_dead_mans_switch(meldungen: list[dict] | None = None) -> int:
 
 def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, brief: str) -> str:
     """Execute an E2E role step via agy (read-only/drafts, never send/delete/pay) and post a result card."""
+    if is_emergency_stopped(role_name.lower()):
+        return f"blocked_by_stopp:{role_name.lower()}"
+    base_root = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("role_base_dir") or OCTO_HOME)))
+    cand = pathlib.Path(os.path.expanduser(role_dir)) if role_dir.startswith(("~", "/")) else (base_root / role_dir)
+    run_cwd = cand if cand.is_dir() else OCTO_HOME
+    run_cwd.mkdir(parents=True, exist_ok=True)
     prompt = (
-        f"Du bist der E2E-Agent für {role_name} ({ORG_NAME}, Arbeitsordner: {role_dir}).\n"
+        f"Du bist der E2E-Agent für {role_name} ({ORG_NAME}, Arbeitsordner: {run_cwd}).\n"
         "WICHTIG: Niemals Mails senden, niemals löschen, nichts bezahlen. Arbeite die folgende Aufgabe E2E aus und liefere ein konkretes, entscheidungsreifes Ergebnis auf Deutsch (max. 12 Zeilen):\n"
         "- Kurzbefund (Fakten aus Dateien/Kontext)\n"
         "- Konkrete Empfehlung (Option A / Option B)\n"
@@ -415,7 +404,7 @@ def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, b
     r = subprocess.run(
         [AGY, "-p", prompt, "--model", "gemini-4-neon-low", "--mode", "accept-edits",
          "--settings", AGY_SETTINGS, "--output-format", "text", "--disable-slash-commands"],
-        cwd=str(HOME / "projects" / role_dir), capture_output=True, text=True, timeout=240, check=False,
+        cwd=str(run_cwd), capture_output=True, text=True, timeout=240, check=False,
     )
     result_text = (r.stdout or "").strip()[:2200]
     if not result_text:
@@ -555,6 +544,8 @@ def save_gmail_draft_if_requested(m: dict) -> str:
     if not body:
         return ""
     subj = (m.get("draft_subject") or m.get("thema") or "Re:").strip()
+    if not LEDGER.claim_effect(f"gmail_draft:{m.get('id','')}:{to_addr}", {"card_id": m.get("id", ""), "to": to_addr}):
+        return "gmail_draft_already_created"
     cmd = [OCTO_MAIL, "draft", "--to", to_addr, "--subject", subj, "--body", body]
     if m.get("draft_thread_id"):
         cmd.extend(["--thread-id", str(m["draft_thread_id"])])
@@ -592,7 +583,12 @@ def push_buffer_if_requested(m: dict) -> str:
     else:
         mode, save_draft = "addToQueue", "false"
     try:
-        sys.path.insert(0, str(HOME / "projects/octo/goals/content/tools"))
+        tools_dir = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("buffer_tools_dir") or (OCTO_HOME / "goals/content/tools"))))
+        if not tools_dir.is_dir():
+            return "buffer_tools_missing"
+        if not LEDGER.claim_effect(f"buffer_push:{m.get('id','')}:{mode}", {"card_id": m.get("id", ""), "mode": mode}):
+            return "buffer_already_pushed"
+        sys.path.insert(0, str(tools_dir))
         import buffer_push as bp
         c = bp.config()
         key = bp.read_key(c)
@@ -634,7 +630,7 @@ def process_other_card(m: dict) -> str:
         actions.extend(PRIVATE_HOOKS.handle_private_other_card(m, ergebnis, _helpers()))
 
     if m.get("quelle") == "marketing-draft" and ergebnis in ("done", "ja", "approve"):
-        pq_dir = HOME / "projects/octo/goals/content/publish_queue"
+        pq_dir = OCTO_HOME / "goals/content/publish_queue"
         pq_dir.mkdir(parents=True, exist_ok=True)
         final_post = (m.get("text_neu") or (m.get("karte") or {}).get("draft") or "").strip()
         if final_post:
@@ -701,7 +697,12 @@ def bridge_board_out(meldungen: list[dict] | None = None) -> int:
     """Bridge new arm board-out/t-*.json cards into Firestore meldungen/."""
     existing = {m.get("id") for m in (meldungen if meldungen is not None else list_col("meldungen"))}
     pushed = 0
-    board_files = list((HOME / "projects").glob("*/board-out/t-*.json")) + list((HOME / "projects/octo/goals").glob("*/board-out/t-*.json"))
+    scan_roots = [pathlib.Path(os.path.expanduser(str(r))) for r in (CORE_CFG.get("board_out_roots") or [str(OCTO_HOME / "goals")])]
+    board_files: list[pathlib.Path] = []
+    for root in scan_roots:
+        if root.is_dir():
+            board_files.extend(root.glob("*/board-out/t-*.json"))
+    date_cutoff = str(CORE_CFG.get("board_out_date_cutoff") or "")
     for bf in sorted(board_files):
         raw_arm = bf.parent.parent.name
         arm = BOARD_OUT_ARM_MAP.get(raw_arm, raw_arm)
@@ -712,7 +713,7 @@ def bridge_board_out(meldungen: list[dict] | None = None) -> int:
             d = json.loads(bf.read_text(encoding="utf-8"))
         except Exception:
             continue
-        if d.get("date") and d["date"] < "2026-11-19":
+        if date_cutoff and d.get("date") and d["date"] < date_cutoff:
             continue
         targets = d.get("targets") or []
         links = "\n".join(f"{t.get('label','Link')}: {t.get('url','')}" for t in targets if t.get("url"))
@@ -734,41 +735,17 @@ def bridge_board_out(meldungen: list[dict] | None = None) -> int:
 
 
 def _whitelisted_goal_argv(check_cmd: str) -> list[str] | None:
-    """Strict local allowlist for goal check commands (zero arbitrary shell=True execution from Firestore)."""
-    s = (check_cmd or "").strip()
+    """Strict local allowlist for goal check commands (delegated to octo_kernel)."""
     goal_bin = str(HOME / ".local/bin/octo-goal-check")
-    if s.startswith(goal_bin + " ") or s.startswith("octo-goal-check "):
-        arg = s.split()[-1]
-        if arg in ("inbox", "legal", "content", "ops"):
-            return [goal_bin, arg]
-    for entry in (CORE_CFG.get("goal_check_allowlist") or []):
-        match = str(entry.get("match") or "")
-        req = str(entry.get("require") or "")
-        if match and match in s and (not req or req in s):
-            argv = [os.path.expanduser(str(a)) for a in (entry.get("argv") or [])]
-            for fl in (entry.get("optional_flags") or []):
-                if str(fl) in s:
-                    argv.append(str(fl))
-            return argv if argv else None
-    return None
+    return octo_kernel.whitelisted_goal_argv(check_cmd, CORE_CFG.get("goal_check_allowlist"), goal_bin)
 
 
 def active_stopps() -> set[str]:
-    names: set[str] = set()
-    for s in list_col("stopps"):
-        if s.get("aufgehoben") or s.get("aktiv") is False or str(s.get("status") or "").lower() in ("aufgehoben", "inactive", "done"):
-            continue
-        name = str(s.get("name") or "").strip().lower()
-        if name:
-            names.add(name)
-    return names
+    return octo_kernel.active_stopps_from_docs(list_col("stopps"))
 
 
 def is_emergency_stopped(scope: str = "all") -> bool:
-    stops = active_stopps()
-    if {"all", "global", "octo"} & stops:
-        return True
-    return scope != "all" and scope.lower() in stops
+    return octo_kernel.is_stopped(active_stopps(), scope)
 
 
 def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
@@ -779,18 +756,41 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
     if not qid or (status != "watching" and not is_waiting):
         return False
 
+    arm = str(q.get("arm") or "Ops").strip()
+    job_key = str(q.get("job_key") or f"goal-{arm.lower()}").strip()
+    stops = active_stopps()
+    pol_dec = octo_kernel.decide(job_key, "reversible", load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, scope=arm.lower())
+    if pol_dec.mode == "DENY":
+        log_feedback(f"GOAL PAUSED BY KERNEL [{qid}]: {pol_dec.reason}")
+        return False
+
     now = now_iso()
+    prev_trace = list(q.get("trace") or [])[-19:]
+    prev_iter = int(q.get("iteration") or 0)
+
+    def _with_trace(phase: str, msg: str, extra: dict) -> dict:
+        tr = (prev_trace + [{"ts": now, "phase": phase, "msg": msg[:140]}])[-20:]
+        return {
+            "phase": phase,
+            "iteration": prev_iter + (1 if phase in ("working", "healing", "retrying", "needs_owner") else 0),
+            "trace": tr,
+            **extra,
+        }
+
     if is_waiting:
         esc_id = str(q.get("escalation_card_id") or "")
         card = meld_by_id.get(esc_id)
         if not esc_id or card is None or card.get("status") == "erledigt":
             decision = str((card or {}).get("ergebnis") or "deleted").lower()
+            owner_note = str((card or {}).get("notiz") or (card or {}).get("text_neu") or "").strip()[:500]
             pause_min = 240 if decision in ("skip", "nein") else 15
             resume_at = (datetime.now(timezone.utc) + timedelta(minutes=pause_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            tafel("update", f"queue/{qid}", json.dumps({
+            upd = _with_trace("checking", f"Resumed ({decision})" + (f": {owner_note[:60]}" if owner_note else ""), {
                 "status": "watching", "consecutive_errors": 0, "last_owner_decision": decision,
-                "next_check_at": resume_at, "resumed_at": now,
-            }, ensure_ascii=False))
+                "owner_direction": owner_note, "next_check_at": resume_at, "resumed_at": now,
+            })
+            tafel("update", f"queue/{qid}", json.dumps(upd, ensure_ascii=False))
+            LEDGER.append_event("goal_resumed", {"goal_id": qid, "decision": decision, "has_note": bool(owner_note)})
             log_feedback(f"GOAL RESUMED [{qid}] ({decision}, next={resume_at})")
             return True
         return False
@@ -804,38 +804,50 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
     if not argv:
         log_feedback(f"GOAL REJECTED [{qid}]: non-whitelisted check_cmd")
         return False
-    arm = str(q.get("arm") or "Ops").strip()
-    job_key = str(q.get("job_key") or f"goal-{arm.lower()}").strip()
     every_min = max(5, int(q.get("check_every_min") or 60))
     golden_every = max(1, int(q.get("golden_every") or ROUTINE_TARGET))
     max_retries = max(1, int(q.get("max_auto_retries") or 2))
     next_ts = (datetime.now(timezone.utc) + timedelta(minutes=every_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    run_env = dict(ENV)
+    if q.get("owner_direction"):
+        run_env["OCTO_OWNER_DIRECTION"] = str(q["owner_direction"])[:500]
 
-    try:
-        r = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=90, check=False)
-        rc = r.returncode
-        out_full = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
-    except subprocess.TimeoutExpired:
-        rc, out_full = 1, "check_cmd timed out after 90s"
-    except Exception as exc:
-        rc, out_full = 1, f"check_cmd failed: {exc}"
+    def _run_verifier() -> tuple[int, str]:
+        try:
+            r = subprocess.run(argv, shell=False, env=run_env, capture_output=True, text=True, timeout=90, check=False)
+            return r.returncode, ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+        except subprocess.TimeoutExpired:
+            return 1, "check_cmd timed out after 90s"
+        except Exception as exc:
+            return 1, f"check_cmd failed: {exc}"
 
+    rc, out_full = _run_verifier()
     lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
     summary = (lines[0] if lines else f"rc={rc}")[:220]
-    prev_trace = list(q.get("trace") or [])[-5:]
-    prev_iter = int(q.get("iteration") or 0)
     adaptive = bool(q.get("adaptive_cadence", True))
 
-    def _with_trace(phase: str, msg: str, extra: dict) -> dict:
-        tr = (prev_trace + [{"ts": now, "phase": phase, "msg": msg[:140]}])[-6:]
-        return {"phase": phase, "iteration": prev_iter + (1 if phase in ("working", "retrying", "needs_owner") else 0), "trace": tr, **extra}
+    # Bounded autonomous Self-Heal hook on rc == 1 if goals/<slug>/heal.py exists
+    if rc == 1:
+        errs_now = int(q.get("consecutive_errors") or 0) + 1
+        heal_py = OCTO_HOME / "goals" / job_key / "heal.py"
+        if heal_py.is_file() and errs_now <= max_retries:
+            try:
+                hr = subprocess.run([sys.executable, str(heal_py)], shell=False, env=run_env, capture_output=True, text=True, timeout=60, check=False)
+                heal_out = ((hr.stdout or "") + "\n" + (hr.stderr or "")).strip()[:160]
+                prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal.py rc={hr.returncode}: {heal_out}"[:140]}])[-19:]
+                LEDGER.append_event("goal_heal", {"goal_id": qid, "job_key": job_key, "heal_rc": hr.returncode})
+                rc, out_full = _run_verifier()
+                lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
+                summary = (lines[0] if lines else f"rc={rc}")[:220]
+            except Exception as exc:
+                prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal.py error: {exc}"[:140]}])[-19:]
 
     if rc == 0:
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("done", summary, {
             "status": "done", "done_at": now, "last_checked_at": now, "last_rc": 0, "last_summary": summary, "consecutive_errors": 0,
         }), ensure_ascii=False))
         append_golden({"ts": now, "kind": "goal_done", "job_key": job_key, "goal_id": qid, "summary": summary, "ok": True})
-        update_autonomy(job_key, approved=True, has_correction=False)
+        update_autonomy(job_key, approved=True, has_correction=False, verifier_only=True)
         tafel("set", f"chat/done-{qid}", json.dumps({
             "arm": arm, "status": "erledigt", "antwort_zeit": now,
             "antwort": f"✓ **Ziel erreicht ({arm}):** {goal_txt}\nErgebnis: {summary}",
@@ -847,7 +859,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         clean_runs = int(q.get("clean_runs") or 0) + 1
         if clean_runs % golden_every == 0:
             append_golden({"ts": now, "kind": "goal_golden_check", "job_key": job_key, "goal_id": qid, "clean_runs": clean_runs, "summary": summary, "ok": True})
-            update_autonomy(job_key, approved=True, has_correction=False)
+            update_autonomy(job_key, approved=True, has_correction=False, verifier_only=True)
         rest_min = max(every_min, 60) if adaptive else every_min
         rest_ts = (datetime.now(timezone.utc) + timedelta(minutes=rest_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("idle_green", summary, {
@@ -870,7 +882,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
     if rc == 2:
         esc_id = f"goal-ask-{qid}"
         posted = _post_goal_card_safe(esc_id, {
-            "arm": arm, "thema": f"Ziel braucht Direktion: {goal_txt[:65]}",
+            "arm": arm, "job_key": job_key, "thema": f"Ziel braucht Direktion: {goal_txt[:65]}",
             "status": "offen", "braucht": "klick", "erstellt": now, "quelle": "goal-loop",
             "karte": {
                 "typ": "text",
@@ -879,29 +891,29 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 "haengt_daran": f"Setzt Ziel {qid} danach selbstständig fort",
             },
         })
-        tafel("update", f"queue/{qid}", json.dumps({
+        tafel("update", f"queue/{qid}", json.dumps(_with_trace("needs_owner", summary, {
             "status": "waiting_for_owner" if posted else "watching",
             "escalation_card_id": esc_id if posted else "",
             "last_checked_at": now, "next_check_at": next_ts, "last_rc": 2,
             "last_summary": (summary if posted else f"Karte nicht gepostet: {summary}")[:240],
-        }, ensure_ascii=False))
+        }), ensure_ascii=False))
         log_feedback(f"GOAL NEEDS OWNER [{qid}] -> {esc_id} (posted={posted})")
         return True
 
     errs = int(q.get("consecutive_errors") or 0) + 1
     if errs <= max_retries:
         retry_ts = (datetime.now(timezone.utc) + timedelta(minutes=min(15, every_min))).strftime("%Y-%m-%dT%H:%M:%SZ")
-        tafel("update", f"queue/{qid}", json.dumps({
+        tafel("update", f"queue/{qid}", json.dumps(_with_trace("retrying", f"Retry {errs}/{max_retries}: {summary}", {
             "status": "watching", "consecutive_errors": errs, "last_checked_at": now,
             "next_check_at": retry_ts, "last_rc": rc, "last_summary": f"Retry {errs}/{max_retries}: {summary}"[:240],
-        }, ensure_ascii=False))
+        }), ensure_ascii=False))
         log_feedback(f"GOAL RETRY [{qid}] {errs}/{max_retries} -> {summary}")
         return True
 
     esc_id = f"goal-ask-{qid}"
     update_autonomy(job_key, approved=False, has_correction=True)
     posted = _post_goal_card_safe(esc_id, {
-        "arm": arm, "thema": f"Ziel klemmt nach {max_retries}× Prüfung: {goal_txt[:55]}",
+        "arm": arm, "job_key": job_key, "thema": f"Ziel klemmt nach {max_retries}× Prüfung: {goal_txt[:55]}",
         "status": "offen", "braucht": "klick", "erstellt": now, "quelle": "goal-loop",
         "karte": {
             "typ": "text",
@@ -910,12 +922,12 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
             "haengt_daran": f"Ziel {qid} pausiert bis zu deiner Entscheidung",
         },
     })
-    tafel("update", f"queue/{qid}", json.dumps({
+    tafel("update", f"queue/{qid}", json.dumps(_with_trace("escalated", f"Eskaliert: {summary}", {
         "status": "waiting_for_owner" if posted else "watching",
         "escalation_card_id": esc_id if posted else "",
         "consecutive_errors": errs, "last_checked_at": now, "next_check_at": next_ts,
         "last_rc": rc, "last_summary": f"Eskaliert: {summary}"[:240],
-    }, ensure_ascii=False))
+    }), ensure_ascii=False))
     log_feedback(f"GOAL ESCALATED [{qid}] after {errs} errors -> {esc_id} (posted={posted})")
     return True
 
@@ -928,6 +940,14 @@ def _route_queue_role(low_q: str) -> tuple[str, str]:
 
 
 def main() -> int:
+    with octo_kernel.WorkerLock(LOCK_FILE) as lock:
+        if not lock.acquired:
+            print("octo-queue-worker: lock held by another process, skipping")
+            return 0
+        return _main_locked()
+
+
+def _main_locked() -> int:
     processed = 0
     errors = 0
     tafel("set", "system/live_toast", json.dumps({
@@ -1004,12 +1024,14 @@ def main() -> int:
                 continue
 
         decided_ts = str(m.get("entschieden") or m.get("erstellt") or "")
-        is_core_job = autonomy_key_for_card(m) in JOB_MAX_STAGE and m.get("quelle") != "dead-mans-switch" and decided_ts >= "2026-11-22T10:00:00Z"
+        is_core_job = autonomy_key_for_card(m) in JOB_MAX_STAGE and m.get("quelle") != "dead-mans-switch" and decided_ts >= cutoff_iso
         if not (cid.startswith("mail-train-") or m.get("quelle") in ("marketing-draft", "autonomy-promo") or is_core_job or (m.get("notiz") or "").strip() or (m.get("text_neu") or "").strip()):
             continue
         try:
             res = process_mail_card(m) if cid.startswith("mail-train-") else process_other_card(m)
-            tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": res}, ensure_ascii=False))
+            u_rc, _, u_err = tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": res}, ensure_ascii=False))
+            if u_rc != 0:
+                raise RuntimeError(f"tafel update meldungen/{cid} failed (rc={u_rc}): {u_err[:120]}")
             if cid in retries:
                 retries.pop(cid, None)
                 save_json(RETRY_FILE, retries)
@@ -1044,13 +1066,19 @@ def main() -> int:
                     errors += 1
                     log_feedback(f"ERROR goal/{q.get('id')}: {e}")
                 continue
+            if q.get("status") == "running" and octo_kernel.is_lease_expired(q):
+                qid = q["id"]
+                log_feedback(f"STALE LEASE RECOVERED [{qid}] -> failed_lease_expired")
+                tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": "lease_expired_after_crash", "recovered_at": now_iso()}, ensure_ascii=False))
+                continue
             if q.get("status") != "pending":
                 continue
             qid = q["id"]
             payload = q.get("payload") or {}
             task_txt = str(payload.get("task") or q.get("type") or qid).strip()
             try:
-                tafel("update", f"queue/{qid}", json.dumps({"status": "running", "started_at": now_iso()}, ensure_ascii=False))
+                lease_until = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                tafel("update", f"queue/{qid}", json.dumps({"status": "running", "started_at": now_iso(), "lease_until": lease_until}, ensure_ascii=False))
                 tafel("set", "system/live_toast", json.dumps({"job": f"queue/{qid}", "status": "running", "summary": task_txt[:90], "ts": now_iso()}, ensure_ascii=False))
                 role_dir, role_name = _route_queue_role((task_txt + " " + str(payload.get("card_thema") or "")).lower())
                 brief = f"Auftrag aus der zentralen Bus-Queue ({qid}):\n{task_txt}\n" + (f"Bezugs-Karte: {payload.get('card_id')} ({payload.get('card_thema')})\n" if payload.get("card_id") else "")

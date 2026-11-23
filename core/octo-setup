@@ -202,8 +202,17 @@ def cmd_add_goal(args) -> int:
     max_stage_raw = str(args.max_stage) if args.max_stage else ("2" if ni else ask("4. Max Autonomy stage (2 = always 1-Click, 3 = earn Autopilot after 5/5 clean)", "2"))
     max_stage = 3 if str(max_stage_raw).strip() == "3" else 2
 
-    # 1. Scaffold deterministic verifier check.py
-    goal_dir = HOME / "octo/goals" / slug
+    # 1. Scaffold deterministic verifier check.py inside configured workspace_dir
+    ws_dir = pathlib.Path(os.path.expanduser("~/.local/share/octo/workspace"))
+    if cfg_path.exists():
+        try:
+            _c = json.loads(cfg_path.read_text(encoding="utf-8"))
+            _ws = (_c.get("core") or {}).get("workspace_dir")
+            if _ws:
+                ws_dir = pathlib.Path(os.path.expanduser(str(_ws)))
+        except Exception:
+            pass
+    goal_dir = ws_dir / "goals" / slug
     goal_dir.mkdir(parents=True, exist_ok=True)
     check_py = goal_dir / "check.py"
     if not check_py.exists():
@@ -212,12 +221,15 @@ def cmd_add_goal(args) -> int:
             f'"""Objective verifier for goal: {goal_name}\n'
             f'GREEN criterion: {green_def}\n'
             f'Exit codes: 3 = GREEN (healthy, rest), 2 = GAP (needs owner 1-click), 0 = DONE, 1 = ERROR.\n'
+            f'Optional: add heal.py in this same folder for bounded self-healing on exit code 1.\n'
             f'"""\n'
-            f'import sys\n\n'
+            f'import os, sys\n\n'
             f'def main() -> int:\n'
             f'    # TODO: replace with your real deterministic check (file/API/count)\n'
-            f'    print("{goal_name}: GREEN ({green_def})")\n'
-            f'    return 3\n\n'
+            f'    # Returns 1 until implemented so an empty scaffold never fakes GREEN.\n'
+            f'    owner_dir = os.environ.get("OCTO_OWNER_DIRECTION", "")\n'
+            f'    print("{goal_name}: NOT IMPLEMENTED YET — edit {check_py}" + (f" (note: {{owner_dir}})" if owner_dir else ""))\n'
+            f'    return 1\n\n'
             f'if __name__ == "__main__":\n'
             f'    sys.exit(main())\n',
             encoding="utf-8",
@@ -236,8 +248,8 @@ def cmd_add_goal(args) -> int:
         }
         core.setdefault("goal_area_map", {})[f"goal-{slug}"] = arm
         allowlist = core.setdefault("goal_check_allowlist", [])
-        if not any(e.get("match") == str(check_py) for e in allowlist if isinstance(e, dict)):
-            allowlist.append({"match": str(check_py), "argv": ["python3", str(check_py)]})
+        if not any(e.get("argv") == ["octo-goal-check", slug] for e in allowlist if isinstance(e, dict)):
+            allowlist.append({"argv": ["octo-goal-check", slug]})
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # 3. Register work-driven until_done goal in Firestore (adaptive cadence, no manual cron!)
@@ -249,10 +261,10 @@ def cmd_add_goal(args) -> int:
         "job_key": slug,
         "goal": goal_name,
         "green_criterion": green_def,
-        "check_cmd": f"python3 {check_py}",
+        "check_cmd": f"octo-goal-check {slug}",
         "adaptive_cadence": True,
         "check_every_min": 60,
-        "phase": "idle_green",
+        "phase": "checking",
         "iteration": 0,
         "code_changed": False,
         "test_status": "none",

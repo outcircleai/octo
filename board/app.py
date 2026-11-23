@@ -169,8 +169,13 @@ def _csrf_same_origin():
     """Uniform same-origin CSRF protection for ALL mutating /api/* routes (simple, zero missed endpoints)."""
     if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.path.startswith("/api/"):
         origin = request.headers.get("Origin")
-        if origin and not exec_grant.same_origin(origin, request.headers.get("X-Forwarded-Proto"), request.scheme, request.host):
-            return jsonify(error="wrong origin"), 403
+        if origin:
+            if not exec_grant.same_origin(origin, request.headers.get("X-Forwarded-Proto"), request.scheme, request.host):
+                return jsonify(error="wrong origin"), 403
+        elif request.cookies.get(COOKIE) and request.path != "/api/login":
+            ref = request.headers.get("Referer", "")
+            if not ref or not exec_grant.same_origin(ref.split("/", 3)[:3] and "/".join(ref.split("/", 3)[:3]), request.headers.get("X-Forwarded-Proto"), request.scheme, request.host):
+                return jsonify(error="missing origin"), 403
 
 
 def need_auth():
@@ -368,25 +373,26 @@ def api_doc(doc):
         origin = request.headers.get("Origin")
         if origin and not exec_grant.same_origin(origin, request.headers.get("X-Forwarded-Proto"), request.scheme, request.host):
             abort(403)
-    if parts[0] in ("karten", "freigaben") or (parts[0] == "system" and len(parts) >= 2 and parts[1] == "chat_sessions"):          # not from the browser: signed core Karten, Freigaben and agent session IDs come from the VM CLI only.
+    if parts[0] in ("karten", "freigaben") or (parts[0] == "system" and len(parts) >= 2 and parts[1] in ("chat_sessions", "autonomy", "ledger")):          # not from the browser: signed core Karten, Freigaben, autonomy state and agent session IDs come from the VM CLI only.
         abort(403)
     if request.method == "DELETE":
         if parts[0] == "meldungen" and len(parts) == 2:          # Security N1 of step 2: a signed card cannot be deleted (and then re-put) either
             old = ref.get()
-            k = (old.to_dict() or {}).get("karte") if old.exists else None
-            if isinstance(k, dict) and k.get("freigabe"):
+            od = old.to_dict() or {} if old.exists else {}
+            k = od.get("karte")
+            if od.get("signiert") or (isinstance(k, dict) and (k.get("freigabe") or k.get("signiert"))):
                 abort(403)
         ref.delete()
         return jsonify(ok=True)
     body = request.get_json(force=True, silent=True)
     if not isinstance(body, dict):
         abort(400)
-    if parts[0] == "meldungen" and len(parts) == 2 and (request.method == "PUT" or body.get("ergebnis") == "approve" or "karte" in body):
-        # a signed card (karte.freigabe) is approved only through /api/freigabe; here it can be answered otherwise but not approved, replaced or
-        # re-carded (Security N1 of 544a30d: the board must not show "approved" without the owner's signature)
+    if parts[0] == "meldungen" and len(parts) == 2 and (request.method == "PUT" or body.get("ergebnis") in ("approve", "ja", "done") or "karte" in body):
+        # a signed card (karte.freigabe or signiert:true) is approved only through /api/freigabe; here it cannot be approved, replaced or re-carded
         old = ref.get()
-        k = (old.to_dict() or {}).get("karte") if old.exists else None
-        if isinstance(k, dict) and k.get("freigabe"):
+        od = old.to_dict() or {} if old.exists else {}
+        k = od.get("karte")
+        if od.get("signiert") or (isinstance(k, dict) and (k.get("freigabe") or k.get("signiert"))):
             abort(403)
     if request.method == "PUT":
         ref.set(body)

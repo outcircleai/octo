@@ -34,8 +34,31 @@ def clean_env():
     return {k: v for k, v in os.environ.items() if k in SAFE_ENV or k.startswith("LC_")} | {"PATH": os.environ["PATH"]}
 
 
-def token():
-    return subprocess.check_output(["gcloud", "auth", "print-access-token"], text=True, env=clean_env()).strip()
+TOKEN_CACHE = os.path.expanduser("~/.cache/octo/gcloud-token.json")
+
+
+def token(force_refresh=False):
+    now = time.time()
+    if not force_refresh and os.path.isfile(TOKEN_CACHE):
+        try:
+            c = json.load(open(TOKEN_CACHE, encoding="utf-8"))
+            if c.get("token") and float(c.get("exp") or 0) > now + 60:
+                return str(c["token"])
+        except Exception:
+            pass
+    tok = subprocess.check_output(["gcloud", "auth", "print-access-token"], text=True, env=clean_env()).strip()
+    try:
+        os.makedirs(os.path.dirname(TOKEN_CACHE), exist_ok=True)
+        tmp = TOKEN_CACHE + f".{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps({"token": tok, "exp": now + 2700}).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, TOKEN_CACHE)
+    except Exception:
+        pass
+    return tok
 
 
 def notify(title, body):
@@ -53,14 +76,16 @@ def notify(title, body):
         pass
 
 
-def call(method, url, body=None):
+def call(method, url, body=None, _retried=False):
     req = urllib.request.Request(url, method=method, data=None if body is None else json.dumps(body).encode(),
-                                 headers={"Authorization": "Bearer " + token(), "Content-Type": "application/json",
+                                 headers={"Authorization": "Bearer " + token(force_refresh=_retried), "Content-Type": "application/json",
                                           "x-goog-user-project": PROJECT})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.loads(r.read() or b"null")
     except urllib.error.HTTPError as e:
+        if e.code == 401 and not _retried:
+            return call(method, url, body=body, _retried=True)
         sys.exit(f"Error {e.code}: {e.read().decode()[:400]}")
 
 
