@@ -1102,6 +1102,7 @@ async function loadAll(){
           ${bildUrl ? `<div class="preview-box" style="padding:8px;text-align:center"><img src="${esc(bildUrl)}" alt="Visual" style="max-width:100%;max-height:340px;object-fit:contain;border:1px solid var(--line);border-radius:4px"></div>` : ""}
           ${txt ? `<div style="font-size:13px;color:var(--muted)">${linkify(txt)}</div>` : ""}
           <div class="preview-box" style="border-color:var(--fg)"><div class="preview-label" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>${draftLabel}</span>${copyDraftBtn}</div><textarea id="draft-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" rows="7" style="width:100%;box-sizing:border-box;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:10px;font-family:inherit;font-size:13.5px;line-height:1.5;resize:vertical">${esc(draftTxt)}</textarea></div>
+          <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--amber)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
           <input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: Stil-Feedback (z. B. kürzer, direkter)…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">
           <div class="actions">${actionBtns}</div>
         </article>`;
@@ -1131,7 +1132,7 @@ async function loadAll(){
           ${vorschlag ? `<div style="font-size:13.5px;font-weight:700;color:var(--fg)">${esc(vorschlag)}</div>` : ""}
           ${bildUrl ? `<div class="preview-box" style="padding:8px;text-align:center"><img src="${esc(bildUrl)}" alt="Visual" style="max-width:100%;max-height:340px;object-fit:contain;border:1px solid var(--line);border-radius:4px"></div>` : ""}
           ${txt ? `<div class="preview-box">${linkify(txt)}</div>` : ""}
-          ${haengt ? `<div style="font-size:12.5px;color:var(--muted)"><b>Nach deinem Klick:</b> ${esc(haengt)}</div>` : ""}
+          <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--amber)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
           <input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: kurze Notiz…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">
           <div class="actions">${actionBtns}</div>
         </article>`;
@@ -1163,9 +1164,17 @@ async function loadAll(){
   }
 
   $("#done-count").textContent = doneMeld.length;
-  $("#done-list").innerHTML = doneMeld.map(d =>
-    `<div class="ctx-clickable" data-ctx-id="done-${esc(d.id)}" data-ctx-thema="Erledigt (${esc(d.arm||"")}): ${esc(d.thema||d.id)}" data-ctx-details="Ergebnis: ${esc(d.ergebnis||d.status)} | Notiz: ${esc(d.notiz||"")}"><span class="t">${esc((d.entschieden||d.erstellt||"").slice(5,16).replace("T"," "))}</span><span><b>${esc(d.arm||"")}:</b> ${esc(d.thema||d.id)} (${esc(d.ergebnis||d.status)})</span></div>`
-  ).join("") || "<div>Noch keine Einträge.</div>";
+  $("#done-list").innerHTML = doneMeld.map(d => {
+    const ar = String(d.applied_result || "");
+    const receipt = !d.applied
+      ? `<span class="zone" style="font-size:10px">⏳ wartet auf Worker</span>`
+      : (/err|fail|block|reject/i.test(ar)
+        ? `<span class="zone rot" style="font-size:10px">❌ ${esc(ar.slice(0, 55))}</span>`
+        : ((ar === "logged" || ar.includes("noop_no_action"))
+          ? `<span class="zone gelb" style="font-size:10px">⚠️ Keine Aktion (${esc(ar.slice(0, 40))})</span>`
+          : `<span class="zone gruen" style="font-size:10px">✓ ${esc(ar.slice(0, 55))}</span>`));
+    return `<div class="ctx-clickable" data-ctx-id="done-${esc(d.id)}" data-ctx-thema="Erledigt (${esc(d.arm||"")}): ${esc(d.thema||d.id)}" data-ctx-details="Ergebnis: ${esc(d.ergebnis||d.status)} | Quittung: ${esc(ar||"offen")} | Notiz: ${esc(d.notiz||"")}"><span class="t">${esc((d.entschieden||d.erstellt||"").slice(5,16).replace("T"," "))}</span><span><b>${esc(d.arm||"")}:</b> ${esc(d.thema||d.id)} (${esc(d.ergebnis||d.status)}) ${receipt}</span></div>`;
+  }).join("") || "<div>Noch keine Einträge.</div>";
 
   // TAB 2: GOALS & OPTIONAL MODULES (opt-in via enabled_modules — default empty on fresh OSS instances)
   const enabledMods = new Set(Array.isArray(boardCfg?.enabled_modules) ? boardCfg.enabled_modules : []);
@@ -1675,6 +1684,23 @@ async function copyDraft(id, btn){
   if(!el) return;
   try { await navigator.clipboard.writeText(el.value); const old = btn.textContent; btn.textContent = "✓ Kopiert"; setTimeout(()=>btn.textContent=old, 1500); } catch(e){}
 }
+function cardEffectSummary(m){
+  const id = String(m.id || "").toLowerCase();
+  const q = String(m.quelle || "").toLowerCase();
+  const parts = [];
+  if(m.draft_to) parts.push(`✉️ Gmail-Entwurf an ${m.draft_to} speichern (sendet nicht automatisch)`);
+  if(m.buffer_push) parts.push("📅 Beitrag direkt in Buffer einplanen");
+  if(q === "marketing-draft") parts.push("🗓️ Beitrag in 2. BUSINESS → Geplante Beiträge eintragen");
+  if(q === "chat-task-proposal") parts.push("⚙️ Automatischen Queue-Auftrag starten");
+  if(id.startsWith("mail-train-")) parts.push("📥 E-Mail in Gmail archivieren/labeln");
+  if(id.startsWith("li-invite-")) parts.push("✓ Lead im CRM als 'Invited' verbuchen");
+  if(q === "dead-mans-switch" && m.unit) parts.push(`🔄 Dienst ${m.unit} neu starten`);
+  if(q === "autonomy-promo") parts.push("🚀 Nächste Autonomie-Stufe freischalten");
+  if(q === "goal-loop") parts.push("🎯 Pausiertes Goal nach 15 Min. fortsetzen");
+  if(parts.length) return { hasAction: true, text: parts.join(" · ") };
+  return { hasAction: false, text: "⚠️ Nur Quittung/Notiz — löst ohne Kommentar keine automatische Aktion aus." };
+}
+
 function cardE2EInfo(m, isManual, isAlarm){
   const arm = String(m.arm || "").toLowerCase();
   const key = String(m.job_key || m.goal_id || (arm || "ops").replace(/[^a-z0-9]+/g, "-")).replace(/^-|-$/g, "") || "ops";
@@ -2410,16 +2436,19 @@ async function createSuggestedCard(csid, btn){
   const c = (window.__chatCardSugs || {})[csid];
   if(!c || !c.thema) return;
   const kid = "chat-card-" + Date.now();
+  const armLow = String(c.arm || "").toLowerCase();
+  const isMkt = armLow === "marketing" || armLow === "content" || /linkedin|post|artikel/i.test(c.thema || "");
   const payload = {
     thema: c.thema,
     arm: c.arm || "Brain",
     status: "offen",
     braucht: "klick",
-    quelle: "chat-suggestion",
+    quelle: isMkt ? "marketing-draft" : "chat-task-proposal",
     erstellt: new Date().toISOString(),
     karte: {
       typ: "text",
-      text: c.text || "",
+      text: isMkt ? "LinkedIn-Entwurf aus dem Brain-Chat — bei Freigabe wird er direkt in 'Geplante Beiträge' eingetragen." : (c.text || ""),
+      ...(isMkt ? {draft: c.text || ""} : {}),
       knoepfe: c.aktion || ["ja", "nein"],
       warum: c.details || "Vorschlag aus Brain-Chat",
     },

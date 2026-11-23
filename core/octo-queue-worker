@@ -659,15 +659,42 @@ def process_other_card(m: dict) -> str:
     if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "handle_private_other_card"):
         actions.extend(PRIVATE_HOOKS.handle_private_other_card(m, ergebnis, _helpers()))
 
-    if m.get("quelle") == "marketing-draft" and ergebnis in ("done", "ja", "approve"):
+    is_mkt_chat = (
+        m.get("quelle") == "chat-suggestion"
+        and (arm in ("marketing", "content") or "linkedin" in thema.lower())
+    )
+    if (m.get("quelle") == "marketing-draft" or is_mkt_chat) and ergebnis.lower() in ("done", "ja", "approve"):
         pq_dir = OCTO_HOME / "goals/content/publish_queue"
         pq_dir.mkdir(parents=True, exist_ok=True)
-        final_post = (m.get("text_neu") or (m.get("karte") or {}).get("draft") or "").strip()
+        final_post = (m.get("text_neu") or (m.get("karte") or {}).get("draft") or (m.get("karte") or {}).get("text") or "").strip()
         if final_post:
             out_md = pq_dir / f"{cid}.md"
             out_md.write_text(f"# {thema}\n\nStatus: approved ({now_iso()})\n\n{final_post}\n", encoding="utf-8")
             log_feedback(f"PUBLISH QUEUE SAVED [{cid}] -> {out_md}")
             actions.append(f"publish_queue->{out_md.name}")
+            # Also insert into Firestore system/content_calendar so it appears immediately in 2. BUSINESS -> Geplante Beiträge
+            try:
+                rc_c, out_c, _ = tafel("get", "system/content_calendar")
+                cal = json.loads(out_c) if (rc_c == 0 and out_c.strip().startswith("{")) else {}
+                posts = list(cal.get("posts") or [])
+                slug = re.sub(r"[^a-z0-9]+", "-", thema.lower()).strip("-")[:40]
+                pid = f"{now_iso()[:10]}-{slug or cid}"
+                if not any(str(p.get("id") or "") == pid or str(p.get("card_id") or "") == cid for p in posts):
+                    posts.append({
+                        "id": pid,
+                        "card_id": cid,
+                        "title": thema[:120],
+                        "channel": "linkedin",
+                        "status": "ready",
+                        "body": final_post,
+                        "created_at": now_iso(),
+                    })
+                    cal["posts"] = posts
+                    cal["updated_at"] = now_iso()
+                    tafel("set", "system/content_calendar", json.dumps(cal, ensure_ascii=False))
+                    actions.append(f"calendar_added->{pid}")
+            except Exception as e:
+                log_feedback(f"ERROR content_calendar sync [{cid}]: {e}")
 
     if notiz:
         qref = enqueue_bus_task(arm, f"Board-Kommentar zu '{thema}' ({ergebnis}): {notiz}", card_id=cid, card_thema=thema)
@@ -717,9 +744,12 @@ def process_other_card(m: dict) -> str:
         if cm.get("card_id") == cid and not cm.get("archived"):
             tafel("update", f"chat/{cm['id']}", json.dumps({"archived": True, "archived_at": now_iso()}))
     if actions:
+        real_actions = [a for a in actions if not a.startswith("autonomy->")]
+        if ergebnis.lower() in ("ja", "approve", "done") and not real_actions:
+            actions.append("noop_no_action")
         return ", ".join(actions)
     log_feedback(f"CARD DECIDED [{cid}] ({arm}): {ergebnis}")
-    return "logged"
+    return "noop_no_action" if ergebnis.lower() in ("ja", "approve", "done") else "logged"
 
 
 def process_training_msg(c: dict) -> str:
