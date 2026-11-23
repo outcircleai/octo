@@ -210,6 +210,12 @@ def list_goals() -> list:
             "next": nxt_fmt,
             "last": last_fmt,
             "status": "wartet" if is_waiting else ("fehler" if errs > 0 else "ok"),
+            "phase": str(q.get("phase") or ("needs_owner" if is_waiting else ("retrying" if errs > 0 else "idle_green"))),
+            "iteration": int(q.get("iteration") or 0),
+            "code_changed": bool(q.get("code_changed") or False),
+            "changed_files": list(q.get("changed_files") or [])[:6],
+            "test_status": str(q.get("test_status") or "none"),
+            "trace": list(q.get("trace") or [])[-6:],
         })
     return out
 

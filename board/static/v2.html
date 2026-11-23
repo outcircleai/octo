@@ -753,6 +753,48 @@ function renderRegister(){
     const goalLine = a.goal
       ? `<div style="margin-top:4px;font-size:12.5px;color:var(--fg)"><b>${esc(a.goal.titel || "")}</b> <span style="color:var(--muted)">— ${esc(a.goal.zweck || "")}</span></div>`
       : "";
+    const goalTraceHtml = (() => {
+      if(!a.goal) return "";
+      const g = a.goal;
+      const ph = String(g.phase || "idle_green");
+      const phaseMap = {
+        idle_green: "🟢 GRÜN (ruht)",
+        checking: "🔍 Prüft Verifier…",
+        thinking: "🧠 Denkt nach…",
+        searching: "🌐 Sucht Infos…",
+        editing: "✏️ Ändert Code…",
+        testing: "🧪 Führt Test aus…",
+        working: "🔵 Arbeitet…",
+        needs_owner: "🟡 Wartet auf 1-Klick",
+        retrying: "🔴 Retry läuft",
+        escalated: "🔴 Eskaliert (1-Klick)",
+        done: "✅ Ziel erreicht",
+      };
+      const phLbl = phaseMap[ph] || ph;
+      const iterLbl = g.iteration ? ` · Iteration ${Number(g.iteration)}` : "";
+      const files = Array.isArray(g.changed_files) ? g.changed_files : [];
+      const testSt = String(g.test_status || "none");
+      const codePill = (g.code_changed || files.length || testSt !== "none")
+        ? `<div style="font-size:11.5px;display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">`
+          + (g.code_changed || files.length ? `<span class="job-chip">✏️ Code geändert${files.length?` (${esc(files.join(", "))})`:""}</span>` : "")
+          + (testSt !== "none" ? `<span class="job-chip">🧪 Test: <b>${esc(testSt)}</b></span>` : "")
+          + `</div>`
+        : "";
+      const tr = Array.isArray(g.trace) ? g.trace.slice(-5).reverse() : [];
+      const trRows = tr.length
+        ? `<div style="margin-top:6px;display:grid;gap:3px;font-family:var(--mono);font-size:11px;color:var(--muted)">`
+          + tr.map(s => `<div><span>${esc(fmtCardTime(s.ts))}</span> · <b>${esc(phaseMap[s.phase] || s.phase || "step")}</b> — ${esc(s.msg || "")}</div>`).join("")
+          + `</div>`
+        : `<div style="margin-top:4px;font-size:11.5px;color:var(--muted)">Live-Verlauf startet beim nächsten Goal-Tick.</div>`;
+      return `<div style="padding:8px 10px;background:var(--card);border:1px solid var(--line);font-size:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <b>LIVE-GOAL-STATUS: ${esc(phLbl)}${esc(iterLbl)}</b>
+          <span class="role-meta">zuletzt: ${esc(g.last ? g.last.slice(11,16) : "—")} · nächster: ${esc(g.next ? g.next.slice(11,16) : "—")}</span>
+        </div>
+        ${codePill}
+        ${trRows}
+      </div>`;
+    })();
     const rowsHtml = a.workers.map(e => {
       const typ = e.typ === "daemon" ? "🟢 Daemon" : (e.typ === "agy" ? "🤖 KI" : "⚙️ Worker");
       const stCls = e.status === "fehler" ? "rot" : (e.status === "wartet" ? "gelb" : "gruen");
@@ -782,6 +824,7 @@ function renderRegister(){
           ${goalLine}
         </summary>
         <div style="margin-top:8px;padding:10px 12px;background:var(--bg);border-left:3px solid var(--ink);display:grid;gap:6px">
+          ${goalTraceHtml}
           ${rowsHtml}
         </div>
       </details>`;
