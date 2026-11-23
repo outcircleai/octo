@@ -4,3 +4,7 @@ board/static/index.html
 board/private_reviews/
 board/static/media/
 board/static/avatar-*.png
+board/static/mermaid.min.js
+meeting/.live_token
+meeting/avatar-*.png
+meeting/avatar-*.mp4

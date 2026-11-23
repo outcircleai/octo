@@ -102,10 +102,39 @@
     .stage-ctl { display: inline-flex; align-items: center; gap: 4px; }
     .stage-ctl button { font-size: 11px; padding: 3px 7px; border: 1px solid var(--line); border-radius: 4px; font-weight: 700; background: #fff; color: var(--ink); }
     .stage-ctl button:hover { border-color: var(--ink); background: #f3f4f6; }
+    .slide-tabs { display: none; align-items: center; gap: 6px; flex-wrap: wrap; border-bottom: 1px solid #e5e7eb; padding-bottom: 10px; margin-top: -2px; }
+    .slide-tabs.show { display: flex; }
+    .slide-tab { font-size: 12px; font-weight: 700; padding: 5px 11px; border: 1px solid #d1d5db; border-radius: 6px; background: #f9fafb; color: #4b5563; cursor: pointer; transition: all .14s ease; }
+    .slide-tab:hover { border-color: var(--ink); color: var(--ink); background: #fff; }
+    .slide-tab.active { background: var(--ink); border-color: var(--ink); color: #fff; }
+    .slide-hint { margin-left: auto; font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+    .matrix-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; width: 100%; }
+    @media (max-width: 720px) { .matrix-grid { grid-template-columns: 1fr; } }
+    .mx-q { border: 1.5px solid var(--ink); border-top-width: 5px; border-radius: 6px; padding: 13px 14px; background: #fff; display: flex; flex-direction: column; gap: 8px; }
+    .mx-q.q1 { border-top-color: var(--green); background: #f0fdf4; }
+    .mx-q.q2 { border-top-color: var(--blue); background: #eff6ff; }
+    .mx-q.q3 { border-top-color: var(--muted); background: #f9fafb; }
+    .mx-q.q4 { border-top-color: var(--red); background: #fff1f2; }
+    .mx-title { font-family: var(--mono); font-size: 11.5px; font-weight: 900; text-transform: uppercase; letter-spacing: .05em; color: var(--ink); }
+    .mx-item { background: #fff; border: 1px solid rgba(17,24,39,.14); border-radius: 5px; padding: 8px 10px; font-size: 13.5px; font-weight: 600; color: var(--ink); }
+    .op-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; width: 100%; }
+    @media (max-width: 720px) { .op-grid { grid-template-columns: 1fr; } }
+    .op-card { border: 1.5px solid var(--ink); border-radius: 6px; padding: 14px 16px; background: #fff; }
+    .op-card.dark { background: #111827; color: #fff; }
+    .op-lbl { font-family: var(--mono); font-size: 10.5px; font-weight: 900; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }
+    .op-card.dark .op-lbl { color: #93c5fd; }
+    .op-txt { font-size: 15px; font-weight: 700; line-height: 1.4; }
+    .op-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 13.5px; font-weight: 600; }
     .node-chip { display: none; align-items: center; gap: 8px; padding: 7px 11px; background: #111827; color: #fff; border-radius: 6px; font-size: 12.5px; font-weight: 600; align-self: flex-start; }
     .node-chip.show { display: inline-flex; }
     .node-chip button { font-size: 11.5px; padding: 4px 9px; border: none; background: #2563eb; color: #fff; border-radius: 4px; }
     .node-chip button.x { background: transparent; color: #9ca3af; padding: 2px 6px; }
+    .node-popover { position: fixed; z-index: 9998; pointer-events: none; max-width: 310px; background: #111827; color: #f9fafb; border: 1.5px solid #2563eb; border-radius: 8px; padding: 11px 13px; box-shadow: 0 14px 36px rgba(15,23,42,.34); opacity: 0; transform: translateY(4px); transition: opacity .1s ease, transform .1s ease; }
+    .node-popover.show { opacity: 1; transform: translateY(0); }
+    .np-title { font-size: 13.5px; font-weight: 800; color: #fff; margin-bottom: 3px; }
+    .np-role { font-size: 12px; color: #cbd5e1; line-height: 1.35; }
+    .np-ex { margin-top: 8px; padding: 7px 9px; background: rgba(37,99,235,.18); border-left: 3px solid #60a5fa; border-radius: 4px; font-size: 12px; color: #eff6ff; line-height: 1.4; }
+    .np-ex-lbl { font-family: var(--mono); font-size: 9.5px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; color: #93c5fd; margin-bottom: 2px; }
     body.present-mode main { grid-template-columns: 1fr !important; padding: 14px 24px; }
     body.present-mode .meetings-col, body.present-mode aside, body.present-mode .livebar, body.present-mode #live-heard { display: none !important; }
     body.present-mode #stage { min-height: calc(100dvh - 170px); }
@@ -257,14 +286,17 @@
         <span id="view-label">Live-Visualisierung</span>
         <span class="stage-ctl">
           <span id="ver" style="margin-right:4px">v0</span>
-          <button id="btn-orient" type="button" onclick="toggleFlowOrient()" title="Hochformat / Querformat umschalten">↕ Hoch</button>
-          <button type="button" onclick="zoomStage(-0.2)" title="Verkleinern">−</button>
-          <button id="btn-zoom-reset" type="button" onclick="resetStageZoom()" title="Zoom zurücksetzen">100%</button>
-          <button type="button" onclick="zoomStage(0.2)" title="Vergrößern">+</button>
+          <span id="flow-only-ctl" style="display:inline-flex;align-items:center;gap:4px">
+            <button id="btn-orient" type="button" onclick="toggleFlowOrient()" title="Hochformat / Querformat umschalten">↕ Hoch</button>
+            <button type="button" onclick="zoomStage(-0.2)" title="Verkleinern">−</button>
+            <button id="btn-zoom-reset" type="button" onclick="resetStageZoom()" title="Zoom zurücksetzen">100%</button>
+            <button type="button" onclick="zoomStage(0.2)" title="Vergrößern">+</button>
+          </span>
           <button id="btn-present" type="button" onclick="togglePresentMode()" title="Präsentationsmodus (Vollbild)">⛶ Vollbild</button>
         </span>
       </div>
       <div id="summary" style="font-size:13px;color:var(--muted);margin-top:-6px"></div>
+      <div id="slide-tabs" class="slide-tabs" role="tablist" aria-label="Folien"></div>
       <div id="node-chip" class="node-chip">
         <span id="node-chip-lbl">Baustein</span>
         <button type="button" onclick="deepenSelectedNode()">⚡ Neon vertiefen</button>
@@ -303,6 +335,7 @@
     <button type="submit" class="primary">Senden</button>
   </form>
 
+  <div id="node-popover" class="node-popover" role="tooltip" aria-hidden="true"></div>
   <div id="del-toast" class="del-toast" role="alertdialog" aria-live="assertive">
     <span id="del-toast-txt" class="del-toast-txt">Wirklich löschen?</span>
     <button class="danger" onclick="confirmDeleteMeeting()">OK</button>
@@ -312,10 +345,12 @@
   <script>
     const LABELS = {
       flow: "Ablauf & Architektur",
+      matrix: "Impact × Aufwand Matrix",
       compare: "Entscheidung & Vergleich",
       cards: "Überblick & Cluster",
       timeline: "Plan & Meilensteine",
-      metrics: "Zahlen & ROI"
+      metrics: "Zahlen & ROI",
+      onepager: "Executive 1-Pager"
     };
     const pathParts = location.pathname.split("/").filter(Boolean);
     let token = (pathParts.length >= 2 && /^m-[a-f0-9]{10,24}$/.test(pathParts[1])) ? pathParts[1] : "";
@@ -707,7 +742,7 @@
                 functions: [
                   {
                     name: "ask_neon",
-                    description: "Delegiert tiefes Nachdenken, Webseiten/Websuche, Architektur, Strategie, ROI, Code oder Fragen zu Jans Repos/Octo an Gemini 4 Neon (agy) auf der VM. Immer nutzen statt selbst zu raten!",
+                    description: "Delegiert tiefes Nachdenken, Webseiten/Websuche, Architektur, Strategie, ROI, Code oder Fragen zu privaten Repos/Octo an Gemini 4 Neon (agy) auf der VM. Immer nutzen statt selbst zu raten!",
                     parameters: {
                       type: "object",
                       properties: {task: {type: "string", description: "Konkrete Frage oder Recherche-Aufgabe für Gemini 4 Neon"}},
@@ -1053,6 +1088,30 @@
     let mmdSeq = 0, selectedNodeText = "";
     let flowOrient = "auto"; // auto | TB | LR
     let stageZoom = 1.0, stagePanX = 0, stagePanY = 0;
+    let activeSlideIdx = 0;
+
+    function getDeckSlides(d) {
+      if (Array.isArray(d?.slides) && d.slides.length) {
+        return d.slides.slice(0, 3);
+      }
+      return [{
+        id: "s1",
+        tab: LABELS[(d?.view_type || "flow").toLowerCase()] || "Ansicht",
+        type: (d?.view_type || "flow").toLowerCase(),
+        title: "",
+        mermaid: d?.mermaid || "",
+        data: d?.view_data || {}
+      }];
+    }
+
+    function selectSlide(idx) {
+      if (!lastState) return;
+      const slides = getDeckSlides(lastState);
+      activeSlideIdx = Math.max(0, Math.min(slides.length - 1, idx));
+      clearNodeChip();
+      resetStageZoom();
+      renderStage(lastState);
+    }
 
     function applyStageTransform() {
       const inner = document.getElementById("stage-inner");
@@ -1084,7 +1143,19 @@
       if (flowOrient === "auto" && lastState) renderStage(lastState);
     }
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && document.body.classList.contains("present-mode")) togglePresentMode();
+      if (ev.key === "Escape" && document.body.classList.contains("present-mode")) {
+        togglePresentMode();
+        return;
+      }
+      const tag = (ev.target && ev.target.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (ev.key === "ArrowRight" && lastState) {
+        const sl = getDeckSlides(lastState);
+        if (sl.length > 1) selectSlide((activeSlideIdx + 1) % sl.length);
+      } else if (ev.key === "ArrowLeft" && lastState) {
+        const sl = getDeckSlides(lastState);
+        if (sl.length > 1) selectSlide((activeSlideIdx - 1 + sl.length) % sl.length);
+      }
     });
 
     function clearNodeChip() {
@@ -1113,10 +1184,66 @@
     }
 
     async function renderStage(d) {
-      const vt = (d.view_type || "flow").toLowerCase();
-      const vd = d.view_data || {};
+      const slides = getDeckSlides(d);
+      if (activeSlideIdx >= slides.length) activeSlideIdx = 0;
+      const cur = slides[activeSlideIdx] || slides[0];
+      const vt = (cur.type || d.view_type || "flow").toLowerCase();
+      const vd = (cur.data && Object.keys(cur.data).length) ? cur.data : (d.view_data || {});
+      const mmdSrc = cur.mermaid || d.mermaid || "";
       const stage = document.getElementById("stage");
-      document.getElementById("view-label").textContent = LABELS[vt] || "Live-Visualisierung";
+      const tabsEl = document.getElementById("slide-tabs");
+      if (tabsEl) {
+        if (slides.length > 1) {
+          tabsEl.className = "slide-tabs show";
+          tabsEl.innerHTML = slides.map((s, i) => `
+            <button type="button" class="slide-tab ${i === activeSlideIdx ? "active" : ""}" onclick="selectSlide(${i})">
+              ${i + 1} · ${esc(s.tab || LABELS[s.type] || ("Folie " + (i + 1)))}
+            </button>`).join("") + `<span class="slide-hint">← / → blättern</span>`;
+        } else {
+          tabsEl.className = "slide-tabs";
+          tabsEl.innerHTML = "";
+        }
+      }
+      const flowCtl = document.getElementById("flow-only-ctl");
+      if (flowCtl) flowCtl.style.display = (vt === "flow") ? "inline-flex" : "none";
+      document.getElementById("view-label").textContent = cur.title || LABELS[vt] || "Live-Visualisierung";
+
+      if (vt === "matrix" && (vd.q1 || vd.q2 || vd.q3 || vd.q4)) {
+        const quads = [
+          {cls: "q1", q: vd.q1, fallback: "Quick Wins (Sofort)"},
+          {cls: "q2", q: vd.q2, fallback: "Strategisch (Planen)"},
+          {cls: "q3", q: vd.q3, fallback: "Später / Nebenbei"},
+          {cls: "q4", q: vd.q4, fallback: "Vermeiden / Lassen"}
+        ];
+        stage.innerHTML = `<div class="matrix-grid">${quads.map(({cls, q, fallback}) => `
+          <div class="mx-q ${cls}">
+            <div class="mx-title">${esc((q && q.title) || fallback)}</div>
+            ${((q && q.items) || []).map(it => `<div class="mx-item">${esc(it)}</div>`).join("") || `<div style="font-size:12px;color:var(--muted)">—</div>`}
+          </div>`).join("")}</div>`;
+        return;
+      }
+
+      if (vt === "onepager" && (vd.problem || vd.solution || vd.next_steps)) {
+        stage.innerHTML = `<div class="op-grid">
+          <div class="op-card">
+            <div class="op-lbl">Kernproblem</div>
+            <div class="op-txt">${esc(vd.problem || "—")}</div>
+          </div>
+          <div class="op-card dark">
+            <div class="op-lbl">Lösung &amp; Hebel</div>
+            <div class="op-txt">${esc(vd.solution || "—")}</div>
+          </div>
+          <div class="op-card">
+            <div class="op-lbl">Nächste Schritte</div>
+            <ol class="op-list">${(vd.next_steps || []).map(x => `<li>${esc(x)}</li>`).join("")}</ol>
+          </div>
+          <div class="op-card">
+            <div class="op-lbl">Risiken &amp; Guardrails</div>
+            <ul class="op-list">${(vd.risks || []).map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+          </div>
+        </div>`;
+        return;
+      }
 
       if (vt === "compare" && Array.isArray(vd.options) && vd.options.length) {
         stage.innerHTML = `<div class="grid-cols">${vd.options.slice(0, 3).map(o => `
@@ -1173,7 +1300,7 @@
         return;
       }
 
-      if (d.mermaid && window.mermaid) {
+      if (mmdSrc && window.mermaid) {
         try {
           mmdSeq += 1;
           const styleDefs = [
@@ -1183,7 +1310,7 @@
             "classDef output fill:#ECFDF5,stroke:#15803D,stroke-width:2.2px,color:#14532D;",
             "classDef human fill:#111827,stroke:#111827,stroke-width:2px,color:#FFFFFF;"
           ].join("\n");
-          let rawMmd = String(d.mermaid).trim();
+          let rawMmd = String(mmdSrc).trim();
           const wantOrient = (flowOrient === "auto")
             ? (document.body.classList.contains("present-mode") ? "LR" : "TB")
             : flowOrient;
@@ -1204,11 +1331,51 @@
             svgEl.style.height = "auto";
           }
           applyStageTransform();
-          // Attach interactive click handler to every node box
+          // Attach interactive click + 0ms hover example popover to every node box
+          const nodeDetails = (cur.node_details && Object.keys(cur.node_details).length) ? cur.node_details : (d.node_details || {});
+          const popEl = document.getElementById("node-popover");
+          const hidePop = () => { if (popEl) popEl.classList.remove("show"); };
+          const posPop = (ev) => {
+            if (!popEl) return;
+            const pad = 14;
+            const pw = popEl.offsetWidth || 280;
+            const ph = popEl.offsetHeight || 110;
+            let x = ev.clientX + pad;
+            let y = ev.clientY + pad;
+            if (x + pw > window.innerWidth - 10) x = Math.max(10, ev.clientX - pw - pad);
+            if (y + ph > window.innerHeight - 10) y = Math.max(10, ev.clientY - ph - pad);
+            popEl.style.left = x + "px";
+            popEl.style.top = y + "px";
+          };
+          const lookupDetail = (nodeEl, rawTxt) => {
+            const idStr = String(nodeEl.id || "");
+            const m = idStr.match(/^flowchart-([A-Za-z0-9_]+)-\d+$/);
+            if (m && nodeDetails[m[1]]) return nodeDetails[m[1]];
+            const low = rawTxt.toLowerCase();
+            for (const [k, v] of Object.entries(nodeDetails)) {
+              if (!v || typeof v !== "object") continue;
+              const t = String(v.title || k).toLowerCase();
+              if (t && low.includes(t)) return v;
+            }
+            return null;
+          };
           stage.querySelectorAll(".node").forEach(nodeEl => {
+            const rawTxt = (nodeEl.textContent || "").replace(/\s+/g, " ").trim();
+            nodeEl.addEventListener("mouseenter", (ev) => {
+              const info = lookupDetail(nodeEl, rawTxt);
+              if (!info || !popEl) return;
+              popEl.innerHTML = `
+                <div class="np-title">${esc(info.title || rawTxt.slice(0, 40))}</div>
+                ${info.role ? `<div class="np-role">${esc(info.role)}</div>` : ""}
+                ${info.example ? `<div class="np-ex"><div class="np-ex-lbl">Praxisbeispiel</div>${esc(info.example)}</div>` : ""}`;
+              popEl.classList.add("show");
+              posPop(ev);
+            });
+            nodeEl.addEventListener("mousemove", posPop);
+            nodeEl.addEventListener("mouseleave", hidePop);
             nodeEl.addEventListener("click", (ev) => {
               ev.stopPropagation();
-              const rawTxt = (nodeEl.textContent || "").replace(/\s+/g, " ").trim();
+              hidePop();
               if (!rawTxt) return;
               selectedNodeText = rawTxt.slice(0, 80);
               document.getElementById("node-chip-lbl").textContent = "Baustein: „" + selectedNodeText.slice(0, 42) + "“";
@@ -1256,7 +1423,7 @@
           loadMeetingList();
         }
         lastState = d;
-        const sig = JSON.stringify([d.version, d.title, d.view_type, d.view_data, d.flow_svg, d.missing_topics, d.decisions, d.paused, d.busy, d.busy_text, d.last_screen_note, d.access_scope, d.scope_locked, d.sketch_enabled, d.usage]);
+        const sig = JSON.stringify([d.version, d.title, d.view_type, d.view_data, d.slides, d.node_details, d.flow_svg, d.missing_topics, d.decisions, d.paused, d.busy, d.busy_text, d.last_screen_note, d.access_scope, d.scope_locked, d.sketch_enabled, d.usage]);
         if (sig === lastSig) return;
         lastSig = sig;
 

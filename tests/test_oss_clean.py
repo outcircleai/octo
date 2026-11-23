@@ -46,6 +46,7 @@ class TestOssClean(unittest.TestCase):
                 p for p in (REPO / "core").glob("octo-*")
                 if p.name != "octo-guard"
             ),
+            *sorted((REPO / "meeting").glob("*.py")),
         ]
         self.assertGreaterEqual(len(targets), 7, "Expected core scripts to be present in repo")
         leaks = []
