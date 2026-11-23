@@ -56,6 +56,10 @@ def _preflight() -> list[str]:
         r = subprocess.run(["which", tool], capture_output=True, text=True, check=False)
         if r.returncode != 0:
             missing.append(tool)
+    if "gcloud" not in missing:
+        adc = subprocess.run(["gcloud", "auth", "application-default", "print-access-token"], capture_output=True, text=True, check=False)
+        if adc.returncode != 0:
+            missing.append("google-adc (run: gcloud auth application-default login)")
     return missing
 
 
@@ -98,16 +102,17 @@ def _ensure_agy_settings(ws_dir: pathlib.Path) -> None:
 def _write_systemd_units(venv_py: pathlib.Path, out_cfg: pathlib.Path) -> pathlib.Path:
     unit_dir = HOME / ".config/systemd/user"
     unit_dir.mkdir(parents=True, exist_ok=True)
+    path_env = "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin"
     (unit_dir / "octo-chat-daemon.service").write_text(
         "[Unit]\nDescription=Octo Brain Chat Daemon\nAfter=network-online.target\n\n"
-        f"[Service]\nType=simple\nEnvironment=OCTO_CONFIG={out_cfg}\n"
+        f"[Service]\nType=simple\n{path_env}\nEnvironment=OCTO_CONFIG={out_cfg}\n"
         f"ExecStart={venv_py} {BIN_DIR / 'octo-chat-daemon'}\nRestart=always\nRestartSec=5\n\n"
         "[Install]\nWantedBy=default.target\n",
         encoding="utf-8",
     )
     (unit_dir / "octo-queue-worker.service").write_text(
         "[Unit]\nDescription=Octo Queue & Goal Worker\n\n"
-        f"[Service]\nType=oneshot\nEnvironment=OCTO_CONFIG={out_cfg}\n"
+        f"[Service]\nType=oneshot\n{path_env}\nEnvironment=OCTO_CONFIG={out_cfg}\n"
         f"ExecStart={venv_py} {BIN_DIR / 'octo-queue-worker'}\n",
         encoding="utf-8",
     )

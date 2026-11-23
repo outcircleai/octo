@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -24,8 +25,8 @@ import octo_kernel
 HOME = pathlib.Path.home()
 TAFEL = str(CORE_DIR / "octo-store")
 POST_CARD = str(HOME / ".local/bin/octo-post-card")
-OCTO_MAIL = str(HOME / ".local/bin/octo-mail")
-AGY = str(HOME / ".local/bin/agy")
+OCTO_MAIL = shutil.which("octo-mail") or str(HOME / ".local/bin/octo-mail")
+AGY = shutil.which("agy") or str(HOME / ".local/bin/agy")
 CONFIG = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
 ENV = dict(os.environ, OCTO_CONFIG=CONFIG)
 ROUTINE_TARGET = 5
@@ -544,19 +545,32 @@ def save_gmail_draft_if_requested(m: dict) -> str:
     if not body:
         return ""
     subj = (m.get("draft_subject") or m.get("thema") or "Re:").strip()
-    if not LEDGER.claim_effect(f"gmail_draft:{m.get('id','')}:{to_addr}", {"card_id": m.get("id", ""), "to": to_addr}):
-        return "gmail_draft_already_created"
-    cmd = [OCTO_MAIL, "draft", "--to", to_addr, "--subject", subj, "--body", body]
-    if m.get("draft_thread_id"):
-        cmd.extend(["--thread-id", str(m["draft_thread_id"])])
-    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if r.returncode == 0:
+    def _do_draft() -> str:
+        cmd = [OCTO_MAIL, "draft", "--to", to_addr, "--subject", subj, "--body", body]
+        if m.get("draft_thread_id"):
+            cmd.extend(["--thread-id", str(m["draft_thread_id"])])
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            raise RuntimeError(f"octo-mail draft rc={r.returncode}: {(r.stderr or '')[:120]}")
         log_feedback(f"GMAIL DRAFT SAVED [{m.get('id','')}] -> {to_addr}")
         if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "sync_crm"):
             PRIVATE_HOOKS.sync_crm(email=to_addr, event="email_drafted", status="Drafted", direction="outbound", note=f"Gmail-Entwurf: {subj[:80]}")
         return f"gmail_draft->{to_addr}"
-    log_feedback(f"ERROR gmail_draft [{m.get('id','')}] rc={r.returncode}: {(r.stderr or '')[:120]}")
-    return f"gmail_draft_err:{r.returncode}"
+
+    try:
+        st, out = octo_kernel.execute_effect(
+            LEDGER, autonomy_key_for_card(m), "external", f"gmail_draft:{m.get('id','')}:{to_addr}",
+            load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, active_stopps(), _do_draft,
+            scope="mail", owner_approved=True, meta={"card_id": m.get("id", ""), "to": to_addr},
+        )
+        if st == "EXECUTED":
+            return str(out)
+        if st == "DUPLICATE":
+            return "gmail_draft_already_created"
+        return f"gmail_draft_blocked:{out}"
+    except Exception as exc:
+        log_feedback(f"ERROR gmail_draft [{m.get('id','')}]: {exc}")
+        return f"gmail_draft_err:{str(exc)[:80]}"
 
 
 def push_buffer_if_requested(m: dict) -> str:
@@ -644,16 +658,25 @@ def process_other_card(m: dict) -> str:
         log_feedback(f"CARD NOTE [{cid}] -> {qref}: {notiz}")
         actions.append(qref)
 
+    if m.get("quelle") == "chat-task-proposal" and ergebnis.lower() in ("ja", "approve", "done"):
+        prop_txt = str((m.get("karte") or {}).get("text") or thema).strip()
+        qref = enqueue_bus_task(arm, prop_txt, card_id=cid, card_thema=thema)
+        log_feedback(f"CHAT TASK APPROVED [{cid}] -> {qref}")
+        actions.append(qref)
+
     if m.get("quelle") == "autonomy-promo" and cid.startswith("promo-"):
-        pm = re.match(r"^promo-([a-z0-9-]+)-s(\d+)$", cid)
+        pm = re.match(r"^promo-([a-zA-Z0-9._-]+)-s(\d+)$", cid)
         if pm:
             p_job, p_stage = pm.group(1), int(pm.group(2))
             st_all = load_json(AUTONOMY_FILE, {})
             if p_job in st_all:
                 max_st = JOB_MAX_STAGE.get(p_job, st_all[p_job].get("max_stage", 3))
                 if ergebnis.lower() in ("ja", "approve", "done"):
-                    st_all[p_job]["stage"] = min(p_stage, max_st)
-                    actions.append(f"promoted->{p_job}:s{st_all[p_job]['stage']}")
+                    if not m.get("promotion_verified"):
+                        actions.append(f"promo_rejected_unverified->{p_job}")
+                    else:
+                        st_all[p_job]["stage"] = min(p_stage, max_st)
+                        actions.append(f"promoted->{p_job}:s{st_all[p_job]['stage']}")
                 else:
                     actions.append(f"promo_declined->{p_job}")
                 st_all[p_job]["streak"] = 0
@@ -785,6 +808,9 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
             owner_note = str((card or {}).get("notiz") or (card or {}).get("text_neu") or "").strip()[:500]
             pause_min = 240 if decision in ("skip", "nein") else 15
             resume_at = (datetime.now(timezone.utc) + timedelta(minutes=pause_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if card is not None and card.get("status") == "erledigt":
+                is_clean_ok = decision not in ("skip", "nein", "ablehnen", "cancel", "no")
+                update_autonomy(job_key, approved=is_clean_ok, has_correction=bool(owner_note))
             upd = _with_trace("checking", f"Resumed ({decision})" + (f": {owner_note[:60]}" if owner_note else ""), {
                 "status": "watching", "consecutive_errors": 0, "last_owner_decision": decision,
                 "owner_direction": owner_note, "next_check_at": resume_at, "resumed_at": now,
@@ -826,21 +852,54 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
     summary = (lines[0] if lines else f"rc={rc}")[:220]
     adaptive = bool(q.get("adaptive_cadence", True))
 
-    # Bounded autonomous Self-Heal hook on rc == 1 if goals/<slug>/heal.py exists
+    # Policy-gated autonomous Self-Heal on rc == 1 (Stage 3 AUTO runs heal.py; Stage 1/2 requires owner card)
     if rc == 1:
         errs_now = int(q.get("consecutive_errors") or 0) + 1
         heal_py = OCTO_HOME / "goals" / job_key / "heal.py"
         if heal_py.is_file() and errs_now <= max_retries:
+            heal_env = {**run_env, "OCTO_LAST_ERROR": out_full[-1000:], "OCTO_LAST_RC": str(rc)}
+            def _do_heal() -> str:
+                hr = subprocess.run([sys.executable, str(heal_py)], shell=False, env=heal_env, capture_output=True, text=True, timeout=60, check=False)
+                if hr.returncode != 0:
+                    raise RuntimeError(f"heal.py rc={hr.returncode}: {((hr.stdout or '') + ' ' + (hr.stderr or '')).strip()[:140]}")
+                return ((hr.stdout or "") + " " + (hr.stderr or "")).strip()[:140] or "healed"
             try:
-                hr = subprocess.run([sys.executable, str(heal_py)], shell=False, env=run_env, capture_output=True, text=True, timeout=60, check=False)
-                heal_out = ((hr.stdout or "") + "\n" + (hr.stderr or "")).strip()[:160]
-                prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal.py rc={hr.returncode}: {heal_out}"[:140]}])[-19:]
-                LEDGER.append_event("goal_heal", {"goal_id": qid, "job_key": job_key, "heal_rc": hr.returncode})
-                rc, out_full = _run_verifier()
-                lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
-                summary = (lines[0] if lines else f"rc={rc}")[:220]
+                hst, hout = octo_kernel.execute_effect(
+                    LEDGER, job_key, "reversible", f"heal:{qid}:{prev_iter}:{errs_now}",
+                    load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, _do_heal,
+                    scope=arm.lower(), owner_approved=False, meta={"goal_id": qid},
+                )
+                prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal({hst}): {str(hout)[:110]}"}])[-19:]
+                if hst == "EXECUTED":
+                    rc, out_full = _run_verifier()
+                    lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
+                    summary = (lines[0] if lines else f"rc={rc}")[:220]
             except Exception as exc:
                 prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal.py error: {exc}"[:140]}])[-19:]
+
+    # Policy-gated autonomous work.py on rc == 2 (Stage 3 AUTO runs work.py & re-checks; Stage 1/2 posts owner card)
+    if rc == 2:
+        work_py = OCTO_HOME / "goals" / job_key / "work.py"
+        if work_py.is_file():
+            work_env = {**run_env, "OCTO_LAST_OUTPUT": out_full[-1000:]}
+            def _do_work() -> str:
+                wr = subprocess.run([sys.executable, str(work_py)], shell=False, env=work_env, capture_output=True, text=True, timeout=90, check=False)
+                if wr.returncode != 0:
+                    raise RuntimeError(f"work.py rc={wr.returncode}: {((wr.stdout or '') + ' ' + (wr.stderr or '')).strip()[:140]}")
+                return ((wr.stdout or "") + " " + (wr.stderr or "")).strip()[:140] or "worked"
+            try:
+                wst, wout = octo_kernel.execute_effect(
+                    LEDGER, job_key, "reversible", f"work:{qid}:{prev_iter}:{now[:13]}",
+                    load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, _do_work,
+                    scope=arm.lower(), owner_approved=False, meta={"goal_id": qid},
+                )
+                prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work({wst}): {str(wout)[:110]}"}])[-19:]
+                if wst == "EXECUTED":
+                    rc, out_full = _run_verifier()
+                    lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
+                    summary = (lines[0] if lines else f"rc={rc}")[:220]
+            except Exception as exc:
+                prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work.py error: {exc}"[:140]}])[-19:]
 
     if rc == 0:
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("done", summary, {
@@ -1025,7 +1084,7 @@ def _main_locked() -> int:
 
         decided_ts = str(m.get("entschieden") or m.get("erstellt") or "")
         is_core_job = autonomy_key_for_card(m) in JOB_MAX_STAGE and m.get("quelle") != "dead-mans-switch" and decided_ts >= cutoff_iso
-        if not (cid.startswith("mail-train-") or m.get("quelle") in ("marketing-draft", "autonomy-promo") or is_core_job or (m.get("notiz") or "").strip() or (m.get("text_neu") or "").strip()):
+        if not (cid.startswith("mail-train-") or m.get("quelle") in ("marketing-draft", "autonomy-promo", "chat-task-proposal") or is_core_job or (m.get("notiz") or "").strip() or (m.get("text_neu") or "").strip()):
             continue
         try:
             res = process_mail_card(m) if cid.startswith("mail-train-") else process_other_card(m)

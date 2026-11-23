@@ -1729,10 +1729,16 @@ async function decideMeld(id, choice){
   }
 
   try {
-    const res = await fetch(`/api/d/meldungen/${encodeURIComponent(id)}`, {
-      method:"PATCH", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify(payload)
-    });
+    const isPromo = String(id).startsWith("promo-");
+    const res = isPromo
+      ? await fetch("/api/autonomy/promote", {
+          method: "POST", headers: {"Content-Type":"application/json"},
+          body: JSON.stringify({id, ergebnis: payload.ergebnis, notiz: payload.notiz || ""})
+        })
+      : await fetch(`/api/d/meldungen/${encodeURIComponent(id)}`, {
+          method:"PATCH", headers:{"Content-Type":"application/json"},
+          body: JSON.stringify(payload)
+        });
     if(!res.ok) throw new Error("HTTP " + res.status);
     setTimeout(() => { loadAll().then(() => pendingDismissed.delete(id)).catch(()=>{}); }, 400);
   } catch(err) {

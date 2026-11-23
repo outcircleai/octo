@@ -15,6 +15,7 @@ import json
 import mimetypes
 import os
 import pathlib
+import shutil
 import re
 import subprocess
 import sys
@@ -68,7 +69,7 @@ OCTO_HOME = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("workspace_dir") or
         HOME / "projects/octo" if (HOME / "projects/octo").is_dir() else HOME / "octo"
     )
 )
-AGY = str(HOME / ".local/bin/agy")
+AGY = shutil.which("agy") or str(HOME / ".local/bin/agy")
 FAST_SETTINGS = str(OCTO_HOME / "queue-agy-settings.json")
 DEEP_SETTINGS = str(OCTO_HOME / "deep-agy-settings.json")
 STYLE_GUIDE_FILE = OCTO_HOME / "style_guide_learned.md"
@@ -669,7 +670,7 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
         if frage.startswith("[TRAINING"):
             return
 
-        # Enforce global Not-Aus (stopps/*) before running any agent turn
+        # Enforce global Not-Aus (stopps/*) fail-closed before running any agent turn
         try:
             stop_docs = [d.to_dict() or {} for d in db.collection("stopps").stream()]
             _core_dir = str(pathlib.Path(__file__).resolve().parent)
@@ -684,8 +685,14 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 })
                 print(f"[octo-chat-daemon] blocked chat/{doc_id} by NOT-AUS", flush=True)
                 return
-        except Exception:
-            pass
+        except Exception as stop_err:
+            print(f"[octo-chat-daemon] FAIL-CLOSED stopps check error on chat/{doc_id}: {stop_err}", file=sys.stderr, flush=True)
+            db.collection("chat").document(doc_id).update({
+                "status": "erledigt", "arm": "Brain",
+                "antwort": f"⚠️ **Sicherheits-Pause (Fail-Closed):** Not-Aus-Status konnte nicht geprüft werden ({stop_err}). Bitte kurz wiederholen.",
+                "antwort_zeit": now_iso(),
+            })
+            return
 
         with tlock:
             model = str(c.get("model") or "gemini-4-neon").strip()

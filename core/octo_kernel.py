@@ -113,20 +113,23 @@ def decide(
 
 
 class EffectLedger:
-    """Atomic local idempotency store + append-only event ledger."""
+    """Two-phase atomic local idempotency store (claimed -> done | released) + append-only event ledger."""
 
     def __init__(self, base_dir: pathlib.Path):
         self.base_dir = base_dir
         self.effects_dir = base_dir / "effects"
         self.events_file = base_dir / "events.jsonl"
 
-    def claim_effect(self, idempotency_key: str, meta: dict[str, Any] | None = None) -> bool:
-        """Atomically claim an idempotency key (O_CREAT|O_EXCL). Returns False if already claimed."""
-        self.effects_dir.mkdir(parents=True, exist_ok=True)
+    def _target(self, idempotency_key: str) -> pathlib.Path:
         digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:32]
-        target = self.effects_dir / f"{digest}.json"
+        return self.effects_dir / f"{digest}.json"
+
+    def claim_effect(self, idempotency_key: str, meta: dict[str, Any] | None = None) -> bool:
+        """Atomically claim an idempotency key (O_CREAT|O_EXCL). Returns False if already claimed/done."""
+        self.effects_dir.mkdir(parents=True, exist_ok=True)
+        target = self._target(idempotency_key)
         payload = json.dumps(
-            {"key": idempotency_key, "claimed_at": now_iso(), "meta": meta or {}},
+            {"key": idempotency_key, "status": "claimed", "claimed_at": now_iso(), "meta": meta or {}},
             ensure_ascii=False,
         ) + "\n"
         try:
@@ -140,11 +143,68 @@ class EffectLedger:
         self.append_event("effect_claimed", {"key": idempotency_key, **(meta or {})})
         return True
 
+    def commit_effect(self, idempotency_key: str, result: str = "ok") -> None:
+        target = self._target(idempotency_key)
+        try:
+            data = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {"key": idempotency_key}
+            data["status"] = "done"
+            data["done_at"] = now_iso()
+            data["result"] = str(result)[:200]
+            tmp = target.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, target)
+        except Exception:
+            pass
+        self.append_event("effect_committed", {"key": idempotency_key, "result": str(result)[:200]})
+
+    def release_effect(self, idempotency_key: str, error: str = "") -> None:
+        """Rollback a transient claim on failure so a subsequent retry can succeed."""
+        target = self._target(idempotency_key)
+        try:
+            if target.exists():
+                target.unlink()
+        except Exception:
+            pass
+        self.append_event("effect_released", {"key": idempotency_key, "error": str(error)[:200]})
+
     def append_event(self, event_type: str, payload: dict[str, Any]) -> None:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         line = json.dumps({"ts": now_iso(), "type": event_type, **payload}, ensure_ascii=False) + "\n"
         with open(self.events_file, "a", encoding="utf-8") as fh:
             fh.write(line)
+
+
+def execute_effect(
+    ledger: EffectLedger,
+    job_key: str,
+    action_class: str,
+    idempotency_key: str,
+    autonomy_state: dict[str, Any],
+    job_max_stage: dict[str, int],
+    stops: set[str],
+    fn,
+    *,
+    scope: str | None = None,
+    owner_approved: bool = False,
+    meta: dict[str, Any] | None = None,
+) -> tuple[str, Any]:
+    """Canonical Effect Execution Gate: Policy -> 2-Phase Idempotency -> Execute -> Commit/Rollback."""
+    dec = decide(job_key, action_class, autonomy_state, job_max_stage, stops, scope=scope)
+    if dec.mode == "DENY":
+        ledger.append_event("effect_denied", {"job_key": job_key, "key": idempotency_key, "reason": dec.reason})
+        return "DENY", dec.reason
+    if dec.mode == "CARD" and not owner_approved:
+        ledger.append_event("effect_requires_card", {"job_key": job_key, "key": idempotency_key, "reason": dec.reason})
+        return "CARD", dec.reason
+    if not ledger.claim_effect(idempotency_key, {"job_key": job_key, "action_class": action_class, **(meta or {})}):
+        return "DUPLICATE", "already_executed"
+    try:
+        res = fn()
+        ledger.commit_effect(idempotency_key, str(res)[:200])
+        return "EXECUTED", res
+    except Exception as exc:
+        ledger.release_effect(idempotency_key, str(exc))
+        raise
 
 
 def update_autonomy_state(

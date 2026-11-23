@@ -290,6 +290,45 @@ def owner_note(body):
     return v.strip()[:1000]
 
 
+@app.route("/api/autonomy/promote", methods=["POST"])
+def api_autonomy_promote():
+    """Dedicated CSRF- and optimistic-concurrency-protected endpoint for autonomy promotion cards."""
+    need_auth()
+    if not request.is_json:
+        return jsonify(error="application/json required"), 415
+    if not exec_grant.same_origin(request.headers.get("Origin"), request.headers.get("X-Forwarded-Proto"), request.scheme, request.host):
+        return jsonify(error="wrong origin"), 403
+    body = request.get_json(force=True, silent=True) or {}
+    rid = str(body.get("id") or "").strip()
+    if not re.fullmatch(r"promo-[a-zA-Z0-9._-]{1,64}-s\d+", rid):
+        return jsonify(error="invalid promotion card id"), 400
+    ergebnis = str(body.get("ergebnis") or "").strip().lower()
+    if ergebnis not in ("ja", "nein", "approve", "skip"):
+        return jsonify(error="invalid decision"), 400
+    ref = db.document("meldungen/" + rid)
+    snap = ref.get()
+    if not snap.exists:
+        return jsonify(error="promotion card not found"), 404
+    doc = snap.to_dict() or {}
+    if doc.get("quelle") != "autonomy-promo" or doc.get("status") != "offen":
+        return jsonify(error="not an open promotion card"), 409
+    upd = {
+        "status": "erledigt",
+        "ergebnis": ergebnis,
+        "entschieden": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "promoted_by": authed(),
+        "promotion_verified": True,
+    }
+    note = owner_note(body)
+    if note:
+        upd["notiz"] = note
+    try:
+        ref.update(upd, option=db.write_option(last_update_time=snap.update_time))
+    except Exception:
+        return jsonify(error="this card changed meanwhile"), 409
+    return jsonify(ok=True)
+
+
 @app.route("/api/freigabe", methods=["POST"])
 def api_freigabe():
     """Relays the owner's passkey-signed approval of a batch or a switch on a bridge card; signs nothing itself."""
@@ -684,6 +723,13 @@ def avatar_asset(name):
     if not re.fullmatch(r"avatar-[a-z0-9_-]+\.(png|jpg|jpeg|webp|mp4|webm)", name):
         abort(404)
     return send_from_directory(ROOT, name)
+
+
+@app.route("/mermaid.min.js")
+def mermaid_js():
+    r = send_from_directory(ROOT, "mermaid.min.js")
+    r.headers["Cache-Control"] = "public, max-age=86400"
+    return r
 
 
 @app.route("/api/meeting/list")

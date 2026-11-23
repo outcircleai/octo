@@ -100,6 +100,34 @@ class TestOctoKernel(unittest.TestCase):
         )
         self.assertIsNone(octo_kernel.whitelisted_goal_argv("python3 /opt/goals/a/check.py --evil", allow, gbin))
 
+    def test_execute_effect_enforces_policy_and_two_phase_rollback(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = octo_kernel.EffectLedger(pathlib.Path(td) / "ledger")
+            state = {"g1": {"stage": 2, "max_stage": 3}}
+            max_st = {"g1": 3}
+
+            # Stage 2 reversible without owner approval -> CARD (does NOT run fn)
+            ran = []
+            st, _ = octo_kernel.execute_effect(ledger, "g1", "reversible", "k1", state, max_st, set(), lambda: ran.append(1))
+            self.assertEqual(st, "CARD")
+            self.assertEqual(ran, [])
+
+            # Stage 3 reversible -> transient failure releases lock so retry succeeds, then duplicate blocked
+            state["g1"]["stage"] = 3
+            calls = {"n": 0}
+            def flaky():
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("transient timeout")
+                return "ok_on_retry"
+
+            with self.assertRaises(RuntimeError):
+                octo_kernel.execute_effect(ledger, "g1", "reversible", "k2", state, max_st, set(), flaky)
+            st2, res2 = octo_kernel.execute_effect(ledger, "g1", "reversible", "k2", state, max_st, set(), flaky)
+            self.assertEqual((st2, res2), ("EXECUTED", "ok_on_retry"))
+            st3, _ = octo_kernel.execute_effect(ledger, "g1", "reversible", "k2", state, max_st, set(), flaky)
+            self.assertEqual(st3, "DUPLICATE")
+
     def test_lease_expiry_detection(self):
         self.assertTrue(octo_kernel.is_lease_expired({"lease_until": "2020-01-01T00:00:00Z"}))
         self.assertFalse(octo_kernel.is_lease_expired({"lease_until": "2099-01-01T00:00:00Z"}))
