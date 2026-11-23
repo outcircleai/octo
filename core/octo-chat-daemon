@@ -627,8 +627,15 @@ def build_prompt(frage: str, c: dict, has_session: bool, att_paths: list[str], s
         "- Neue Board-Karte vorschlagen → am Ende in `<CARD>{\"thema\":\"...\",\"arm\":\"...\",\"text\":\"...\"}</CARD>`.\n"
     )
     persona = PERSONA_FILE.read_text(encoding="utf-8").strip() + "\n" if PERSONA_FILE.is_file() else default_persona
+    goal_wizard_hint = (
+        "\nAGENTIC GOAL-WIZARD (falls der Nutzer ein neues Goal/Ziel anlegen will):\n"
+        "- Stelle kurz & nacheinander genau 4 Fragen (kein Takt-Gefrickel!): "
+        "1) Ziel-Name & Bereich, 2) Objektives GRÜN-Kriterium, 3) Was darf automatisch laufen vs. bleibt immer 1-Klick, 4) Max-Stufe (2 = immer 1-Klick, 3 = darf nach 5/5 On-the-Loop verdienen).\n"
+        "- Zeige eine 4-Zeilen-Zusammenfassung und führe erst nach Bestätigung aus: "
+        "`octo-setup add-goal --non-interactive --name \"...\" --arm \"...\" --green \"...\" --auto \"...\" --click \"...\" --max-stage <2|3>` gefolgt von `octo-schedule-view`.\n"
+    )
     return (
-        f"{persona}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}\n"
+        f"{persona}{goal_wizard_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}\n"
         f"Aktuelle Nachricht im Octo Board-Chat:\n{frage}\n"
     )
 

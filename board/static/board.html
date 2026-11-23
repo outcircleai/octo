@@ -330,7 +330,7 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
 
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
         <div class="section-title" id="t-sec-autonomy" style="margin:0">Laufende Bereiche &amp; Jobs (live von VM)</div>
-        <button class="btn small primary" type="button" id="btn-toggle-new-job" onclick="startNewJobChat()">💬 + Neuen Job besprechen</button>
+        <button class="btn small primary" type="button" id="btn-toggle-new-job" onclick="startNewJobChat()">🎯 + Neues Goal starten</button>
       </div>
       <div class="role-card" id="register-wrap">
         <div class="jobs-list" id="stage-filters"></div>
@@ -1524,17 +1524,24 @@ function renderUsageSection(){
 }
 
 function startNewJobChat(){
+  const tid = "goal_" + Date.now();
+  if(typeof ensureThread === "function" && typeof switchThread === "function"){
+    ensureThread(tid, "🎯 Neues Goal");
+    switchThread(tid);
+  }
   const inp = $("#chat-input");
   if(window.innerWidth < 1024){
     const chatTabBtn = document.querySelector('nav.tabs button[data-tab="chat"]');
     if(chatTabBtn) chatTabBtn.click();
   }
   if(inp){
-    inp.value = "Ich möchte einen neuen Job anlegen (Bereich, Takt, Ziel): ";
+    inp.value = curLang === "en"
+      ? "I want to add a new Goal — please guide me through the 4 questions (Goal, GREEN check, Auto vs. 1-Click, Max stage)."
+      : "Ich möchte ein neues Goal anlegen — führe mich bitte kurz durch die 4 Fragen (Ziel, GRÜN-Kriterium, Auto vs. 1-Klick, Max-Stufe).";
     inp.focus();
     inp.setSelectionRange(inp.value.length, inp.value.length);
   }
-  showInstantToast("💬 Neuen Job im Chat besprechen", "Einfach eintippen oder 🎤 drücken", "ok");
+  showInstantToast("🎯 Geführter Goal-Wizard im Chat", "Absenden oder direkt mit 🎤 starten", "ok");
 }
 
 async function saveCalPost(postId){

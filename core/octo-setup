@@ -97,16 +97,17 @@ def cmd_add_goal(args) -> int:
             cfg_path = cands[0]
     print(f"Using config: {cfg_path}\n")
 
-    goal_name = args.name or ask("1. Goal name (e.g. 'Inbox Zero', 'Weekly LinkedIn Buffer')")
+    ni = bool(args.non_interactive)
+    goal_name = args.name or ("" if ni else ask("1. Goal name (e.g. 'Inbox Zero', 'Weekly LinkedIn Buffer')"))
     if not goal_name:
         print("Aborted: goal name is required.", file=sys.stderr)
         return 1
     slug = slugify(goal_name)
-    arm = ask("   Area / Arm label", "Ops")
-    green_def = ask("2. Objective GREEN criterion (how do we know it's done/healthy?)", "0 open items")
-    auto_scope = ask("3. What may run automatically (once earned)?", "Reversible routine checks & filing")
-    click_scope = ask("   What ALWAYS stays 1-Click?", "External sends, payments, destructive actions")
-    max_stage_raw = ask("4. Max Autonomy stage (2 = always 1-Click, 3 = earn Autopilot after 5/5 clean)", "2")
+    arm = args.arm or ("Ops" if ni else ask("   Area / Arm label", "Ops"))
+    green_def = args.green or ("0 open items" if ni else ask("2. Objective GREEN criterion (how do we know it's done/healthy?)", "0 open items"))
+    auto_scope = args.auto or ("Reversible routine checks & filing" if ni else ask("3. What may run automatically (once earned)?", "Reversible routine checks & filing"))
+    click_scope = args.click or ("External sends, payments, destructive actions" if ni else ask("   What ALWAYS stays 1-Click?", "External sends, payments, destructive actions"))
+    max_stage_raw = str(args.max_stage) if args.max_stage else ("2" if ni else ask("4. Max Autonomy stage (2 = always 1-Click, 3 = earn Autopilot after 5/5 clean)", "2"))
     max_stage = 3 if str(max_stage_raw).strip() == "3" else 2
 
     # 1. Scaffold deterministic verifier check.py
@@ -183,6 +184,12 @@ def main() -> int:
     p_init.add_argument("--instance", default="")
     p_goal = sub.add_parser("add-goal", help="Add a work-driven Goal with Earned Autonomy")
     p_goal.add_argument("--name", default="")
+    p_goal.add_argument("--arm", default="")
+    p_goal.add_argument("--green", default="")
+    p_goal.add_argument("--auto", default="")
+    p_goal.add_argument("--click", default="")
+    p_goal.add_argument("--max-stage", type=int, default=0)
+    p_goal.add_argument("--non-interactive", action="store_true")
     p_goal.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     return cmd_init(args) if args.cmd == "init" else cmd_add_goal(args)
