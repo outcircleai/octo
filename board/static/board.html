@@ -750,6 +750,35 @@ function renderRegister(){
     const badgeCls = a.errCount ? "rot" : (a.waitCount ? "gelb" : "gruen");
     const statusTxt = a.errCount ? `${a.errCount} FEHLER` : (a.waitCount ? `${a.waitCount} WARTET` : `${a.workers.length} WORKER`);
     const nextLbl = a.nextRun ? a.nextRun.slice(5, 16) : "—";
+    const gKey = a.goal ? String(a.goal.job_key || "") : "";
+    const aStat = (gKey && lastAutonomy && lastAutonomy[gKey]) || null;
+    const gPol = (gKey && window.__jobRulesMap && window.__jobRulesMap[gKey]) || null;
+    const autoBadgeHtml = (() => {
+      if(!aStat) return "";
+      const st = Number(aStat.stage ?? 1);
+      const maxSt = Number(aStat.max_stage ?? 3);
+      const strk = Math.min(5, Number(aStat.streak ?? 0));
+      if(st >= 3) return `<span class="zone gruen" style="font-size:10px;padding:1px 6px;margin-left:6px">🟢 ON-THE-LOOP (Autopilot)</span>`;
+      if(maxSt <= 2) return `<span class="job-chip" style="font-size:10px;padding:1px 6px;margin-left:6px">🛡️ HUMAN-IN-THE-LOOP (immer 1-Klick)</span>`;
+      return `<span class="zone gelb" style="font-size:10px;padding:1px 6px;margin-left:6px">🟡 HUMAN-IN-THE-LOOP (${strk}/5 → On-the-Loop)</span>`;
+    })();
+    const goalPolicyHtml = (() => {
+      if(!gPol && !aStat) return "";
+      const st = Number(aStat?.stage ?? 1);
+      const maxSt = Number(aStat?.max_stage ?? 3);
+      const golden = Number(aStat?.golden_tests ?? 0);
+      const modeTxt = st >= 3
+        ? "On-the-Loop (Autopilot aktiv — fällt bei Fehler sofort zurück auf 1-Klick)"
+        : (maxSt <= 2 ? "Human-in-the-Loop (Sicherheitsgrenze: bleibt dauerhaft 1-Klick)" : "Human-in-the-Loop (verdient nach 5/5 sauberen Routinen On-the-Loop)");
+      const lRules = (gPol && Array.isArray(gPol.learned_rules)) ? gPol.learned_rules : [];
+      return `<div style="padding:8px 10px;background:var(--card);border:1px solid var(--line);font-size:12px;display:grid;gap:4px">
+        <div><b>AUTONOMIE:</b> ${esc(modeTxt)} · <span class="role-meta">${golden} geprüfte Fälle</span></div>
+        ${gPol?.auto ? `<div><b>Läuft automatisch:</b> ${esc(gPol.auto)}</div>` : ""}
+        ${gPol?.click ? `<div><b>Immer 1-Klick:</b> ${esc(gPol.click)}</div>` : ""}
+        ${(gPol?.sources && gPol.sources.length) ? `<div><b>Quellen:</b> <code>${esc(gPol.sources.join(" · "))}</code></div>` : ""}
+        ${lRules.length ? `<div><b>Aktive Regeln (${lRules.length}):</b><ul style="margin:3px 0 0 16px;padding:0">${lRules.map(r => `<li><b>WENN:</b> ${esc(r.when)} → <b>DANN:</b> ${esc(r.then)}</li>`).join("")}</ul></div>` : ""}
+      </div>`;
+    })();
     const goalLine = a.goal
       ? `<div style="margin-top:4px;font-size:12.5px;color:var(--fg)"><b>${esc(a.goal.titel || "")}</b> <span style="color:var(--muted)">— ${esc(a.goal.zweck || "")}</span></div>`
       : "";
@@ -817,6 +846,7 @@ function renderRegister(){
             <div style="min-width:0">
               <span class="badge-solid" style="font-size:10px;padding:1px 6px;margin-right:6px">GOAL</span>
               <b style="font-size:14px">${esc(a.rolle)}</b>
+              ${autoBadgeHtml}
               <span class="role-meta" style="margin-left:8px">nächster Worker: ${esc(nextLbl)}</span>
             </div>
             <span class="zone ${badgeCls}">${esc(statusTxt)} ▾</span>
@@ -825,6 +855,7 @@ function renderRegister(){
         </summary>
         <div style="margin-top:8px;padding:10px 12px;background:var(--bg);border-left:3px solid var(--ink);display:grid;gap:6px">
           ${goalTraceHtml}
+          ${goalPolicyHtml}
           ${rowsHtml}
         </div>
       </details>`;
@@ -867,6 +898,7 @@ async function loadAll(){
   lastRegister = regDoc;
   lastQueueStatus = queueDoc;
   lastAutonomy = autoDoc;
+  window.__jobRulesMap = (jobRulesDoc && jobRulesDoc.jobs) || {};
   lastSchedule = schedDoc;
   window.__usageDoc = usageDoc;
   window.__usageLimitsDoc = usageLimitsDoc || {};
@@ -1294,58 +1326,12 @@ async function loadAll(){
     $("#conn-runner-status").textContent = chatCfg?.runner ? `${chatCfg.runner} · ${chatCfg.default_model || ""}` : "Keine Live-Config";
   }
 
-  // Earned Autonomy: clean 2-class model (Routine 5/5 -> Autopilot; New/Critical -> always 1-Click, no unfair reset!)
-  const stNames = STAGE_NAMES[curLang] || STAGE_NAMES.de;
-  const stDesc = curLang === "en"
-    ? ["Manual: You do it yourself.", "Training (1-Click): Agent prepares, 5/5 clean routines earn Autopilot.", "1-Click: Ready draft, executes after 1 click.", "Autopilot: Runs routine safely, demotes immediately on error."]
-    : ["Manuell: Du erledigst alles selbst.", "Training (1-Klick): KI bereitet vor; 5/5 saubere Routinen verdienen Autopilot.", "1-Klick: Fertiger Entwurf, läuft nach deinem 1 Klick.", "Autopilot: Erledigt bekannte Routinen selbstständig, fällt bei Fehler sofort zurück."];
-
-  const realAutoEntries = Object.entries(lastAutonomy || {})
-    .filter(([_, v]) => v && typeof v === "object")
-    .sort((a, b) => String(b[1].updated_at || "").localeCompare(String(a[1].updated_at || "")));
-
-  const autoIntro = `<div style="font-size:12px;color:var(--muted);padding-bottom:6px;border-bottom:1px solid var(--line)">${curLang==="en"
-    ? "<b>2-Class Earned Autonomy:</b> Reversible routines earn Autopilot after <b>5/5</b> clean runs. New/unknown situations or external sends always stay 1-Click and <b>never</b> reset your routine streak."
-    : "<b>Einfache Earned Autonomy (2 Klassen):</b> Harmlose Routinen verdienen nach <b>5/5</b> sauberen Läufen den Autopilot. Neue Situationen &amp; kritische Aktionen bleiben immer 1-Klick — und setzen den Routine-Zähler <b>nicht</b> zurück."}</div>`;
-
-  const jobRulesMap = (jobRulesDoc && jobRulesDoc.jobs) || {};
-  const autoRowsHtml = realAutoEntries.length
-    ? realAutoEntries.map(([key, v]) => {
-        const stage = Number(v.stage ?? 1);
-        const streak = Number(v.streak ?? 0);
-        const maxStage = Number(v.max_stage ?? 3);
-        const target = stage >= maxStage ? 0 : 5;
-        const golden = Number(v.golden_tests ?? 0);
-        const learnedRules = Number(v.learned_rules ?? v.learned_edits ?? 0);
-        const pct = stage >= maxStage ? 100 : Math.min(100, Math.round((streak / Math.max(1, target)) * 100));
-        const rightTxt = stage >= maxStage ? `${stNames[stage]}` : `Routine ${streak}/${target} · ${stNames[stage]}`;
-        const pol = jobRulesMap[key] || null;
-        const polHtml = pol ? `
-              <div><b>Läuft automatisch:</b> ${esc(pol.auto)}</div>
-              <div><b>Immer 1-Klick:</b> ${esc(pol.click)}</div>
-              <div><b>Aktive Quellen:</b> <code>${esc((pol.sources || []).join(" · "))}</code></div>
-              ${(pol.learned_rules && pol.learned_rules.length) ? `<div><b>Aktive gelernte Regeln (${pol.learned_rules.length}):</b><ul style="margin:4px 0 0 16px;padding:0">${pol.learned_rules.map(r => `<li><b>WENN:</b> ${esc(r.when)} → <b>DANN:</b> ${esc(r.then)}</li>`).join("")}</ul></div>` : ""}
-        ` : "";
-        return `
-          <details data-ctx-id="auto-${esc(key)}" style="border-top:1px solid var(--line);padding-top:8px">
-            <summary style="cursor:pointer;list-style:none">
-              <div class="prog-row">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                  <span><span class="zone gruen" style="font-size:10px;padding:1px 6px">LIVE</span> <b>${esc(key)}</b></span>
-                  <span style="font-family:var(--mono);font-size:12px;font-weight:700">${esc(rightTxt)} ▾</span>
-                </div>
-                <div class="prog-bar"><div class="prog-fill" style="width:${pct}%"></div></div>
-              </div>
-            </summary>
-            <div style="margin-top:8px;padding:10px 12px;background:var(--bg);border-left:3px solid var(--ink);font-size:12.5px;display:grid;gap:5px;color:var(--fg)">
-              <div><b>Modus:</b> ${esc(stDesc[stage] || stNames[stage])}</div>
-              <div><b>Messwerte:</b> Routine ${streak}/${target || "—"} in Folge · ${golden} entschiedene Fälle · ${learnedRules} gelernte Regeln/Korrekturen · Stand: <b>${esc(fmtCardTime(v.updated_at))}</b></div>
-              ${polHtml}
-              <div><b>Nächster Schritt:</b> ${stage >= maxStage ? "Maximalstufe erreicht (fällt bei echtem Fehler sofort zurück)." : `Bei ${target}/${target} sauberen Routinen schlägt Octo Stufe ${stage + 1} vor.`}</div>
-            </div>
-          </details>`;
-      }).join("")
-    : `<div style="font-size:12.5px;color:var(--muted);padding-top:6px">Noch keine Live-Zähler in <code>system/autonomy</code> vorhanden.</div>`;
+  // Single Source of Truth: Earned Autonomy lives directly inside each Goal in Tab 2 (BUSINESS).
+  // Tab 4 (RADAR) shows only the clean Learned Rules memory (no duplicate 32/5 bars!).
+  const autoIntro = `<div style="font-size:12.5px;color:var(--muted);padding-bottom:6px">${curLang==="en"
+    ? "<b>1 Unified Model (Goals → Autonomy):</b> Every Goal's live Human-in-the-Loop / On-the-Loop status and active boundaries live directly under <b>2. BUSINESS</b>."
+    : "<b>Ein einziges Modell (Goals → Autonomie):</b> Status (Human-in-the-Loop / On-the-Loop), Live-Timeline und aktive Grenzen hängen jetzt direkt an jedem Goal unter <b>2. BUSINESS</b>."}</div>`;
+  const autoRowsHtml = "";
 
   const learnedList = Array.isArray(rulesDoc?.rules) ? rulesDoc.rules : [];
   const rulesHtml = learnedList.length
