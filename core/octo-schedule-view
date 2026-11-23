@@ -58,14 +58,23 @@ def load_jobs() -> dict:
     return jobs
 
 
-def load_mail_status():
+def load_mail_status(goals: list | None = None):
     p = INBOX_DIR / "timer/status.json"
-    if not p.exists():
-        return None
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+    if p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    for g in (goals or []):
+        gid = str(g.get("id") or "").lower()
+        if "inbox" in gid or "mail" in gid:
+            return {
+                "ok": g.get("status") != "fehler",
+                "at": g.get("last") or "",
+                "note": g.get("zweck") or "",
+                "source": gid,
+            }
+    return None
 
 
 def list_timers() -> list:
@@ -252,13 +261,14 @@ def main():
         })
 
     entries.extend(list_daemons())
-    entries.extend(list_goals())
+    goals_list = list_goals()
+    entries.extend(goals_list)
     entries.sort(key=lambda e: (e["next_ts"] == 0, e["next_ts"]))
     payload = {
         "aktualisiert": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "anzahl": len(entries),
         "ki_anzahl": sum(1 for e in entries if e["typ"] == "agy"),
-        "mail_status": load_mail_status(),
+        "mail_status": load_mail_status(goals_list),
         "eintraege": entries,
     }
     env = dict(os.environ, OCTO_CONFIG=CONFIG)

@@ -904,10 +904,12 @@ function renderRegister(){
 function setRegFilter(k){ regStageFilter = k; renderRegister(); }
 
 async function loadAll(){
+  const modKnown = window.__enabledMods instanceof Set;
+  const wantMod = m => !modKnown || window.__enabledMods.has(m);
   const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg, stoppsRaw] = await Promise.all([
     getJson("/api/c/meldungen?order=erstellt&dir=desc&limit=120"),
     getJson("/api/c/karten?order=erstellt&dir=desc&limit=40"),
-    getJson("/api/d/system/geschaeft"),
+    wantMod("business") ? getJson("/api/d/system/geschaeft") : Promise.resolve(null),
     getJson("/api/d/system/evals_status"),
     getJson("/api/chat/threads"),
     getJson("/api/chat/thread/" + encodeURIComponent(activeThreadId)),
@@ -915,9 +917,9 @@ async function loadAll(){
     getJson("/api/d/system/queue_status"),
     getJson("/api/d/system/autonomy"),
     getJson("/api/d/system/live_toast"),
-    getJson("/api/d/system/crm_pipeline"),
-    getJson("/api/d/system/services_costs"),
-    getJson("/api/d/system/content_calendar"),
+    wantMod("crm") ? getJson("/api/d/system/crm_pipeline") : Promise.resolve(null),
+    wantMod("services") ? getJson("/api/d/system/services_costs") : Promise.resolve(null),
+    wantMod("content_calendar") ? getJson("/api/d/system/content_calendar") : Promise.resolve(null),
     getJson("/api/d/system/chat_config"),
     getJson("/api/d/system/learned_rules"),
     getJson("/api/d/system/job_rules"),
@@ -926,6 +928,9 @@ async function loadAll(){
     getJson("/api/board-config"),
     getJson("/api/c/stopps"),
   ]);
+  if(boardCfg && Array.isArray(boardCfg.enabled_modules)){
+    window.__enabledMods = new Set(boardCfg.enabled_modules);
+  }
   const jobsDoc = null, zielDoc = null, regDoc = null;
   if(boardCfg && Array.isArray(boardCfg.stopps) && boardCfg.stopps.length){
     const kd = $("#kill-drawer-btns");
@@ -1350,10 +1355,13 @@ async function loadAll(){
   const evalChecks = Array.isArray(evalsDoc?.checks) ? evalsDoc.checks : [];
   const evalPassed = evalsDoc?.passed ?? evalChecks.filter(c => c.pass).length;
   const evalTotal = evalsDoc?.total ?? evalChecks.length;
-  const evalOk = evalTotal > 0 ? (evalPassed === evalTotal && evalsDoc?.status === "pass") : true;
+  const evalOk = evalTotal > 0 && evalPassed === evalTotal && evalsDoc?.status === "pass";
   const qErr = Number(queueDoc?.fehler || 0);
   const allHealthOk = evalOk && errTimers === 0 && qErr === 0;
   const svcDate = svcDoc?.updated_at ? fmtCardTime(svcDoc.updated_at) : "—";
+  const fourthRadarKpi = enabledMods.has("services")
+    ? `<div class="kpi-box" title="Live aus system/services_costs (Stand: ${esc(svcDate)})"><b>${esc(realFixMo)}</b><small>${curLang==="en" ? "Net fixed costs / mo" : "Fixkosten netto / Mo"}</small></div>`
+    : `<div class="kpi-box" title="Fehlgeschlagene Queue-Tasks (system/queue_status)"><b style="${qErr ? 'color:var(--red)' : ''}">${esc(qErr)}</b><small>${curLang==="en" ? "Queue errors" : "Queue-Fehler"}</small></div>`;
 
   $("#radar-kpis").innerHTML = `
     <div class="kpi-box" title="Live aus system/zeitplan: aktive Hintergrund-Timer auf der VM">
@@ -1368,10 +1376,7 @@ async function loadAll(){
       <b>${queueDoc?.golden_tests != null ? esc(queueDoc.golden_tests) : "—"}</b>
       <small>${curLang==="en" ? "Saved training examples" : "Trainings-Beispiele (Stil)"}</small>
     </div>
-    <div class="kpi-box" title="Live aus system/services_costs (Stand: ${esc(svcDate)})">
-      <b>${esc(realFixMo)}</b>
-      <small>${curLang==="en" ? "Net fixed costs / mo" : "Fixkosten netto / Mo"}</small>
-    </div>
+    ${fourthRadarKpi}
   `;
 
   const checksHtml = evalChecks.length
@@ -1388,10 +1393,12 @@ async function loadAll(){
   const runnerTxt = chatCfg?.runner
     ? `${chatCfg.runner} · ${chatCfg.default_model || "Standard"}`
     : "Keine Config";
+  const healthBadgeCls = !evalTotal ? "gelb" : (allHealthOk ? "gruen" : "rot");
+  const healthBadgeTxt = !evalTotal ? (curLang==="en" ? "NO CHECKS" : "KEINE CHECKS") : (allHealthOk ? `${evalPassed}/${evalTotal} OK` : "PRÜFEN");
   $("#radar-health").innerHTML = `
     <div class="role-top">
       <b>${curLang==="en" ? "Live System Checks" : "Live System-Checks"}</b>
-      <span class="zone ${allHealthOk ? 'gruen' : 'rot'}">${allHealthOk ? `${evalPassed}/${evalTotal} OK` : 'PRÜFEN'}</span>
+      <span class="zone ${healthBadgeCls}">${healthBadgeTxt}</span>
     </div>
     <div class="jobs-list">
       <span class="job-chip">Checks: <b>${evalsDoc?.updated_at ? esc(fmtCardTime(evalsDoc.updated_at)) : "—"}</b></span>
@@ -1516,9 +1523,14 @@ function renderUsageSection(){
   if(!wrap) return;
   const u = window.__usageDoc;
   if(!u || !u.totals){
-    wrap.innerHTML = `<div style="font-size:12.5px;color:var(--muted)">Noch keine Live-Daten in <code>system/usage</code>. Timer läuft alle 15 Min.</div>`;
+    wrap.hidden = true;
+    const prevTitle = wrap.previousElementSibling;
+    if(prevTitle && prevTitle.classList && prevTitle.classList.contains("section-title")) prevTitle.hidden = true;
     return;
   }
+  wrap.hidden = false;
+  const prevTitle = wrap.previousElementSibling;
+  if(prevTitle && prevTitle.classList && prevTitle.classList.contains("section-title")) prevTitle.hidden = false;
   const win = u.totals[usagePeriod] || u.totals["7d"] || {};
   const winLabel = usagePeriod === "today" ? "Heute" : (usagePeriod === "30d" ? "30 Tage" : "7 Tage");
   const updStr = u.updated_at ? fmtCardTime(u.updated_at) : "—";

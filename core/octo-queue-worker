@@ -1027,12 +1027,12 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
     if rc == 2:
         esc_id = f"goal-ask-{qid}"
         posted = _post_goal_card_safe(esc_id, {
-            "arm": arm, "job_key": job_key, "thema": f"Ziel braucht Direktion: {goal_txt[:65]}",
+            "arm": arm, "job_key": job_key, "thema": f"Entscheidung nötig: {goal_txt[:65]}",
             "status": "offen", "braucht": "klick", "erstellt": now, "quelle": "goal-loop",
             "karte": {
                 "typ": "text",
-                "text": f"Ziel: {goal_txt}\n\nAktueller Check:\n{out_full[-1000:]}\n\nNach deinem Klick läuft der Goal-Loop automatisch weiter (Skip pausiert 4h).",
-                "knoepfe": ["ok", "skip"], "warum": "Goal-Loop braucht einmalig deine Richtung",
+                "text": f"Ziel: {goal_txt}\n\nAktueller Stand:\n{out_full[-1000:]}\n\nNach deinem Klick läuft das Ziel automatisch weiter (Skip pausiert 4h).",
+                "knoepfe": ["ok", "skip"], "warum": "Einmalige Freigabe oder Hinweis für den nächsten Schritt nötig",
                 "haengt_daran": f"Setzt Ziel {qid} danach selbstständig fort",
             },
         })
@@ -1239,26 +1239,62 @@ def _main_locked() -> int:
                 tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": str(e)[:200]}, ensure_ascii=False))
                 log_feedback(f"ERROR queue/{qid}: {e}")
 
-    # Keep system/zeitplan fresh even on fresh instances without a separate octo-schedule-view.timer
-    sched_bin = pathlib.Path(__file__).resolve().parent / "octo-schedule-view"
-    if sched_bin.exists():
-        r_state = load_json(RETRY_FILE, {})
-        last_sv = float(r_state.get("last_schedule_view_ts") or 0)
-        if (time.time() - last_sv) >= 300 or processed > 0:
-            subprocess.run([str(sched_bin)], env=ENV, capture_output=True, text=True, timeout=30, check=False)
-            r_state["last_schedule_view_ts"] = int(time.time())
-            save_json(RETRY_FILE, r_state)
+    # Count persistent failed tasks in queue/* so Radar never falsely resets errors to 0 on an empty tick
+    failed_queue = sum(1 for q in list_col("queue") if q.get("status") == "failed")
+    total_errors = errors + failed_queue
 
+    # Keep system/zeitplan, system/job_rules & 0-token system/evals_status fresh on every 5-min sync
+    sched_bin = pathlib.Path(__file__).resolve().parent / "octo-schedule-view"
+    r_state = load_json(RETRY_FILE, {})
+    last_sv = float(r_state.get("last_schedule_view_ts") or 0)
+    if (time.time() - last_sv) >= 300 or processed > 0:
+        if sched_bin.exists():
+            subprocess.run([str(sched_bin)], env=ENV, capture_output=True, text=True, timeout=30, check=False)
+        try:
+            sync_job_rules()
+        except Exception as e:
+            log_feedback(f"ERROR sync_job_rules: {e}")
+        # 0-token deterministic system health checks for system/evals_status (never overwrites fresher custom evals)
+        try:
+            rc_ev, out_ev, _ = tafel("get", "system/evals_status")
+            cur_ev = json.loads(out_ev) if (rc_ev == 0 and out_ev.strip().startswith("{")) else {}
+            ev_src = str(cur_ev.get("source") or "")
+            ev_ts = str(cur_ev.get("aktualisiert") or cur_ev.get("ts") or "")
+            ev_fresh_custom = bool(ev_src and ev_src != "octo-queue-worker" and ev_ts >= (datetime.now(timezone.utc) - timedelta(hours=18)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+            if not ev_fresh_custom:
+                import shutil as _sh
+                du = _sh.disk_usage(str(HOME))
+                disk_pct = round(100.0 * du.used / max(1, du.total), 1)
+                def _u_ok(u: str) -> bool:
+                    return subprocess.run(["systemctl", "--user", "is-active", u], capture_output=True, text=True, check=False).stdout.strip() == "active"
+                checks = [
+                    {"id": "chat-daemon", "name": "Chat-Daemon aktiv", "pass": _u_ok("octo-chat-daemon.service"), "detail": "octo-chat-daemon.service"},
+                    {"id": "queue-timer", "name": "Queue-Worker-Timer aktiv", "pass": _u_ok("octo-queue-worker.timer"), "detail": "octo-queue-worker.timer"},
+                    {"id": "disk-space", "name": "Speicherplatz < 90 %", "pass": disk_pct < 90.0, "detail": f"{disk_pct} % belegt"},
+                    {"id": "queue-errors", "name": "0 fehlgeschlagene Queue-Tasks", "pass": failed_queue == 0, "detail": f"{failed_queue} failed in queue/*"},
+                ]
+                passed_n = sum(1 for c in checks if c["pass"])
+                tafel("set", "system/evals_status", json.dumps({
+                    "source": "octo-queue-worker", "aktualisiert": now_iso(),
+                    "status": "pass" if passed_n == len(checks) else "fail",
+                    "passed": passed_n, "total": len(checks), "checks": checks,
+                }, ensure_ascii=False))
+        except Exception as e:
+            log_feedback(f"ERROR evals_status sync: {e}")
+        r_state["last_schedule_view_ts"] = int(time.time())
+        save_json(RETRY_FILE, r_state)
+
+    golden_n = sum(1 for _ in open(GOLDEN_FILE)) if GOLDEN_FILE.exists() else 0
     tafel("set", "system/queue_status", json.dumps({
-        "aktualisiert": now_iso(), "verarbeitet_zuletzt": processed, "fehler": errors,
-        "golden_tests": sum(1 for _ in open(GOLDEN_FILE)) if GOLDEN_FILE.exists() else 0,
+        "aktualisiert": now_iso(), "verarbeitet_zuletzt": processed, "fehler": total_errors,
+        "failed_queue": failed_queue, "golden_tests": golden_n,
     }, ensure_ascii=False))
     tafel("set", "system/live_toast", json.dumps({
-        "job": "octo-queue-worker", "status": "error" if errors else "ok",
-        "summary": f"{processed} Event(s) verarbeitet" + (f", {errors} Fehler" if errors else " · alles grün"),
+        "job": "octo-queue-worker", "status": "error" if total_errors else "ok",
+        "summary": f"{processed} Event(s) verarbeitet" + (f", {total_errors} Fehler" if total_errors else " · alles grün"),
         "ts": now_iso(),
     }, ensure_ascii=False))
-    print(f"octo-queue-worker: processed={processed} errors={errors}")
+    print(f"octo-queue-worker: processed={processed} errors={errors} failed_queue={failed_queue}")
     return 0 if errors == 0 else 1
 
 
