@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Hard OSS-Cleanliness guard: blocks any commit that leaks private identifiers into Octo Core.
+set -euo pipefail
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+if [[ -f "tests/test_oss_clean.py" ]]; then
+  if ! python3 -m unittest tests/test_oss_clean.py >/dev/null 2>&1; then
+    echo "BLOCKED by .githooks/pre-commit: Private/non-OSS leak detected!" >&2
+    python3 -m unittest tests/test_oss_clean.py >&2 || true
+    exit 1
+  fi
+fi

@@ -1,0 +1,832 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>Octo Live-Companion</title>
+  <style>
+    :root {
+      --bg: #f8f9fa; --card: #ffffff; --ink: #111827; --muted: #6b7280;
+      --line: #d1d5db; --red: #e11d48; --amber: #d97706; --green: #15803d; --blue: #1d4ed8;
+      --font: Inter, system-ui, -apple-system, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font); min-height: 100dvh; display: flex; flex-direction: column; }
+    header { background: var(--card); border-bottom: 2px solid var(--ink); padding: 12px 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); animation: pulse 2s infinite; flex-shrink: 0; }
+    .dot.paused { background: var(--amber); animation: none; }
+    .dot.busy { background: var(--blue); animation: pulse .7s infinite; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
+    h1 { margin: 0; font-size: 18px; font-weight: 800; letter-spacing: -.02em; }
+    .summary { font-size: 13px; color: var(--muted); margin-top: 2px; }
+    .meta { font-family: var(--mono); font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill { font-family: var(--mono); font-size: 11px; font-weight: 800; padding: 3px 8px; border-radius: 4px; background: var(--ink); color: #fff; }
+    .pill.paused { background: var(--amber); }
+    .pill.busy { background: var(--blue); }
+    .pill.slide { background: #1e3a8a; color: #dbeafe; }
+
+    .session-bar { background: #f3f4f6; border-bottom: 1px solid var(--line); padding: 8px 18px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .session-bar select { max-width: 360px; flex: 1; min-width: 180px; }
+    .toolbar { background: #fff; border-bottom: 1px solid var(--line); padding: 10px 18px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    button, select { font-family: var(--font); font-size: 13px; font-weight: 700; border: 1.5px solid var(--ink); background: #fff; color: var(--ink); border-radius: 6px; padding: 7px 11px; cursor: pointer; }
+    button:hover { background: #f3f4f6; }
+    button.primary { background: var(--ink); color: #fff; }
+    button.active { background: var(--red); border-color: var(--red); color: #fff; }
+    button.mini { font-size: 11px; padding: 3px 8px; border-width: 1px; margin-top: 6px; }
+    .hint { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: auto; }
+
+    main { flex: 1; display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(300px, 1fr); gap: 16px; padding: 16px 18px; }
+    @media (max-width: 960px) { main { grid-template-columns: 1fr; } .hint { margin-left: 0; width: 100%; } }
+    .panel { background: var(--card); border: 1.5px solid var(--ink); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .sec { font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); display: flex; justify-content: space-between; }
+    #stage { flex: 1; min-height: 320px; display: flex; flex-direction: column; justify-content: center; overflow: auto; }
+    #stage svg { max-width: 100%; height: auto; margin: 0 auto; }
+
+    .grid-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; width: 100%; }
+    .box { border: 1.5px solid var(--ink); background: #fafafa; border-radius: 6px; overflow: hidden; display: flex; flex-direction: column; }
+    .box-head { background: var(--ink); color: #fff; padding: 10px 12px; font-weight: 800; font-size: 14px; }
+    .box-body { padding: 12px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+    .pro { color: var(--ink); font-size: 13.5px; } .pro::before { content: "+ "; color: var(--green); font-weight: 900; font-family: var(--mono); }
+    .con { color: #374151; font-size: 13.5px; } .con::before { content: "− "; color: var(--red); font-weight: 900; font-family: var(--mono); }
+    .verdict { border-top: 1px solid var(--line); padding: 8px 12px; font-size: 12.5px; font-weight: 700; color: var(--blue); background: #fff; }
+    .cluster-item { background: #fff; border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; font-size: 13.5px; font-weight: 600; }
+    .tl-list { display: flex; flex-direction: column; gap: 10px; width: 100%; }
+    .tl-step { display: flex; gap: 12px; align-items: flex-start; border: 1.5px solid var(--ink); border-radius: 6px; padding: 10px 12px; background: #fff; }
+    .tl-num { width: 26px; height: 26px; border-radius: 50%; background: var(--ink); color: #fff; font-family: var(--mono); font-size: 12px; font-weight: 900; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+    .tl-meta { font-family: var(--mono); font-size: 11px; font-weight: 800; color: var(--blue); text-transform: uppercase; }
+    .tl-title { font-size: 14.5px; font-weight: 700; margin-top: 2px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; width: 100%; }
+    .kpi { border: 1.5px solid var(--ink); border-left-width: 6px; border-radius: 6px; padding: 12px 14px; background: #fafafa; }
+    .kpi.fact { border-left-color: var(--green); }
+    .kpi.assumption { border-left-color: var(--amber); }
+    .kpi-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .kpi-lbl { font-family: var(--mono); font-size: 11px; font-weight: 800; color: var(--muted); text-transform: uppercase; }
+    .badge { font-family: var(--mono); font-size: 10px; font-weight: 900; padding: 2px 6px; border-radius: 3px; }
+    .badge.fact { background: #dcfce7; color: var(--green); }
+    .badge.assumption { background: #fef3c7; color: #b45309; }
+    .kpi-val { font-size: 26px; font-weight: 900; margin: 6px 0 2px; letter-spacing: -.02em; }
+    .kpi-sub { font-size: 12.5px; color: #374151; }
+    .roi-box { margin-top: 12px; background: var(--ink); color: #fff; border-radius: 6px; padding: 12px 14px; }
+    .roi-formula { font-family: var(--mono); font-size: 12px; color: #93c5fd; margin-bottom: 4px; }
+    .roi-takeaway { font-size: 14px; font-weight: 700; }
+
+    .topic { border: 1px solid var(--line); border-left: 4px solid var(--amber); padding: 10px 12px; background: #fff; }
+    .topic.high { border-left-color: var(--red); }
+    .topic.resolved { border-left-color: var(--green); opacity: .82; }
+    .topic-cat { font-family: var(--mono); font-size: 10.5px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin-bottom: 3px; }
+    .topic-q { font-size: 13.5px; font-weight: 600; }
+    .topic-a { font-size: 12.5px; color: var(--green); margin-top: 4px; }
+    .topic-rec { margin-top: 7px; padding: 8px 10px; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 4px; font-size: 12.5px; color: #1e3a8a; white-space: pre-line; line-height: 1.4; }
+    .dec { padding: 8px 10px; border: 1px solid #bbf7d0; background: #f0fdf4; color: #14532d; font-size: 13px; }
+
+    .livebar { border-top: 1px solid var(--line); padding: 10px 18px; background: #fff; display: flex; gap: 8px; align-items: center; }
+    .livebar input { flex: 1; font-size: 13.5px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; }
+    #live-heard { font-family: var(--mono); font-size: 11.5px; color: var(--muted); padding: 0 18px 8px; background: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* Voice Co-Pilot Live Avatar Card */
+    .copilot-card { display: flex; align-items: center; gap: 14px; background: #111827; color: #fff; border: 1.5px solid var(--ink); padding: 12px 14px; border-radius: 6px; }
+    .copilot-ring { position: relative; width: 68px; height: 68px; border-radius: 50%; padding: 3px; background: #374151; flex-shrink: 0; transition: box-shadow .12s ease, background .2s ease; }
+    .copilot-ring.listening { background: #16a34a; box-shadow: 0 0 0 4px rgba(22,163,74,.25); }
+    .copilot-ring.thinking { background: #2563eb; box-shadow: 0 0 0 5px rgba(37,99,235,.35); animation: pulse .8s infinite; }
+    .copilot-ring.speaking { background: #f59e0b; box-shadow: 0 0 0 8px rgba(245,158,11,.35); }
+    .copilot-ring img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; display: block; background: #1f2937; }
+    .copilot-info { flex: 1; min-width: 0; }
+    .copilot-name { font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: .06em; color: #93c5fd; text-transform: uppercase; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .copilot-say { font-size: 13px; color: #f3f4f6; margin-top: 4px; line-height: 1.35; max-height: 54px; overflow: hidden; }
+    .copilot-btn { background: #fff; color: #111827; border: none; padding: 5px 10px; border-radius: 5px; font-size: 12px; font-weight: 800; cursor: pointer; }
+    .copilot-btn.active { background: #e11d48; color: #fff; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="brand"><span id="dot" class="dot"></span><h1 id="title">Octo Live-Companion</h1></div>
+      <div class="summary" id="summary">Verbinde mit deiner geschützten Live-Session…</div>
+    </div>
+    <div class="meta">
+      <span id="slide-pill" class="pill slide" style="display:none">FOLIE EINGELESEN</span>
+      <span id="status-pill" class="pill">LIVE</span>
+      <span id="meta">wartet…</span>
+    </div>
+  </header>
+
+  <div class="session-bar">
+    <span style="font-family:var(--mono);font-size:11px;font-weight:800;color:var(--muted)">MEETING:</span>
+    <select id="sel-meeting" onchange="switchMeeting(this.value)"></select>
+    <button onclick="createNewMeeting()">+ Neu</button>
+    <button onclick="sendControl('followup')" title="Erstellt Follow-up-Mail-Entwurf direkt auf 1. AKTIONEN in Octo">✉️ Follow-up → Octo</button>
+    <button onclick="copyMarkdown()">📋 Kopieren</button>
+    <a href="/" style="font-family:var(--mono);font-size:11.5px;font-weight:800;color:var(--ink);text-decoration:none;margin-left:auto">← Octo Board</a>
+  </div>
+
+  <div class="session-bar" style="background:#eef2ff">
+    <span style="font-family:var(--mono);font-size:11px;font-weight:800;color:#1e3a8a">TEAMS:</span>
+    <input id="teams-url" type="url" placeholder="Microsoft-Teams-Link hier einfügen…" style="flex:1;min-width:220px;font-size:13px;padding:6px 10px;border:1.5px solid #1e3a8a;border-radius:6px;background:#fff" />
+    <button class="primary" onclick="joinTeamsCall()">🚀 Bot holen</button>
+    <button onclick="leaveTeamsCall()">⏹ Rauswerfen</button>
+  </div>
+
+  <div class="toolbar">
+    <button id="btn-mic" class="primary" onclick="toggleMic()">🎙️ Mikro (nur hören)</button>
+    <button id="btn-copilot-top" onclick="toggleCopilot()">🗣️ Mit Co-Pilot sprechen</button>
+    <button id="btn-screen" style="display:none" onclick="toggleScreen()">🖥️ Fenster-Watch</button>
+    <button onclick="document.getElementById('snap-file').click()">📸 Foto / Folie</button>
+    <input id="snap-file" type="file" accept="image/*" capture="environment" style="display:none" onchange="handleSnapFile(event)" />
+    <button id="btn-pause" onclick="togglePause()">⏸ Pause</button>
+    <select id="sel-view" onchange="setView(this.value)">
+      <option value="auto">Layout: Auto</option>
+      <option value="flow">Ablauf</option>
+      <option value="compare">Vergleich</option>
+      <option value="cards">Cluster</option>
+      <option value="timeline">Plan</option>
+      <option value="metrics">Zahlen &amp; ROI</option>
+    </select>
+    <span class="hint" id="live-status">Bereit · Tipp: Strg+V fügt Screenshots ein</span>
+  </div>
+
+  <main>
+    <section class="panel">
+      <div class="sec"><span id="view-label">Live-Visualisierung</span><span id="ver">v0</span></div>
+      <div id="stage">Lade Board…</div>
+    </section>
+    <aside style="display:flex;flex-direction:column;gap:16px">
+      <section class="copilot-card">
+        <div id="copilot-ring" class="copilot-ring"><img src="/avatar/avatar-copilot.png" alt="Co-Pilot" onerror="this.style.display='none'" /></div>
+        <div class="copilot-info">
+          <div class="copilot-name">
+            <span id="copilot-state">CO-PILOT · LIVE</span>
+            <button id="btn-copilot" class="copilot-btn" onclick="toggleCopilot()">🗣️ Start</button>
+          </div>
+          <div id="copilot-say" class="copilot-say">Tippe auf Start für ein echtes Live-Gespräch (&lt;1s Latenz) über dein Board.</div>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="sec"><span>Offen — bitte klären</span><span id="open-cnt">0 offen</span></div>
+        <div id="topics" style="display:flex;flex-direction:column;gap:8px"></div>
+      </section>
+      <section class="panel">
+        <div class="sec"><span>Festgehalten</span></div>
+        <div id="decisions" style="display:flex;flex-direction:column;gap:6px"></div>
+      </section>
+    </aside>
+  </main>
+
+  <div id="live-heard"></div>
+  <form class="livebar" onsubmit="sendManualNote(event)">
+    <input id="manual-note" placeholder="Kurze Notiz eintippen + Enter (erweitert das aktuelle Meeting)…" />
+    <button type="submit">Senden</button>
+  </form>
+
+  <script>
+    const LABELS = {
+      flow: "Ablauf & Architektur",
+      compare: "Entscheidung & Vergleich",
+      cards: "Überblick & Cluster",
+      timeline: "Plan & Meilensteine",
+      metrics: "Zahlen & ROI"
+    };
+    const pathParts = location.pathname.split("/").filter(Boolean);
+    let token = (pathParts.length >= 2 && /^m-[a-f0-9]{10,24}$/.test(pathParts[1])) ? pathParts[1] : "";
+    let lastSig = "", lastState = null;
+    let isPaused = false;
+    let micActive = false, screenActive = false, copilotActive = false;
+    let dgWs = null, mediaRecorder = null, kaTimer = null, mediaStream = null, screenStream = null, wakeLock = null;
+    let copilotWs = null, copilotInCtx = null, copilotOutCtx = null, copilotKa = null, copilotNextPlay = 0, copilotSources = [];
+    let screenTimer = null, lastThumb = null;
+
+    if (navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
+      document.getElementById("btn-screen").style.display = "inline-block";
+    }
+
+    const esc = s => String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+    const setStatus = msg => { document.getElementById("live-status").textContent = msg; };
+
+    async function loadMeetingList() {
+      try {
+        const r = await fetch("/api/meeting/list", {cache: "no-store", credentials: "same-origin"});
+        if (!r.ok) return;
+        const { items = [] } = await r.json();
+        const sel = document.getElementById("sel-meeting");
+        sel.innerHTML = items.map(m => {
+          const dt = (m.updated_at || "").slice(5, 16).replace("T", " ");
+          return `<option value="${esc(m.token)}" ${m.token === token ? "selected" : ""}>${esc((m.title || m.token).slice(0, 48))} (${dt})</option>`;
+        }).join("");
+      } catch (_) {}
+    }
+
+    async function switchMeeting(newTok) {
+      if (!newTok || newTok === token) return;
+      stopAllCapture(false);
+      token = newTok;
+      lastSig = "";
+      setStatus("Lade Meeting…");
+      await fetch(`/api/meeting/${encodeURIComponent(token)}/activate`, {method: "POST", credentials: "same-origin"});
+      history.replaceState(null, "", `/meeting/${encodeURIComponent(token)}`);
+      await poll();
+      setStatus("Meeting geladen — bereit zum Erweitern.");
+    }
+
+    async function createNewMeeting() {
+      stopAllCapture(false);
+      setStatus("Erstelle neues Meeting…");
+      const r = await fetch("/api/meeting/new", {method: "POST", credentials: "same-origin"});
+      if (!r.ok) return;
+      const d = await r.json();
+      token = d.token;
+      lastSig = "";
+      history.replaceState(null, "", `/meeting/${encodeURIComponent(token)}`);
+      await loadMeetingList();
+      await poll();
+      setStatus("Neues Meeting bereit.");
+    }
+
+    async function joinTeamsCall() {
+      const inp = document.getElementById("teams-url");
+      const url = (inp.value || "").trim();
+      if (!url) { setStatus("Bitte erst einen Teams-Link einfügen."); return; }
+      setStatus("🚀 Schicke Bot in dein Teams-Meeting (~15-20s bis Lobby)…");
+      const r = await fetch("/api/meeting/teams/join", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({url})
+      });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        setStatus("⚠️ " + (j.error || "Ungültiger Teams-Link"));
+        return;
+      }
+      inp.value = "";
+      // Reload active meeting token after teams_joiner creates a fresh clean session
+      setTimeout(() => { token = ""; lastSig = ""; poll(); loadMeetingList(); }, 5000);
+    }
+
+    async function leaveTeamsCall() {
+      setStatus("⏹ Hole Bot aus dem Teams-Meeting…");
+      await fetch("/api/meeting/teams/leave", {method: "POST", credentials: "same-origin"});
+      setStatus("Bot aus dem Teams-Call entfernt.");
+    }
+
+    function copyMarkdown() {
+      if (!lastState) return;
+      const lines = [
+        `# ${lastState.title || "Meeting"}`,
+        lastState.summary ? `\n${lastState.summary}\n` : "",
+        "## Entscheidungen",
+        ...(lastState.decisions || []).map(x => `- ${x}`),
+        "\n## Offen / Geklärt",
+        ...(lastState.missing_topics || []).map(t => {
+          const st = t.status === "resolved" ? "[x]" : "[ ]";
+          let s = `- ${st} **${t.category || "Offen"}:** ${t.question}`;
+          if (t.answer) s += `\n  - Antwort: ${t.answer}`;
+          if (t.recommendation) s += `\n  - Empfehlung:\n${t.recommendation}`;
+          return s;
+        }),
+      ];
+      navigator.clipboard.writeText(lines.join("\n")).then(() => setStatus("📋 Als Markdown kopiert!"));
+    }
+
+    async function postInbox(payload) {
+      if (!token) return;
+      await fetch(`/api/meeting/${encodeURIComponent(token)}/inbox`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload)
+      });
+    }
+
+    async function sendControl(action, value = "") {
+      await postInbox({type: "control", action, value});
+      setStatus(action === "view" ? `⏳ Formatiere als ${value.toUpperCase()}…` :
+                action === "recommend" ? "⏳ Erstelle Best-Practice-Empfehlung…" :
+                action === "flush" ? "⏳ Schließe letzten Satz ab…" : `Steuerung: ${action}`);
+      setTimeout(poll, 1200);
+    }
+
+    async function togglePause() { await sendControl(isPaused ? "resume" : "pause"); }
+    async function setView(v) { await sendControl("view", v); }
+    async function askRecommend(id) { await sendControl("recommend", id); }
+
+    async function sendManualNote(ev) {
+      ev.preventDefault();
+      const inp = document.getElementById("manual-note");
+      const text = inp.value.trim();
+      if (!text) return;
+      inp.value = "";
+      await postInbox({type: "transcript", text});
+      await postInbox({type: "control", action: "flush"});
+      document.getElementById("live-heard").textContent = "Notiz: " + text;
+    }
+
+    async function sendImageBlob(blob, label = "Bild") {
+      setStatus(`${label} wird komprimiert & eingelesen…`);
+      const bmp = await createImageBitmap(blob);
+      const scale = Math.min(1, 1280 / Math.max(bmp.width, bmp.height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(bmp.width * scale);
+      c.height = Math.round(bmp.height * scale);
+      c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+      const b64 = c.toDataURL("image/jpeg", 0.78).split(",")[1];
+      await postInbox({type: "snap", image_b64: b64});
+      setStatus(`⏳ ${label} gesendet — wird ausgewertet…`);
+    }
+
+    async function handleSnapFile(ev) {
+      const f = ev.target.files && ev.target.files[0];
+      ev.target.value = "";
+      if (f) await sendImageBlob(f, "Foto/Folie");
+    }
+
+    window.addEventListener("paste", async (ev) => {
+      const items = (ev.clipboardData && ev.clipboardData.items) || [];
+      for (const it of items) {
+        if (it.type && it.type.startsWith("image/")) {
+          const blob = it.getAsFile();
+          if (blob) await sendImageBlob(blob, "Screenshot (Strg+V)");
+          break;
+        }
+      }
+    });
+
+    async function startDeepgramFromStream(stream) {
+      const tr = await fetch("/api/dg-token", {method: "POST", credentials: "same-origin"});
+      if (!tr.ok) throw new Error("Deepgram Token fehlgeschlagen (" + tr.status + ")");
+      const { token: dgTok } = await tr.json();
+
+      const keyterms = ["Octo", "ROI", "API", "Agent", "Prompt"]
+        .map(k => "&keyterm=" + encodeURIComponent(k)).join("");
+      const wsUrl = "wss://api.eu.deepgram.com/v1/listen?model=nova-3&language=multi&diarize=true&smart_format=true&interim_results=true&endpointing=1200&mip_opt_out=true" + keyterms;
+      dgWs = new WebSocket(wsUrl, ["bearer", dgTok]);
+
+      dgWs.onopen = () => {
+        setStatus("🎙️ Live-Stream aktiv (Sprecher-Trennung an)");
+        kaTimer = setInterval(() => {
+          try { if (dgWs && dgWs.readyState === 1) dgWs.send(JSON.stringify({type: "KeepAlive"})); } catch (_) {}
+        }, 5000);
+        mediaRecorder = new MediaRecorder(stream);
+        mediaRecorder.ondataavailable = (e) => {
+          if (!isPaused && e.data && e.data.size > 0 && dgWs && dgWs.readyState === 1) {
+            dgWs.send(e.data);
+          }
+        };
+        mediaRecorder.start(250);
+      };
+
+      dgWs.onmessage = async (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          const alt = ((msg.channel || {}).alternatives || [{}])[0] || {};
+          const txt = (alt.transcript || "").trim();
+          const spk = (Array.isArray(alt.words) && alt.words.length && alt.words[0].speaker !== undefined)
+            ? `[S${alt.words[0].speaker}] ` : "";
+          if (msg.type === "Results" && txt) {
+            document.getElementById("live-heard").textContent = (msg.is_final ? "✓ " : "… ") + spk + txt;
+            if (msg.is_final) await postInbox({type: "transcript", text: spk + txt});
+          }
+        } catch (_) {}
+      };
+      dgWs.onerror = () => setStatus("Deepgram WebSocket-Fehler — prüfe Verbindung.");
+      dgWs.onclose = (ev) => {
+        if (micActive || screenActive) setStatus(`Stream getrennt (Code ${ev.code}) — bitte neu starten.`);
+      };
+    }
+
+    function buildCopilotPrompt() {
+      const st = lastState || {};
+      const decs = (st.decisions || []).slice(0, 5).join("; ");
+      const openQ = (st.missing_topics || []).filter(t => t.status !== "resolved").slice(0, 4).map(t => t.question).join("; ");
+      return [
+        "Du bist ein schlagfertiger, pragmatischer KI-Co-Pilot.",
+        "Antworte IMMER auf Deutsch, extrem knapp und natürlich (max. 2-3 gesprochene Sätze), brutal ehrlich, ohne Konzern-Floskeln.",
+        "Wenn du Zahlen oder Empfehlungen nennst, sag klar was Fakt und was Annahme ist.",
+        st.title ? `Aktuelles Meeting-Board: ${st.title}. ${st.summary || ""}` : "",
+        decs ? `Festgehalten: ${decs}` : "",
+        openQ ? `Offene Fragen: ${openQ}` : "",
+      ].filter(Boolean).join("\n");
+    }
+
+    function setCopilotUi(mode, sayText) {
+      const ring = document.getElementById("copilot-ring");
+      const st = document.getElementById("copilot-state");
+      if (ring) ring.className = "copilot-ring" + (mode ? " " + mode : "");
+      if (st) st.textContent = mode === "speaking" ? "CO-PILOT · SPRICHT" : mode === "thinking" ? "CO-PILOT · DENKT…" : mode === "listening" ? "CO-PILOT · HÖRT ZU" : "CO-PILOT · LIVE";
+      if (sayText !== undefined) document.getElementById("copilot-say").textContent = sayText;
+    }
+
+    function clearCopilotPlayback() {
+      copilotSources.forEach(s => { try { s.stop(); } catch (_) {} });
+      copilotSources = [];
+      if (copilotOutCtx) copilotNextPlay = copilotOutCtx.currentTime;
+    }
+
+    function playCopilotPcm24k(buf) {
+      if (!copilotOutCtx) return;
+      const i16 = new Int16Array(buf);
+      if (!i16.length) return;
+      const f32 = new Float32Array(i16.length);
+      let sum = 0;
+      for (let i = 0; i < i16.length; i++) {
+        f32[i] = i16[i] / 32768;
+        sum += f32[i] * f32[i];
+      }
+      const rms = Math.sqrt(sum / f32.length);
+      const ring = document.getElementById("copilot-ring");
+      if (ring && rms > 0.01) {
+        const px = Math.min(14, Math.round(4 + rms * 45));
+        ring.style.boxShadow = `0 0 0 ${px}px rgba(245,158,11,0.42)`;
+      }
+      const ab = copilotOutCtx.createBuffer(1, f32.length, 24000);
+      ab.copyToChannel(f32, 0);
+      const src = copilotOutCtx.createBufferSource();
+      src.buffer = ab;
+      src.connect(copilotOutCtx.destination);
+      const now = copilotOutCtx.currentTime;
+      const startAt = Math.max(now + 0.02, copilotNextPlay);
+      src.start(startAt);
+      copilotNextPlay = startAt + ab.duration;
+      copilotSources.push(src);
+      src.onended = () => {
+        copilotSources = copilotSources.filter(x => x !== src);
+        if (!copilotSources.length && copilotActive) {
+          if (ring) ring.style.boxShadow = "";
+          setCopilotUi("listening");
+        }
+      };
+    }
+
+    function downsampleTo16kInt16(f32, inRate) {
+      const ratio = inRate / 16000;
+      const outLen = Math.max(1, Math.floor(f32.length / ratio));
+      const out = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const idx = i * ratio;
+        const lo = Math.floor(idx);
+        const hi = Math.min(f32.length - 1, lo + 1);
+        const frac = idx - lo;
+        const s = Math.max(-1, Math.min(1, f32[lo] * (1 - frac) + f32[hi] * frac));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      return out.buffer;
+    }
+
+    async function toggleCopilot() {
+      if (copilotActive) { stopAllCapture(true); return; }
+      stopAllCapture(false);
+      try {
+        setCopilotUi("thinking", "Verbinde mit Co-Pilot…");
+        mediaStream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
+        if ("wakeLock" in navigator) { try { wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {} }
+
+        const tr = await fetch("/api/dg-token", {method: "POST", credentials: "same-origin"});
+        if (!tr.ok) throw new Error("Token-Fehler (" + tr.status + ")");
+        const { token: dgTok } = await tr.json();
+
+        copilotOutCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (copilotOutCtx.state === "suspended") await copilotOutCtx.resume();
+        copilotNextPlay = copilotOutCtx.currentTime;
+
+        copilotWs = new WebSocket("wss://agent.deepgram.com/v1/agent/converse", ["bearer", dgTok]);
+        copilotWs.binaryType = "arraybuffer";
+        copilotActive = true;
+        document.getElementById("btn-copilot").className = "copilot-btn active";
+        document.getElementById("btn-copilot").textContent = "⏹ Stop";
+        document.getElementById("btn-copilot-top").className = "active";
+        document.getElementById("btn-copilot-top").textContent = "⏹ Co-Pilot stoppen";
+
+        copilotWs.onopen = () => {
+          copilotWs.send(JSON.stringify({
+            type: "Settings",
+            audio: {
+              input: {encoding: "linear16", sample_rate: 16000},
+              output: {encoding: "linear16", sample_rate: 24000, container: "none"}
+            },
+            agent: {
+              language: "de",
+              listen: {provider: {type: "deepgram", model: "nova-3"}},
+              think: {provider: {type: "open_ai", model: "gpt-4o-mini"}, prompt: buildCopilotPrompt()},
+              speak: {provider: {type: "deepgram", model: "aura-2-viktoria-de"}},
+              greeting: "Hi, ich bin dein Live Co-Pilot. Ich sehe dein Board live – worüber sprechen wir?"
+            }
+          }));
+
+          copilotKa = setInterval(() => {
+            try { if (copilotWs && copilotWs.readyState === 1) copilotWs.send(JSON.stringify({type: "KeepAlive"})); } catch (_) {}
+          }, 5000);
+
+          copilotInCtx = new (window.AudioContext || window.webkitAudioContext)();
+          const src = copilotInCtx.createMediaStreamSource(mediaStream);
+          const proc = copilotInCtx.createScriptProcessor(4096, 1, 1);
+          proc.onaudioprocess = (ev) => {
+            if (!copilotActive || isPaused || !copilotWs || copilotWs.readyState !== 1) return;
+            const pcm16 = downsampleTo16kInt16(ev.inputBuffer.getChannelData(0), copilotInCtx.sampleRate);
+            copilotWs.send(pcm16);
+          };
+          src.connect(proc);
+          proc.connect(copilotInCtx.destination);
+          setStatus("🗣️ Live-Gespräch mit Co-Pilot aktiv");
+        };
+
+        copilotWs.onmessage = async (ev) => {
+          if (ev.data instanceof ArrayBuffer) {
+            setCopilotUi("speaking");
+            playCopilotPcm24k(ev.data);
+            return;
+          }
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === "UserStartedSpeaking") {
+              clearCopilotPlayback();
+              setCopilotUi("listening");
+            } else if (msg.type === "AgentThinking") {
+              setCopilotUi("thinking");
+            } else if (msg.type === "AgentStartedSpeaking") {
+              setCopilotUi("speaking");
+            } else if (msg.type === "AgentAudioDone") {
+              if (!copilotSources.length) setCopilotUi("listening");
+            } else if (msg.type === "ConversationText" && msg.content) {
+              if (msg.role === "assistant") {
+                setCopilotUi("speaking", msg.content);
+              } else if (msg.role === "user") {
+                document.getElementById("live-heard").textContent = "✓ Du: " + msg.content;
+                await postInbox({type: "transcript", text: "[Owner] " + msg.content});
+              }
+            }
+          } catch (_) {}
+        };
+
+        copilotWs.onerror = () => setStatus("Co-Pilot Verbindungsfehler.");
+        copilotWs.onclose = (ev) => {
+          if (copilotActive) {
+            stopAllCapture(false);
+            setStatus(`Co-Pilot getrennt (Code ${ev.code})`);
+          }
+        };
+      } catch (e) {
+        stopAllCapture(false);
+        setCopilotUi("", "Fehler: " + e.message);
+      }
+    }
+
+    function stopAllCapture(doFlush = true) {
+      const wasActive = micActive || screenActive || copilotActive;
+      micActive = false; screenActive = false; copilotActive = false;
+      if (screenTimer) { clearInterval(screenTimer); screenTimer = null; }
+      if (kaTimer) { clearInterval(kaTimer); kaTimer = null; }
+      if (copilotKa) { clearInterval(copilotKa); copilotKa = null; }
+      clearCopilotPlayback();
+      if (copilotWs) { try { copilotWs.close(); } catch (_) {} copilotWs = null; }
+      if (copilotInCtx) { try { copilotInCtx.close(); } catch (_) {} copilotInCtx = null; }
+      if (copilotOutCtx) { try { copilotOutCtx.close(); } catch (_) {} copilotOutCtx = null; }
+      if (mediaRecorder) { try { mediaRecorder.stop(); } catch (_) {} mediaRecorder = null; }
+      if (dgWs) { try { dgWs.close(); } catch (_) {} dgWs = null; }
+      if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
+      if (screenStream) { screenStream.getTracks().forEach(t => t.stop()); screenStream = null; }
+      if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
+      document.getElementById("btn-mic").className = "primary";
+      document.getElementById("btn-mic").textContent = "🎙️ Mikro (nur hören)";
+      document.getElementById("btn-screen").className = "";
+      document.getElementById("btn-screen").textContent = "🖥️ Fenster-Watch";
+      document.getElementById("btn-copilot").className = "copilot-btn";
+      document.getElementById("btn-copilot").textContent = "🗣️ Start";
+      document.getElementById("btn-copilot-top").className = "";
+      document.getElementById("btn-copilot-top").textContent = "🗣️ Mit Co-Pilot sprechen";
+      setCopilotUi("");
+      if (wasActive && doFlush) {
+        sendControl("flush");
+      } else {
+        setStatus("Gestoppt");
+      }
+    }
+
+    async function toggleMic() {
+      if (micActive) { stopAllCapture(true); return; }
+      stopAllCapture(false);
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}});
+        if ("wakeLock" in navigator) { try { wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {} }
+        micActive = true;
+        document.getElementById("btn-mic").className = "active";
+        document.getElementById("btn-mic").textContent = "⏹ Mikro stoppen";
+        await startDeepgramFromStream(mediaStream);
+      } catch (e) {
+        stopAllCapture(false);
+        setStatus("Mikro-Fehler: " + e.message);
+      }
+    }
+
+    async function toggleScreen() {
+      if (screenActive) { stopAllCapture(true); return; }
+      stopAllCapture(false);
+      try {
+        screenStream = await navigator.mediaDevices.getDisplayMedia({video: true, audio: true});
+        let micStream = null;
+        try { micStream = await navigator.mediaDevices.getUserMedia({audio: true}); } catch (_) {}
+
+        const mixCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 16000});
+        const dst = mixCtx.createMediaStreamDestination();
+        if (screenStream.getAudioTracks().length) mixCtx.createMediaStreamSource(new MediaStream(screenStream.getAudioTracks())).connect(dst);
+        if (micStream && micStream.getAudioTracks().length) mixCtx.createMediaStreamSource(micStream).connect(dst);
+        mediaStream = micStream;
+
+        screenActive = true;
+        document.getElementById("btn-screen").className = "active";
+        document.getElementById("btn-screen").textContent = "⏹ Fenster stoppen";
+        if (dst.stream.getAudioTracks().length) await startDeepgramFromStream(dst.stream);
+
+        const vid = document.createElement("video");
+        vid.srcObject = screenStream;
+        vid.muted = true;
+        await vid.play();
+        const diffC = document.createElement("canvas");
+        diffC.width = 24; diffC.height = 14;
+        const diffCtx = diffC.getContext("2d");
+        lastThumb = null;
+
+        screenTimer = setInterval(async () => {
+          if (!screenActive || isPaused || !vid.videoWidth) return;
+          diffCtx.drawImage(vid, 0, 0, 24, 14);
+          const px = diffCtx.getImageData(0, 0, 24, 14).data;
+          let diff = 999;
+          if (lastThumb) {
+            let s = 0;
+            for (let i = 0; i < px.length; i += 4) s += Math.abs(px[i] - lastThumb[i]);
+            diff = s / (px.length / 4);
+          }
+          if (diff > 11) {
+            lastThumb = new Uint8ClampedArray(px);
+            const snapC = document.createElement("canvas");
+            const sc = Math.min(1, 1280 / Math.max(vid.videoWidth, vid.videoHeight));
+            snapC.width = Math.round(vid.videoWidth * sc);
+            snapC.height = Math.round(vid.videoHeight * sc);
+            snapC.getContext("2d").drawImage(vid, 0, 0, snapC.width, snapC.height);
+            snapC.toBlob(b => { if (b) sendImageBlob(b, "Auto-Folie"); }, "image/jpeg", 0.78);
+          }
+        }, 12000);
+      } catch (e) {
+        stopAllCapture(false);
+        setStatus("Fenster-Watch abgebrochen: " + e.message);
+      }
+    }
+
+    function renderStage(d) {
+      const vt = (d.view_type || "flow").toLowerCase();
+      const vd = d.view_data || {};
+      const stage = document.getElementById("stage");
+      document.getElementById("view-label").textContent = LABELS[vt] || "Live-Visualisierung";
+
+      if (vt === "compare" && Array.isArray(vd.options) && vd.options.length) {
+        stage.innerHTML = `<div class="grid-cols">${vd.options.slice(0, 3).map(o => `
+          <div class="box">
+            <div class="box-head">${esc(o.name || "Option")}</div>
+            <div class="box-body">
+              ${(o.pros || []).map(p => `<div class="pro">${esc(p)}</div>`).join("")}
+              ${(o.cons || []).map(c => `<div class="con">${esc(c)}</div>`).join("")}
+            </div>
+            ${o.verdict ? `<div class="verdict">→ ${esc(o.verdict)}</div>` : ""}
+          </div>`).join("")}</div>`;
+        return;
+      }
+
+      if (vt === "cards" && Array.isArray(vd.columns) && vd.columns.length) {
+        stage.innerHTML = `<div class="grid-cols">${vd.columns.slice(0, 3).map(c => `
+          <div class="box">
+            <div class="box-head">${esc(c.heading || "Thema")}</div>
+            <div class="box-body">${(c.items || []).map(it => `<div class="cluster-item">${esc(it)}</div>`).join("")}</div>
+          </div>`).join("")}</div>`;
+        return;
+      }
+
+      if (vt === "timeline" && Array.isArray(vd.steps) && vd.steps.length) {
+        stage.innerHTML = `<div class="tl-list">${vd.steps.slice(0, 5).map((s, i) => `
+          <div class="tl-step">
+            <div class="tl-num">${i + 1}</div>
+            <div>
+              <div class="tl-meta">${esc([s.phase, s.when, s.owner].filter(Boolean).join(" · "))}</div>
+              <div class="tl-title">${esc(s.title)}</div>
+            </div>
+          </div>`).join("")}</div>`;
+        return;
+      }
+
+      if (vt === "metrics" && Array.isArray(vd.kpis) && vd.kpis.length) {
+        const kpis = vd.kpis.slice(0, 4).map(k => {
+          const isFact = String(k.basis || "").toLowerCase() === "fact";
+          const cls = isFact ? "fact" : "assumption";
+          return `<div class="kpi ${cls}">
+            <div class="kpi-top">
+              <span class="kpi-lbl">${esc(k.label)}</span>
+              <span class="badge ${cls}">${isFact ? "FAKT" : "ANNAHME"}</span>
+            </div>
+            <div class="kpi-val">${esc(k.value)}</div>
+            ${k.sub ? `<div class="kpi-sub">${esc(k.sub)}</div>` : ""}
+          </div>`;
+        }).join("");
+        const foot = (vd.formula || vd.takeaway) ? `<div class="roi-box">
+          ${vd.formula ? `<div class="roi-formula">RECHNUNG: ${esc(vd.formula)}</div>` : ""}
+          ${vd.takeaway ? `<div class="roi-takeaway">${esc(vd.takeaway)}</div>` : ""}
+        </div>` : "";
+        stage.innerHTML = `<div style="width:100%"><div class="kpi-grid">${kpis}</div>${foot}</div>`;
+        return;
+      }
+
+      if (d.flow_svg) {
+        const doc = new DOMParser().parseFromString(String(d.flow_svg), "image/svg+xml");
+        const svg = doc.documentElement;
+        if (svg && svg.nodeName.toLowerCase() === "svg" && !doc.querySelector("parsererror")) {
+          svg.querySelectorAll("script,foreignObject,iframe,object,embed").forEach(el => el.remove());
+          svg.querySelectorAll("*").forEach(el => {
+            for (const attr of Array.from(el.attributes)) {
+              const nm = attr.name.toLowerCase();
+              const val = String(attr.value || "").trim().toLowerCase();
+              if (nm.startsWith("on") || ((nm === "href" || nm === "xlink:href") && (val.startsWith("javascript:") || val.startsWith("data:")))) {
+                el.removeAttribute(attr.name);
+              }
+            }
+          });
+          stage.replaceChildren(document.importNode(svg, true));
+        } else {
+          stage.textContent = "";
+        }
+      } else if (d.mermaid) {
+        stage.innerHTML = `<pre style="font-size:12px">${esc(d.mermaid)}</pre>`;
+      }
+    }
+
+    async function poll() {
+      try {
+        const url = token ? `/api/meeting/${encodeURIComponent(token)}` : "/api/meeting/active";
+        const r = await fetch(url, {cache: "no-store", credentials: "same-origin"});
+        if (r.status === 401) { location.href = "/"; return; }
+        if (!r.ok) return;
+        const d = await r.json();
+        if (d.token && !token) {
+          token = d.token;
+          loadMeetingList();
+        }
+        lastState = d;
+        const sig = JSON.stringify([d.version, d.title, d.view_type, d.view_data, d.flow_svg, d.missing_topics, d.decisions, d.paused, d.busy, d.busy_text, d.last_screen_note]);
+        if (sig === lastSig) return;
+        lastSig = sig;
+
+        document.getElementById("title").textContent = d.title || "Octo Live-Companion";
+        document.getElementById("summary").textContent = d.summary || "";
+        document.getElementById("ver").textContent = "Stand v" + (d.version || 0);
+        document.getElementById("meta").textContent = (d.updated_at || "").slice(11, 19) + " UTC";
+
+        isPaused = !!d.paused;
+        const isBusy = !!d.busy;
+        document.getElementById("dot").className = isBusy ? "dot busy" : (isPaused ? "dot paused" : "dot");
+        const sp = document.getElementById("status-pill");
+        if (isBusy) {
+          sp.className = "pill busy";
+          sp.textContent = "⏳ " + (d.busy_text || "ARBEITET…");
+        } else {
+          sp.className = isPaused ? "pill paused" : "pill";
+          sp.textContent = isPaused ? "PAUSIERT" : "LIVE";
+          if (!micActive && !screenActive) setStatus("Fertig (Stand v" + (d.version || 0) + ")");
+        }
+        document.getElementById("btn-pause").textContent = isPaused ? "▶ Weiter" : "⏸ Pause";
+        document.getElementById("slide-pill").style.display = d.last_screen_note ? "inline-block" : "none";
+        document.getElementById("sel-view").value = d.forced_view || "auto";
+
+        renderStage(d);
+        if (copilotActive && copilotWs && copilotWs.readyState === 1) {
+          try { copilotWs.send(JSON.stringify({type: "UpdatePrompt", prompt: buildCopilotPrompt()})); } catch (_) {}
+        }
+
+        const topics = Array.isArray(d.missing_topics) ? d.missing_topics : [];
+        const openN = topics.filter(t => t.status !== "resolved").length;
+        document.getElementById("open-cnt").textContent = openN + " offen";
+        document.getElementById("topics").innerHTML = topics.map(t => {
+          const isRes = t.status === "resolved";
+          const cls = isRes ? "resolved" : (t.priority === "high" ? "high" : "");
+          const recBtn = (!isRes && !t.recommendation)
+            ? `<button class="mini" data-recommend-id="${esc(t.id)}">💡 Empfehlung</button>`
+            : "";
+          return `<div class="topic ${cls}">
+            <div class="topic-cat">${esc(t.category || "Offen")}</div>
+            <div class="topic-q">${esc(t.question)}</div>
+            ${t.answer ? `<div class="topic-a">✓ ${esc(t.answer)}</div>` : ""}
+            ${t.recommendation ? `<div class="topic-rec">${esc(t.recommendation)}</div>` : recBtn}
+          </div>`;
+        }).join("") || `<div style="color:var(--muted);font-size:13px">Noch keine offenen Punkte.</div>`;
+
+        const decs = Array.isArray(d.decisions) ? d.decisions : [];
+        document.getElementById("decisions").innerHTML = decs.map(x => `<div class="dec">✓ ${esc(x)}</div>`).join("") || `<div style="color:var(--muted);font-size:13px">Noch keine Punkte festgehalten.</div>`;
+        loadMeetingList();
+      } catch (e) {}
+    }
+
+    document.getElementById("topics").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-recommend-id]");
+      if (btn) askRecommend(btn.dataset.recommendId);
+    });
+    poll();
+    loadMeetingList();
+    setInterval(poll, 2500);
+  </script>
+</body>
+</html>

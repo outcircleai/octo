@@ -1,0 +1,2517 @@
+<!doctype html>
+<html lang="de" data-theme="swiss">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f5f4f0">
+<link rel="manifest" href="/manifest.webmanifest">
+<title>Octo. BOARD</title>
+<style>
+:root, html[data-theme="swiss"]{
+  --bg:#f5f4f0;--bg-grad:none;
+  --surface:#efede7;--card:#ffffff;--line:rgba(17,17,17,.16);--ink:#111111;
+  --fg:#111111;--muted:#52525b;--accent:#e30613;--accent2:#111111;
+  --green:#15803d;--green-bg:#ecfdf5;--green-border:#6ee7b7;
+  --yellow:#b45309;--red:#e30613;
+  --shell-shadow:6px 6px 0 #111111;
+  --card-shadow:4px 4px 0 rgba(17,17,17,.08);
+  --btn-primary-bg:#e30613;--btn-primary-fg:#ffffff;
+  --tab-active-bg:#111111;--tab-active-fg:#ffffff;
+  --radius:0px;
+  --font:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+}
+html[data-theme="cyberpunk"]{
+  --bg:#06080f;--bg-grad:radial-gradient(circle at 15% 0%,rgba(0,240,255,.12),transparent 45%),radial-gradient(circle at 85% 10%,rgba(255,42,133,.10),transparent 40%),linear-gradient(180deg,#06080f 0%,#0b1020 100%);
+  --surface:rgba(13,20,38,.85);--card:rgba(15,23,42,.9);--line:rgba(0,240,255,.26);--ink:#00f0ff;
+  --fg:#e6f6ff;--muted:#7e9bb8;--accent:#00f0ff;--accent2:#ff2a85;
+  --green:#00ff9d;--green-bg:rgba(0,255,157,.12);--green-border:rgba(0,255,157,.4);
+  --yellow:#ffb800;--red:#ff3366;
+  --shell-shadow:0 0 28px rgba(0,240,255,.15);
+  --card-shadow:0 0 18px rgba(0,240,255,.12);
+  --btn-primary-bg:linear-gradient(135deg,#00d4ff,#7c3aed);--btn-primary-fg:#040710;
+  --tab-active-bg:rgba(0,240,255,.16);--tab-active-fg:#00f0ff;
+  --radius:8px;
+}
+html[data-theme="dark"]{
+  --bg:#0d0f12;--bg-grad:none;
+  --surface:#161a20;--card:#1b2028;--line:#2a313d;--ink:#f3f5f8;
+  --fg:#f3f5f8;--muted:#98a2b3;--accent:#e30613;--accent2:#3b82f6;
+  --green:#22c55e;--green-bg:rgba(34,197,94,.12);--green-border:rgba(34,197,94,.35);
+  --yellow:#f59e0b;--red:#ef4444;
+  --shell-shadow:none;--card-shadow:none;
+  --btn-primary-bg:#e30613;--btn-primary-fg:#ffffff;
+  --tab-active-bg:#f3f5f8;--tab-active-fg:#0d0f12;
+  --radius:2px;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);background-image:var(--bg-grad);background-attachment:fixed;color:var(--fg);font-family:var(--font);font-size:15px;line-height:1.45;-webkit-font-smoothing:antialiased;height:100dvh;overflow:hidden}
+.page-wrap{max-width:860px;margin:0 auto;padding:10px 12px;height:100dvh;overflow:hidden;display:flex;flex-direction:column}
+.cockpit{border:2px solid var(--ink);background:var(--bg);box-shadow:var(--shell-shadow);border-radius:var(--radius);flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column}
+@media (max-width:640px){.page-wrap{padding:0}.cockpit{border:0;box-shadow:none}}
+@media (min-width:1024px){
+  .page-wrap{max-width:none;width:100%;padding:4px 8px}
+  main{display:grid !important;grid-template-columns:minmax(0,0.85fr) minmax(50vw,1.15fr);grid-template-rows:minmax(0,1fr);align-items:stretch;gap:0;padding:0 !important;transition:grid-template-columns .18s ease}
+  main.chat-wide{grid-template-columns:minmax(0,0.5fr) minmax(65vw,1.5fr)}
+  #tab-heute,#tab-business,#tab-radar{grid-column:1;grid-row:1;height:100%;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:16px 18px}
+  #tab-chat{grid-column:2;grid-row:1;display:flex !important;flex-direction:column;height:100%;min-height:0;overflow:hidden;border-left:2px solid var(--line);padding:6px 12px 8px;gap:6px}
+  #tab-chat .chat-log{flex:1;overflow-y:auto;overscroll-behavior:contain;min-height:0;padding-right:4px}
+  nav.tabs button[data-tab="chat"]{display:none}
+  nav.tabs{grid-template-columns:repeat(3,1fr)}
+}
+@media (max-width:1023px){
+  main{padding:0 !important;gap:0 !important}
+  #tab-heute:not([hidden]),#tab-business:not([hidden]),#tab-radar:not([hidden]){flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:14px 12px}
+  #tab-chat:not([hidden]){flex:1;min-height:0;overflow:hidden;padding:10px 12px;gap:8px}
+  #tab-chat .chat-log{flex:1;overflow-y:auto;overscroll-behavior:contain;min-height:0;padding-right:2px}
+}
+
+/* TOP BAR */
+header{flex:none;z-index:20;background:var(--card)}
+.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:6px 14px;border-bottom:2px solid var(--ink);background:var(--card)}
+.brand{display:flex;align-items:center;gap:8px}
+.brand h1{margin:0;font-size:16px;font-weight:900;letter-spacing:-.03em;color:var(--fg)}
+.brand h1 .dot-red{color:var(--red)}
+.brand h1 .sub{font-family:var(--mono);font-size:10.5px;font-weight:500;color:var(--muted);margin-left:4px;letter-spacing:.06em}
+.live-pill{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;font-family:var(--mono);font-size:10.5px;font-weight:800;background:var(--green-bg);color:var(--green);border:1px solid var(--green-border)}
+.live-dot{width:6px;height:6px;border-radius:50%;background:var(--green);animation:pulse 2s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.hdr-right{display:flex;align-items:center;gap:8px;font-family:var(--mono);font-size:11px;color:var(--muted)}
+.hdr-meta{display:none}
+@media (min-width:680px){.hdr-meta{display:inline}}
+.theme-btn{border:1px solid var(--line);background:var(--surface);color:var(--fg);padding:3px 7px;font-size:11.5px;font-weight:700;cursor:pointer;border-radius:var(--radius)}
+.lang-sw{display:inline-flex;border:1px solid var(--line);font-family:var(--mono);font-size:10.5px}
+.lang-sw button{border:0;background:var(--surface);color:var(--muted);padding:3px 6px;font-weight:700;cursor:pointer}
+.lang-sw button.active{background:var(--ink);color:var(--card)}
+.stop-btn{border:0;background:var(--red);color:#fff;padding:4px 10px;font-family:var(--mono);font-size:11px;font-weight:800;letter-spacing:.06em;cursor:pointer;border-radius:var(--radius)}
+.stop-btn:hover{opacity:.9}
+
+/* 4-TAB BAR (1:1 SWISS BLOCK TABS) */
+nav.tabs{display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--line);background:var(--card)}
+nav.tabs button{background:transparent;border:0;border-right:1px solid var(--line);color:var(--muted);padding:7px 6px;font-family:var(--mono);font-size:11.5px;font-weight:800;letter-spacing:.03em;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:5px;transition:background .15s,color .15s}
+nav.tabs button:last-child{border-right:0}
+nav.tabs button[aria-selected="true"]{background:var(--tab-active-bg);color:var(--tab-active-fg)}
+.pill{background:var(--red);color:#fff;font-size:10px;font-weight:800;padding:1px 6px;border-radius:var(--radius)}
+
+/* SUB-BAR KPI STRIP */
+.subbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;padding:4px 14px;background:var(--surface);border-bottom:1px solid var(--line);font-family:var(--mono);font-size:11px;color:var(--muted)}
+.subbar-pills{display:flex;flex-wrap:wrap;gap:6px}
+.sub-chip{background:var(--card);border:1px solid var(--line);padding:1px 7px;color:var(--fg);font-weight:600}
+body.chat-focus .subbar,body.chat-focus footer{display:none}
+.sub-chip b{color:var(--fg)}
+.sub-chip.accent b{color:var(--red)}
+
+/* MAIN */
+main{flex:1;min-height:0;overflow:hidden;padding:18px 16px;display:flex;flex-direction:column;gap:16px}
+.panel{display:flex;flex-direction:column;gap:16px}
+.panel[hidden]{display:none}
+.section-title{font-family:var(--mono);font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin-top:4px}
+
+/* SWISS DECISION CARD (1:1 BOARD-DEMO LOOK) */
+.card{background:var(--card);border:1.5px solid var(--ink);padding:18px 20px;display:flex;flex-direction:column;gap:12px;box-shadow:var(--card-shadow);border-radius:var(--radius)}
+.card-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
+.card-meta-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.badge-solid{background:var(--ink);color:var(--card);font-family:var(--mono);font-size:11px;font-weight:800;padding:2px 8px;text-transform:uppercase;letter-spacing:.04em}
+html[data-theme="cyberpunk"] .badge-solid{color:#040710}
+.role-meta{font-family:var(--mono);font-size:12px;color:var(--muted)}
+.zone{font-family:var(--mono);font-size:11px;font-weight:800;padding:2px 8px;border:1px solid var(--line)}
+.zone.rot{background:#fef2f2;color:#b91c1c;border-color:#fca5a5}
+.zone.gelb{background:#fffbeb;color:#b45309;border-color:#fcd34d}
+.zone.gruen{background:var(--green-bg);color:var(--green);border-color:var(--green-border)}
+.card.alarm{border-color:var(--red);border-width:2px}
+.btn.confirm{background:#14532d;border-color:#14532d;color:#fff;font-weight:800}
+.btn.confirm:hover{opacity:.92}
+.rule-box{background:var(--surface);border:1.5px solid var(--ink);padding:10px 12px;display:grid;gap:7px}
+.rule-row{display:flex;align-items:center;gap:8px;font-size:13px}
+.rule-tag{font-family:var(--mono);font-size:10.5px;font-weight:800;padding:2px 6px;background:var(--ink);color:var(--card);flex:none}
+.rule-tag.then{background:#14532d;color:#fff}
+.rule-input{flex:1;min-width:0;border:1.5px solid var(--line);background:var(--card);color:var(--fg);padding:7px 9px;font-size:13px;font-weight:600;font-family:inherit;line-height:1.4;resize:vertical}
+.rule-input:focus{border-color:var(--ink);outline:none}
+.ctx-selected{outline:2px solid var(--red) !important;outline-offset:2px}
+.ctx-clickable,article.card,#register-list>details,#campaigns-wrap>.role-card,#done-list>div,#feedback-wrap,.kpi-box,#radar-health,#radar-autonomy>details,#sched-list>div,#radar-connectors{cursor:pointer}
+.live-toast{position:fixed;left:18px;bottom:18px;z-index:50;max-width:420px;background:var(--ink);color:var(--card);border:2px solid var(--ink);padding:10px 14px;font-family:var(--mono);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.22);display:flex;align-items:center;gap:10px;border-radius:var(--radius)}
+.live-toast.err{background:#b91c1c;color:#fff;border-color:#7f1d1d}
+.live-toast.ok{background:#14532d;color:#fff;border-color:#166534}
+.live-toast[hidden]{display:none}
+.card.alarm .preview-box{border-left-color:var(--red)}
+.stepper{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-top:6px}
+.step-pill{font-family:var(--mono);font-size:10px;text-align:center;padding:3px 4px;border:1px solid var(--line);color:var(--muted);background:var(--surface)}
+.step-pill.done{border-color:var(--green-border);background:var(--green-bg);color:var(--green);font-weight:700}
+.step-pill.now{border-color:var(--ink);background:var(--ink);color:var(--card);font-weight:800}
+.kill-drawer{background:var(--card);border:2px solid var(--red);padding:14px 16px;margin:0 16px 12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.kill-drawer[hidden]{display:none}
+.new-job-box{background:var(--bg);border:1.5px dashed var(--ink);padding:12px 14px;display:grid;gap:8px;margin-top:4px}
+.new-job-box[hidden]{display:none}
+.card h2{margin:0;font-size:19px;font-weight:800;line-height:1.25;letter-spacing:-.01em;color:var(--fg)}
+.preview-box{border-left:4px solid var(--ink);background:var(--bg);padding:12px 14px;font-size:13.5px;color:var(--fg);white-space:pre-wrap;max-height:240px;overflow-y:auto;line-height:1.5}
+.preview-label{font-family:var(--mono);font-size:11px;font-weight:800;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:.04em}
+.check-line{font-family:var(--mono);font-size:12px;color:var(--green);font-weight:600}
+.actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding-top:4px}
+button.btn,a.btn{border:1.5px solid var(--ink);background:transparent;color:var(--fg);padding:10px 16px;font-size:13.5px;font-weight:700;cursor:pointer;text-align:center;text-decoration:none;border-radius:var(--radius);transition:background .15s,color .15s}
+button.btn:hover,a.btn:hover{background:var(--ink);color:var(--card)}
+button.btn.primary,a.btn.primary{background:var(--btn-primary-bg);border-color:var(--btn-primary-bg);color:var(--btn-primary-fg)}
+button.btn.primary:hover,a.btn.primary:hover{opacity:.9;background:var(--btn-primary-bg);color:var(--btn-primary-fg)}
+button.btn.small,a.btn.small{padding:7px 12px;font-size:12px}
+.reject-link{margin-left:auto;background:none;border:0;font-family:var(--mono);font-size:12px;color:var(--muted);cursor:pointer;padding:6px 4px}
+.reject-link:hover{color:var(--red)}
+
+/* EMPTY / INBOX ZERO */
+.empty{border:2px solid var(--green);background:var(--green-bg);padding:20px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.empty b{display:block;font-size:16px;color:var(--green);margin-bottom:2px}
+.empty span{font-size:13.5px;color:var(--fg)}
+
+/* KPI GRID & ROLE CARDS */
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.kpi-box{background:var(--card);border:1.5px solid var(--ink);padding:14px 12px;box-shadow:var(--card-shadow)}
+.kpi-box b{display:block;font-size:22px;font-weight:900;font-family:var(--mono);color:var(--fg);line-height:1.1}
+.kpi-box small{display:block;margin-top:4px;color:var(--muted);font-size:11.5px;font-family:var(--mono)}
+.role-card{background:var(--card);border:1.5px solid var(--ink);padding:14px 16px;display:flex;flex-direction:column;gap:10px;box-shadow:var(--card-shadow);min-width:0;max-width:100%}
+.role-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.role-top b{font-size:15.5px;font-weight:800}
+.jobs-list{display:flex;flex-wrap:wrap;gap:6px}
+.job-chip{font-size:11.5px;padding:3px 9px;background:var(--surface);border:1px solid var(--line);color:var(--fg);font-family:var(--mono)}
+
+/* LOG & PLAN */
+details.box{background:var(--card);border:1px solid var(--line);padding:12px 14px}
+details.box summary{cursor:pointer;font-family:var(--mono);font-weight:700;color:var(--fg);font-size:12.5px}
+.done-list{margin-top:10px;display:grid;gap:7px;font-size:13px;color:var(--fg)}
+.done-list div{display:flex;gap:10px;border-top:1px solid var(--line);padding-top:7px}
+.done-list span.t{color:var(--muted);font-family:var(--mono);font-size:11.5px;flex:none}
+
+/* PROGRESS & THEMES */
+.prog-row{display:flex;flex-direction:column;gap:5px;font-size:13px}
+.prog-bar{height:8px;background:var(--surface);border:1px solid var(--line);overflow:hidden}
+.prog-fill{height:100%;background:var(--ink)}
+.theme-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.theme-opt{border:1.5px solid var(--line);background:var(--surface);color:var(--fg);padding:10px 8px;font-size:12.5px;font-weight:700;cursor:pointer;text-align:center}
+.theme-opt.active{border-color:var(--ink);background:var(--ink);color:var(--card)}
+
+/* CHAT */
+.chat-log{display:flex;flex-direction:column;gap:8px;min-height:240px}
+.msg{max-width:95%;padding:11px 14px;font-size:14px;white-space:pre-wrap;border:1px solid var(--line);word-break:break-word}
+.msg.brain{align-self:flex-start;background:var(--card);border-left:4px solid var(--ink)}
+.msg.brain.live{width:95%;box-sizing:border-box;padding:8px 12px}
+.live-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px}
+.live-head small{margin:0}
+.live-stop{font-family:var(--mono);font-size:10.5px;padding:1px 7px;background:transparent;border:1px solid var(--red);color:var(--red);border-radius:3px;cursor:pointer;opacity:0;transition:opacity .15s ease}
+.msg.brain.live:hover .live-stop,.msg.brain.live:focus-within .live-stop{opacity:1}
+@media (hover:none){.live-stop{opacity:1}}
+.msg.owner{align-self:flex-end;background:var(--ink);color:var(--card);font-weight:600;max-width:86%}
+.msg small{display:block;font-size:11px;font-family:var(--mono);opacity:.7;margin-bottom:3px}
+.chat-ctrl{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:4px 0}
+.chat-ctrl select{background:var(--surface);border:1px solid var(--line);color:var(--fg);font-family:var(--mono);font-size:11px;padding:3px 6px;border-radius:var(--radius);cursor:pointer}
+.chat-threads{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:4px 0 6px;border-bottom:1px solid var(--line);flex:none}
+.th-tab{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;font-family:var(--mono);font-size:11px;background:var(--surface);border:1px solid var(--line);color:var(--muted);cursor:pointer;white-space:nowrap;max-width:220px;border-radius:var(--radius);flex:none}
+.th-tab:hover{border-color:var(--ink);color:var(--fg)}
+.th-tab.active{background:var(--ink);color:var(--card);border-color:var(--ink);font-weight:700}
+.th-tab .th-lbl{overflow:hidden;text-overflow:ellipsis}
+.th-dot{width:7px;height:7px;border-radius:50%;flex:none}
+.th-dot.run{background:#22c55e;animation:thPulse 1.1s infinite}
+.th-dot.unread{background:#f59e0b}
+@keyframes thPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.8)}}
+.th-x{border:0;background:transparent;color:inherit;opacity:.6;cursor:pointer;padding:0 1px;font-size:11px;line-height:1}
+.th-x:hover{opacity:1}
+.th-add{display:inline-flex;align-items:center;padding:3px 8px;font-family:var(--mono);font-size:11px;background:transparent;border:1px dashed var(--line);color:var(--fg);cursor:pointer;white-space:nowrap;border-radius:var(--radius);flex:none}
+.th-add:hover{border-color:var(--ink);background:var(--surface)}
+.chat-md{white-space:normal;line-height:1.5}
+.chat-md p{margin:0 0 6px}.chat-md p:last-child{margin-bottom:0}
+.chat-md h3,.chat-md h4{margin:8px 0 4px;font-size:14px;font-weight:800}
+.chat-md ul{margin:4px 0 6px 18px;padding:0}
+.chat-md li{margin:2px 0}
+.chat-md code{font-family:var(--mono);font-size:12px;background:var(--surface);padding:1px 4px;border:1px solid var(--line);border-radius:2px}
+.chat-md pre{background:var(--surface);border:1px solid var(--line);padding:8px 10px;overflow-x:auto;font-family:var(--mono);font-size:12px;margin:6px 0;white-space:pre}
+.chat-md pre code{background:none;border:0;padding:0}
+.chat-img{max-width:100%;max-height:280px;object-fit:contain;border:1px solid var(--line);border-radius:3px;margin-top:8px;display:block;cursor:zoom-in;background:#fff}
+.usage-pill{font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+.msg-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:8px;padding-top:6px;border-top:1px dashed var(--line)}
+.flag-btn{font-family:var(--mono);font-size:10.5px;padding:2px 7px;background:transparent;border:1px solid var(--line);color:var(--muted);cursor:pointer;border-radius:3px}
+.flag-btn:hover{border-color:var(--red);color:var(--red)}
+.flag-pill{display:inline-flex;align-items:center;gap:5px;font-family:var(--mono);font-size:10.5px;padding:2px 7px;background:#fef2f2;border:1px solid var(--red);color:var(--red);border-radius:3px}
+.flag-pill button{background:none;border:0;color:var(--red);cursor:pointer;font-size:11px;padding:0 2px}
+.oc-trace{margin:4px 0 8px}
+.oc-bar{display:flex;gap:1.5px;height:8px;background:var(--surface);border:1px solid var(--line);border-radius:3px;overflow:hidden;width:100%}
+.oc-seg{height:100%;min-width:4px;transition:flex-grow .35s ease}
+.oc-seg.thinking{background:#6d5cae}
+.oc-seg.looking{background:#c97a2b}
+.oc-seg.code{background:#2f6b4f}
+.oc-seg.answer{background:#262928}
+.oc-seg.error{background:var(--red)}
+.oc-seg.active{animation:ocPulse 1.1s ease-in-out infinite}
+@keyframes ocPulse{0%,100%{opacity:1}50%{opacity:.45}}
+.oc-meta{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:4px;font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+.oc-dot{display:inline-block;width:7px;height:7px;border-radius:2px;margin-right:3px;vertical-align:middle}
+.oc-dot.thinking{background:#6d5cae}.oc-dot.looking{background:#c97a2b}.oc-dot.code{background:#2f6b4f}.oc-dot.answer{background:#262928}
+.oc-badge-warn{padding:1px 6px;border-radius:3px;background:#fef2f2;border:1px solid var(--red);color:var(--red);font-weight:600}
+.oc-badge-note{padding:1px 6px;border-radius:3px;background:var(--surface);border:1px solid var(--line);color:var(--muted)}
+.oc-details{margin-top:3px}
+.oc-details summary{cursor:pointer;list-style:none;font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+.oc-details summary::-webkit-details-marker{display:none}
+.oc-step-list{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
+.oc-step-chip{font-family:var(--mono);font-size:10px;padding:1px 6px;border-radius:3px;background:var(--surface);border:1px solid var(--line);color:var(--fg)}
+.oc-step-chip.thinking{border-left:3px solid #6d5cae}
+.oc-step-chip.looking{border-left:3px solid #c97a2b}
+.oc-step-chip.code{border-left:3px solid #2f6b4f}
+.oc-step-chip.answer{border-left:3px solid #262928}
+.step-feed{display:flex;flex-wrap:wrap;gap:4px;margin:4px 0 6px}
+.step-feed span{font-family:var(--mono);font-size:10.5px;padding:2px 6px;background:var(--surface);border:1px solid var(--line);color:var(--muted)}
+.chat-ctx-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:var(--surface);border:1.5px solid var(--ink);font-family:var(--mono);font-size:11.5px}
+.chat-att-bar{display:flex;flex-wrap:wrap;gap:6px;padding:4px 0}
+.chat-ctx-bar[hidden],.chat-att-bar[hidden]{display:none !important}
+.chat-att-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 6px;border:1px solid var(--ink);background:var(--surface);font-family:var(--mono);font-size:11px}
+.chat-att-chip img{width:28px;height:28px;object-fit:cover;border:1px solid var(--line)}
+.img-lightbox{position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.84);display:flex;align-items:center;justify-content:center;padding:24px;cursor:zoom-out}
+.img-lightbox[hidden]{display:none}
+.img-lightbox img{max-width:94vw;max-height:92vh;object-fit:contain;border:2px solid #fff;background:#fff}
+.composer{display:flex;gap:6px;margin-top:2px;align-items:center}
+.composer input[type="text"]{flex:1;min-width:0;background:var(--card);border:1.5px solid var(--ink);color:var(--fg);padding:8px 10px;font-size:14px}
+#chat-mic-info:empty{display:none}
+
+footer{flex:none;padding:4px 14px;border-top:1px solid var(--line);background:var(--card);display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
+</style>
+</head>
+<body>
+<div class="page-wrap">
+<div class="cockpit">
+  <header>
+    <div class="topbar">
+      <div class="brand">
+        <h1>Octo<span class="dot-red">.</span><span class="sub">BOARD</span></h1>
+        <span class="live-pill"><span class="live-dot" id="hdr-dot"></span><span id="hdr-status">LIVE</span></span>
+      </div>
+      <div class="hdr-right">
+        <a href="/meeting" style="font-family:var(--mono);font-size:11px;font-weight:800;padding:4px 9px;border:1.5px solid var(--ink);border-radius:5px;text-decoration:none;color:var(--ink);background:var(--card)" title="Live-Companion öffnen">🎙️ Meeting</a>
+        <span class="hdr-meta" id="hdr-meta">Modell: Gemini (wechselbar)</span>
+        <div class="lang-sw" role="group" aria-label="Language">
+          <button type="button" data-set-lang="en">EN</button>
+          <button type="button" data-set-lang="de" class="active">DE</button>
+        </div>
+        <button class="stop-btn" id="stop-btn" type="button">NOT-AUS</button>
+      </div>
+    </div>
+    <div class="kill-drawer" id="kill-drawer" hidden>
+      <div style="font-family:var(--mono);font-size:12px;font-weight:800;color:var(--red)">🛑 KANAL-SPERRE (SOFORT-STOPP)</div>
+      <div id="kill-drawer-btns" style="display:flex;flex-wrap:wrap;gap:8px">
+        <button class="btn small primary" type="button" data-stop-name="all" data-stop-label="Alle Aktionen">🛑 Alle Aktionen</button>
+        <button class="btn small" type="button" data-close-kill="1">✕</button>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="heute" aria-selected="true"><span id="t-tab-1">1. AKTIONEN</span> <span class="pill" id="open-count" hidden>0</span></button>
+      <button role="tab" data-tab="business" aria-selected="false" id="t-tab-2">2. BUSINESS</button>
+      <button role="tab" data-tab="chat" aria-selected="false" id="t-tab-3">3. CHAT</button>
+      <button role="tab" data-tab="radar" aria-selected="false" id="t-tab-4">4. RADAR</button>
+    </nav>
+    <div class="subbar">
+      <div class="subbar-pills" id="subbar-pills">
+        <span class="sub-chip">Lade Live-Status…</span>
+      </div>
+      <span id="last-sync">Sync: —</span>
+    </div>
+  </header>
+
+  <main>
+    <!-- TAB 1: AKTIONEN -->
+    <section class="panel" id="tab-heute">
+      <div id="cards-wrap"><div class="role-card">Lade offene Aktionen…</div></div>
+
+      <div class="section-title" id="t-sec-feedback">Aktuelles Feedback (Mail &amp; Routine)</div>
+      <div id="feedback-wrap" class="role-card"><div style="color:var(--muted);font-size:13px">Lade letztes Ergebnis…</div></div>
+
+      <details class="box">
+        <summary>Log · Zuletzt erledigt (<span id="done-count">0</span>)</summary>
+        <div class="done-list" id="done-list"></div>
+      </details>
+    </section>
+
+    <!-- TAB 2: BUSINESS -->
+    <section class="panel" id="tab-business" hidden>
+      <div class="kpi-grid" id="biz-kpis"></div>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div class="section-title" id="t-sec-autonomy" style="margin:0">Laufende Bereiche &amp; Jobs (live von VM)</div>
+        <button class="btn small primary" type="button" id="btn-toggle-new-job" onclick="startNewJobChat()">💬 + Neuen Job besprechen</button>
+      </div>
+      <div class="role-card" id="register-wrap">
+        <div class="jobs-list" id="stage-filters"></div>
+        <div id="register-list" style="display:grid;gap:10px;margin-top:4px"></div>
+      </div>
+
+      <div class="section-title" id="t-sec-biz">Geschäft · Produkte</div>
+      <div id="campaigns-wrap" style="display:grid;gap:10px"></div>
+
+      <div class="section-title">Content-Kalender · Geplante Beiträge (LinkedIn &amp; X · editierbar)</div>
+      <div class="role-card" id="content-cal-wrap">Lade Content-Kalender…</div>
+
+      <div class="section-title">Laufende Dienste · Fixkosten &amp; Kündigungsfristen</div>
+      <div class="role-card" id="services-wrap">Lade Dienste &amp; Kosten…</div>
+
+      <div class="section-title">CRM · Kontakte &amp; Verlauf</div>
+      <div class="role-card" id="crm-wrap">Lade CRM-Verlauf…</div>
+    </section>
+
+    <!-- TAB 3 / DESKTOP RIGHT SIDEBAR: ALWAYS-ON COCKPIT CHAT -->
+    <section class="panel" id="tab-chat" hidden>
+      <div class="chat-ctrl" style="display:flex;align-items:center;gap:5px;padding-bottom:5px;border-bottom:1px solid var(--line);flex-wrap:wrap">
+        <select id="chat-model" title="Modell wählen (Runner-agnostisch aus system/chat_config)">
+          <option value="gemini-4-neon">Gemini 4 Neon (Standard)</option>
+          <option value="claude-opus-5-5">Claude Opus 5.5</option>
+          <option value="gemini-4-hydrogen">Gemini 4 Hydrogen</option>
+          <option value="gemini-3.8-flash">⚡ Gemini 3.8 Flash</option>
+        </select>
+        <select id="chat-effort" title="Thinking-Level">
+          <option value="low">Thinking: low</option>
+          <option value="medium">Thinking: med</option>
+          <option value="high" selected>Thinking: high</option>
+          <option value="xhigh">Thinking: xhigh</option>
+        </select>
+        <span id="chat-runner-badge" style="display:none">Session aktiv</span>
+        <div style="margin-left:auto;display:flex;align-items:center;gap:4px">
+          <button type="button" class="btn" id="chat-wide-btn" onclick="toggleWideChat()" style="padding:2px 7px;font-size:11px;font-family:var(--mono)" title="Chat vergrößern & Kopfzeile minimieren (Fokus-Modus)">⤢</button>
+          <button type="button" class="btn" onclick="archiveActiveChat()" style="padding:2px 7px;font-size:11px;font-family:var(--mono)" title="Chat archivieren & frische Agent-Session starten">🗂️ Neu</button>
+        </div>
+      </div>
+      <div class="chat-threads" id="chat-threads" aria-label="Aufgaben-Threads"></div>
+      <div class="chat-log" id="chat-log"></div>
+      <div id="chat-ctx-bar" class="chat-ctx-bar" hidden>
+        <span id="chat-ctx-label" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+        <div style="display:flex;align-items:center;gap:4px;flex:none">
+          <button type="button" onclick="openCtxAsThread()" style="border:1px solid var(--line);background:var(--surface);color:var(--fg);font-family:var(--mono);font-size:10px;padding:1px 6px;cursor:pointer;border-radius:3px" title="Eigenen parallelen Aufgaben-Tab für dieses Thema öffnen">📌 Eigener Tab</button>
+          <button type="button" onclick="clearChatCtx()" style="border:0;background:transparent;color:var(--red);font-weight:800;cursor:pointer;padding:0 4px">✕</button>
+        </div>
+      </div>
+      <div class="chat-att-bar" id="chat-att-bar" hidden></div>
+      <form class="composer" id="chat-form">
+        <input id="chat-file" type="file" accept="image/*" hidden>
+        <button class="btn" id="chat-att-btn" type="button" title="Bild/Screenshot anhängen (oder Strg+V im Eingabefeld)" style="padding:8px 9px;font-size:14px">📎</button>
+        <input id="chat-input" type="text" placeholder="Nachricht an Brain… (Strg+V für Screenshot)" autocomplete="off">
+        <button class="btn" id="chat-mic" type="button" title="Live diktieren (Deepgram)" aria-label="Live diktieren" aria-pressed="false" style="padding:8px 9px;font-size:15px">🎤</button>
+        <button class="btn primary" id="chat-send-btn" type="submit">Senden</button>
+      </form>
+      <div id="chat-mic-info" style="font-family:var(--mono);font-size:11px;color:var(--muted)"></div>
+    </section>
+    <div class="img-lightbox" id="img-lightbox" hidden onclick="this.hidden=true"><img id="img-lightbox-src" src="" alt="Visual"></div>
+
+    <!-- TAB 4: RADAR & SETTINGS -->
+    <section class="panel" id="tab-radar" hidden>
+      <div class="section-title">Live-Status &amp; System-Checks</div>
+      <div class="kpi-grid" id="radar-kpis"></div>
+
+      <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span>KI-Kontingent &amp; Kosten (Grün / Rot · agnostisch)</span>
+        <span style="display:flex;gap:4px">
+          <button type="button" class="btn small" data-usage-win="today" onclick="setUsagePeriod('today')">Heute</button>
+          <button type="button" class="btn small primary" data-usage-win="7d" onclick="setUsagePeriod('7d')">7 Tage</button>
+          <button type="button" class="btn small" data-usage-win="30d" onclick="setUsagePeriod('30d')">30 Tage</button>
+        </span>
+      </div>
+      <div class="role-card" id="radar-usage">Lade Kontingent &amp; Prognose…</div>
+
+      <div class="role-card" id="radar-health">Lade Live-Checks…</div>
+
+      <div class="section-title">Earned Autonomy · Echte Zähler (aufklappbar)</div>
+      <div class="role-card" id="radar-autonomy">Lade Autonomie-Daten…</div>
+
+      <div class="section-title" id="t-sec-sched">Zeitplan · Alle automatischen Jobs</div>
+      <details class="box">
+        <summary id="sched-summary">Zeitplan anzeigen (alle Hintergrund-Timer)</summary>
+        <div class="jobs-list" id="sched-filters" style="margin-top:10px"></div>
+        <div class="done-list" id="sched-list" style="margin-top:8px"><div style="border-top:0;color:var(--muted)">Lade Zeitplan…</div></div>
+      </details>
+
+      <div class="section-title" id="t-sec-conn">Angeschlossene Systeme &amp; Rechte</div>
+      <div class="role-card" id="radar-connectors">
+        <div style="display:grid;gap:6px;font-size:13px">
+          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span><b>Gmail</b> (octo-mail) <span class="role-meta" id="conn-mail-sync"></span></span><span class="zone gruen">Lesen · Labels · Entwürfe (kein Senden)</span></div>
+          <div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap"><span><b>Google Calendar &amp; Drive</b></span><span class="zone gruen">Nur Lesen</span></div>
+          <div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap"><span><b>Stripe</b> (octo-stripe)</span><span class="zone gruen">Nur Lesen (Summen)</span></div>
+          <div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap"><span><b>KI-Runner</b> (Chat &amp; Queue)</span><span class="zone gelb" id="conn-runner-status">Lade Runner-Config…</span></div>
+        </div>
+        <div style="font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:8px">
+          <b>Harte Grenzen (nie ohne Menschen-Klick):</b> Geld überweisen · Verträge schließen · Kundendaten löschen · ungeprüft nach außen senden.
+        </div>
+      </div>
+
+      <div class="section-title">Audit-Log · Archivierte Topic-Chats</div>
+      <div id="radar-chat-archive"><div class="role-card" style="font-size:12.5px;color:var(--muted)">Keine archivierten Topic-Chats.</div></div>
+
+      <div class="section-title">Design &amp; Zugang</div>
+      <div class="role-card">
+        <div class="theme-grid">
+          <button class="theme-opt" data-set-theme="swiss" type="button">🇨🇭 Swiss<br><small>Standard</small></button>
+          <button class="theme-opt" data-set-theme="cyberpunk" type="button">⚡ Neon<br><small>Cyber</small></button>
+          <button class="theme-opt" data-set-theme="dark" type="button">🌙 Dark<br><small>Minimal</small></button>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap">
+          <a class="btn small" style="flex:1" href="/classic">🔑 Classic / Passkey</a>
+          <a class="btn small" style="flex:1" href="/logout">Abmelden</a>
+        </div>
+      </div>
+
+      <div class="section-title">Architektur &amp; Blind-Read Reviews</div>
+      <div class="role-card" style="gap:8px">
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <a class="btn small" style="flex:1" href="/architektur">📐 Architektur &amp; Funktion</a>
+          <a class="btn small" style="flex:1" href="/review/20112026">🧪 Blind-Read Review (Opus 5.5)</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>OCTO // OPEN STANDARD v3</span>
+    <span><a href="/classic">Classic</a><a href="/logout" id="t-logout">Abmelden</a></span>
+  </footer>
+</div>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const I18N = {
+  de: {
+    meta: "Modell: Gemini (wechselbar)",
+    stop: "NOT-AUS", tab1: "1. AKTIONEN", tab2: "2. BUSINESS", tab3: "3. CHAT", tab4: "4. RADAR",
+    open: "Offen", jobs: "Bereiche", fixed: "Fixkosten", doneLog: "Erledigt (Log)",
+    inboxTitle: "✓ INBOX ZERO — ALLE BEREICHE GRÜN",
+    inboxSub: n => `Aktuell wartet keine Aktion auf dich. Alle ${n} Aufgaben-Bereiche laufen im Deckel.`,
+    zeroBadge: "0 OFFEN", draftCheck: "Entwurfs-Prüfung", decision: "Entscheidung",
+    preview: "Vorschlag / Inhalt", checkLine: "✓ Regel-Check aktiv · Du behältst den letzten Klick",
+    approve: "✓ Freigeben", done: "✓ Erledigt", reject: "✕ Ablehnen", skip: "✕ Überspringen",
+    passkeyBtn: "🔑 Mit Passkey freigeben", openCard: "Offene Karte", details: "Details öffnen",
+    chatPlaceholder: "Nachricht an Octo…", send: "Senden", logout: "Abmelden",
+    rev: "Netto-Umsatz", replies: "Gespräch / Mo", repliesPl: "Gespräche / Mo", costMo: "Business-Fix / Mo", agentCost7d: "Agenten-Kosten (7d)",
+    savedMo: "Ersparnis / Monat", trackedJobs: "Aufgaben-Bereiche",
+    secAutonomy: "Laufende Bereiche & Jobs (live von VM)",
+    secBiz: "Geschäft · Produkte",
+    stages: { active:"Aktiv", allein:"Autonom", probe:"1-Klick", schatten:"Shadow", bei_dir:"Manuell", aus:"Pausiert", ungestuft:"Offen" },
+  },
+  en: {
+    meta: "Model: Gemini (swappable)",
+    stop: "KILL SWITCH", tab1: "1. ACTIONS", tab2: "2. BUSINESS", tab3: "3. CHAT", tab4: "4. RADAR",
+    open: "Open", jobs: "Areas", fixed: "Fixed", doneLog: "Done (Log)",
+    inboxTitle: "✓ INBOX ZERO — ALL AREAS GREEN",
+    inboxSub: n => `No action waiting on you right now. All ${n} areas are running within cap.`,
+    zeroBadge: "0 OPEN", draftCheck: "Draft review", decision: "Action",
+    preview: "Proposal / Draft", checkLine: "✓ Rule check active · You keep the final click",
+    approve: "✓ Approve", done: "✓ Done", reject: "✕ Reject", skip: "✕ Skip",
+    passkeyBtn: "🔑 Approve with Passkey", openCard: "Open card", details: "Open details",
+    chatPlaceholder: "Message to Octo…", send: "Send", logout: "Sign out",
+    rev: "Net revenue", replies: "Reply / mo", repliesPl: "Replies / mo", costMo: "Business fixed / mo", agentCost7d: "Agent spend (7d)",
+    savedMo: "Saved / month", trackedJobs: "Business areas",
+    secAutonomy: "Running Areas & Jobs (live from VM)",
+    secBiz: "Business · Products",
+    stages: { active:"Active", allein:"Autonomous", probe:"1-Click", schatten:"Shadow", bei_dir:"Manual", aus:"Paused", ungestuft:"Open" },
+  }
+};
+let curLang = localStorage.getItem("octo_lang") || "de";
+const T = () => I18N[curLang] || I18N.de;
+
+function applyLang(l){
+  curLang = (l === "en" || l === "de") ? l : "de";
+  localStorage.setItem("octo_lang", curLang);
+  document.documentElement.lang = curLang;
+  const t = T();
+  $("#hdr-meta").textContent = t.meta;
+  $("#stop-btn").textContent = t.stop;
+  $("#t-tab-1").textContent = t.tab1;
+  $("#t-tab-2").textContent = t.tab2;
+  $("#t-tab-3").textContent = t.tab3;
+  $("#t-tab-4").textContent = t.tab4;
+  $("#chat-input").placeholder = t.chatPlaceholder;
+  $("#chat-form button[type='submit']").textContent = t.send;
+  $("#t-logout").textContent = t.logout;
+  if($("#t-sec-autonomy")) $("#t-sec-autonomy").textContent = t.secAutonomy;
+  if($("#t-sec-biz")) $("#t-sec-biz").textContent = t.secBiz;
+  document.querySelectorAll("[data-set-lang]").forEach(b => b.classList.toggle("active", b.dataset.setLang === curLang));
+}
+document.querySelectorAll("[data-set-lang]").forEach(b => b.addEventListener("click", () => { applyLang(b.dataset.setLang); loadAll(); }));
+applyLang(curLang);
+const THEMES = ["swiss", "cyberpunk", "dark"];
+const THEME_COLOR = {swiss:"#f5f4f0", cyberpunk:"#06080f", dark:"#0d0f12"};
+
+function applyTheme(t){
+  const th = THEMES.includes(t) ? t : "swiss";
+  document.documentElement.setAttribute("data-theme", th);
+  localStorage.setItem("octo_theme_v2", th);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if(meta) meta.setAttribute("content", THEME_COLOR[th]);
+  document.querySelectorAll(".theme-opt").forEach(b => b.classList.toggle("active", b.dataset.setTheme === th));
+}
+applyTheme(localStorage.getItem("octo_theme_v2") || "swiss");
+document.querySelectorAll(".theme-opt").forEach(b => b.addEventListener("click", () => applyTheme(b.dataset.setTheme)));
+
+function esc(s){return String(s??"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]))}
+function linkify(s){return esc(s).replace(/(https?:\/\/[^\s<>"']+)/g, u => `<a href="${u}" target="_blank" rel="noopener noreferrer" style="color:var(--red);text-decoration:underline;font-weight:700;word-break:break-all">${u}</a>`)}
+function fmtCardTime(iso){
+  if(!iso) return curLang==="en" ? "Today" : "Heute";
+  const d = new Date(iso);
+  if(isNaN(d.getTime())) return String(iso).slice(0,16).replace("T"," ");
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const yest = new Date(now); yest.setDate(now.getDate()-1);
+  const hhmm = d.toLocaleTimeString("de-DE", {hour:"2-digit", minute:"2-digit"});
+  if(sameDay) return `${curLang==="en"?"Today":"Heute"} ${hhmm}`;
+  if(d.toDateString() === yest.toDateString()) return `${curLang==="en"?"Yesterday":"Gestern"} ${hhmm}`;
+  return `${d.toLocaleDateString("de-DE",{day:"2-digit",month:"2-digit"})} ${hhmm}`;
+}
+function btnLabel(code, isManual){
+  const c = String(code||"").toLowerCase();
+  const en = curLang === "en";
+  if(c==="retry") return en ? "↻ Retry now" : "↻ Neu starten";
+  if(c==="ignore") return en ? "✕ Ignore" : "✕ Ignorieren";
+  if(c==="ok") return en ? "✓ Got it" : "✓ Gelesen / OK";
+  if(c==="done") return en ? "✓ Done" : "✓ Erledigt";
+  if(c==="skip") return en ? "✕ Skip" : "✕ Überspringen";
+  if(c==="nein" || c==="reject") return en ? "✕ Reject" : "✕ Ablehnen";
+  if(c==="ja" || c==="approve") return isManual ? (en ? "✓ Done" : "✓ Erledigt") : (en ? "✓ Approve" : "✓ Freigeben");
+  return code;
+}
+
+let authRedirected = false;
+async function getJson(url){
+  try {
+    const r = await fetch(url);
+    if(r.status === 401){
+      if(!authRedirected){
+        authRedirected = true;
+        showInstantToast("🔒 Sitzung abgelaufen", "Bitte kurz neu mit Google anmelden…", "error");
+        setTimeout(() => { window.location.reload(); }, 600);
+      }
+      return null;
+    }
+    if(!r.ok) return null;
+    const j = await r.json();
+    if(j && typeof j === "object" && "exists" in j && "data" in j) return j.exists ? j.data : null;
+    return j;
+  } catch(e) {
+    return null;
+  }
+}
+function unwrapList(raw){
+  if(Array.isArray(raw)) return raw;
+  const arr = raw?.docs || raw?.items || [];
+  return arr.map(x => (x && typeof x === "object" && x.data && typeof x.data === "object") ? {id: x.id, ...x.data} : x);
+}
+
+let regStageFilter = "active";
+let lastRegister = null;
+let lastQueueStatus = null;
+let lastAutonomy = null;
+let schedFilter = "all";
+let lastSchedule = null;
+
+function renderSchedule(){
+  const sc = lastSchedule;
+  if(!sc || !Array.isArray(sc.eintraege)){
+    if($("#feedback-wrap")) $("#feedback-wrap").innerHTML = `<div style="color:var(--muted);font-size:13px">${curLang==="en"?"Loading latest feedback…":"Lade letztes Feedback…"}</div>`;
+    return;
+  }
+  const all = sc.eintraege;
+  const goals = all.filter(e => e.typ === "goal");
+  const daemons = all.filter(e => e.typ === "daemon");
+  const workers = all.filter(e => e.typ !== "goal" && e.typ !== "daemon");
+  const kiCnt = workers.filter(e => e.typ === "agy").length;
+  const errCnt = all.filter(e => e.status === "fehler").length;
+  const waitCnt = all.filter(e => e.status === "wartet").length;
+  const nextJob = workers.find(e => e.next);
+  const ms = sc.mail_status;
+
+  // Compact human feedback card on Tab 1 (AKTIONEN) — zero clutter!
+  const mailTime = ms?.updated_at ? new Date(ms.updated_at).toLocaleTimeString("de-DE", {hour:"2-digit", minute:"2-digit"}) : "—";
+  const mailHtml = ms
+    ? `<div style="display:flex;flex-direction:column;gap:4px;min-width:0">
+         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0">
+           <span style="min-width:0;overflow-wrap:anywhere"><span class="badge-solid" style="font-size:10px;padding:1px 6px;margin-right:6px">MAIL</span><b>${curLang==="en"?"Inbox triage":"Postfach-Prüfung"}</b> <span class="role-meta">(${esc(mailTime)})</span></span>
+           <span class="zone ${ms.ok?'gruen':'rot'}" style="flex:none">${ms.ok?'OK':'PRÜFEN'}</span>
+         </div>
+         <div style="font-size:13.5px;color:var(--fg);overflow-wrap:anywhere">${esc(ms.note || "Keine neuen Mails.")}</div>
+       </div>`
+    : `<div style="font-size:13px;color:var(--muted)">${curLang==="en"?"No mail check recorded yet.":"Noch kein Mail-Lauf protokolliert."}</div>`;
+
+  const goalsBarHtml = goals.length
+    ? `<div style="border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:4px;min-width:0">
+        ${goals.map(g => {
+          const stCls = g.status === "fehler" ? "rot" : (g.status === "wartet" ? "gelb" : "gruen");
+          const stLbl = g.status === "fehler" ? "FEHLER" : (g.status === "wartet" ? "WARTET" : "OK");
+          const fullText = `${g.rolle || ""}: ${g.zweck || g.titel || ""}`;
+          return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;min-width:0">
+            <span title="${esc(fullText)}" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><b>${esc(g.rolle || "")}:</b> ${esc(g.zweck || g.titel || "")}</span>
+            <span class="zone ${stCls}" style="font-size:9.5px;padding:1px 5px;flex:none">${stLbl}</span>
+          </div>`;
+        }).join("")}
+      </div>`
+    : "";
+
+  let nextLine = "";
+  if(nextJob && nextJob.next){
+    const nextDt = new Date(nextJob.next.replace(" ", "T"));
+    const overdue = !isNaN(nextDt.getTime()) && (Date.now() - nextDt.getTime() > 90000);
+    const tLabel = nextJob.next.slice(11, 16);
+    nextLine = overdue
+      ? `<span class="zone gelb">${curLang==="en"?"OVERDUE":"ÜBERFÄLLIG"} (${esc(tLabel)})</span> · ${esc(nextJob.titel || nextJob.id)}`
+      : `${curLang==="en"?"Next run":"Nächster Lauf"}: <b>${esc(tLabel)}</b> · ${esc(nextJob.titel || nextJob.id)}`;
+  }
+  $("#feedback-wrap").innerHTML = `
+    ${mailHtml}
+    ${goalsBarHtml}
+    <div style="border-top:1px solid var(--line);padding-top:8px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;font-size:12.5px;color:var(--muted)">
+      <span><b>${goals.length}</b> ${curLang==="en"?"goals":"Ziele"} · <span style="opacity:.85">${workers.length} Worker · ${daemons.length} Daemon${daemons.length===1?"":"s"}${waitCnt?` · ${waitCnt} wartet`:""} · ${errCnt} ${curLang==="en"?"errors":"Fehler"}</span></span>
+      <span>${nextLine}</span>
+    </div>
+  `;
+
+  // Full technical schedule tucked cleanly inside Tab 4 (RADAR) with human titles & explanations
+  if($("#sched-summary")) $("#sched-summary").textContent = curLang==="en"
+    ? `Show full schedule (${goals.length} goals · ${workers.length} workers · ${errCnt} errors)`
+    : `Kompletten Zeitplan anzeigen (${goals.length} Ziele · ${workers.length} Worker · ${errCnt} Fehler)`;
+
+  $("#sched-filters").innerHTML = [
+    {k:"agy", label: curLang==="en"?`AI agents (${kiCnt})`:`Nur KI-Agenten (${kiCnt})`},
+    {k:"all", label: curLang==="en"?`All (${all.length})`:`Alle (${all.length})`},
+    {k:"script", label: curLang==="en"?`Scripts (${workers.length-kiCnt})`:`Skripte (${workers.length-kiCnt})`},
+  ].map(f => `
+    <button type="button" class="job-chip" style="cursor:pointer;${schedFilter===f.k?'background:var(--ink);color:var(--card);border-color:var(--ink);font-weight:800':''}" onclick="setSchedFilter('${f.k}')">${esc(f.label)}</button>
+  `).join("");
+
+  const items = all.filter(e => schedFilter === "all" ? true : e.typ === schedFilter);
+  $("#sched-list").innerHTML = items.map(e => {
+    const nxt = e.next ? e.next.slice(5) : "—";
+    const lst = e.last ? e.last.slice(11) : "—";
+    const typBadge = e.typ === "agy" ? "🤖 KI" : "⚙️ Skript";
+    const stCls = e.status === "ok" ? "gruen" : "rot";
+    return `
+      <div style="align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:6px">
+        <div style="min-width:0">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="t" style="font-weight:800;color:var(--fg)">${esc(nxt)}</span>
+            <span class="badge-solid" style="font-size:10px;padding:1px 6px">${esc(typBadge)}</span>
+            <b>${esc(e.titel || e.id)}</b>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(e.zweck || e.rolle || "")}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+          <span class="role-meta">${curLang==="en"?"last":"zuletzt"}: ${esc(lst)}</span>
+          <span class="zone ${stCls}">${esc((e.status||"ok").toUpperCase())}</span>
+        </div>
+      </div>`;
+  }).join("") || `<div style="border-top:0;color:var(--muted)">—</div>`;
+}
+function setSchedFilter(k){ schedFilter = k; renderSchedule(); }
+
+const STAGE_NAMES = {
+  de: ["Manuell", "Training (1-Klick)", "1-Klick", "Autopilot"],
+  en: ["Manual", "Training (1-Click)", "1-Click", "Autopilot"],
+};
+
+function liveAreas(){
+  const entries = Array.isArray(lastSchedule?.eintraege) ? lastSchedule.eintraege : [];
+  const map = new Map();
+  entries.forEach(e => {
+    const r = (e.rolle || "System").trim();
+    if(!map.has(r)) map.set(r, []);
+    map.get(r).push(e);
+  });
+  return Array.from(map.entries())
+    .map(([rolle, jobs]) => {
+      const goal = jobs.find(j => j.typ === "goal") || null;
+      const workers = jobs.filter(j => j.typ !== "goal");
+      return {
+        rolle,
+        goal,
+        workers,
+        jobs,
+        errCount: jobs.filter(j => j.status === "fehler").length,
+        waitCount: jobs.filter(j => j.status === "wartet").length,
+        nextRun: workers.filter(j => j.typ !== "daemon").map(j => j.next).filter(Boolean).sort()[0] || "",
+      };
+    })
+    .sort((a, b) => (b.errCount - a.errCount) || (b.waitCount - a.waitCount) || a.rolle.localeCompare(b.rolle));
+}
+
+function renderRegister(){
+  const qStat = lastQueueStatus || {};
+  const gCount = qStat.golden_tests ?? 0;
+  const areas = liveAreas();
+  const totalGoals = areas.filter(a => a.goal).length;
+  const totalWorkers = areas.reduce((s, a) => s + a.workers.filter(w => w.typ !== "daemon").length, 0);
+  const totalDaemons = areas.reduce((s, a) => s + a.workers.filter(w => w.typ === "daemon").length, 0);
+  $("#stage-filters").innerHTML = `
+    <span class="job-chip" style="background:var(--ink);color:var(--card);border-color:var(--ink);font-weight:800">${totalGoals} ${curLang==="en"?"Goals":"Ziele"} · ${totalWorkers} Worker · ${totalDaemons} Daemon${totalDaemons===1?"":"s"}</span>
+    <span class="job-chip">${curLang==="en"?"Golden tests":"Golden-Tests"}: <b>${esc(gCount)}</b></span>
+    <span class="job-chip">Queue-Worker: <b>${qStat.fehler ? "PRÜFEN" : (qStat.aktualisiert ? `OK (${esc(fmtCardTime(qStat.aktualisiert))})` : "—")}</b></span>
+  `;
+
+  if(!areas.length){
+    $("#register-list").innerHTML = `<div style="font-size:13px;color:var(--muted)">Keine aktiven Ziele in <code>system/zeitplan</code> gefunden.</div>`;
+    return;
+  }
+
+  $("#register-list").innerHTML = areas.map(a => {
+    const badgeCls = a.errCount ? "rot" : (a.waitCount ? "gelb" : "gruen");
+    const statusTxt = a.errCount ? `${a.errCount} FEHLER` : (a.waitCount ? `${a.waitCount} WARTET` : `${a.workers.length} WORKER`);
+    const nextLbl = a.nextRun ? a.nextRun.slice(5, 16) : "—";
+    const goalLine = a.goal
+      ? `<div style="margin-top:4px;font-size:12.5px;color:var(--fg)"><b>${esc(a.goal.titel || "")}</b> <span style="color:var(--muted)">— ${esc(a.goal.zweck || "")}</span></div>`
+      : "";
+    const rowsHtml = a.workers.map(e => {
+      const typ = e.typ === "daemon" ? "🟢 Daemon" : (e.typ === "agy" ? "🤖 KI" : "⚙️ Worker");
+      const stCls = e.status === "fehler" ? "rot" : (e.status === "wartet" ? "gelb" : "gruen");
+      const timeLbl = e.typ === "daemon" ? `heartbeat: ${esc(e.next ? e.next.slice(11,16) : "—")}` : `nächster: ${esc(e.next ? e.next.slice(11,16) : "—")}`;
+      return `<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:6px;font-size:12.5px">
+        <div style="min-width:0">
+          <div><span class="badge-solid" style="font-size:9.5px;padding:1px 5px;margin-right:4px">${typ}</span><b>${esc(e.titel || e.id)}</b></div>
+          ${e.zweck ? `<div style="color:var(--muted);font-size:11.5px;margin-top:2px">${esc(e.zweck)}</div>` : ""}
+        </div>
+        <div style="text-align:right;flex:none;font-family:var(--mono);font-size:11px;color:var(--muted)">
+          <span class="zone ${stCls}" style="font-size:10px;padding:1px 5px">${esc((e.status||"ok").toUpperCase())}</span>
+          <div style="margin-top:2px">${timeLbl}</div>
+        </div>
+      </div>`;
+    }).join("");
+    return `
+      <details class="ctx-clickable" data-ctx-id="area-${esc(a.rolle)}" style="border-top:1px solid var(--line);padding-top:10px">
+        <summary style="cursor:pointer;list-style:none">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px">
+            <div style="min-width:0">
+              <span class="badge-solid" style="font-size:10px;padding:1px 6px;margin-right:6px">GOAL</span>
+              <b style="font-size:14px">${esc(a.rolle)}</b>
+              <span class="role-meta" style="margin-left:8px">nächster Worker: ${esc(nextLbl)}</span>
+            </div>
+            <span class="zone ${badgeCls}">${esc(statusTxt)} ▾</span>
+          </div>
+          ${goalLine}
+        </summary>
+        <div style="margin-top:8px;padding:10px 12px;background:var(--bg);border-left:3px solid var(--ink);display:grid;gap:6px">
+          ${rowsHtml}
+        </div>
+      </details>`;
+  }).join("");
+}
+function setRegFilter(k){ regStageFilter = k; renderRegister(); }
+
+async function loadAll(){
+  const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg] = await Promise.all([
+    getJson("/api/c/meldungen?order=erstellt&dir=desc&limit=120"),
+    getJson("/api/c/karten?order=erstellt&dir=desc&limit=40"),
+    getJson("/api/d/system/geschaeft"),
+    getJson("/api/d/system/evals_status"),
+    getJson("/api/chat/threads"),
+    getJson("/api/chat/thread/" + encodeURIComponent(activeThreadId)),
+    getJson("/api/d/system/zeitplan"),
+    getJson("/api/d/system/queue_status"),
+    getJson("/api/d/system/autonomy"),
+    getJson("/api/d/system/live_toast"),
+    getJson("/api/d/system/crm_pipeline"),
+    getJson("/api/d/system/services_costs"),
+    getJson("/api/d/system/content_calendar"),
+    getJson("/api/d/system/chat_config"),
+    getJson("/api/d/system/learned_rules"),
+    getJson("/api/d/system/job_rules"),
+    getJson("/api/d/system/usage"),
+    getJson("/api/d/system/usage_limits"),
+    getJson("/api/board-config"),
+  ]);
+  const jobsDoc = null, zielDoc = null, regDoc = null;
+  if(boardCfg && Array.isArray(boardCfg.stopps) && boardCfg.stopps.length){
+    const kd = $("#kill-drawer-btns");
+    if(kd){
+      kd.innerHTML = boardCfg.stopps.map(s => `<button class="btn small ${s.name==='all'?'primary':''}" type="button" data-stop-name="${esc(s.name)}" data-stop-label="${esc(s.label)}">🛑 ${esc(s.label)}</button>`).join("")
+        + `<button class="btn small" type="button" data-close-kill="1">✕</button>`;
+    }
+  }
+  syncChatConfig(chatCfg);
+  renderLiveToast(toastDoc);
+  lastRegister = regDoc;
+  lastQueueStatus = queueDoc;
+  lastAutonomy = autoDoc;
+  lastSchedule = schedDoc;
+  window.__usageDoc = usageDoc;
+  window.__usageLimitsDoc = usageLimitsDoc || {};
+  renderRegister();
+  renderSchedule();
+  renderUsageSection();
+
+  const meld = unwrapList(meldRaw);
+  const karten = unwrapList(kartenRaw);
+  const openMeld = meld.filter(m => (m.status || "offen") === "offen" && !pendingDismissed.has(m.id));
+  const openKarten = karten.filter(k => !k.antwort && !pendingDismissed.has(k.id));
+  const doneMeld = meld
+    .filter(m => (m.status && m.status !== "offen") || pendingDismissed.has(m.id))
+    .sort((a, b) => String(b.entschieden || b.erstellt || "").localeCompare(String(a.entschieden || a.erstellt || "")))
+    .slice(0, 15);
+
+  const totalOpen = openMeld.length + openKarten.length;
+  $("#open-count").textContent = totalOpen;
+  $("#open-count").hidden = totalOpen === 0;
+
+  const activeJobsCount = liveAreas().length;
+  const nowStr = new Date().toLocaleTimeString("de-DE", {hour:"2-digit", minute:"2-digit"});
+  const t = T();
+  $("#last-sync").textContent = `Sync: ${nowStr}`;
+  const uHl = usageDoc?.headline;
+  const uZone = usageDoc?.zone || "green";
+  const uDot = uZone === "red" ? "🔴" : (uZone === "yellow" ? "🟡" : "🟢");
+  const uChipCls = uZone === "red" ? "accent" : "";
+  const uChipTxt = uHl
+    ? (uZone === "red" && uHl.hours_to_empty != null
+        ? `${uDot} Kontingent: <b>leer in ${esc(fmtHoursLeft(uHl.hours_to_empty))}</b>`
+        : `${uDot} Kontingent: <b>${Math.round(Number(uHl.remaining_pct || 0))}% übrig</b>`)
+    : `🟢 Kontingent: <b>—</b>`;
+  $("#subbar-pills").innerHTML = `
+    <span class="sub-chip ${totalOpen?'accent':''}">${esc(t.open)}: <b>${esc(totalOpen)}</b></span>
+    <span class="sub-chip">${esc(t.jobs)}: <b>${esc(activeJobsCount)}</b></span>
+    <span class="sub-chip">${curLang==="en"?"Training":"Training"}: <b>${esc(queueDoc?.golden_tests ?? 0)}</b></span>
+    <span class="sub-chip">${esc(t.doneLog)}: <b>${esc(doneMeld.length)}</b></span>
+    <span class="sub-chip ${uChipCls}" style="cursor:pointer" onclick="openUsageRadar()" title="KI-Kontingent, Vorausrechnung & Kosten öffnen">${uChipTxt}</span>
+  `;
+
+  // TAB 1: AKTIONEN / ACTIONS
+  if(!totalOpen){
+    $("#cards-wrap").innerHTML = `
+      <div class="empty">
+        <div>
+          <b>${esc(t.inboxTitle)}</b>
+          <span>${esc(t.inboxSub(activeJobsCount))}</span>
+        </div>
+        <span class="zone gruen">${esc(t.zeroBadge)}</span>
+      </div>`;
+  } else {
+    const htmlMeld = openMeld.map(m => {
+      const kObj = m.karte || {};
+      const txt = kObj.text || m.details || m.text || m.inhalt || "";
+      const vorschlag = m.vorschlag && m.vorschlag !== txt ? m.vorschlag : "";
+      const warum = kObj.warum || "";
+      const haengt = kObj.haengt_daran || "";
+      const k = Array.isArray(kObj.knoepfe) && kObj.knoepfe.length ? kObj.knoepfe : ["ja", "nein"];
+      const needsPasskey = Boolean(kObj.signiert || m.signiert);
+      const isAlarm = m.quelle === "dead-mans-switch" || /^ALARM\b/i.test(m.thema || "");
+      const isManual = !isAlarm && (m.braucht === "owner_action" || m.braucht === "hand" || String(m.braucht || "").endsWith("_tut") || /kannst nur du|nur du kannst/i.test(txt + " " + warum));
+      const ts = fmtCardTime(m.erstellt);
+      const draftTxt = (kObj.draft || "").trim();
+      const bildUrl = kObj.bild_url || kObj.bild || "";
+      const customLabels = kObj.button_labels || {};
+      const e2e = cardE2EInfo(m, isManual, isAlarm);
+      const aStat = (lastAutonomy && lastAutonomy[e2e.key]) || {streak: 0, learned_edits: 0};
+      const streak = Number(aStat.streak || 0);
+      const discussBtn = `<button type="button" class="btn" data-discuss-id="${esc(m.id)}">💬 ${curLang==="en"?"Chat":"Im Chat besprechen"}</button>`;
+      const isTriage = !isAlarm && !draftTxt && ((m.id || "").startsWith("mail-train-") || (m.arm || "").toLowerCase() === "mail");
+      const isDraft = !isAlarm && Boolean(draftTxt);
+
+      // TYPE 1: CLEAN MAIL-TRIAGE / RULE CARD (WENN -> DANN directly editable, zero contradictions)
+      if(isTriage){
+        const mIn = txt.match(/Eingang:\s*([^\n]+)/i);
+        const mKern = txt.match(/Kernaussage:\s*([^\n]+)/i);
+        const mVor = txt.match(/Mein Vorschlag:\s*([^\n]+)/i);
+        const senderLine = mIn ? mIn[1].trim() : "";
+        const summaryLine = mKern ? mKern[1].trim() : (!mIn ? txt.slice(0, 220) : "");
+        let defaultThen = (kObj.rule_then || (mVor ? mVor[1].trim() : "") || vorschlag || "").replace(/\s*Soll ich solche Mails.*$/i, "").trim();
+        if(!defaultThen) defaultThen = "In Inbox lassen & melden";
+        const defaultWhen = kObj.rule_when || m.thema || "Ähnliche E-Mail";
+        const confirmCode = k[0] || "ja";
+        const rejectCode = k[1] || "nein";
+        const isNewSit = /unbekannt|neu|erstmalig|first time/i.test(warum + " " + (m.thema || ""));
+        const streakBadge = isNewSit
+          ? `<span class="zone gelb">🚩 Neu — 1× Regel festlegen</span>`
+          : `<span class="zone gruen">🧭 Routine ${streak}/5</span>`;
+        return `
+        <article class="card ctx-clickable" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="triage" data-new-situation="${isNewSit?'1':'0'}" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
+          <div class="card-head">
+            <div class="card-meta-left">
+              <span class="badge-solid">MAIL-TRIAGE</span>
+              ${streakBadge}
+              <span class="role-meta">${esc(ts)}</span>
+            </div>
+            <span class="zone">${isNewSit?'Neue Situation':'Routine'}</span>
+          </div>
+          <h2>${esc(m.thema || m.id)}</h2>
+          ${senderLine ? `<div style="font-family:var(--mono);font-size:12px;color:var(--muted)">✉️ ${esc(senderLine)}</div>` : ""}
+          ${summaryLine ? `<div style="font-size:13.5px;color:var(--fg)">${esc(summaryLine)}</div>` : ""}
+          <div class="rule-box">
+            <div class="rule-row"><span class="rule-tag">WENN</span><span style="font-weight:700">${esc(defaultWhen)}</span></div>
+            <div class="rule-row" style="align-items:flex-start">
+              <span class="rule-tag then" style="margin-top:6px">DANN</span>
+              <textarea rows="2" class="rule-input" id="rule-${esc(m.id)}" data-orig="${esc(defaultThen)}" data-dirty="0" data-ok-btn="ok-${esc(m.id)}" placeholder="Was soll ab dem nächsten Mal passieren?">${esc(defaultThen)}</textarea>
+            </div>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn confirm" id="ok-${esc(m.id)}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(confirmCode)}">✓ So machen &amp; Regel merken</button>
+            <button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="${esc(rejectCode)}">✗ Ablehnen</button>
+            ${discussBtn}
+          </div>
+        </article>`;
+      }
+
+      // TYPE 2: EDITABLE DRAFT CARD (Sales mail, LinkedIn DM/post — style feedback ONLY here)
+      if(isDraft){
+        const draftLabel = curLang==="en" ? "✍️ Editable Draft (edits train your voice)" : "✍️ Entwurf (direkt editierbar — Änderungen trainieren deinen Stil)";
+        const copyDraftBtn = `<button type="button" class="btn" style="padding:3px 8px;font-size:11.5px" data-copy-draft="${esc(m.id)}">${curLang==="en"?"📋 Copy":"📋 Kopieren"}</button>`;
+        const actionBtns = needsPasskey
+          ? `<a class="btn confirm" href="/classic">${esc(t.passkeyBtn)}</a><button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="skip">${esc(t.skip)}</button>${discussBtn}`
+          : k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + discussBtn;
+        return `
+        <article class="card ctx-clickable" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="draft" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
+          <div class="card-head">
+            <div class="card-meta-left">
+              <span class="badge-solid">${esc(m.arm || "OCTO")}</span>
+              <span class="zone gruen">✍️ ENTWURF · ${streak}/5</span>
+              <span class="role-meta">${esc(ts)}</span>
+            </div>
+            <span class="zone ${needsPasskey?'gelb':'gruen'}">${needsPasskey?'🔒 Passkey':'Text prüfen'}</span>
+          </div>
+          <h2>${esc(m.thema || m.id)}</h2>
+          ${bildUrl ? `<div class="preview-box" style="padding:8px;text-align:center"><img src="${esc(bildUrl)}" alt="Visual" style="max-width:100%;max-height:340px;object-fit:contain;border:1px solid var(--line);border-radius:4px"></div>` : ""}
+          ${txt ? `<div style="font-size:13px;color:var(--muted)">${linkify(txt)}</div>` : ""}
+          <div class="preview-box" style="border-color:var(--fg)"><div class="preview-label" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>${draftLabel}</span>${copyDraftBtn}</div><textarea id="draft-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" rows="7" style="width:100%;box-sizing:border-box;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:10px;font-family:inherit;font-size:13.5px;line-height:1.5;resize:vertical">${esc(draftTxt)}</textarea></div>
+          <input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: Stil-Feedback (z. B. kürzer, direkter)…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">
+          <div class="actions">${actionBtns}</div>
+        </article>`;
+      }
+
+      // TYPE 3: ONE-OFF DECISION / ALARM CARD (crisp, zero style-rule noise)
+      const whoBadge = isAlarm
+        ? (curLang==="en" ? "⚠️ SYSTEM ALERT" : "⚠️ ALARM")
+        : isManual
+          ? (curLang==="en" ? "👤 MANUAL STEP" : "👤 DU HANDELST")
+          : (curLang==="en" ? "🤖 AGENT EXECUTES" : "🤖 AGENT FÜHRT AUS");
+      const badgeCls = isAlarm ? "rot" : (isManual ? "gelb" : "gruen");
+      const actionBtns = needsPasskey
+        ? `<a class="btn confirm" href="/classic">${esc(t.passkeyBtn)}</a><button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="skip">${esc(t.skip)}</button>${discussBtn}`
+        : k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + discussBtn;
+      return `
+        <article class="card ctx-clickable ${isAlarm?'alarm':''}" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="decision" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
+          <div class="card-head">
+            <div class="card-meta-left">
+              <span class="badge-solid">${esc(m.arm || "OCTO")}</span>
+              <span class="zone ${badgeCls}">${esc(whoBadge)}</span>
+              <span class="role-meta">${esc(ts)}</span>
+            </div>
+            <span class="zone ${needsPasskey?'gelb':(isAlarm?'rot':'gruen')}">${needsPasskey?'🔒 Passkey':(isAlarm?'Alarm':'Entscheidung')}</span>
+          </div>
+          <h2>${esc(m.thema || m.id)}</h2>
+          ${vorschlag ? `<div style="font-size:13.5px;font-weight:700;color:var(--fg)">${esc(vorschlag)}</div>` : ""}
+          ${bildUrl ? `<div class="preview-box" style="padding:8px;text-align:center"><img src="${esc(bildUrl)}" alt="Visual" style="max-width:100%;max-height:340px;object-fit:contain;border:1px solid var(--line);border-radius:4px"></div>` : ""}
+          ${txt ? `<div class="preview-box">${linkify(txt)}</div>` : ""}
+          ${haengt ? `<div style="font-size:12.5px;color:var(--muted)"><b>Nach deinem Klick:</b> ${esc(haengt)}</div>` : ""}
+          <input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: kurze Notiz…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">
+          <div class="actions">${actionBtns}</div>
+        </article>`;
+    });
+    const htmlKarten = openKarten.map(k => `
+      <article class="card">
+        <div class="card-head">
+          <div class="card-meta-left">
+            <span class="badge-solid">${esc(k.rolle || "SYSTEM")}</span>
+            <span class="role-meta">${esc(t.openCard)}</span>
+          </div>
+          <span class="zone gelb">${k.signiert?'🔒 Passkey':'Card'}</span>
+        </div>
+        <h2>${esc(k.frage || k.id)}</h2>
+        ${k.vorschlag ? `<div class="preview-box"><div class="preview-label">${esc(t.preview)}</div>${esc(k.vorschlag)}</div>` : ""}
+        <div class="check-line">${esc(t.checkLine)}</div>
+        <div class="actions">
+          <a class="btn primary" href="/classic">${esc(t.approve)}</a>
+          <a class="btn" href="/classic">${esc(t.details)}</a>
+        </div>
+      </article>`);
+    const savedDirty = {};
+  document.querySelectorAll('[data-dirty="1"]').forEach(el => { if(el.id) savedDirty[el.id] = el.value; });
+  $("#cards-wrap").innerHTML = htmlMeld.concat(htmlKarten).join("");
+  Object.entries(savedDirty).forEach(([id, val]) => {
+    const el = document.getElementById(id);
+    if(el){ el.value = val; el.dataset.dirty = "1"; }
+  });
+  }
+
+  $("#done-count").textContent = doneMeld.length;
+  $("#done-list").innerHTML = doneMeld.map(d =>
+    `<div class="ctx-clickable" data-ctx-id="done-${esc(d.id)}" data-ctx-thema="Erledigt (${esc(d.arm||"")}): ${esc(d.thema||d.id)}" data-ctx-details="Ergebnis: ${esc(d.ergebnis||d.status)} | Notiz: ${esc(d.notiz||"")}"><span class="t">${esc((d.entschieden||d.erstellt||"").slice(5,16).replace("T"," "))}</span><span><b>${esc(d.arm||"")}:</b> ${esc(d.thema||d.id)} (${esc(d.ergebnis||d.status)})</span></div>`
+  ).join("") || "<div>Noch keine Einträge.</div>";
+
+  // TAB 2: BUSINESS (100% live verified figures — no hardcoded fake fallbacks!)
+  const kamp = gesch?.kampagnen || [];
+  let rev = "€0,00", replies = "0";
+  const allNums = [];
+  kamp.forEach(c => (c.zahlen||[]).forEach(z => allNums.push({camp: c.name, ...z})));
+  const rItem = allNums.find(z => /revenue|umsatz/i.test(z.key||z.label));
+  if(rItem && rItem.wert != null) rev = `€${Number(rItem.wert).toFixed(2).replace(".", ",")}`;
+  const convItem = allNums.find(z => /conversation|repl|gespr/i.test(z.key||z.label));
+  if(convItem && convItem.wert != null) replies = String(convItem.wert);
+  const fixMatch = svcDoc && typeof svcDoc.total_net_mo === "string" ? svcDoc.total_net_mo.match(/€[\d.,]+(?:\/Mo)?/) : null;
+  const realFixMo = (svcDoc && svcDoc.total_monthly_net != null)
+    ? `€${Number(svcDoc.total_monthly_net).toFixed(2).replace(".", ",")}/Mo`
+    : (fixMatch ? fixMatch[0] : "—");
+  const u7 = usageDoc?.totals?.["7d"];
+  const agentBilled7 = u7 ? Number(u7.usd_billed || 0) : 0;
+  const agentEquiv7 = u7 ? Number(u7.usd_equiv || 0) : 0;
+  const agentCostTxt = agentBilled7 > 0 ? `$${agentBilled7.toFixed(2)}` : "$0,00";
+  const agentCostSub = u7
+    ? `${t.agentCost7d} · $${agentEquiv7.toFixed(0)} Abo-Äq.`
+    : `${t.agentCost7d} (AI Ultra)`;
+
+  const repLabel = String(replies) === "1" ? t.replies : t.repliesPl;
+  $("#biz-kpis").innerHTML = `
+    <div class="kpi-box"><b>${esc(rev)}</b><small>${esc(t.rev)}</small></div>
+    <div class="kpi-box" onclick="openUsageRadar()" title="Klick für Modell-Aufschlüsselung & Token-Vorausrechnung"><b>${esc(agentCostTxt)}</b><small>${esc(agentCostSub)}</small></div>
+    <div class="kpi-box"><b>${esc(realFixMo)}</b><small>${esc(t.costMo)}</small></div>
+    <div class="kpi-box"><b>${esc(replies)}</b><small>${esc(repLabel)}</small></div>
+  `;
+
+  const bizCards = kamp.map((c, ci) => {
+    const metrics = (c.zahlen||[]).map(z => `${z.kurz||z.label}: ${z.wert}${z.ziel!=null?'/'+z.ziel:''}`).join(", ");
+    return `
+    <div class="role-card ctx-clickable" data-ctx-id="camp-${ci}" onclick="selectChatCtx('camp-${ci}','Produkt: ${esc((c.name||"").replace(/'/g,""))}','Owner: ${esc((c.owner||"").replace(/'/g,""))} | Zahlen: ${esc(metrics.replace(/'/g,""))}',this)">
+      <div class="role-top"><b>${esc(c.name)}</b><span class="role-meta">${esc(c.owner||"")}</span></div>
+      <div class="jobs-list">
+        ${(c.zahlen||[]).map(z => `<span class="job-chip">${esc(z.kurz||z.label)}: <b>${esc(z.wert)}</b>${z.ziel!=null?`/${esc(z.ziel)}`:""}</span>`).join("")}
+      </div>
+    </div>`;
+  });
+  $("#campaigns-wrap").innerHTML = bizCards.join("");
+
+  // Content Calendar (planned & editable LinkedIn/X posts — even before release!)
+  window.__calDoc = calDoc;
+  const calWrap = $("#content-cal-wrap");
+  if(calWrap){
+    const posts = (calDoc && Array.isArray(calDoc.posts)) ? calDoc.posts : [];
+    const activePosts = posts.filter(p => (p.status || "") !== "withdrawn");
+    if(!activePosts.length){
+      calWrap.innerHTML = `<div style="font-size:13px;color:var(--muted)">Keine geplanten Beiträge in der Queue.</div>`;
+    } else {
+      const cRows = activePosts.map(p => {
+        const cls = p.status==="ready"||p.status==="buffer" ? "gruen" : (p.status==="review" ? "gelb" : "");
+        return `<details style="border-top:1px solid var(--line);padding:8px 2px">
+          <summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;list-style:none">
+            <span><b style="font-family:var(--mono)">${esc(p.date||"—")}</b> · <span class="badge-solid" style="font-size:10px">${esc((p.channel||"linkedin").toUpperCase())}</span> <b>${esc(p.title||p.id)}</b></span>
+            <span class="zone ${cls}" style="font-size:10.5px">${esc(p.status||"review")}</span>
+          </summary>
+          <div style="margin-top:8px;display:grid;gap:8px">
+            ${p.image_url ? `<div style="text-align:center;background:var(--bg);border:1px solid var(--line);padding:8px"><img src="${esc(p.image_url)}" alt="Post-Visual" style="max-width:100%;max-height:280px;object-fit:contain;border-radius:4px"></div>` : ""}
+            <textarea id="cal-body-${esc(p.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" rows="8" style="width:100%;box-sizing:border-box;border:1px solid var(--ink);background:var(--card);color:var(--fg);padding:9px;font-family:inherit;font-size:13px;line-height:1.45;resize:vertical">${esc(p.body||"")}</textarea>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <select id="cal-st-${esc(p.id)}" style="border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:5px 8px;font-size:12px">
+                <option value="review" ${p.status==="review"?"selected":""}>review (Entwurf)</option>
+                <option value="ready" ${p.status==="ready"?"selected":""}>ready (Freigegeben)</option>
+                <option value="hold" ${p.status==="hold"?"selected":""}>hold (Pausiert)</option>
+              </select>
+              <div style="display:flex;gap:6px">
+                <button type="button" class="btn small" data-copy-cal="${esc(p.id)}">📋 Kopieren</button>
+                <button type="button" class="btn small primary" data-save-cal="${esc(p.id)}">💾 Entwurf speichern</button>
+              </div>
+            </div>
+          </div>
+        </details>`;
+      }).join("");
+      calWrap.innerHTML = `
+        <div class="role-top"><b>Geplante Beiträge (${activePosts.length})</b><span class="role-meta">In Buffer: ${esc(calDoc.in_buffer ?? 0)} · Klick zum Aufklappen &amp; Bearbeiten</span></div>
+        <div>${cRows}</div>`;
+    }
+  }
+
+  // Paid Services, Fixed Costs & Cancellation Terms
+  const svcWrap = $("#services-wrap");
+  if(svcWrap){
+    const items = svcDoc?.services || [];
+    if(!items.length){
+      svcWrap.innerHTML = `<div style="font-size:13px;color:var(--muted)">Noch keine Dienste-Liste gepflegt.</div>`;
+    } else {
+      const creditsHtml = svcDoc.gcp_credits_note
+        ? `<div style="font-size:12px;color:var(--green);background:var(--green-bg);border:1px solid var(--green-border);padding:7px 10px;margin-bottom:6px">${esc(svcDoc.gcp_credits_note)}</div>`
+        : "";
+      const sRows = items.map((s, si) => {
+        const cls = s.status==="aktiv" ? "gruen" : (s.status==="gekündigt" ? "" : "gelb");
+        return `<div class="ctx-clickable" data-ctx-id="svc-${si}" style="display:grid;grid-template-columns:1.25fr .65fr .7fr 1.15fr;gap:6px;align-items:center;padding:7px 4px;border-top:1px solid var(--line);font-size:12.5px">
+          <div><b>${esc(s.name)}</b><div style="font-size:11px;color:var(--muted)">${esc(s.purpose||"")}</div></div>
+          <div><span class="zone ${cls}" style="font-size:10.5px">${esc(s.status||"aktiv")}</span></div>
+          <div style="font-family:var(--mono);font-weight:700">${esc(s.cost_mo||"—")}</div>
+          <div style="font-size:11.5px;color:var(--muted)">${esc(s.cancellation||"—")}</div>
+        </div>`;
+      }).join("");
+      svcWrap.innerHTML = `
+        <div class="role-top"><b>Bezahlte Dienste &amp; Abos</b><span class="role-meta">Stand: ${esc((svcDoc.updated_at||"").slice(0,10))} · Netto-Ziel: ${esc(svcDoc.total_net_mo||"—")}</span></div>
+        ${creditsHtml}
+        <div>${sRows}</div>`;
+    }
+  }
+
+  // CRM Pipeline & Contact Timeline
+  const crmWrap = $("#crm-wrap");
+  if(crmWrap){
+    if(!crmDoc || !Array.isArray(crmDoc.active)){
+      crmWrap.innerHTML = `<div style="font-size:13px;color:var(--muted)">Noch kein CRM-Snapshot vorhanden.</div>`;
+    } else {
+      const cnt = crmDoc.counts || {};
+      const chips = ["Replied","Messaged","Accepted","Drafted","Invite_Sent","Uncontacted"]
+        .filter(k => cnt[k] != null)
+        .map(k => `<span class="job-chip">${esc(k)}: <b>${esc(cnt[k])}</b></span>`).join("");
+      const fmtD = s => s ? esc(String(s).slice(5,16).replace("T"," ")) : "—";
+      const rows = crmDoc.active.slice(0, 20).map(r => {
+        const cls = r.status==="Replied" ? "gruen" : (r.status==="Messaged"||r.status==="Accepted" ? "gelb" : "");
+        const lnk = r.share_url ? ` <a href="${esc(r.share_url)}" target="_blank" rel="noopener">🔗 /share</a>` : "";
+        return `<div class="ctx-clickable" data-ctx-id="crm-${esc(r.id)}" style="display:grid;grid-template-columns:1.3fr .8fr .85fr .85fr;gap:6px;align-items:center;padding:7px 4px;border-top:1px solid var(--line);font-size:12.5px">
+          <div><b>${esc(r.name)}</b> <span style="color:var(--muted)">(${esc(r.company)})</span>${lnk}</div>
+          <div><span class="zone ${cls}" style="font-size:10.5px">${esc(r.status)}</span></div>
+          <div style="font-family:var(--mono);font-size:11px;color:var(--muted)" title="Kontaktiert">↗ ${fmtD(r.last_outbound_at)}</div>
+          <div style="font-family:var(--mono);font-size:11px;color:var(--green)" title="Zurückgemeldet">↙ ${fmtD(r.last_inbound_at)}</div>
+        </div>`;
+      }).join("");
+      crmWrap.innerHTML = `
+        <div class="role-top"><b>CRM (${esc(crmDoc.total_leads||0)} Leads)</b><span class="role-meta">↗ Kontaktiert · ↙ Zurückgemeldet</span></div>
+        <div class="jobs-list">${chips}</div>
+        <div style="margin-top:6px">${rows}</div>`;
+    }
+  }
+
+  // TAB 3 / SIDEBAR: PARALLEL TASK THREADS + CHAT (server-synced, per-thread fetch)
+  const serverThreads = Array.isArray(threadsDoc?.threads) ? threadsDoc.threads : [];
+  syncThreadsFromServer(serverThreads);
+  const threadMsgs = Array.isArray(activeThreadDoc?.docs) ? activeThreadDoc.docs : [];
+  if(activeThreadDoc?.thread_id === activeThreadId){
+    threadMsgsCache[activeThreadId] = threadMsgs;
+    window.__lastChatMsgs = threadMsgs;
+  } else {
+    window.__lastChatMsgs = threadMsgsCache[activeThreadId] || [];
+  }
+  renderThreadBar();
+  renderChatLog();
+  const archivedBubbles = [];
+  (Array.isArray(threadsDoc?.archived) ? threadsDoc.archived : []).forEach(m => {
+    const ts = (m.zeit || "").slice(5, 16).replace("T", " ");
+    if(m.frage) archivedBubbles.push(`<div class="msg owner"><small>${curLang==="en"?"You":"Du"}${ts?` · ${esc(ts)}`:""}</small>${esc(m.frage)}</div>`);
+    if(m.antwort) archivedBubbles.push(`<div class="msg brain"><small>${esc(m.arm||"Brain")}${ts?` · ${esc(ts)}`:""}</small><div class="chat-md">${renderChatMd(m.antwort)}</div></div>`);
+  });
+  const archiveHtml = archivedBubbles.length
+    ? `<details class="box"><summary style="font-size:12px">🗂️ Archivierte Topic-Chats anzeigen (${archivedBubbles.length})</summary><div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;opacity:.9">${archivedBubbles.join("")}</div></details>`
+    : `<div class="role-card" style="font-size:12.5px;color:var(--muted)">Keine archivierten Topic-Chats.</div>`;
+  const archEl = $("#radar-chat-archive");
+  if(archEl) archEl.innerHTML = archiveHtml;
+
+  // TAB 4: RADAR & INSIGHTS (100% real live Firestore data — zero hardcoded fake numbers!)
+  const allTimers = Array.isArray(schedDoc?.eintraege) ? schedDoc.eintraege : [];
+  const errTimers = allTimers.filter(e => e.status === "fehler").length;
+  const evalChecks = Array.isArray(evalsDoc?.checks) ? evalsDoc.checks : [];
+  const evalPassed = evalsDoc?.passed ?? evalChecks.filter(c => c.pass).length;
+  const evalTotal = evalsDoc?.total ?? evalChecks.length;
+  const evalOk = evalTotal > 0 ? (evalPassed === evalTotal && evalsDoc?.status === "pass") : false;
+  const qErr = Number(queueDoc?.fehler || 0);
+  const allHealthOk = evalOk && errTimers === 0 && qErr === 0;
+  const svcDate = svcDoc?.updated_at ? fmtCardTime(svcDoc.updated_at) : "—";
+
+  $("#radar-kpis").innerHTML = `
+    <div class="kpi-box" title="Live aus system/zeitplan: aktive Hintergrund-Timer auf der VM">
+      <b style="${errTimers ? 'color:var(--red)' : ''}">${allTimers.length || "—"}</b>
+      <small>${curLang==="en" ? `Timers (${errTimers} err)` : `Aktive Timer (${errTimers} Fehler)`}</small>
+    </div>
+    <div class="kpi-box" title="Live aus system/evals_status: automatische Qualitäts- & System-Prüfungen">
+      <b style="${evalTotal && !evalOk ? 'color:var(--red)' : ''}">${evalTotal ? `${evalPassed}/${evalTotal}` : "—"}</b>
+      <small>${curLang==="en" ? "System checks passed" : "System-Checks OK"}</small>
+    </div>
+    <div class="kpi-box" title="Live aus system/queue_status: gespeicherte Freigaben & Stil-Korrekturen">
+      <b>${queueDoc?.golden_tests != null ? esc(queueDoc.golden_tests) : "—"}</b>
+      <small>${curLang==="en" ? "Saved training examples" : "Trainings-Beispiele (Stil)"}</small>
+    </div>
+    <div class="kpi-box" title="Live aus system/services_costs (Stand: ${esc(svcDate)})">
+      <b>${esc(realFixMo)}</b>
+      <small>${curLang==="en" ? "Net fixed costs / mo" : "Fixkosten netto / Mo"}</small>
+    </div>
+  `;
+
+  const checksHtml = evalChecks.length
+    ? evalChecks.map(c => `
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:7px;font-size:12.5px">
+          <div style="min-width:0">
+            <b>${esc(c.name || c.id)}</b>
+            <div style="color:var(--muted);font-size:12px">${esc(c.detail || "")}</div>
+          </div>
+          <span class="zone ${c.pass ? 'gruen' : 'rot'}" style="flex:none">${c.pass ? 'OK' : 'FEHLER'}</span>
+        </div>`).join("")
+    : `<div style="font-size:12.5px;color:var(--muted)">Keine Live-Prüfdaten in <code>system/evals_status</code> vorhanden.</div>`;
+
+  const runnerTxt = chatCfg?.runner
+    ? `${chatCfg.runner} · ${chatCfg.default_model || "Standard"}`
+    : "Keine Config";
+  $("#radar-health").innerHTML = `
+    <div class="role-top">
+      <b>${curLang==="en" ? "Live System Checks" : "Live System-Checks"}</b>
+      <span class="zone ${allHealthOk ? 'gruen' : 'rot'}">${allHealthOk ? `${evalPassed}/${evalTotal} OK` : 'PRÜFEN'}</span>
+    </div>
+    <div class="jobs-list">
+      <span class="job-chip">Checks: <b>${evalsDoc?.updated_at ? esc(fmtCardTime(evalsDoc.updated_at)) : "—"}</b></span>
+      <span class="job-chip">Queue-Worker: <b>${queueDoc?.aktualisiert ? esc(fmtCardTime(queueDoc.aktualisiert)) : "—"}</b> (${qErr} Fehler)</span>
+      <span class="job-chip">Zeitplan: <b>${schedDoc?.aktualisiert ? esc(fmtCardTime(schedDoc.aktualisiert)) : "—"}</b></span>
+      <span class="job-chip">Runner: <b>${esc(runnerTxt)}</b></span>
+    </div>
+    <div style="display:grid;gap:7px;margin-top:4px">${checksHtml}</div>
+  `;
+
+  // Live connectors updates
+  if($("#conn-mail-sync")){
+    $("#conn-mail-sync").textContent = schedDoc?.mail_status?.updated_at ? `(Sync: ${fmtCardTime(schedDoc.mail_status.updated_at)})` : "";
+  }
+  if($("#conn-runner-status")){
+    $("#conn-runner-status").textContent = chatCfg?.runner ? `${chatCfg.runner} · ${chatCfg.default_model || ""}` : "Keine Live-Config";
+  }
+
+  // Earned Autonomy: clean 2-class model (Routine 5/5 -> Autopilot; New/Critical -> always 1-Click, no unfair reset!)
+  const stNames = STAGE_NAMES[curLang] || STAGE_NAMES.de;
+  const stDesc = curLang === "en"
+    ? ["Manual: You do it yourself.", "Training (1-Click): Agent prepares, 5/5 clean routines earn Autopilot.", "1-Click: Ready draft, executes after 1 click.", "Autopilot: Runs routine safely, demotes immediately on error."]
+    : ["Manuell: Du erledigst alles selbst.", "Training (1-Klick): KI bereitet vor; 5/5 saubere Routinen verdienen Autopilot.", "1-Klick: Fertiger Entwurf, läuft nach deinem 1 Klick.", "Autopilot: Erledigt bekannte Routinen selbstständig, fällt bei Fehler sofort zurück."];
+
+  const realAutoEntries = Object.entries(lastAutonomy || {})
+    .filter(([_, v]) => v && typeof v === "object")
+    .sort((a, b) => String(b[1].updated_at || "").localeCompare(String(a[1].updated_at || "")));
+
+  const autoIntro = `<div style="font-size:12px;color:var(--muted);padding-bottom:6px;border-bottom:1px solid var(--line)">${curLang==="en"
+    ? "<b>2-Class Earned Autonomy:</b> Reversible routines earn Autopilot after <b>5/5</b> clean runs. New/unknown situations or external sends always stay 1-Click and <b>never</b> reset your routine streak."
+    : "<b>Einfache Earned Autonomy (2 Klassen):</b> Harmlose Routinen verdienen nach <b>5/5</b> sauberen Läufen den Autopilot. Neue Situationen &amp; kritische Aktionen bleiben immer 1-Klick — und setzen den Routine-Zähler <b>nicht</b> zurück."}</div>`;
+
+  const jobRulesMap = (jobRulesDoc && jobRulesDoc.jobs) || {};
+  const autoRowsHtml = realAutoEntries.length
+    ? realAutoEntries.map(([key, v]) => {
+        const stage = Number(v.stage ?? 1);
+        const streak = Number(v.streak ?? 0);
+        const maxStage = Number(v.max_stage ?? 3);
+        const target = stage >= maxStage ? 0 : 5;
+        const golden = Number(v.golden_tests ?? 0);
+        const learnedRules = Number(v.learned_rules ?? v.learned_edits ?? 0);
+        const pct = stage >= maxStage ? 100 : Math.min(100, Math.round((streak / Math.max(1, target)) * 100));
+        const rightTxt = stage >= maxStage ? `${stNames[stage]}` : `Routine ${streak}/${target} · ${stNames[stage]}`;
+        const pol = jobRulesMap[key] || null;
+        const polHtml = pol ? `
+              <div><b>Läuft automatisch:</b> ${esc(pol.auto)}</div>
+              <div><b>Immer 1-Klick:</b> ${esc(pol.click)}</div>
+              <div><b>Aktive Quellen:</b> <code>${esc((pol.sources || []).join(" · "))}</code></div>
+              ${(pol.learned_rules && pol.learned_rules.length) ? `<div><b>Aktive gelernte Regeln (${pol.learned_rules.length}):</b><ul style="margin:4px 0 0 16px;padding:0">${pol.learned_rules.map(r => `<li><b>WENN:</b> ${esc(r.when)} → <b>DANN:</b> ${esc(r.then)}</li>`).join("")}</ul></div>` : ""}
+        ` : "";
+        return `
+          <details data-ctx-id="auto-${esc(key)}" style="border-top:1px solid var(--line);padding-top:8px">
+            <summary style="cursor:pointer;list-style:none">
+              <div class="prog-row">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span><span class="zone gruen" style="font-size:10px;padding:1px 6px">LIVE</span> <b>${esc(key)}</b></span>
+                  <span style="font-family:var(--mono);font-size:12px;font-weight:700">${esc(rightTxt)} ▾</span>
+                </div>
+                <div class="prog-bar"><div class="prog-fill" style="width:${pct}%"></div></div>
+              </div>
+            </summary>
+            <div style="margin-top:8px;padding:10px 12px;background:var(--bg);border-left:3px solid var(--ink);font-size:12.5px;display:grid;gap:5px;color:var(--fg)">
+              <div><b>Modus:</b> ${esc(stDesc[stage] || stNames[stage])}</div>
+              <div><b>Messwerte:</b> Routine ${streak}/${target || "—"} in Folge · ${golden} entschiedene Fälle · ${learnedRules} gelernte Regeln/Korrekturen · Stand: <b>${esc(fmtCardTime(v.updated_at))}</b></div>
+              ${polHtml}
+              <div><b>Nächster Schritt:</b> ${stage >= maxStage ? "Maximalstufe erreicht (fällt bei echtem Fehler sofort zurück)." : `Bei ${target}/${target} sauberen Routinen schlägt Octo Stufe ${stage + 1} vor.`}</div>
+            </div>
+          </details>`;
+      }).join("")
+    : `<div style="font-size:12.5px;color:var(--muted);padding-top:6px">Noch keine Live-Zähler in <code>system/autonomy</code> vorhanden.</div>`;
+
+  const learnedList = Array.isArray(rulesDoc?.rules) ? rulesDoc.rules : [];
+  const rulesHtml = learnedList.length
+    ? `<div style="margin-top:10px;padding-top:8px;border-top:1.5px solid var(--line)"><div style="font-family:var(--mono);font-size:11px;font-weight:800;color:var(--muted);margin-bottom:6px">📘 GELERNTE REGELN (KI-GEDÄCHTNIS · ${learnedList.length})</div><div style="display:grid;gap:5px">${learnedList.map(r => `<div style="font-size:12.5px;padding:6px 8px;background:var(--bg);border-left:3px solid #14532d">${r.job ? `<span class="zone gruen" style="font-size:10px;padding:1px 5px;margin-right:6px">${esc(r.job)}</span>` : ""}<b>WENN:</b> ${esc(r.when)} → <b>DANN:</b> ${esc(r.then)}</div>`).join("")}</div></div>`
+    : "";
+
+  $("#radar-autonomy").innerHTML = autoIntro + autoRowsHtml + rulesHtml;
+}
+
+let usagePeriod = "7d";
+function setUsagePeriod(p){
+  usagePeriod = p;
+  document.querySelectorAll("[data-usage-win]").forEach(b => {
+    b.classList.toggle("primary", b.getAttribute("data-usage-win") === p);
+  });
+  renderUsageSection();
+}
+
+function openUsageRadar(){
+  const btn = document.querySelector('nav.tabs button[data-tab="radar"]');
+  if(btn) btn.click();
+  setTimeout(() => {
+    const el = document.getElementById("radar-usage");
+    if(el) el.scrollIntoView({behavior:"smooth", block:"start"});
+  }, 60);
+}
+
+function fmtDuration(hrs){
+  if(hrs == null || !isFinite(hrs)) return "—";
+  if(hrs <= 0.05) return "0m";
+  if(hrs < 1) return `${Math.max(1, Math.round(hrs * 60))}m`;
+  if(hrs < 48){
+    const h = Math.floor(hrs);
+    const m = Math.round((hrs - h) * 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  return `${(hrs / 24).toFixed(1).replace(".", ",")} Tage`;
+}
+
+function fmtHoursLeft(hrs){
+  return hrs == null ? "∞" : fmtDuration(hrs);
+}
+
+function fmtExhaustDate(iso){
+  if(!iso) return "";
+  try{
+    const d = new Date(iso);
+    return d.toLocaleString("de-DE", {weekday:"short", day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit"});
+  } catch(_){ return ""; }
+}
+
+function fmtMtok(tok){
+  const n = Number(tok || 0);
+  if(n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+  if(n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if(n >= 1e3) return (n / 1e3).toFixed(0) + "k";
+  return String(n);
+}
+
+async function savePoolCalibration(poolId){
+  const wp = parseFloat(document.getElementById(`pcal-${poolId}-wp`)?.value || "");
+  const wr = parseFloat(document.getElementById(`pcal-${poolId}-wr`)?.value || "");
+  const sp = parseFloat(document.getElementById(`pcal-${poolId}-sp`)?.value || "");
+  const sr = parseFloat(document.getElementById(`pcal-${poolId}-sr`)?.value || "");
+  const now = new Date();
+  const cur = (window.__usageLimitsDoc && typeof window.__usageLimitsDoc === "object") ? JSON.parse(JSON.stringify(window.__usageLimitsDoc)) : {};
+  cur.pools = cur.pools || {};
+  const entry = { captured_at: now.toISOString() };
+  if(isFinite(wp) && wp >= 0 && wp <= 100) entry.weekly_remaining_pct = wp;
+  if(isFinite(wr) && wr > 0) entry.weekly_reset_at = new Date(now.getTime() + wr * 3600000).toISOString();
+  if(isFinite(sp) && sp >= 0 && sp <= 100) entry.short_remaining_pct = sp;
+  if(isFinite(sr) && sr > 0) entry.short_reset_at = new Date(now.getTime() + sr * 3600000).toISOString();
+  cur.pools[poolId] = Object.assign({}, cur.pools[poolId] || {}, entry);
+  const r = await fetch("/api/d/system/usage_limits", {
+    method: "PUT",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(cur),
+  });
+  if(r.ok){
+    window.__usageLimitsDoc = cur;
+    showInstantToast("💾 Stand gespeichert", "Abgleich greift beim nächsten 15-Min-Sync", "ok");
+  } else {
+    showInstantToast("⚠️ Fehler", "Stand konnte nicht gespeichert werden", "err");
+  }
+}
+
+function renderUsageSection(){
+  const wrap = $("#radar-usage");
+  if(!wrap) return;
+  const u = window.__usageDoc;
+  if(!u || !u.totals){
+    wrap.innerHTML = `<div style="font-size:12.5px;color:var(--muted)">Noch keine Live-Daten in <code>system/usage</code>. Timer läuft alle 15 Min.</div>`;
+    return;
+  }
+  const win = u.totals[usagePeriod] || u.totals["7d"] || {};
+  const winLabel = usagePeriod === "today" ? "Heute" : (usagePeriod === "30d" ? "30 Tage" : "7 Tage");
+  const updStr = u.updated_at ? fmtCardTime(u.updated_at) : "—";
+  const zOverall = u.zone || "green";
+  const zColor = z => z === "red" ? "#dc2626" : (z === "yellow" ? "#d97706" : "#16a34a");
+  const zBadge = z => z === "red"
+    ? `<span class="zone rot">🔴 ROTER BEREICH</span>`
+    : (z === "yellow" ? `<span class="zone gelb">🟡 WIRD KNAPP</span>` : `<span class="zone gruen">🟢 GRÜNER BEREICH</span>`);
+
+  function renderBar(title, q){
+    if(!q) return "";
+    const pct = Math.max(0, Math.min(100, Number(q.remaining_pct || 0)));
+    const col = zColor(q.zone);
+    const resetTxt = q.hours_to_reset != null ? `Reset in ${fmtDuration(q.hours_to_reset)}` : "Frei verfügbar";
+    let verdict = "";
+    if(q.zone === "red"){
+      const when = q.exhausts_at ? ` (${fmtExhaustDate(q.exhausts_at)})` : "";
+      verdict = `<span style="color:#dc2626;font-weight:700">⚠️ Bei aktuellem Tempo in ${esc(fmtDuration(q.hours_to_empty))} leer${esc(when)} — vor Reset!</span>`;
+    } else if(q.zone === "yellow"){
+      verdict = `<span style="color:#d97706;font-weight:700">⚡ Knapp: reicht noch ~${esc(fmtDuration(q.hours_to_empty))}</span>`;
+    } else if(q.hours_to_empty != null && q.hours_to_empty <= 720){
+      verdict = `<span style="color:#16a34a;font-weight:600">✅ Reicht bis Reset (bei aktuellem Tempo erst in ~${esc(fmtDuration(q.hours_to_empty))} leer)</span>`;
+    } else {
+      verdict = `<span style="color:#16a34a;font-weight:600">✅ Reicht locker bis Reset (kaum genutzt)</span>`;
+    }
+    return `
+      <div style="display:grid;gap:4px">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:12.5px">
+          <span>${esc(title)}</span>
+          <b style="font-family:var(--mono);font-size:13px;color:${col}">${pct.toFixed(1).replace(".", ",")} % übrig</b>
+        </div>
+        <div style="height:10px;background:rgba(127,127,127,.22);border-radius:3px;overflow:hidden">
+          <div style="height:100%;width:${pct}%;background:${col};transition:width .3s"></div>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <span>${esc(resetTxt)}</span>
+          <span>${verdict}</span>
+        </div>
+      </div>`;
+  }
+
+  const pools = Array.isArray(u.pools) ? u.pools : [];
+  const poolsHtml = pools.map((p, idx) => `
+    <div style="${idx > 0 ? 'border-top:1px solid var(--line);padding-top:12px;margin-top:8px;' : ''}display:grid;gap:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div>
+          <b style="font-size:13.5px;letter-spacing:.02em">${esc(p.label)}</b>
+          <div style="font-size:11.5px;color:var(--muted)">${esc(p.subtitle || "")}</div>
+        </div>
+        ${zBadge(p.zone)}
+      </div>
+      ${renderBar("Wochen-Limit übrig", p.weekly)}
+      ${p.short ? renderBar("5-Stunden-Limit übrig", p.short) : ""}
+      <details style="font-size:11.5px;color:var(--muted)">
+        <summary style="cursor:pointer">🔄 Stand aus CLI abgleichen</summary>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px">
+          <label>Woche %: <input id="pcal-${esc(p.id)}-wp" type="number" step="0.1" min="0" max="100" value="${p.weekly?.remaining_pct ?? ""}" style="width:66px;padding:3px 5px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font-family:var(--mono)"></label>
+          <label>Reset (h): <input id="pcal-${esc(p.id)}-wr" type="number" step="1" min="1" value="${p.weekly?.hours_to_reset != null ? Math.round(p.weekly.hours_to_reset) : ""}" style="width:62px;padding:3px 5px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font-family:var(--mono)"></label>
+          <label>5h %: <input id="pcal-${esc(p.id)}-sp" type="number" step="0.1" min="0" max="100" value="${p.short?.remaining_pct ?? ""}" style="width:66px;padding:3px 5px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font-family:var(--mono)"></label>
+          <label>Reset (h): <input id="pcal-${esc(p.id)}-sr" type="number" step="0.5" min="0.5" value="${p.short?.hours_to_reset != null ? Number(p.short.hours_to_reset).toFixed(1) : ""}" style="width:56px;padding:3px 5px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font-family:var(--mono)"></label>
+          <button type="button" class="btn small primary" data-save-pool="${esc(p.id)}">💾 Übernehmen</button>
+        </div>
+      </details>
+    </div>`).join("");
+
+  // Simple 2-tile cost overview + collapsible model list
+  const models = (u.by_model && u.by_model[usagePeriod]) || [];
+  const mRows = models.length
+    ? models.map(m => `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 2px;border-top:1px solid var(--line);font-size:12.5px">
+          <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><b>${esc(m.model)}</b> <span style="font-size:11px;color:var(--muted)">(${esc(m.harness)} · ${esc(fmtMtok(m.tokens))})</span></div>
+          <div style="font-family:var(--mono);white-space:nowrap"><b>$${Number(m.usd_equiv || 0).toFixed(2)}</b> <span style="color:var(--muted);font-size:11px">(${Number(m.share_pct || 0).toFixed(0)}%)</span></div>
+        </div>`).join("")
+    : `<div style="font-size:12px;color:var(--muted);padding-top:6px">Keine Nutzung in „${esc(winLabel)}“.</div>`;
+
+  const costHtml = `
+    <div style="border-top:1.5px solid var(--line);padding-top:12px;margin-top:12px;display:grid;gap:10px">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <div style="padding:10px 12px;background:var(--bg);border:1px solid var(--line)">
+          <div style="font-family:var(--mono);font-size:18px;font-weight:900">$${Number(win.usd_billed || 0).toFixed(2)}</div>
+          <div style="font-size:11.5px;color:var(--muted)">Echt bezahlt (${esc(winLabel)} · Abo-Inklusiv)</div>
+        </div>
+        <div style="padding:10px 12px;background:var(--bg);border:1px solid var(--line)">
+          <div style="font-family:var(--mono);font-size:18px;font-weight:900">$${Number(win.usd_equiv || 0).toFixed(2)}</div>
+          <div style="font-size:11.5px;color:var(--muted)">Wert ohne Abo (${esc(winLabel)} · API-Listenpreis)</div>
+        </div>
+      </div>
+      <details>
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:700">Wofür ging es drauf? (${models.length} Modelle · ${esc(winLabel)})</summary>
+        <div style="margin-top:6px">${mRows}</div>
+      </details>
+      <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted)">Stand: ${esc(updStr)} · automatisches Update alle ${esc(u.refresh_interval_min || 15)} Min</div>
+    </div>`;
+
+  wrap.innerHTML = poolsHtml + costHtml;
+}
+
+function startNewJobChat(){
+  const inp = $("#chat-input");
+  if(window.innerWidth < 1024){
+    const chatTabBtn = document.querySelector('nav.tabs button[data-tab="chat"]');
+    if(chatTabBtn) chatTabBtn.click();
+  }
+  if(inp){
+    inp.value = "Ich möchte einen neuen Job anlegen (Bereich, Takt, Ziel): ";
+    inp.focus();
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+  }
+  showInstantToast("💬 Neuen Job im Chat besprechen", "Einfach eintippen oder 🎤 drücken", "ok");
+}
+
+async function saveCalPost(postId){
+  const ta = document.getElementById("cal-body-" + postId);
+  const st = document.getElementById("cal-st-" + postId);
+  if(!ta || !window.__calDoc || !Array.isArray(window.__calDoc.posts)) return;
+  const posts = window.__calDoc.posts.map(p => p.id === postId
+    ? Object.assign({}, p, {body: ta.value, status: st ? st.value : p.status, edited_at: new Date().toISOString()})
+    : p);
+  ta.dataset.dirty = "0";
+  try {
+    const r = await fetch("/api/d/system/content_calendar", {
+      method: "PATCH", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({posts, updated_at: new Date().toISOString()})
+    });
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    window.__calDoc.posts = posts;
+    showInstantToast("💾 Beitrag gespeichert", postId + " (" + (st ? st.value : "") + ")", "ok");
+  } catch(e){
+    showInstantToast("⚠️ Speichern fehlgeschlagen", String(e && e.message || e), "error");
+  }
+}
+
+async function copyDraft(id, btn){
+  const el = document.getElementById("draft-" + id);
+  if(!el) return;
+  try { await navigator.clipboard.writeText(el.value); const old = btn.textContent; btn.textContent = "✓ Kopiert"; setTimeout(()=>btn.textContent=old, 1500); } catch(e){}
+}
+function cardE2EInfo(m, isManual, isAlarm){
+  const id = String(m.id || "").toLowerCase();
+  const arm = String(m.arm || "").toLowerCase();
+  if(arm === "sales" && m.draft_to) return {
+    key: "sales-outreach", label: "Sales Outreach",
+    action: "🤖 Agent legt fertigen Entwurf in deinem Gmail-Ordner „Entwürfe“ an (sendet NICHT automatisch).",
+    goal: "Auto-Draft direkt in Gmail ohne Einzelkarte (du klickst nur noch in Gmail auf Senden)."
+  };
+  if(arm === "sales" || id.startsWith("outreach-")) return {
+    key: "sales-outreach", label: "Sales Outreach",
+    action: "👤 Du kopierst & sendest manuell (LinkedIn/Mail) — Klick markiert im CRM als gesendet & trainiert deinen Stil.",
+    goal: "Fertige Tages-Liste mit 1-Klick-Copy (ohne Umschreiben)."
+  };
+  if(id.startsWith("mail-") || arm === "mail") return {
+    key: "mail-triage", label: "Mail-Triage",
+    action: "🤖 Agent archiviert/labelt diese E-Mail sofort in Gmail.",
+    goal: "Voll-Autopilot (archiviert automatisch ohne Karte)."
+  };
+  if(arm === "marketing" || id.startsWith("post-") || id.startsWith("linkedin-")) return {
+    key: "linkedin-content", label: "LinkedIn & Content",
+    action: "🤖 Agent übernimmt deinen Text & plant/speichert die Freigabe.",
+    goal: "Wochen-Batch direkt in Buffer planen."
+  };
+  if(arm === "support" || id.startsWith("ticket-")) return {
+    key: "support-tickets", label: "Kunden-Support",
+    action: "🤖 Agent bereitet Antwort-Entwurf vor (sendet nie direkt).",
+    goal: "Saubere 1-Klick-Entwürfe ohne Nacharbeit."
+  };
+  if(arm === "finance" || arm === "legal") return {
+    key: "legal-finance", label: "Belege & Buchhaltung",
+    action: "👤 Überweisungen & ELSTER bleiben immer manuell — Agent prüft & kontiert vor.",
+    goal: "Max. Stufe 2 (1-Klick-Prüfung)."
+  };
+  if(arm === "product" || arm.endsWith("-ops") || arm.includes("ops")){
+    const opsKey = Object.keys(lastAutonomy || {}).find(k => k.endsWith("-ops")) || "product-ops";
+    return {
+      key: opsKey, label: "Produkt-Betrieb",
+      action: "🤖 Agent führt den Produkt-Schritt aus; Dead-Man's Switch überwacht Fehler.",
+      goal: "Stabiler Dauerbetrieb im Limit."
+    };
+  }
+  return {
+    key: (arm || "ops").replace(/[^a-z0-9]+/g, "-"),
+    label: m.arm || "System",
+    action: isManual ? "👤 Manueller Schritt — Klick quittiert die Erledigung & loggt dein Feedback." : "🤖 Agent führt den beschriebenen Schritt direkt aus.",
+    goal: "Nächste Autonomie-Stufe vorschlagen."
+  };
+}
+
+var instantToastUntil = 0;
+function showInstantToast(title, summary, st){
+  const el = document.getElementById("live-toast");
+  if(!el) return;
+  instantToastUntil = Date.now() + 7000;
+  el.className = "live-toast" + (st === "error" ? " err" : (st === "ok" ? " ok" : ""));
+  el.innerHTML = `<span style="flex:1"><b>${esc(title)}</b>${summary ? ` · ${esc(summary)}` : ""}</span><button type="button" onclick="this.parentElement.hidden=true" style="border:0;background:transparent;color:inherit;font-weight:800;cursor:pointer">✕</button>`;
+  el.hidden = false;
+  if(toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 7000);
+}
+
+const pendingDismissed = new Set();
+async function decideMeld(id, choice){
+  const noteEl = document.getElementById("note-" + id);
+  const draftEl = document.getElementById("draft-" + id);
+  const ruleEl = document.getElementById("rule-" + id);
+  const cardEl = document.querySelector(`article.card[data-ctx-id="${CSS.escape(id)}"]`);
+  const aKey = cardEl ? cardEl.dataset.autonomyKey : "";
+  const aLabel = cardEl ? cardEl.dataset.autonomyLabel : "";
+  const ruleChanged = Boolean(ruleEl && ruleEl.dataset.dirty === "1");
+  const notiz = ruleChanged ? ("REGEL: " + ruleEl.value.trim()) : (noteEl ? noteEl.value.trim() : "");
+  const edited = Boolean((draftEl && draftEl.dataset.dirty === "1") || ruleChanged || (noteEl && noteEl.value.trim()));
+  const isApprove = !["nein", "skip", "ignore", "ablehnen", "cancel", "no"].includes(String(choice || "").toLowerCase());
+  const payload = {status:"erledigt", ergebnis:choice, entschieden:new Date().toISOString()};
+  if(notiz) payload.notiz = notiz;
+  if(ruleEl && ruleEl.value.trim()) payload.rule_then = ruleEl.value.trim();
+  if(draftEl) payload.text_neu = draftEl.value;
+
+  // Instant optimistic UI: Karte sofort entfernen (<10ms) + Zähler & Autonomie-Feedback
+  pendingDismissed.add(id);
+  if(cardEl) cardEl.remove();
+  if(activeChatCtx && activeChatCtx.card_id === id) clearChatCtx();
+  const rem = document.querySelectorAll("#cards-wrap > article.card").length;
+  const oc = $("#open-count");
+  if(oc){ oc.textContent = rem; oc.hidden = rem === 0; }
+  if(rem === 0){
+    const t = T();
+    $("#cards-wrap").innerHTML = `<div class="empty"><div><b>${esc(t.inboxTitle)}</b><span>${esc(t.inboxSub(liveAreas().length))}</span></div><span class="zone gruen">${esc(t.zeroBadge)}</span></div>`;
+  }
+
+  // Live Autonomy Feedback + Persistenz in system/autonomy (2-Class Model: 5/5 Routine, new situations don't reset!)
+  if(aKey){
+    lastAutonomy = lastAutonomy || {};
+    const cur = Object.assign({streak: 0, learned_rules: 0, learned_edits: 0, golden_tests: 0, stage: 1, max_stage: 3}, lastAutonomy[aKey] || {});
+    const tgt = 5;
+    cur.golden_tests = Number(cur.golden_tests || 0) + 1;
+    const prevStreak = Number(cur.streak || 0);
+    const isNewSit = Boolean((cardEl && cardEl.dataset.newSituation === "1") || ruleChanged);
+    if(isApprove && isNewSit){
+      cur.learned_rules = Number(cur.learned_rules || 0) + 1;
+      showInstantToast(`📘 Neue Regel gespeichert`, `${aLabel}: gemerkt · Routine-Zähler bleibt bei ${prevStreak}/${tgt}`, "ok");
+    } else if(isApprove && !edited){
+      cur.streak = prevStreak + 1;
+      showInstantToast(`🟢 Routine ${prevStreak}/${tgt} → ${cur.streak}/${tgt}`, `${aLabel}: sauber bestätigt — näher am Autopilot`, "ok");
+    } else if(isApprove && edited){
+      cur.learned_edits = Number(cur.learned_edits || 0) + 1;
+      cur.streak = 0;
+      showInstantToast(`🟡 Routine ${prevStreak}/${tgt} → 0/${tgt}`, `${aLabel}: Korrektur gespeichert — Serie neu gestartet`, "running");
+    } else {
+      cur.streak = 0;
+      showInstantToast(`🔴 Routine ${prevStreak}/${tgt} → 0/${tgt}`, `${aLabel}: abgelehnt — Autopilot pausiert`, "error");
+    }
+    cur.updated_at = new Date().toISOString();
+    lastAutonomy[aKey] = cur;
+    // Single writer: Backend octo-queue-worker persists system/autonomy (no browser PATCH race!)
+  }
+
+  try {
+    const res = await fetch(`/api/d/meldungen/${encodeURIComponent(id)}`, {
+      method:"PATCH", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(payload)
+    });
+    if(!res.ok) throw new Error("HTTP " + res.status);
+    setTimeout(() => { loadAll().then(() => pendingDismissed.delete(id)).catch(()=>{}); }, 400);
+  } catch(err) {
+    pendingDismissed.delete(id);
+    alert("Speichern fehlgeschlagen (" + (err && err.message || err) + ") — Karte wird wiederhergestellt.");
+    await loadAll();
+  }
+}
+async function triggerStop(name, label){
+  if(!confirm(`${label} wirklich sofort stoppen?`)) return;
+  const at = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const docId = `${name}-${at.replace(/[:]/g, "-")}`;
+  try {
+    const res = await fetch(`/api/d/stopps/${encodeURIComponent(docId)}`, {
+      method:"PUT", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({name, at, by:"board", aktiv:true, grund:"Not-Aus via Octo Board"})
+    });
+    if(!res.ok){
+      alert(`FEHLER: ${label} konnte NICHT gestoppt werden (HTTP ${res.status})!`);
+      return;
+    }
+    alert(`✓ ${label} gestoppt (${at}).`);
+  } catch(err){
+    alert(`FEHLER: Netzwerkfehler beim Stoppen von ${label} (${err && err.message || err})!`);
+  }
+}
+let activeChatCtx = null;
+function selectChatCtx(id, thema, details, el, focusChat){
+  activeChatCtx = {card_id: id, card_thema: thema, card_details: details || ""};
+  document.querySelectorAll(".ctx-selected").forEach(n => n.classList.remove("ctx-selected"));
+  if(el) el.classList.add("ctx-selected");
+  const bar = $("#chat-ctx-bar");
+  $("#chat-ctx-label").textContent = "📎 Thema: " + thema;
+  bar.hidden = false;
+  if(focusChat){
+    if(window.innerWidth < 1024){
+      const chatTabBtn = document.querySelector('nav.tabs button[data-tab="chat"]');
+      if(chatTabBtn) chatTabBtn.click();
+    }
+    $("#chat-input").focus();
+  }
+}
+function discussCard(id){
+  const el = document.querySelector(`[data-ctx-id="${CSS.escape(id)}"]`);
+  const titleEl = el ? el.querySelector("h2") : null;
+  const thema = titleEl ? titleEl.textContent.trim() : id;
+  const tid = "card_" + String(id).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+  ensureThread(tid, "📌 " + thema.slice(0, 26), id);
+  switchThread(tid);
+  selectChatCtx(id, thema, "", el, true);
+}
+function openCtxAsThread(){
+  if(!activeChatCtx) return;
+  const tid = "card_" + String(activeChatCtx.card_id).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+  ensureThread(tid, "📌 " + (activeChatCtx.card_thema || tid).slice(0, 26), activeChatCtx.card_id);
+  switchThread(tid);
+  $("#chat-input")?.focus();
+}
+function clearChatCtx(){
+  activeChatCtx = null;
+  document.querySelectorAll(".ctx-selected").forEach(n => n.classList.remove("ctx-selected"));
+  $("#chat-ctx-bar").hidden = true;
+}
+document.addEventListener("click", (ev) => {
+  const lb = ev.target.closest("img[data-lightbox-src]");
+  if(lb){ openLightbox(lb.dataset.lightboxSrc); return; }
+  const ctx = ev.target.closest("[data-ctx-id][data-ctx-thema]");
+  if(ctx && !ev.target.closest("button,a,input,textarea")){
+    selectChatCtx(ctx.dataset.ctxId, ctx.dataset.ctxThema, ctx.dataset.ctxDetails || "", ctx);
+  }
+});
+let activeThreadId = localStorage.getItem("octo_thread_id") || ("t-" + Date.now());
+localStorage.setItem("octo_thread_id", activeThreadId);
+let chatThreads = (() => {
+  try {
+    const arr = JSON.parse(localStorage.getItem("octo_chat_threads") || "[]");
+    if(Array.isArray(arr) && arr.length) return arr;
+  } catch(e){}
+  return [{id: activeThreadId, title: "Hauptchat", autoTitle: false}];
+})();
+if(!chatThreads.some(t => t.id === activeThreadId)){
+  chatThreads.unshift({id: activeThreadId, title: "Hauptchat", autoTitle: false});
+}
+function saveChatThreads(){
+  try { localStorage.setItem("octo_chat_threads", JSON.stringify(chatThreads.slice(0, 80))); } catch(e){}
+}
+saveChatThreads();
+let pendingAttachments = [];
+const inFlightByThread = {};
+const unreadThreads = new Set();
+const threadMsgsCache = {};
+const serverRunningThreads = new Set();
+
+function ensureThread(id, title, cardId){
+  let t = chatThreads.find(x => x.id === id);
+  if(!t){
+    t = {id, title: title || "Aufgabe", cardId: cardId || "", autoTitle: !title, localDraft: true};
+    chatThreads.unshift(t);
+    saveChatThreads();
+  } else if(title && t.autoTitle){
+    t.title = title;
+    t.autoTitle = false;
+    saveChatThreads();
+  }
+  return t;
+}
+function getThreadTitle(id){
+  const t = chatThreads.find(x => x.id === id);
+  return t ? t.title : "Hauptchat";
+}
+function syncThreadsFromServer(serverThreads){
+  if(!Array.isArray(serverThreads)) return;
+  serverRunningThreads.clear();
+  const serverIds = new Set();
+  const next = [];
+  serverThreads.forEach(st => {
+    serverIds.add(st.id);
+    if(st.running) serverRunningThreads.add(st.id);
+    next.push({
+      id: st.id,
+      title: st.title || (st.id === "default" ? "Hauptchat" : st.id.slice(0, 14)),
+      cardId: st.cardId || "",
+      count: st.count || 0,
+      autoTitle: false
+    });
+  });
+  // Keep any locally opened draft/new tabs that have not sent a message yet (or are in-flight)
+  chatThreads.forEach(lt => {
+    if(!serverIds.has(lt.id) && (lt.localDraft || inFlightByThread[lt.id])){
+      next.unshift(lt);
+    }
+  });
+  if(!next.length){
+    next.push({id: activeThreadId || ("t-" + Date.now()), title: "Hauptchat", autoTitle: false, localDraft: true});
+  }
+  chatThreads = next;
+  if(!chatThreads.some(t => t.id === activeThreadId)){
+    activeThreadId = chatThreads[0].id;
+    localStorage.setItem("octo_thread_id", activeThreadId);
+    loadThreadMsgs(activeThreadId);
+  }
+  saveChatThreads();
+}
+function isThreadRunning(tid){
+  if(inFlightByThread[tid]) return true;
+  if(serverRunningThreads.has(tid)) return true;
+  const msgs = threadMsgsCache[tid] || [];
+  return msgs.some(m => !m.archived && (m.status === "offen" || m.status === "streaming"));
+}
+async function loadThreadMsgs(tid){
+  if(!tid) return;
+  try {
+    const res = await getJson("/api/chat/thread/" + encodeURIComponent(tid));
+    if(res && Array.isArray(res.docs)){
+      threadMsgsCache[tid] = res.docs;
+      if(activeThreadId === tid){
+        window.__lastChatMsgs = res.docs;
+        renderChatLog(true);
+      }
+    }
+  } catch(e){}
+}
+function renderThreadBar(){
+  const bar = $("#chat-threads");
+  if(!bar) return;
+  const tabsHtml = chatThreads.map(t => {
+    const active = t.id === activeThreadId;
+    const running = isThreadRunning(t.id);
+    const unread = !active && unreadThreads.has(t.id);
+    const dot = running ? `<span class="th-dot run" title="Läuft gerade"></span>`
+      : (unread ? `<span class="th-dot unread" title="Neue Antwort"></span>` : "");
+    const closeBtn = chatThreads.length > 1
+      ? `<button type="button" class="th-x" title="Tab schließen & archivieren" data-close-thread="${esc(t.id)}">×</button>`
+      : "";
+    return `<div class="th-tab${active?" active":""}" data-switch-thread="${esc(t.id)}" title="${esc(t.title)} (Doppelklick zum Umbenennen)">${dot}<span class="th-lbl">${esc(t.title)}</span>${closeBtn}</div>`;
+  }).join("");
+  bar.innerHTML = tabsHtml + `<button type="button" class="th-add" onclick="newTaskThread()" title="Neue parallele Aufgabe starten">+ Aufgabe</button>`;
+  const inp = $("#chat-input");
+  if(inp) inp.placeholder = `Nachricht in „${getThreadTitle(activeThreadId)}“… (Strg+V für Screenshot)`;
+}
+function switchThread(tid){
+  if(!chatThreads.some(t => t.id === tid)) return;
+  activeThreadId = tid;
+  localStorage.setItem("octo_thread_id", activeThreadId);
+  unreadThreads.delete(tid);
+  window.__lastChatMsgs = threadMsgsCache[tid] || [];
+  renderThreadBar();
+  renderChatLog(true);
+  loadThreadMsgs(tid);
+}
+function newTaskThread(){
+  const tid = "task-" + Date.now().toString(36);
+  const idx = chatThreads.length + 1;
+  chatThreads.unshift({id: tid, title: "Aufgabe " + idx, autoTitle: true, localDraft: true});
+  threadMsgsCache[tid] = [];
+  saveChatThreads();
+  clearChatCtx();
+  switchThread(tid);
+  $("#chat-input")?.focus();
+}
+async function renameTaskThread(tid){
+  const t = chatThreads.find(x => x.id === tid);
+  if(!t) return;
+  const next = prompt("Name der Aufgabe:", t.title);
+  if(next && next.trim()){
+    t.title = next.trim().slice(0, 40);
+    t.autoTitle = false;
+    saveChatThreads();
+    renderThreadBar();
+    fetch(`/api/chat/thread/${encodeURIComponent(tid)}/rename`, {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({title: t.title})
+    }).catch(()=>{});
+  }
+}
+async function closeTaskThread(tid){
+  await fetch(`/api/chat/thread/${encodeURIComponent(tid)}/archive`, {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"
+  }).catch(()=>{});
+  delete threadMsgsCache[tid];
+  chatThreads = chatThreads.filter(t => t.id !== tid);
+  if(!chatThreads.length){
+    const fresh = "t-" + Date.now();
+    chatThreads.push({id: fresh, title: "Hauptchat", autoTitle: false, localDraft: true});
+  }
+  saveChatThreads();
+  if(activeThreadId === tid){
+    activeThreadId = chatThreads[0].id;
+    localStorage.setItem("octo_thread_id", activeThreadId);
+  }
+  unreadThreads.delete(tid);
+  renderThreadBar();
+  await loadAll();
+}
+function renderChatLog(forceScroll){
+  const chatLogEl = $("#chat-log");
+  if(!chatLogEl) return;
+  const msgs = window.__lastChatMsgs || [];
+  const activeBubbles = [];
+  window.__activeChatIds = [];
+  window.__chatSuggestions = {};
+  window.__chatCardSugs = {};
+  const primaryId = chatThreads[0]?.id;
+  const flight = inFlightByThread[activeThreadId];
+  let sawFlightInMsgs = false;
+  msgs.forEach(m => {
+    if(m.archived) return;
+    const mTid = m.thread_id || "default";
+    const belongs = (mTid === activeThreadId) || (mTid === "default" && activeThreadId === primaryId && !chatThreads.some(t => t.id === "default"));
+    if(!belongs) return;
+    if(m.id) window.__activeChatIds.push(m.id);
+    if(flight && m.id === flight.cid) sawFlightInMsgs = true;
+    const ts = (m.zeit || m.antwort_zeit || "").slice(5, 16).replace("T", " ");
+    const ctxTag = m.card_thema ? `<div style="font-family:var(--mono);font-size:10.5px;opacity:.75;margin-bottom:4px">📎 ${esc(m.card_thema)}</div>` : "";
+    if(m.frage){
+      const attHtml = Array.isArray(m.attachments) && m.attachments.length
+        ? m.attachments.map(a => `<img class="chat-img" src="${esc(a.url)}" data-lightbox-src="${esc(a.url)}" alt="${esc(a.name||'Bild')}">`).join("")
+        : "";
+      activeBubbles.push(`<div class="msg owner"><small>${curLang==="en"?"You":"Du"}${ts?` · ${esc(ts)}`:""}</small>${ctxTag}${esc(m.frage)}${attHtml}</div>`);
+    }
+    if(m.antwort){
+      const who = m.arm || m.von || "Brain";
+      const imgHtml = m.bild_url ? `<img class="chat-img" src="${esc(m.bild_url)}" data-lightbox-src="${esc(m.bild_url)}" alt="Visual">` : "";
+      let sugHtml = "";
+      if(m.draft_suggestion && m.card_id){
+        const sid = m.id || ("s-" + Math.random().toString(36).slice(2));
+        window.__chatSuggestions[sid] = {cardId: m.card_id, text: m.draft_suggestion};
+        sugHtml += `<div style="margin-top:8px;padding:8px;background:var(--bg);border:1px dashed var(--ink);font-size:12.5px;white-space:pre-wrap">${esc(m.draft_suggestion)}<div style="margin-top:6px"><button type="button" class="btn small primary" data-apply-sug="${esc(sid)}">↙️ In Entwurf links übernehmen</button></div></div>`;
+      }
+      if(m.card_suggestion && m.card_suggestion.thema){
+        const csid = m.id || ("cs-" + Math.random().toString(36).slice(2));
+        window.__chatCardSugs[csid] = m.card_suggestion;
+        sugHtml += `<div style="margin-top:8px;padding:8px;background:var(--surface);border:1.5px solid var(--ink);font-size:12.5px"><b>📌 Karten-Vorschlag: ${esc(m.card_suggestion.thema)}</b><div style="color:var(--muted);margin-top:3px">${esc((m.card_suggestion.text||"").slice(0,220))}</div><div style="margin-top:6px"><button type="button" class="btn small primary" data-create-card="${esc(csid)}">📌 Auf 1. AKTIONEN legen</button></div></div>`;
+      }
+      const traceHtml = renderTraceBar(m.trace, m.checks, false);
+      const footHtml = renderMsgFooter(m, false);
+      activeBubbles.push(`<div class="msg brain" data-chat-id="${esc(m.id||'')}"><small>${esc(who)}${ts?` · ${esc(ts)}`:""}</small>${traceHtml}<div class="chat-md">${renderChatMd(m.antwort)}</div>${imgHtml}${sugHtml}${footHtml}</div>`);
+    } else if(m.frage && (m.status === "offen" || m.status === "streaming")){
+      const liveTrace = Array.isArray(m.stream_trace) && m.stream_trace.length
+        ? m.stream_trace
+        : [{k:"thinking", lbl:"Denkt…", st:"active", dur:0.5}];
+      const stHtml = renderTraceBar(liveTrace, null, true);
+      const bodyHtml = m.stream_text ? `<div class="chat-md">${renderChatMd(m.stream_text)}</div>` : "";
+      const stopBtn = m.id ? `<button type="button" class="live-stop" data-cancel-chat="${esc(m.id)}">⏹ Stop</button>` : "";
+      activeBubbles.push(`<div class="msg brain live" data-live-id="${esc(m.id||'')}"><div class="live-head"><small>Brain · live</small>${stopBtn}</div>${stHtml}${bodyHtml}</div>`);
+    } else if(!m.frage && (m.text || m.inhalt)){
+      const senderLow = (m.von || m.sender || "").toLowerCase();
+      const isOwner = m.role === "owner" || ["owner", "user", "ich"].includes(senderLow);
+      activeBubbles.push(`<div class="msg ${isOwner?'owner':'brain'}">${!isOwner?`<small>${esc(m.arm || m.von || "Brain")}</small>`:""}${esc(m.text || m.inhalt)}</div>`);
+    }
+  });
+  if(flight && !sawFlightInMsgs){
+    activeBubbles.push(flight.ownerHtml || "");
+    activeBubbles.push(flight.liveHtml || "");
+  }
+  if(!activeBubbles.length){
+    activeBubbles.push(`<div style="padding:18px 10px;text-align:center;font-family:var(--mono);font-size:11.5px;color:var(--muted)">Neue parallele Aufgabe: <b>${esc(getThreadTitle(activeThreadId))}</b><br>Schreib einfach los — andere Tabs laufen unabhängig weiter.</div>`);
+  }
+  const prevTop = chatLogEl.scrollTop;
+  const wasAtBottom = forceScroll || isNearBottom(chatLogEl);
+  const prevLen = chatLogEl.innerHTML.length;
+  chatLogEl.innerHTML = activeBubbles.join("");
+  if(prevLen === 0 || wasAtBottom) chatLogEl.scrollTop = chatLogEl.scrollHeight;
+  else chatLogEl.scrollTop = prevTop;
+}
+renderThreadBar();
+
+function openLightbox(url){
+  const lb = document.getElementById("img-lightbox");
+  const img = document.getElementById("img-lightbox-src");
+  if(lb && img){ img.src = url; lb.hidden = false; }
+}
+function toggleWideChat(){
+  const m = document.querySelector("main");
+  if(!m) return;
+  const wide = m.classList.toggle("chat-wide");
+  document.body.classList.toggle("chat-focus", wide);
+  localStorage.setItem("octo_chat_wide", wide ? "1" : "0");
+}
+if(localStorage.getItem("octo_chat_wide") === "1"){
+  document.querySelector("main")?.classList.add("chat-wide");
+  document.body.classList.add("chat-focus");
+}
+function syncChatConfig(cfg){
+  const mSel = document.getElementById("chat-model");
+  const eSel = document.getElementById("chat-effort");
+  const badge = document.getElementById("chat-runner-badge");
+  if(!mSel || !eSel) return;
+  if(cfg && Array.isArray(cfg.models) && cfg.models.length){
+    const savedM = localStorage.getItem("octo_chat_model") || cfg.default_model || cfg.models[0].id;
+    mSel.innerHTML = cfg.models.map(m => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join("");
+    if(cfg.models.some(m => m.id === savedM)) mSel.value = savedM;
+    if(badge && cfg.runner) badge.textContent = "Runner: " + cfg.runner;
+  }
+  const savedE = localStorage.getItem("octo_chat_effort") || (cfg && cfg.default_effort) || "high";
+  if(Array.from(eSel.options).some(o => o.value === savedE)) eSel.value = savedE;
+}
+document.getElementById("chat-model")?.addEventListener("change", e => {
+  localStorage.setItem("octo_chat_model", e.target.value);
+  const eSel = document.getElementById("chat-effort");
+  if(eSel && e.target.value.includes("neon-low")){ eSel.value = "low"; localStorage.setItem("octo_chat_effort", "low"); }
+});
+document.getElementById("chat-effort")?.addEventListener("change", e => localStorage.setItem("octo_chat_effort", e.target.value));
+
+function formatUsageBadge(u){
+  if(!u || typeof u !== "object" || (!u.duration_s && !u.total_tokens)) return "";
+  const parts = [];
+  if(u.model) parts.push(u.model);
+  if(u.effort) parts.push(u.effort);
+  if(u.total_tokens) parts.push((u.total_tokens >= 1000 ? (u.total_tokens/1000).toFixed(1) + "k" : u.total_tokens) + " tok");
+  if(u.duration_s) parts.push(u.duration_s + "s");
+  return `<div class="usage-pill">🧠 ${esc(parts.join(" · "))}</div>`;
+}
+
+function isNearBottom(el){
+  return !el || (el.scrollHeight - el.scrollTop - el.clientHeight) < 80;
+}
+
+function renderTraceBar(trace, checks, isLive, elapsedS){
+  const items = Array.isArray(trace) ? trace : [];
+  const hasChecks = checks && typeof checks === "object";
+  if(!items.length && !hasChecks) return "";
+  const totalDur = items.reduce((a, it) => a + Math.max(0.25, Number(it.dur) || 0.25), 0);
+  const liveScale = isLive ? Math.max(12, totalDur * 1.35, Number(elapsedS) || 0) : totalDur;
+  const segs = items.map((it, i) => {
+    const k = ["thinking","looking","code","answer"].includes(it.k) ? it.k : "code";
+    const isActive = isLive && (it.st === "active" || i === items.length - 1);
+    const baseW = Math.max(0.35, Number(it.dur) || 0.35);
+    const w = (isActive && elapsedS) ? Math.max(baseW, Math.max(0.5, Number(elapsedS) - (totalDur - baseW))) : baseW;
+    const pct = liveScale > 0 ? Math.min(100, (w / liveScale) * 100) : 0;
+    const styleStr = isLive ? `width:${pct.toFixed(1)}%;flex:none` : `flex:${baseW.toFixed(2)} 1 0%`;
+    const activeCls = isActive ? " active" : "";
+    const errCls = it.st === "error" ? " error" : "";
+    const tip = `${it.lbl || k}${it.dur ? ` (${it.dur}s)` : ""}`;
+    return `<div class="oc-seg ${k}${activeCls}${errCls}" style="${styleStr}" title="${esc(tip)}"></div>`;
+  }).join("");
+  const cThink = items.filter(x => x.k === "thinking").length;
+  const cLook = items.filter(x => x.k === "looking").length;
+  const cCode = items.filter(x => x.k === "code").length;
+  const cAns = items.filter(x => x.k === "answer").length;
+  const last = items[items.length - 1];
+  const legendParts = [];
+  if(cThink) legendParts.push(`<span><i class="oc-dot thinking"></i>thinking (${cThink})</span>`);
+  if(cLook) legendParts.push(`<span><i class="oc-dot looking"></i>looking (${cLook})</span>`);
+  if(cCode) legendParts.push(`<span><i class="oc-dot code"></i>code (${cCode})</span>`);
+  if(cAns) legendParts.push(`<span><i class="oc-dot answer"></i>answer</span>`);
+  if(isLive && last) legendParts.push(`<span>→ ${esc(last.lbl || last.k)}</span>`);
+  const badges = [];
+  if(hasChecks && Array.isArray(checks.missing_paths) && checks.missing_paths.length){
+    badges.push(`<span class="oc-badge-warn" title="${esc(checks.missing_paths.join(', '))}">🚩 Pfad fehlt (${checks.missing_paths.length})</span>`);
+  }
+  if(hasChecks && checks.no_tool_check){
+    badges.push(`<span class="oc-badge-note">ohne Datei-/System-Check</span>`);
+  }
+  const barHtml = segs ? `<div class="oc-bar">${segs}</div>` : "";
+  if(isLive){
+    return `<div class="oc-trace">${barHtml}<div class="oc-meta">${legendParts.join("")}</div></div>`;
+  }
+  const chips = items.map(it => {
+    const k = ["thinking","looking","code","answer"].includes(it.k) ? it.k : "code";
+    return `<span class="oc-step-chip ${k}">${esc(it.lbl || k)}${it.dur ? ` · ${it.dur}s` : ""}</span>`;
+  }).join("");
+  const detailHtml = items.length
+    ? `<details class="oc-details"><summary>▸ ${items.length} Schritte anzeigen</summary><div class="oc-step-list">${chips}</div></details>`
+    : "";
+  return `<div class="oc-trace">${barHtml}<div class="oc-meta">${legendParts.join("")}${badges.join("")}</div>${detailHtml}</div>`;
+}
+
+function renderMsgFooter(m, isArchived){
+  const usageHtml = formatUsageBadge(m.usage);
+  const cid = m.id || "";
+  let flagHtml = "";
+  if(cid && !isArchived){
+    if(m.silent_error_flagged && m.silent_error && m.silent_error.note){
+      flagHtml = `<span class="flag-pill" title="${esc(m.silent_error.note)}">🚩 Stiller Fehler: ${esc(m.silent_error.note.slice(0, 60))}<button type="button" title="Flag entfernen" data-clear-flag="${esc(cid)}">×</button></span>`;
+    } else {
+      flagHtml = `<button type="button" class="flag-btn" data-flag-chat="${esc(cid)}">🚩 Stiller Fehler</button>`;
+    }
+  }
+  if(!usageHtml && !flagHtml) return "";
+  return `<div class="msg-foot">${usageHtml || "<span></span>"}${flagHtml}</div>`;
+}
+
+async function flagChatError(cid, btn){
+  const note = window.prompt("Was war still falsch oder geraten? (1 kurzer Satz — landet im Anti-Fehler-Log)");
+  if(!note || !note.trim()) return;
+  if(btn){ btn.disabled = true; btn.textContent = "Speichert…"; }
+  try {
+    const r = await fetch("/api/chat/flag", {
+      method: "POST", headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({id: cid, note: note.trim()})
+    });
+    if(r.ok){
+      showInstantToast("🚩 Gespeichert", "Stiller Fehler geloggt — Brain lernt daraus.", "ok");
+      await loadAll();
+    } else {
+      if(btn){ btn.disabled = false; btn.textContent = "🚩 Stiller Fehler"; }
+    }
+  } catch(e){
+    if(btn){ btn.disabled = false; btn.textContent = "🚩 Stiller Fehler"; }
+  }
+}
+
+async function clearChatFlag(cid){
+  try {
+    await fetch("/api/chat/flag", {
+      method: "POST", headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({id: cid, clear: true})
+    });
+    await loadAll();
+  } catch(e){}
+}
+
+function renderChatMd(raw){
+  if(!raw) return "";
+  const blocks = [];
+  let s = String(raw).replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = blocks.length;
+    blocks.push(`<pre><code>${esc(code.trimEnd())}</code></pre>`);
+    return `@@BLOCK${idx}@@`;
+  });
+  s = esc(s);
+  // Inline Markdown images ![alt](url) -> placeholder so bare-URL pass can never inject into attributes
+  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+    const cleanUrl = url.replace(/&amp;/g, "&");
+    if(!/^(https?:\/\/|\/api\/blob\/|data:image\/)/.test(cleanUrl)) return alt;
+    const idx = blocks.length;
+    blocks.push(`<img class="chat-img" src="${cleanUrl}" alt="${alt||'Visual'}" data-lightbox="${cleanUrl}">`);
+    return `@@BLOCK${idx}@@`;
+  });
+  // Markdown links [label](url) -> placeholder so bare-URL pass never corrupts href/label
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, lbl, url) => {
+    const idx = blocks.length;
+    blocks.push(`<a href="${url}" target="_blank" rel="noopener">${lbl}</a>`);
+    return `@@BLOCK${idx}@@`;
+  });
+  // Inline code
+  s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  // Bold
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+  // Headings
+  s = s.replace(/^###\s+(.+)$/gm, "<h4>$1</h4>").replace(/^##\s+(.+)$/gm, "<h3>$1</h3>");
+  // Bullet lists
+  s = s.replace(/(?:^|\n)((?:[-*]\s+.+(?:\n|$))+)/g, (_, list) => {
+    const items = list.trim().split("\n").map(l => `<li>${l.replace(/^[-*]\s+/, "")}</li>`).join("");
+    return `\n<ul>${items}</ul>\n`;
+  });
+  // Bare URLs (not already inside href/src)
+  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+  s = s.replace(/\n{2,}/g, "</p><p>").replace(/\n/g, "<br>");
+  s = `<p>${s}</p>`.replace(/<p>\s*<(ul|h3|h4|pre)/g, "<$1").replace(/<\/(ul|h3|h4|pre)>\s*<\/p>/g, "</$1>");
+  blocks.forEach((html, idx) => { s = s.replace(`@@BLOCK${idx}@@`, () => html); });
+  return s;
+}
+
+function renderAttBar(){
+  const bar = document.getElementById("chat-att-bar");
+  if(!bar) return;
+  if(!pendingAttachments.length){ bar.hidden = true; bar.innerHTML = ""; return; }
+  bar.hidden = false;
+  bar.innerHTML = pendingAttachments.map((a, i) => `<span class="chat-att-chip"><img src="${esc(a.url)}" alt=""><span>${esc(a.name)}</span><button type="button" onclick="removeAtt(${i})" style="border:0;background:none;color:var(--red);font-weight:800;cursor:pointer">✕</button></span>`).join("");
+}
+function removeAtt(idx){ pendingAttachments.splice(idx, 1); renderAttBar(); }
+async function uploadChatFile(file){
+  if(!file) return;
+  const fd = new FormData();
+  fd.append("file", file, file.name || ("screenshot-" + Date.now() + ".png"));
+  showInstantToast("📎 Lädt Bild hoch…", file.name || "Screenshot", "running");
+  try {
+    const r = await fetch("/api/upload", {method: "POST", body: fd});
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    const j = await r.json();
+    pendingAttachments.push({url: j.url, blob: j.id, name: file.name || "Screenshot", contentType: j.contentType || file.type || "image/png"});
+    renderAttBar();
+    showInstantToast("✓ Bild angehängt", "Wird mit deiner nächsten Nachricht gesendet", "ok");
+  } catch(e){
+    showInstantToast("⚠️ Upload fehlgeschlagen", String(e && e.message || e), "error");
+  }
+}
+document.getElementById("chat-att-btn")?.addEventListener("click", () => document.getElementById("chat-file")?.click());
+document.getElementById("chat-file")?.addEventListener("change", e => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if(f) uploadChatFile(f);
+});
+document.getElementById("chat-input")?.addEventListener("paste", e => {
+  const items = e.clipboardData && e.clipboardData.items;
+  if(!items) return;
+  for(const it of items){
+    if(it.type && it.type.startsWith("image/")){
+      e.preventDefault();
+      uploadChatFile(it.getAsFile());
+      return;
+    }
+  }
+});
+
+async function cancelChat(cid){
+  try {
+    await fetch(`/api/d/chat/${encodeURIComponent(cid)}`, {
+      method: "PATCH", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({cancel_requested: true})
+    });
+    showInstantToast("⏹ Stop gesendet", "Laufender Agent-Schritt wird abgebrochen…", "running");
+  } catch(e){}
+}
+
+async function createSuggestedCard(csid, btn){
+  const c = (window.__chatCardSugs || {})[csid];
+  if(!c || !c.thema) return;
+  const kid = "chat-card-" + Date.now();
+  const payload = {
+    thema: c.thema,
+    arm: c.arm || "Brain",
+    status: "offen",
+    braucht: "klick",
+    quelle: "chat-suggestion",
+    erstellt: new Date().toISOString(),
+    karte: {
+      typ: "text",
+      text: c.text || "",
+      knoepfe: c.aktion || ["ja", "nein"],
+      warum: c.details || "Vorschlag aus Brain-Chat",
+    },
+  };
+  try {
+    const r = await fetch(`/api/d/meldungen/${encodeURIComponent(kid)}`, {
+      method: "PUT", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    });
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    if(btn){ btn.textContent = "✓ Auf 1. AKTIONEN angelegt"; btn.disabled = true; }
+    showInstantToast("📌 Karte angelegt", c.thema, "ok");
+    setTimeout(() => loadAll().catch(()=>{}), 400);
+  } catch(e){
+    showInstantToast("⚠️ Fehler beim Anlegen", String(e && e.message || e), "error");
+  }
+}
+
+async function archiveActiveChat(){
+  await closeTaskThread(activeThreadId);
+  showInstantToast("🗂️ Tab archiviert", "Frische Agent-Session bereit", "ok");
+}
+function applySuggestion(sid){
+  const s = (window.__chatSuggestions || {})[sid];
+  if(!s) return;
+  const el = document.getElementById("draft-" + s.cardId);
+  if(el){
+    el.value = s.text;
+    el.dataset.dirty = "1";
+    el.scrollIntoView({behavior:"smooth", block:"center"});
+  }
+}
+async function sendChat(text){
+  const targetThreadId = activeThreadId;
+  if(inFlightByThread[targetThreadId]){
+    showInstantToast("⏳ Dieser Tab läuft noch", "Wechsle auf einen anderen Tab oder klicke „+ Aufgabe“ für parallel.", "running");
+    return;
+  }
+  const tObj = chatThreads.find(t => t.id === targetThreadId);
+  if(tObj){
+    tObj.localDraft = false;
+    if(tObj.autoTitle){
+      const raw = text.replace(/\s+/g, " ").trim();
+      const norm = raw.replace(/[^a-zA-Z0-9äöüÄÖÜß ]+/g, "").trim().toLowerCase();
+      if(norm.length > 5 && !["ja","jo","ok","okay","go","nein","danke"].includes(norm)){
+        const clean = raw.length <= 32 ? raw : (raw.slice(0, 32).replace(/\s+\S*$/, "") || raw.slice(0, 32)) + "…";
+        if(clean){ tObj.title = clean; tObj.autoTitle = false; }
+      }
+    }
+    saveChatThreads();
+  }
+  const model = document.getElementById("chat-model")?.value || "gemini-4-hydrogen-high";
+  const effort = document.getElementById("chat-effort")?.value || "high";
+  const body = {frage:text, thread_id:targetThreadId, model, effort};
+  if(pendingAttachments.length){
+    body.attachments = pendingAttachments.slice();
+    pendingAttachments = [];
+    renderAttBar();
+  }
+  if(activeChatCtx){
+    body.card_id = activeChatCtx.card_id;
+    body.card_thema = activeChatCtx.card_thema;
+    const draftEl = document.getElementById("draft-" + activeChatCtx.card_id);
+    if(draftEl) body.card_draft = draftEl.value;
+    else if(activeChatCtx.card_details) body.card_draft = activeChatCtx.card_details;
+  }
+  const ctxTag = body.card_thema ? `<div style="font-family:var(--mono);font-size:10.5px;opacity:.75;margin-bottom:4px">📎 ${esc(body.card_thema)}</div>` : "";
+  const attHtml = (body.attachments || []).map(a => `<img class="chat-img" src="${esc(a.url)}" data-lightbox="${esc(a.url)}" alt="${esc(a.name||'Bild')}">`).join("");
+  const ownerHtml = `<div class="msg owner"><small>${curLang==="en"?"You":"Du"} · jetzt</small>${ctxTag}${esc(text)}${attHtml}</div>`;
+  const liveInitHtml = `<div class="msg brain live" data-live-thread="${esc(targetThreadId)}"><div class="live-head"><small>Brain · live (${esc(model)})</small></div>${renderTraceBar([{k:"thinking",lbl:"Denkt…",st:"active",dur:0.5}], null, true, 1)}</div>`;
+  const sendT0 = Date.now();
+  inFlightByThread[targetThreadId] = {cid: "", model, sendT0, ownerHtml, liveHtml: liveInitHtml};
+  renderThreadBar();
+  if(activeThreadId === targetThreadId) renderChatLog(true);
+
+  try {
+    const res = await fetch("/api/chat/ask", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(body)
+    });
+    const j = await res.json().catch(()=>null);
+    const cid = j && j.id;
+    if(cid){
+      inFlightByThread[targetThreadId].cid = cid;
+      // Live 1.2s streaming poll up to 10 min (600s) — isolated per thread!
+      for(let i = 0; i < 500; i++){
+        await new Promise(r => setTimeout(r, 1200));
+        const pr = await fetch(`/api/d/chat/${encodeURIComponent(cid)}`, {cache:"no-store"});
+        const pj = await pr.json().catch(()=>null);
+        const m = pj && pj.data;
+        if(m && (m.status === "streaming" || m.status === "offen")){
+          const elapsedS = Math.max(1, (Date.now() - sendT0) / 1000);
+          const liveTrace = Array.isArray(m.stream_trace) && m.stream_trace.length
+            ? m.stream_trace
+            : [{k:"thinking", lbl:"Denkt…", st:"active", dur:0.5}];
+          const stHtml = renderTraceBar(liveTrace, null, true, elapsedS);
+          const bodyHtml = m.stream_text ? `<div class="chat-md">${renderChatMd(m.stream_text)}</div>` : "";
+          const liveHtml = `<div class="msg brain live" data-live-id="${esc(cid)}" data-live-thread="${esc(targetThreadId)}"><div class="live-head"><small>Brain · live (${esc(model)}) · ${elapsedS.toFixed(0)}s</small><button type="button" class="live-stop" data-cancel-chat="${esc(cid)}">⏹ Stop</button></div>${stHtml}${bodyHtml}</div>`;
+          if(inFlightByThread[targetThreadId]) inFlightByThread[targetThreadId].liveHtml = liveHtml;
+          if(activeThreadId === targetThreadId){
+            const log = $("#chat-log");
+            const th = log && log.querySelector(`[data-live-id="${CSS.escape(cid)}"], [data-live-thread="${CSS.escape(targetThreadId)}"]`);
+            if(th){
+              const wasAtBottom = isNearBottom(log);
+              th.outerHTML = liveHtml;
+              if(wasAtBottom) log.scrollTop = log.scrollHeight;
+            } else {
+              renderChatLog(false);
+            }
+          }
+          continue;
+        }
+        if(m && m.antwort){
+          delete inFlightByThread[targetThreadId];
+          if(activeThreadId !== targetThreadId){
+            unreadThreads.add(targetThreadId);
+            showInstantToast("✓ Aufgabe fertig", `„${getThreadTitle(targetThreadId)}“ hat geantwortet`, "ok");
+          }
+          renderThreadBar();
+          await loadAll();
+          return;
+        }
+      }
+    }
+  } catch(e){} finally {
+    delete inFlightByThread[targetThreadId];
+    renderThreadBar();
+  }
+  await loadAll();
+}
+
+async function submitNewJob(){
+  const area = $("#nj-area").value;
+  const when = $("#nj-when").value.trim() || "Täglich";
+  const what = $("#nj-what").value.trim();
+  if(!what){ alert("Bitte kurz beschreiben, was der Job tun soll."); return; }
+  $("#nj-what").value = "";
+  $("#nj-when").value = "";
+  $("#new-job-box").hidden = true;
+  await sendChat(`[NEUER JOB · ${area} · Training 1-Klick] Zeitplan: ${when} | Aufgabe: ${what}`);
+  alert("✓ Neuer Job in Queue eingereiht (startet sicher im 1-Klick-Training).");
+}
+$("#stop-btn").addEventListener("click", () => { $("#kill-drawer").hidden = !$("#kill-drawer").hidden; });
+document.querySelectorAll("nav.tabs button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const t = btn.dataset.tab;
+    document.querySelectorAll("nav.tabs button").forEach(b => b.setAttribute("aria-selected", String(b===btn)));
+    document.querySelectorAll(".panel").forEach(p => p.hidden = p.id !== "tab-" + t);
+  });
+});
+$("#chat-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const v = $("#chat-input").value.trim();
+  if(!v) return;
+  $("#chat-input").value = "";
+  await sendChat(v);
+});
+
+// Universal click-to-discuss across ALL tabs (1. AKTIONEN, 2. BUSINESS, 4. RADAR)
+document.querySelector("main").addEventListener("click", ev => {
+  if(ev.target.closest("#tab-chat, button, a, input, textarea, select, label")) return;
+  const item = ev.target.closest("article.card, #register-list > details, #campaigns-wrap > .role-card, #done-list > div, #feedback-wrap, .kpi-box, #radar-health, #radar-autonomy > details, #sched-list > div, #radar-connectors");
+  if(!item) return;
+  const cid = item.dataset.ctxId || ("ctx-" + Math.abs(Array.from(item.textContent||"").reduce((a,c)=>((a<<5)-a)+c.charCodeAt(0)|0,0)));
+  const h = item.querySelector("h2, b, .role-top b, .preview-label");
+  const title = (h ? h.textContent : item.textContent || cid).replace(/\s+/g, " ").trim().slice(0, 90);
+  const details = (item.textContent || "").replace(/\s+/g, " ").trim().slice(0, 1200);
+  selectChatCtx(cid, title, details, item, false);
+});
+
+var lastToastKey = "", toastTimer = null;
+function renderLiveToast(doc){
+  try {
+    if(Date.now() < instantToastUntil) return;
+    const el = document.getElementById("live-toast");
+    if(!el || !doc || !doc.job || !doc.ts) return;
+    const ageMs = Date.now() - Date.parse(doc.ts);
+    if(isNaN(ageMs) || ageMs > 90000) return;
+    const key = `${doc.job}|${doc.status}|${doc.ts}`;
+    if(key === lastToastKey) return;
+    lastToastKey = key;
+    const st = (doc.status || "ok").toLowerCase();
+    el.className = "live-toast" + (st === "error" ? " err" : (st === "ok" ? " ok" : ""));
+    const icon = st === "running" ? "⚙️" : (st === "error" ? "⚠️" : "✓");
+    el.innerHTML = `<span style="flex:1"><b>${icon} ${esc(doc.job)}</b>${doc.summary ? ` · ${esc(doc.summary)}` : ""}</span><button type="button" onclick="this.parentElement.hidden=true" style="border:0;background:transparent;color:inherit;font-weight:800;cursor:pointer">✕</button>`;
+    el.hidden = false;
+    if(toastTimer) clearTimeout(toastTimer);
+    if(st === "ok") toastTimer = setTimeout(() => { el.hidden = true; }, 6000);
+  } catch(e) {}
+}
+document.addEventListener("click", (ev) => {
+  const img = ev.target.closest("img[data-lightbox],img[data-lightbox-src]");
+  if(img){ openLightbox(img.getAttribute("data-lightbox") || img.getAttribute("data-lightbox-src")); return; }
+  const closeTh = ev.target.closest("button[data-close-thread]");
+  if(closeTh){ ev.stopPropagation(); closeTaskThread(closeTh.dataset.closeThread); return; }
+  const thTab = ev.target.closest("[data-switch-thread]");
+  if(thTab){ switchThread(thTab.dataset.switchThread); return; }
+  const btn = ev.target.closest("button");
+  if(!btn) return;
+  if(btn.dataset.stopName){ triggerStop(btn.dataset.stopName, btn.dataset.stopLabel || btn.dataset.stopName); return; }
+  if(btn.dataset.closeKill){ const kd = $("#kill-drawer"); if(kd) kd.hidden = true; return; }
+  if(btn.dataset.discussId){ discussCard(btn.dataset.discussId); return; }
+  if(btn.dataset.decideId){ decideMeld(btn.dataset.decideId, btn.dataset.decideCode || "ja"); return; }
+  if(btn.dataset.copyDraft){ copyDraft(btn.dataset.copyDraft, btn); return; }
+  if(btn.dataset.copyCal){ const el = document.getElementById("cal-body-" + btn.dataset.copyCal); if(el){ navigator.clipboard.writeText(el.value); showInstantToast("📋 Kopiert", "Beitragstext in Zwischenablage", "ok"); } return; }
+  if(btn.dataset.saveCal){ saveCalPost(btn.dataset.saveCal); return; }
+  if(btn.dataset.savePool){ savePoolCalibration(btn.dataset.savePool); return; }
+  if(btn.dataset.applySug){ applySuggestion(btn.dataset.applySug); return; }
+  if(btn.dataset.createCard){ createSuggestedCard(btn.dataset.createCard, btn); return; }
+  if(btn.dataset.cancelChat){ cancelChat(btn.dataset.cancelChat); return; }
+  if(btn.dataset.clearFlag){ clearChatFlag(btn.dataset.clearFlag, btn); return; }
+  if(btn.dataset.flagChat){ flagChatError(btn.dataset.flagChat, btn); return; }
+});
+document.addEventListener("dblclick", (ev) => {
+  const thTab = ev.target.closest("[data-switch-thread]");
+  if(thTab) renameTaskThread(thTab.dataset.switchThread);
+});
+document.addEventListener("input", (ev) => {
+  const el = ev.target;
+  if(el && el.classList && el.classList.contains("rule-input") && el.dataset.okBtn){
+    el.dataset.dirty = (el.value.trim() !== (el.dataset.orig || "")) ? "1" : "0";
+    const b = document.getElementById(el.dataset.okBtn);
+    if(b) b.textContent = el.dataset.dirty === "1" ? "✓ Geänderte Regel speichern" : "✓ So machen & Regel merken";
+  }
+});
+loadAll();
+setInterval(() => {
+  const active = document.activeElement;
+  const editingCard = active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT") && active.id !== "chat-input";
+  const dirty = document.querySelector('[data-dirty="1"]');
+  if (!editingCard && !dirty) loadAll();
+}, 30000);
+setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toast")); }, 5000);
+
+// Live-Diktieren (Deepgram Nova-3 DE via /api/dg-token) — nur Mikrofon-Button
+(function(){
+  const btn = document.getElementById("chat-mic");
+  const inp = document.getElementById("chat-input");
+  const info = document.getElementById("chat-mic-info");
+  const form = document.getElementById("chat-form");
+  if(!btn || !inp) return;
+  if(!(navigator.mediaDevices && window.MediaRecorder)){ btn.hidden = true; return; }
+  let ws = null, rec = null, stream = null, fest = "", basis = "", aktiv = false;
+  const zeige = (t) => { inp.value = (basis + fest + t).slice(0, 1500); };
+  function stop(){
+    aktiv = false;
+    btn.setAttribute("aria-pressed", "false");
+    btn.textContent = "🎤";
+    try { if(rec && rec.state !== "inactive") rec.stop(); } catch(e){}
+    if(stream) stream.getTracks().forEach(t => t.stop());
+    try { if(ws && ws.readyState === 1) ws.send(JSON.stringify({type: "CloseStream"})); } catch(e){}
+    const w = ws;
+    setTimeout(() => { try { w && w.close(); } catch(e){} }, 1000);
+    ws = rec = stream = null;
+  }
+  if(form) form.addEventListener("submit", () => { if(ws) stop(); fest = ""; basis = ""; if(info) info.textContent = ""; }, true);
+  async function startMic(){
+    if(ws) return;
+    if(info) info.textContent = "Mikrofon wird geöffnet …";
+    try {
+      const [tk, m] = await Promise.all([
+        fetch("/api/dg-token", {method: "POST", credentials: "same-origin"}).then(r => r.json()),
+        navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}})
+      ]);
+      stream = m;
+      if(!tk.token){ if(info) info.textContent = "Diktat nicht möglich: " + (tk.error || "kein Token"); stop(); return; }
+      basis = inp.value && !/\s$/.test(inp.value) ? inp.value + " " : inp.value;
+      fest = "";
+      ws = new WebSocket("wss://api.deepgram.com/v1/listen?model=nova-3&language=de&smart_format=true&interim_results=true&endpointing=1600&mip_opt_out=true", ["bearer", tk.token]);
+      ws.onopen = () => {
+        aktiv = true;
+        ws.ka = setInterval(() => { try { if(ws && ws.readyState === 1) ws.send(JSON.stringify({type: "KeepAlive"})); } catch(_){} }, 5000);
+        rec = new MediaRecorder(stream);
+        rec.ondataavailable = e => { if(e.data.size && ws && ws.readyState === 1) ws.send(e.data); };
+        rec.start(250);
+        btn.setAttribute("aria-pressed", "true");
+        btn.textContent = "⏹";
+        if(info) info.textContent = "Hört zu …";
+      };
+      ws.onmessage = e => {
+        let d; try { d = JSON.parse(e.data); } catch(_){ return; }
+        const t = d.channel && d.channel.alternatives && d.channel.alternatives[0] && d.channel.alternatives[0].transcript;
+        if(!aktiv || d.type !== "Results" || t == null) return;
+        if(d.is_final){ fest += t ? t + " " : ""; zeige(""); } else zeige(t);
+      };
+      ws.onerror = () => { if(info) info.textContent = "Diktat unterbrochen."; };
+      ws.onclose = () => { clearInterval(ws && ws.ka); if(ws && aktiv){ const hat = !!fest.trim(); stop(); if(info) info.textContent = hat ? "Diktat fertig — prüfen & senden." : ""; } };
+    } catch(err){
+      if(info) info.textContent = "Mikrofon nicht verfügbar: " + (err && err.message || err);
+      stop();
+    }
+  }
+  btn.addEventListener("click", () => { if(ws){ stop(); if(info) info.textContent = ""; return; } startMic(); });
+})();
+</script>
+<div id="live-toast" class="live-toast" hidden></div>
+</body>
+</html>

@@ -1,0 +1,60 @@
+{
+  "title": "Octo",
+  "header": "Octo",
+  "project": "your-gcp-project-id",
+  "region": "europe-west1",
+  "service": "tafel",
+  "bucket": "your-gcp-bucket",
+  "url": "https://octo.example.com",
+  "allowed_emails": ["you@example.com"],
+  "google_client_id": "",
+  "deepgram_secret": "deepgram-api-key",
+  "secret_dir": "~/.config/octo/secrets",
+  "core": {
+    "board_title": "Octo",
+    "org_name": "Your Company",
+    "owner_name": "Owner",
+    "csp_img_hosts": [],
+    "chat_persona_file": "~/octo/persona.md",
+    "private_hooks_module": "",
+    "inbox_dir": "~/octo/goals/inbox",
+    "default_area": "System",
+    "schedule_labels": {
+      "mail-routing": ["Postfach sortieren", "Liest neue Mails und archiviert Routine", "Inbox"]
+    },
+    "daemon_labels": {
+      "octo-chat-daemon.service": "Brain-Chat Daemon"
+    },
+    "goal_area_map": {
+      "goal-inbox-zero": "Inbox"
+    },
+    "goal_checks": {
+      "inbox_status": "~/octo/goals/inbox/timer/status.json",
+      "inbox_pending_dir": "~/octo/goals/inbox/timer/pending-cards",
+      "legal_kpi": "~/octo/goals/finance-legal/kpi.json",
+      "content_log_glob": "~/octo/goals/content/logs/supply_*.log",
+      "ops_health_glob": "~/octo/goals/ops/health_*.json",
+      "support_kpi": "~/octo/goals/support/kpi.json",
+      "ops_label": "System"
+    },
+    "goal_check_allowlist": [],
+    "job_policy": {},
+    "job_max_stage": {
+      "sales-outreach": 2,
+      "legal-finance": 2,
+      "support-tickets": 2,
+      "mail-triage": 3,
+      "linkedin-content": 3
+    },
+    "board_out_arm_map": {
+      "content": "Marketing",
+      "finance-legal": "Legal",
+      "support": "Support",
+      "inbox": "Mail"
+    },
+    "role_routes": [
+      {"keywords": ["legal", "invoice", "finance"], "dir": "octo/goals/finance-legal", "name": "Legal"},
+      {"keywords": ["marketing", "post", "blog"], "dir": "octo/goals/content", "name": "Marketing"}
+    ]
+  }
+}

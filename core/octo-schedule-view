@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""octo-schedule-view: writes human-readable schedule + latest mail/job feedback to Firestore system/zeitplan."""
+import glob
+import json
+import os
+import re
+import pathlib
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+HOME = pathlib.Path.home()
+JOBS_DIR = HOME / ".local/share/octo/jobs"
+TAFEL = HOME / ".local/share/octo/target/bin/tafel"
+CONFIG = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
+
+
+def _load_core_cfg() -> dict:
+    try:
+        p = pathlib.Path(CONFIG).expanduser()
+        if p.exists():
+            return (json.loads(p.read_text(encoding="utf-8")).get("core") or {})
+    except Exception:
+        pass
+    return {}
+
+
+CORE_CFG = _load_core_cfg()
+DEFAULT_AREA = str(CORE_CFG.get("default_area") or "System")
+LABELS = {
+    k: tuple(v) for k, v in (CORE_CFG.get("schedule_labels") or {}).items()
+    if isinstance(v, (list, tuple)) and len(v) == 3
+}
+DAEMON_SKIP = {
+    "octo-schedule-view.service", "octo-register-view.service", "octo-register-anwenden.service",
+    "octo-zielbild-view.service", "octo-card.service", "octo-queue-worker.service",
+    "octo-nightly-evals.service", "octo-weekly-growth-review.service",
+}
+DAEMON_LABELS = {
+    "octo-chat-daemon.service": "Brain-Chat Daemon",
+    **(CORE_CFG.get("daemon_labels") or {}),
+}
+GOAL_AREA_MAP = dict(CORE_CFG.get("goal_area_map") or {})
+INBOX_DIR = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("inbox_dir") or "~/octo/goals/inbox")))
+CRAWL_LOG_GLOB = os.path.expanduser(str(CORE_CFG.get("big_crawl_log_glob") or ""))
+CRAWL_PROGRESS_UNIT = str(CORE_CFG.get("progress_log_unit") or "")
+
+
+def load_jobs() -> dict:
+    jobs = {}
+    for p in sorted(glob.glob(str(JOBS_DIR / "*.json"))):
+        try:
+            d = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+            if d.get("id"):
+                jobs[d["id"]] = d
+        except Exception:
+            pass
+    return jobs
+
+
+def load_mail_status():
+    p = INBOX_DIR / "timer/status.json"
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def list_timers() -> list:
+    r = subprocess.run(
+        ["systemctl", "--user", "list-timers", "--all", "--output=json", "--no-pager"],
+        capture_output=True, text=True, check=False,
+    )
+    if r.returncode != 0 or not r.stdout.strip():
+        return []
+    return json.loads(r.stdout)
+
+
+def _crawl_progress() -> str:
+    if not CRAWL_LOG_GLOB:
+        return ""
+    logs = sorted(glob.glob(CRAWL_LOG_GLOB))
+    if not logs:
+        return ""
+    try:
+        lines = pathlib.Path(logs[-1]).read_text(encoding="utf-8", errors="replace").splitlines()
+        cur = [l for l in lines if l.startswith("=== AUDIT: ")]
+        done = [l for l in lines if l.startswith("=== EXIT 0: ")]
+        if cur:
+            brand = cur[-1].replace("=== AUDIT: ", "").split(" (")[0].strip()
+            return f" · aktuell: {brand} ({len(done)} fertig)"
+    except Exception:
+        pass
+    return ""
+
+
+def list_daemons() -> list:
+    """Detect active or failed long-running octo-*.service daemons for the live Alive indicator."""
+    r = subprocess.run(
+        ["systemctl", "--user", "list-units", "--type=service", "--all", "--output=json", "--no-pager"],
+        capture_output=True, text=True, check=False,
+    )
+    if r.returncode != 0 or not r.stdout.strip():
+        return []
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    out = []
+    for u in json.loads(r.stdout):
+        unit = u.get("unit") or ""
+        if not unit.startswith("octo-") or unit.startswith("octo-job@") or unit in DAEMON_SKIP:
+            continue
+        active = u.get("active") or ""
+        sub = u.get("sub") or ""
+        if active not in ("active", "failed"):
+            continue
+        sr = subprocess.run(
+            ["systemctl", "--user", "show", unit, "-p", "Type,MainPID,ActiveEnterTimestamp,Description"],
+            capture_output=True, text=True, check=False,
+        )
+        props = dict(line.split("=", 1) for line in sr.stdout.splitlines() if "=" in line)
+        if props.get("Type") == "oneshot":
+            continue
+        pid = props.get("MainPID") or "0"
+        since = (props.get("ActiveEnterTimestamp") or "").strip()
+        since_short = since.split(" ")[2][:5] if len(since.split(" ")) >= 3 else ""
+        label = DAEMON_LABELS.get(unit) or props.get("Description") or unit.removesuffix(".service")
+        is_alive = active == "active" and sub == "running"
+        dot = "🟢" if is_alive else "🔴"
+        extra = _crawl_progress() if (CRAWL_PROGRESS_UNIT and unit == CRAWL_PROGRESS_UNIT) else ""
+        zweck = (
+            f"ALIVE · PID {pid}" + (f" · seit {since_short}" if since_short else "") + extra
+            if is_alive else f"GESTOPPT ({active}/{sub}){extra}"
+        )
+        out.append({
+            "id": unit.removesuffix(".service"),
+            "titel": f"{dot} {label}",
+            "zweck": zweck,
+            "rolle": DEFAULT_AREA,
+            "typ": "daemon",
+            "next_ts": 2,
+            "next": now_str,
+            "last": now_str,
+            "status": "ok" if is_alive else "fehler",
+        })
+    return out
+
+
+def unit_status(service_unit: str) -> str:
+    r = subprocess.run(
+        ["systemctl", "--user", "show", service_unit, "-p", "Result,ActiveState,ExecMainStatus"],
+        capture_output=True, text=True, check=False,
+    )
+    props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    if props.get("ActiveState") == "failed" or props.get("Result") not in ("", "success"):
+        return "fehler"
+    return "ok" if props.get("ExecMainStatus") in ("0", "") else "fehler"
+
+
+def fmt_us(us):
+    if not us or us <= 0:
+        return None
+    return datetime.fromtimestamp(us / 1_000_000, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def list_goals() -> list:
+    """Read active universal until_done goals from Firestore queue/* and attach each directly to its own area."""
+    env = dict(os.environ, OCTO_CONFIG=CONFIG)
+    r = subprocess.run([str(TAFEL), "list", "queue"], env=env, capture_output=True, text=True, check=False)
+    if r.returncode != 0 or not r.stdout.strip():
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            q = json.loads(line)
+        except Exception:
+            continue
+        st = str(q.get("status") or "")
+        is_waiting = st.startswith("waiting_for_")
+        if q.get("mode") != "until_done" or (st != "watching" and not is_waiting):
+            continue
+        gid = q.get("id") or "goal"
+        errs = int(q.get("consecutive_errors") or 0)
+        clean = int(q.get("clean_runs") or 0)
+        dot = "🟡" if is_waiting else ("🔴" if errs > 0 else "🎯")
+        nxt_fmt = last_fmt = None
+        for raw, attr in ((q.get("next_check_at"), "nxt"), (q.get("last_checked_at"), "last")):
+            if raw:
+                try:
+                    val = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+                    if attr == "nxt":
+                        nxt_fmt = val
+                    else:
+                        last_fmt = val
+                except Exception:
+                    pass
+        summary = str(q.get("last_summary") or "wartet auf ersten Check")
+        zweck = f"{summary} · {clean}× sauber" + (" · wartet auf Freigabe" if is_waiting else "")
+        area = GOAL_AREA_MAP.get(gid, q.get("arm") or DEFAULT_AREA)
+        out.append({
+            "id": gid,
+            "titel": f"{dot} ZIEL: {q.get('goal') or gid}",
+            "zweck": zweck,
+            "rolle": area,
+            "typ": "goal",
+            "next_ts": 1,
+            "next": nxt_fmt,
+            "last": last_fmt,
+            "status": "wartet" if is_waiting else ("fehler" if errs > 0 else "ok"),
+        })
+    return out
+
+
+def main():
+    jobs = load_jobs()
+    timers = list_timers()
+    entries = []
+    for t in timers:
+        unit = t.get("unit") or ""
+        act = t.get("activates") or ""
+        if not (unit.startswith("octo-job-") or unit in ("mail-routing.timer", "octo-nightly-evals.timer", "octo-weekly-growth-review.timer")):
+            continue
+        if unit == "mail-routing.timer":
+            jid, kind, folder = "mail-routing", "agy", str(INBOX_DIR)
+        elif unit in ("octo-nightly-evals.timer", "octo-weekly-growth-review.timer"):
+            jid = unit.removesuffix(".timer")
+            kind = "agy" if "growth" in jid else "script"
+            folder = ""
+        else:
+            jid = unit.removeprefix("octo-job-").removesuffix(".timer")
+            j = jobs.get(jid, {})
+            kind = "agy" if j.get("kind", "script") in ("claude", "agy", "prompt") else "script"
+            folder = j.get("folder", "")
+        nxt = t.get("next") or 0
+        lst = t.get("last") or 0
+        st = unit_status(act) if act else "ok"
+        fallback_role = re.sub(r"^~/[^/]+/", "", folder).split("/")[0] if folder else jid.split("-")[0]
+        titel, zweck, role = LABELS.get(jid, (jid, "Hintergrund-Job", fallback_role))
+        entries.append({
+            "id": jid, "titel": titel, "zweck": zweck, "rolle": role, "typ": kind,
+            "next_ts": nxt, "next": fmt_us(nxt), "last": fmt_us(lst), "status": st,
+        })
+
+    entries.extend(list_daemons())
+    entries.extend(list_goals())
+    entries.sort(key=lambda e: (e["next_ts"] == 0, e["next_ts"]))
+    payload = {
+        "aktualisiert": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "anzahl": len(entries),
+        "ki_anzahl": sum(1 for e in entries if e["typ"] == "agy"),
+        "mail_status": load_mail_status(),
+        "eintraege": entries,
+    }
+    env = dict(os.environ, OCTO_CONFIG=CONFIG)
+    pending_dir = INBOX_DIR / "timer/pending-cards"
+    sent_dir = INBOX_DIR / "timer/sent-cards"
+    flushed = 0
+    if pending_dir.exists():
+        sent_dir.mkdir(parents=True, exist_ok=True)
+        for cf in sorted(pending_dir.glob("mail-train-*.json")):
+            try:
+                card_json = json.loads(cf.read_text(encoding="utf-8"))
+                rc = subprocess.run(
+                    [str(TAFEL), "set", f"meldungen/{cf.stem}", json.dumps(card_json, ensure_ascii=False)],
+                    env=env, capture_output=True, text=True, check=False,
+                )
+                if rc.returncode == 0:
+                    cf.rename(sent_dir / cf.name)
+                    flushed += 1
+            except Exception:
+                pass
+
+    r = subprocess.run(
+        [str(TAFEL), "set", "system/zeitplan", json.dumps(payload, ensure_ascii=False)],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    if r.returncode != 0:
+        print("FEHLER:", r.stderr, file=sys.stderr)
+        sys.exit(1)
+    print(f"octo-schedule-view: {len(entries)} jobs + mail_status synced (flushed {flushed} mail cards)")
+
+
+if __name__ == "__main__":
+    main()

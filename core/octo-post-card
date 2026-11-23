@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""octo-post-card: Closed-loop 2-stage quality gate before any card hits the owner's 1. AKTIONEN board.
+
+Stage 1 (0 ms, deterministic hard check):
+  Blocks broken placeholders, error-cards with ja/nein buttons, or empty/vague impact text.
+Stage 2 (gemini-4-hydrogen-low via agy, €0):
+  Reviews the card through the owner's Solo-Founder lens -> PASS | REWRITE | BLOCK.
+  Logs every verdict to card_gate.log in the Octo workspace for continuous learning.
+
+Usage:
+  octo-post-card <card_id> <card.json | -> [--dry-run] [--no-ai] [--allow-alarm]
+"""
+import argparse
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+HOME = pathlib.Path.home()
+TAFEL = str(HOME / ".local/share/octo/target/bin/tafel")
+AGY = str(HOME / ".local/bin/agy")
+AGY_SETTINGS = str(HOME / "projects/octo/queue-agy-settings.json")
+GATE_LOG = HOME / "projects/octo/card_gate.log"
+MODEL = os.environ.get("OCTO_CARD_GATE_MODEL", "gemini-4-hydrogen-low")
+CONFIG_PATH = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
+ENV = dict(os.environ, OCTO_CONFIG=CONFIG_PATH)
+
+
+def _load_org_owner() -> tuple[str, str]:
+    try:
+        p = pathlib.Path(CONFIG_PATH).expanduser()
+        if p.exists():
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            core = cfg.get("core") or {}
+            return (
+                str(core.get("org_name") or cfg.get("title") or "Octo"),
+                str(core.get("owner_name") or "Owner"),
+            )
+    except Exception:
+        pass
+    return "Octo", "Owner"
+
+
+ORG_NAME, OWNER_NAME = _load_org_owner()
+
+GENERIC_IMPACT_PHRASES = (
+    "dein expliziter klick für nächste stufe",
+    "nächster schritt nach deiner entscheidung",
+)
+PLACEHOLDER_RE = re.compile(r"<(?:kurztitel|absender|betreff|2-3 sätze|konkreter)[^>]*>", re.I)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log_gate(cid: str, verdict: str, reason: str, thema: str = "") -> None:
+    GATE_LOG.parent.mkdir(parents=True, exist_ok=True)
+    line = f"{now_iso()} | {verdict:10s} | {cid} | {thema[:60]} | {reason[:220]}\n"
+    with GATE_LOG.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+
+
+def hard_check(cid: str, card: dict) -> tuple[bool, str]:
+    """Deterministic Stage-1 sanity check. Returns (ok, reason)."""
+    if not isinstance(card, dict):
+        return False, "Karte ist kein JSON-Objekt"
+    thema = str(card.get("thema") or "").strip()
+    karte = card.get("karte") if isinstance(card.get("karte"), dict) else {}
+    text = str(karte.get("text") or "").strip()
+    knoepfe = [str(k).lower() for k in (karte.get("knoepfe") or [])]
+    haengt = str(karte.get("haengt_daran") or "").strip().lower()
+
+    if len(thema) < 4:
+        return False, "Thema fehlt oder ist zu kurz (<4 Zeichen)"
+    if len(text) < 10:
+        return False, "Kartentext fehlt oder ist zu kurz (<10 Zeichen)"
+    if PLACEHOLDER_RE.search(thema) or PLACEHOLDER_RE.search(text):
+        return False, "Unersetzter Template-Platzhalter (<...>) im Kartentext"
+    if text.upper().startswith("FEHLER:") and any(k in ("ja", "approve") for k in knoepfe):
+        return False, "Fehlertext darf keine Ja/Freigeben-Entscheidungskarte sein"
+    if haengt in GENERIC_IMPACT_PHRASES and "was ändert sich" not in text.lower():
+        return False, f"Generischer Impact-Text ohne konkrete Wirkung ('{haengt}')"
+    return True, "ok"
+
+
+def _extract_json_obj(raw: str) -> dict | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    # Strip markdown code fences if present
+    s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.I)
+    s = re.sub(r"\s*```$", "", s)
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    m = re.search(r"\{.*\}", s, re.S)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return None
+
+
+def ai_review(cid: str, card: dict) -> dict:
+    """Stage-2 review via gemini-4-hydrogen-low (agy). Returns {verdict, reason, ...}."""
+    karte = card.get("karte") or {}
+    view = {
+        "id": cid,
+        "arm": card.get("arm", ""),
+        "quelle": card.get("quelle", ""),
+        "thema": card.get("thema", ""),
+        "text": str(karte.get("text") or "")[:1800],
+        "draft": str(karte.get("draft") or "")[:800],
+        "knoepfe": karte.get("knoepfe") or [],
+        "warum": karte.get("warum") or "",
+        "haengt_daran": karte.get("haengt_daran") or "",
+    }
+    prompt = (
+        f"Du bist das interne Qualitäts-Gate (Owner-Brille) für das Octo-Board von {OWNER_NAME} (Solo-Gründer, {ORG_NAME}).\n"
+        f"Prüfe diese Board-Karte BEVOR {OWNER_NAME} sie auf '1. AKTIONEN' sieht:\n"
+        f"{json.dumps(view, ensure_ascii=False, indent=2)}\n\n"
+        "Prüfkriterien:\n"
+        f"1. Versteht {OWNER_NAME} in 3 Sekunden, worum es geht (kurzes Deutsch, kein Konzern-Blabla)?\n"
+        "2. Ist klar erkennbar, was nach dem Klick REAL passiert?\n"
+        "3. Kein Theater / kein Schein-Button / kein unplausibler Widerspruch (z. B. sinnlose Beförderung ohne Verhaltensänderung, Fehlertext als Ja/Nein-Karte)?\n"
+        "4. Keine sensiblen Keys/Passwörter?\n\n"
+        "Antworte AUSSCHLIESSLICH mit gültigem JSON (ohne Markdown-Text drumherum):\n"
+        '{"verdict":"PASS"|"REWRITE"|"BLOCK","reason":"1 kurzer deutscher Satz",'
+        '"thema":"nur bei REWRITE, sonst leer","text":"nur bei REWRITE, sonst leer",'
+        '"haengt_daran":"nur bei REWRITE, sonst leer","warum":"nur bei REWRITE, sonst leer"}\n'
+        "Nutze PASS wenn die Karte klar & ehrlich ist. Nutze REWRITE wenn sie gut gemeint, aber unklar/wortreich ist. Nutze BLOCK wenn sie peinlich, sinnlos oder kaputt ist."
+    )
+    try:
+        r = subprocess.run(
+            [
+                AGY, "-p", prompt,
+                "--model", MODEL,
+                "--mode", "accept-edits",
+                "--settings", AGY_SETTINGS,
+                "--output-format", "text",
+                "--disable-slash-commands",
+                "--print-timeout", "45s",
+            ],
+            cwd=str(HOME / "projects/octo"),
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        parsed = _extract_json_obj(r.stdout or "")
+        if not parsed or str(parsed.get("verdict") or "").upper() not in ("PASS", "REWRITE", "BLOCK"):
+            return {"verdict": "SKIP", "reason": f"unparseable_ai_out(rc={r.returncode})"}
+        parsed["verdict"] = str(parsed["verdict"]).upper()
+        return parsed
+    except Exception as e:
+        return {"verdict": "SKIP", "reason": f"ai_err:{type(e).__name__}"}
+
+
+def post_card(cid: str, card: dict, use_ai: bool = True, dry_run: bool = False, allow_alarm: bool = False) -> tuple[str, str, dict]:
+    """Run 2-stage gate and (unless dry_run or BLOCK) write card to Firestore meldungen/<cid>.
+    Returns (verdict, reason, final_card).
+    """
+    thema = str(card.get("thema") or "")
+    ok, reason = hard_check(cid, card)
+    if not ok and not allow_alarm:
+        log_gate(cid, "BLOCK_HARD", reason, thema)
+        return "BLOCK", reason, card
+
+    final_card = json.loads(json.dumps(card))
+    verdict = "PASS"
+    v_reason = "hard_check_ok"
+
+    if use_ai:
+        res = ai_review(cid, final_card)
+        v = res.get("verdict", "SKIP")
+        v_reason = str(res.get("reason") or "").strip() or v
+        if v == "BLOCK" and not allow_alarm:
+            log_gate(cid, "BLOCK_AI", v_reason, thema)
+            return "BLOCK", v_reason, final_card
+        if v == "REWRITE":
+            k = final_card.setdefault("karte", {})
+            if (res.get("thema") or "").strip():
+                final_card["thema"] = str(res["thema"]).strip()[:110]
+            if (res.get("text") or "").strip():
+                k["text"] = str(res["text"]).strip()[:2400]
+            if (res.get("haengt_daran") or "").strip():
+                k["haengt_daran"] = str(res["haengt_daran"]).strip()[:220]
+            if (res.get("warum") or "").strip():
+                k["warum"] = str(res["warum"]).strip()[:220]
+            final_card["gate_verdict"] = "REWRITE"
+            final_card["gate_reason"] = v_reason[:200]
+            verdict = "REWRITE"
+        elif v == "PASS":
+            final_card["gate_verdict"] = "PASS"
+            verdict = "PASS"
+        else:
+            # Fail-open on transient AI timeout so real leads/alerts are never silently dropped
+            final_card["gate_verdict"] = "SKIP"
+            verdict = "SKIP"
+
+    log_gate(cid, verdict, v_reason, str(final_card.get("thema") or ""))
+    if not dry_run:
+        r = subprocess.run(
+            [TAFEL, "set", f"meldungen/{cid}", json.dumps(final_card, ensure_ascii=False)],
+            env=ENV, capture_output=True, text=True, check=False,
+        )
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or "").strip()[:200]
+            log_gate(cid, "TAFEL_ERR", err, str(final_card.get("thema") or ""))
+            return "ERROR", f"tafel set failed: {err}", final_card
+    return verdict, v_reason, final_card
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Closed-loop 2-stage Octo Card Quality Gate (gemini-4-hydrogen-low)")
+    ap.add_argument("card_id")
+    ap.add_argument("json_file", help="Path to card JSON file or '-' for stdin")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--no-ai", action="store_true")
+    ap.add_argument("--allow-alarm", action="store_true")
+    args = ap.parse_args()
+
+    raw = sys.stdin.read() if args.json_file == "-" else pathlib.Path(args.json_file).read_text(encoding="utf-8")
+    card = json.loads(raw)
+    verdict, reason, _ = post_card(
+        args.card_id, card,
+        use_ai=not args.no_ai,
+        dry_run=args.dry_run,
+        allow_alarm=args.allow_alarm,
+    )
+    print(f"octo-post-card [{args.card_id}]: {verdict} — {reason}")
+    if verdict == "BLOCK":
+        return 2
+    if verdict == "ERROR":
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

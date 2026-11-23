@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Universal deterministic goal checks for Octo's Goal-Loop (0 tokens).
+
+Exit codes (shared with octo-queue-worker process_until_done_goal):
+  0 = one-shot goal finished
+  3 = continuous goal healthy / in progress (keep watching, build earned autonomy)
+  2 = needs owner's manual action or proof (posts 1 card, pauses on waiting_for_owner)
+  1 = technical error / stale monitor (triggers autonomous self-heal)
+
+Usage:
+  octo-goal-check inbox|legal|content|ops
+"""
+import glob
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+HOME = pathlib.Path.home()
+TAFEL = str(HOME / ".local/share/octo/target/bin/tafel")
+CONFIG = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
+
+
+def _goal_cfg() -> dict:
+    try:
+        p = pathlib.Path(CONFIG).expanduser()
+        if p.exists():
+            return ((json.loads(p.read_text(encoding="utf-8")).get("core") or {}).get("goal_checks") or {})
+    except Exception:
+        pass
+    return {}
+
+
+GCFG = _goal_cfg()
+
+
+def _path(key: str, default: str) -> pathlib.Path:
+    return pathlib.Path(os.path.expanduser(str(GCFG.get(key) or default)))
+
+
+def _glob_str(key: str, default: str) -> str:
+    return os.path.expanduser(str(GCFG.get(key) or default))
+
+
+def _open_mail_cards() -> int:
+    env = dict(os.environ, OCTO_CONFIG=CONFIG)
+    r = subprocess.run([TAFEL, "list", "meldungen"], env=env, capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        return -1
+    n = 0
+    for ln in r.stdout.splitlines():
+        try:
+            m = json.loads(ln)
+        except Exception:
+            continue
+        if m.get("status") == "offen" and str(m.get("id") or "").startswith("mail-train-"):
+            n += 1
+    return n
+
+
+def _file_age_hours(path: pathlib.Path) -> float:
+    mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    return (datetime.now(timezone.utc) - mtime).total_seconds() / 3600.0
+
+
+def check_inbox() -> int:
+    sf = _path("inbox_status", "~/octo/goals/inbox/timer/status.json")
+    if not sf.exists():
+        print("ERROR: inbox/timer/status.json missing")
+        return 1
+    age_h = _file_age_hours(sf)
+    now_local = datetime.now()
+    in_active_hours = (7, 30) <= (now_local.hour, now_local.minute) <= (21, 30)
+    max_age = 1.5 if in_active_hours else 12.0
+    if age_h > max_age:
+        print(f"ERROR: mail-routing status.json veraltet ({age_h:.1f}h alt, Limit {max_age:.1f}h — Timer/Checksum prüfen!)")
+        return 1
+    st = json.loads(sf.read_text(encoding="utf-8"))
+    if not st.get("ok"):
+        print(f"ERROR: mail-routing status not ok: {st.get('note')}")
+        return 1
+    pending_dir = _path("inbox_pending_dir", "~/octo/goals/inbox/timer/pending-cards")
+    pending_files = len(list(pending_dir.glob("mail-train-*.json"))) if pending_dir.exists() else 0
+    open_board = _open_mail_cards()
+    if open_board < 0:
+        print("ERROR: tafel list meldungen fehlgeschlagen — Inbox-Status unbekannt")
+        return 1
+    unclarified = open_board + pending_files
+    if unclarified > 0:
+        print(f"Inbox: {unclarified} offene Mail-Karte(n) auf 1. AKTIONEN (Board={open_board}, Pending={pending_files})")
+        return 3
+    print(f"Inbox sauber: 0 ungeklärte Mails (frisch, {int(age_h*60)}min alt)")
+    return 3
+
+
+def check_legal() -> int:
+    kf = _path("legal_kpi", "~/octo/goals/finance-legal/kpi.json")
+    if not kf.exists():
+        print("ERROR: finance-legal/kpi.json missing")
+        return 1
+    age_h = _file_age_hours(kf)
+    if age_h > 30:
+        print(f"ERROR: finance-legal/kpi.json veraltet ({age_h:.0f}h alt — legal-growth Timer prüfen!)")
+        return 1
+    data = json.loads(kf.read_text(encoding="utf-8"))
+    by_id = {k.get("id"): k for k in data.get("kpis") or []}
+    open_rec = int((by_id.get("receipts-open") or {}).get("value") or 0)
+    dl = (by_id.get("deadline-next") or {}).get("value") or "?"
+    note = (by_id.get("receipts-open") or {}).get("note") or ""
+    if open_rec == 0:
+        print(f"Legal/Finance grün: 0 offene Belege · nächste Frist {dl}")
+        return 3
+    days_left = 999
+    try:
+        d, m, y = [int(x) for x in str(dl).split(".")]
+        days_left = (datetime(y, m, d, tzinfo=timezone.utc) - datetime.now(timezone.utc)).days
+    except Exception:
+        pass
+    print(f"Legal/Finance: {open_rec} offene Belege (Beweis: PDF in Drive eingang) · Frist {dl} ({days_left}d) · {note[:80]}")
+    return 2 if (open_rec >= 15 or days_left <= 21) else 3
+
+
+def check_content() -> int:
+    logs = sorted(glob.glob(_glob_str("content_log_glob", "~/octo/goals/content/logs/supply_*.log")))
+    posts = None
+    if logs:
+        latest = pathlib.Path(logs[-1])
+        age_h = _file_age_hours(latest)
+        if age_h > 108:
+            print(f"ERROR: supply log veraltet ({age_h:.0f}h alt)")
+            return 1
+        m = re.search(r"Content:\s*(\d+)\s+LinkedIn post", latest.read_text(encoding="utf-8", errors="replace"))
+        if m:
+            posts = int(m.group(1))
+    if posts is None:
+        print("ERROR: could not read LinkedIn content buffer count from supply log")
+        return 1
+    if posts < 2:
+        print(f"LinkedIn Content unter Ziel: nur {posts} Post(s) für die nächsten 5 Sendetage (Ziel >= 2) — bitte Post freigeben")
+        return 2
+    print(f"LinkedIn Content grün: {posts} Posts für die nächsten 5 Sendetage geplant")
+    return 3
+
+
+def check_ops() -> int:
+    label = str(GCFG.get("ops_label") or "System")
+    hfiles = sorted(glob.glob(_glob_str("ops_health_glob", "~/octo/goals/ops/health_*.json")))
+    if not hfiles:
+        print(f"ERROR: no {label} health JSON found")
+        return 1
+    latest_h = pathlib.Path(hfiles[-1])
+    if _file_age_hours(latest_h) > 30:
+        print(f"ERROR: {label} health JSON veraltet ({_file_age_hours(latest_h):.0f}h alt)")
+        return 1
+    h = json.loads(latest_h.read_text(encoding="utf-8"))
+    run = h.get("run") or {}
+    findings = h.get("findings") or []
+    if run.get("exit") != 0 or findings:
+        print(f"ALARM: {label} prod health failed (exit={run.get('exit')}, findings={len(findings)}) — sofort prüfen!")
+        return 2
+    sf = _path("support_kpi", "~/octo/goals/support/kpi.json")
+    if not sf.exists():
+        print("ERROR: support/kpi.json missing — support-daily prüfen!")
+        return 1
+    if _file_age_hours(sf) > 30:
+        print(f"ERROR: support/kpi.json veraltet ({_file_age_hours(sf):.0f}h alt — support-daily prüfen!)")
+        return 1
+    tickets = 0
+    sdata = json.loads(sf.read_text(encoding="utf-8"))
+    for k in sdata.get("kpis") or []:
+        if k.get("id") == "tickets-open":
+            tickets = int(k.get("value") or 0)
+    if tickets > 0:
+        print(f"Support: {tickets} offene(s) Kundenticket(s) warten auf 1-Klick-Antwort")
+        return 2
+    print(f"{label} Ops & Support grün: prod {h.get('checked', 0)}/{h.get('checked', 0)} OK · 0 offene Tickets")
+    return 3
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 1
+    kind = sys.argv[1].strip().lower()
+    fn = {"inbox": check_inbox, "legal": check_legal, "content": check_content, "ops": check_ops}.get(kind)
+    if not fn:
+        print(f"unknown check: {kind}")
+        return 1
+    return fn()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

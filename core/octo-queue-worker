@@ -1,0 +1,1078 @@
+#!/usr/bin/env python3
+"""octo-queue-worker: single round-trip queue processor (0 dead ends).
+
+Processes:
+1. Firestore `queue/*` events (one-shot pending + universal `until_done` goal loops)
+2. Decided `meldungen/*` (mail-train-* and other arm cards) with status=="erledigt" and not applied
+3. Open `chat/*` `[TRAINING ...]` feedback messages
+"""
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+HOME = pathlib.Path.home()
+TAFEL = str(HOME / ".local/share/octo/target/bin/tafel")
+POST_CARD = str(HOME / ".local/bin/octo-post-card")
+OCTO_MAIL = str(HOME / ".local/bin/octo-mail")
+AGY = str(HOME / ".local/bin/agy")
+AGY_SETTINGS = str(HOME / "projects/octo/queue-agy-settings.json")
+CONFIG = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
+ENV = dict(os.environ, OCTO_CONFIG=CONFIG)
+
+GOLDEN_FILE = HOME / "projects/octo/goals/inbox/golden_tests.jsonl"
+STYLE_MEMORY_FILE = HOME / "projects/octo/style_memory.jsonl"
+STYLE_GUIDE_FILE = HOME / "projects/octo/style_guide_learned.md"
+FEEDBACK_LOG = HOME / "projects/octo/queue_feedback.log"
+AUTONOMY_FILE = HOME / "projects/octo/autonomy.json"
+LEARNED_RULES_FILE = HOME / "projects/octo/learned_rules.md"
+RETRY_FILE = HOME / "projects/octo/retry_state.json"
+ROUTINE_TARGET = 5
+
+
+def _load_instance_cfg() -> dict:
+    try:
+        p = pathlib.Path(CONFIG).expanduser()
+        if p.exists():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+INSTANCE_CFG = _load_instance_cfg()
+CORE_CFG = INSTANCE_CFG.get("core") or {}
+ORG_NAME = str(CORE_CFG.get("org_name") or INSTANCE_CFG.get("title") or "Octo")
+OWNER_NAME = str(CORE_CFG.get("owner_name") or "Owner")
+BOARD_URL = str(INSTANCE_CFG.get("url") or "Octo Board")
+
+
+def _load_private_hooks():
+    mod_path = CORE_CFG.get("private_hooks_module")
+    if not mod_path:
+        return None
+    p = pathlib.Path(os.path.expanduser(str(mod_path)))
+    if not p.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("octo_private_hooks", str(p))
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    except Exception as e:
+        print(f"[octo-queue-worker] private_hooks load warn: {e}", file=sys.stderr)
+    return None
+
+
+PRIVATE_HOOKS = _load_private_hooks()
+
+DEFAULT_JOB_POLICY = {
+    "mail-triage": {
+        "auto": "Spur A: eindeutig gelernte Routine-Mails archivieren & labeln (nie senden, nie löschen)",
+        "click": "Spur B/C: neue Absender, Leads, Rückfragen & Antwort-Entwürfe",
+        "sources": ["projects/octo/learned_rules.md [mail-triage]", "projects/octo/goals/inbox/timer/routing.md"],
+    },
+    "sales-outreach": {
+        "auto": "Sync & Draft-Erstellung in Gmail-Entwürfen",
+        "click": "Jeder externe Mail- oder DM-Versand (max. Stufe 2)",
+        "sources": ["JOB_MAX_STAGE=2"],
+    },
+    "linkedin-content": {
+        "auto": "Buffer-Status-Check & Stil-Diff-Lernen",
+        "click": "Post-Freigabe & Terminplanung",
+        "sources": ["octo-queue-worker", "projects/octo/style_guide_learned.md"],
+    },
+    "legal-finance": {
+        "auto": "Fristen-Check & Beleg-Vorprüfung",
+        "click": "Überweisungen & rechtliche Freigaben (max. Stufe 2)",
+        "sources": ["JOB_MAX_STAGE=2"],
+    },
+    "support-tickets": {
+        "auto": "Ticket-Eingang überwachen",
+        "click": "Jede Kundenantwort als 1-Klick-Entwurf (max. Stufe 2)",
+        "sources": ["JOB_MAX_STAGE=2"],
+    },
+}
+JOB_POLICY = {**DEFAULT_JOB_POLICY, **(CORE_CFG.get("job_policy") or {})}
+
+DEFAULT_JOB_MAX_STAGE = {
+    "sales-outreach": 2,
+    "legal-finance": 2,
+    "support-tickets": 2,
+    "mail-triage": 3,
+    "linkedin-content": 3,
+}
+JOB_MAX_STAGE = {**DEFAULT_JOB_MAX_STAGE, **(CORE_CFG.get("job_max_stage") or {})}
+BOARD_OUT_ARM_MAP = {
+    "content": "Marketing", "marketing": "Marketing",
+    "finance-legal": "Legal", "support": "Support", "inbox": "Mail",
+    **(CORE_CFG.get("board_out_arm_map") or {}),
+}
+ROLE_ROUTES = CORE_CFG.get("role_routes") or [
+    {"keywords": ["legal", "steuer", "rechnung", "invoice", "finanz"], "dir": "octo/goals/finance-legal", "name": "Legal"},
+    {"keywords": ["marketing", "post", "artikel", "visual", "blog"], "dir": "octo/goals/content", "name": "Marketing"},
+]
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def tafel(*args) -> tuple[int, str, str]:
+    try:
+        r = subprocess.run([TAFEL, *args], env=ENV, capture_output=True, text=True, timeout=30, check=False)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "tafel timed out after 30s"
+
+
+def post_board_card(cid: str, card: dict, allow_alarm: bool = False) -> tuple[int, str]:
+    """Post a new card to 1. AKTIONEN through the optional quality gate."""
+    cmd = [POST_CARD, cid, "-"]
+    if allow_alarm:
+        cmd.append("--allow-alarm")
+    if pathlib.Path(POST_CARD).exists():
+        r = subprocess.run(cmd, input=json.dumps(card, ensure_ascii=False), env=ENV, capture_output=True, text=True, timeout=75, check=False)
+        return r.returncode, (r.stdout or r.stderr or "").strip()
+    rc, out, err = tafel("set", f"meldungen/{cid}", json.dumps(card, ensure_ascii=False))
+    return rc, (out or err).strip()
+
+
+def list_col(col: str) -> list[dict]:
+    rc, out, _ = tafel("list", col)
+    if rc != 0:
+        return []
+    docs = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            docs.append(json.loads(line))
+        except Exception:
+            pass
+    return docs
+
+
+def enqueue_bus_task(arm: str, task_txt: str, card_id: str = "", card_thema: str = "") -> str:
+    """Single central Bus Queue (`Firestore queue/*`)."""
+    qid = f"q-{int(time.time() * 1000)}"
+    tafel("set", f"queue/{qid}", json.dumps({
+        "id": qid, "type": "board_note_task", "status": "pending", "created_at": now_iso(),
+        "payload": {"arm": arm, "task": task_txt, "card_id": card_id, "card_thema": card_thema},
+    }, ensure_ascii=False))
+    return f"queue->{qid}"
+
+
+def append_golden(record: dict) -> None:
+    GOLDEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(GOLDEN_FILE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def log_feedback(msg: str) -> None:
+    FEEDBACK_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(FEEDBACK_LOG, "a", encoding="utf-8") as fh:
+        fh.write(f"{now_iso()} | {msg}\n")
+
+
+def load_json(path: pathlib.Path, default):
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return default
+
+
+def save_json(path: pathlib.Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def parse_learned_rules() -> list[dict]:
+    out: list[dict] = []
+    if not LEARNED_RULES_FILE.exists():
+        return out
+    for ln in LEARNED_RULES_FILE.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^- \*\*(?:\[([a-z0-9-]+)\]\s*)?WENN:\*\*\s*(.+?)\s*→\s*\*\*DANN:\*\*\s*(.+)$", ln.strip())
+        if m:
+            out.append({"job": (m.group(1) or "mail-triage").strip(), "when": m.group(2).strip(), "then": m.group(3).strip()})
+    return out
+
+
+def sync_job_rules() -> None:
+    rules = parse_learned_rules()
+    by_job: dict[str, list[dict]] = {}
+    for r in rules:
+        by_job.setdefault(r["job"], []).append({"when": r["when"], "then": r["then"]})
+    payload = {
+        "updated_at": now_iso(),
+        "jobs": {
+            k: {"auto": v["auto"], "click": v["click"], "sources": v["sources"], "learned_rules": by_job.get(k, [])}
+            for k, v in JOB_POLICY.items()
+        },
+    }
+    try:
+        tafel("set", "system/job_rules", json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def record_learned_rule(when_txt: str, then_txt: str, job_key: str = "mail-triage") -> str:
+    w = re.sub(r"\s+", " ", (when_txt or "").strip())[:140]
+    t = re.sub(r"\s+", " ", (then_txt or "").strip())[:200]
+    jk = (job_key or "mail-triage").strip()
+    if not w or not t:
+        return ""
+    header = (
+        f"# Gelernte Regeln — {ORG_NAME} (KI-Gedächtnis, max. 20 Zeilen)\n\n"
+        "Die KI liest diese Liste bei jedem Mail-Lauf vollständig mit.\n"
+        "Neue Situationen landen als `WENN → DANN`-Karte auf dem Board (ohne den Routine-Zähler zurückzusetzen).\n\n"
+    )
+    existing = [r for r in parse_learned_rules() if not (r["job"] == jk and r["when"].lower() == w.lower())]
+    existing.append({"job": jk, "when": w, "then": t})
+    existing = existing[-20:]
+    body = "\n".join(f"- **[{r['job']}] WENN:** {r['when']} → **DANN:** {r['then']}" for r in existing) + "\n"
+    LEARNED_RULES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    LEARNED_RULES_FILE.write_text(header + body, encoding="utf-8")
+    try:
+        tafel("set", "system/learned_rules", json.dumps({"updated_at": now_iso(), "rules": existing}, ensure_ascii=False))
+    except Exception:
+        pass
+    sync_job_rules()
+    return f"rule_saved({len(existing)})"
+
+
+def autonomy_key_for_card(m: dict) -> str:
+    cid = str(m.get("id") or "").lower()
+    arm = str(m.get("arm") or "").lower()
+    if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "autonomy_key_override"):
+        ov = PRIVATE_HOOKS.autonomy_key_override(cid, arm)
+        if ov:
+            return ov
+    if arm == "sales" or cid.startswith("outreach-"):
+        return "sales-outreach"
+    if cid.startswith("mail-") or arm == "mail":
+        return "mail-triage"
+    if arm == "marketing" or cid.startswith(("post-", "linkedin-")):
+        return "linkedin-content"
+    if arm == "support" or cid.startswith("ticket-"):
+        return "support-tickets"
+    if arm in ("finance", "legal"):
+        return "legal-finance"
+    clean = re.sub(r"[^a-z0-9]+", "-", arm).strip("-")
+    return clean or "ops"
+
+
+def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_situation: bool = False) -> dict:
+    """2-class Earned Autonomy tracker: 5/5 clean routines -> Autopilot ready; new situations don't reset streak."""
+    state = load_json(AUTONOMY_FILE, {})
+    max_st = JOB_MAX_STAGE.get(job_key, 3)
+    entry = state.get(job_key) or {"stage": 1, "streak": 0, "max_stage": max_st, "golden_tests": 0, "learned_rules": 0}
+    entry["max_stage"] = max_st
+    entry["golden_tests"] = entry.get("golden_tests", 0) + 1
+    demoted = False
+    promo_ready = False
+
+    if is_new_situation and approved:
+        entry["learned_rules"] = entry.get("learned_rules", 0) + 1
+    elif approved and not has_correction:
+        entry["streak"] = entry.get("streak", 0) + 1
+        if entry["stage"] < max_st and entry["streak"] >= ROUTINE_TARGET:
+            promo_ready = True
+    else:
+        entry["streak"] = 0
+        if entry["stage"] == 3:
+            entry["stage"] = 2
+            demoted = True
+
+    entry["updated_at"] = now_iso()
+    state[job_key] = entry
+    save_json(AUTONOMY_FILE, state)
+    tafel("set", "system/autonomy", json.dumps(state, ensure_ascii=False))
+
+    if demoted:
+        tafel("set", f"meldungen/alert-demote-{job_key}", json.dumps({
+            "arm": "Ops",
+            "thema": f"ALARM: Job '{job_key}' zurückgestuft auf Stufe 2 (1-Klick)",
+            "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "dead-mans-switch",
+            "karte": {
+                "typ": "text",
+                "text": f"Job '{job_key}' hatte eine Korrektur/Ablehnung auf Stufe 3 und wurde automatisch auf Stufe 2 (1-Klick) zurückgestuft.",
+                "knoepfe": ["ok"], "warum": "Automatischer Schutz (Demotion)", "haengt_daran": "Verhindert weitere autonome Fehler",
+            },
+        }, ensure_ascii=False))
+
+    stage_change = {
+        ("mail-triage", 3): (
+            "Spur A (eindeutig gelernte Routine-Mails aus learned_rules.md & routing.md) läuft künftig im Autopilot (archiviert & labelt ohne Karte).",
+            "Neue Absender, Leads, Rückfragen und Antwort-Entwürfe bleiben IMMER 1-Klick. Bei einem Fehler fällt mail-triage sofort zurück auf 1-Klick.",
+        ),
+    }
+    if promo_ready:
+        next_stage = 3 if (job_key == "mail-triage" and entry["stage"] < 3) else entry["stage"] + 1
+        change = stage_change.get((job_key, next_stage))
+        if change:
+            what_changes, stays_click = change
+            post_board_card(f"promo-{job_key}-s{next_stage}", {
+                "arm": "Ops",
+                "thema": f"Autopilot bereit: '{job_key}' → Stufe {next_stage}",
+                "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "autonomy-promo",
+                "karte": {
+                    "typ": "text",
+                    "text": (
+                        f"Job '{job_key}' lief {entry['streak']}× in Folge sauber ohne Korrektur ({entry['golden_tests']} geprüfte Fälle).\n\n"
+                        f"Was ändert sich real nach deinem Klick:\n{what_changes}\n\n"
+                        f"Was bleibt sicher 1-Klick:\n{stays_click}"
+                    ),
+                    "knoepfe": ["ja", "nein"],
+                    "warum": "5/5 saubere Routinen erreicht (echte Betriebsart-Umstellung)",
+                    "haengt_daran": what_changes,
+                },
+            })
+    return entry
+
+
+def check_dead_mans_switch(meldungen: list[dict] | None = None) -> int:
+    """Live Dead-Man's Switch: failed systemd user units (+ optional private checks), auto-retry once, auto-resolve."""
+    retries = load_json(RETRY_FILE, {})
+    existing = {m.get("id"): m for m in (meldungen if meldungen is not None else list_col("meldungen"))}
+    actions = 0
+    active_issues: dict[str, tuple[str, str, str, str | None]] = {}
+
+    r = subprocess.run(["systemctl", "--user", "--failed", "--no-legend", "--plain"], capture_output=True, text=True, check=False)
+    for line in (r.stdout or "").splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        unit = parts[0]
+        if not (unit.startswith("octo") or unit.startswith("mail")) or unit == "octo-queue-worker.service":
+            continue
+        aid = "alert-" + unit.replace("@", "-").replace(".service", "")
+        if retries.get(unit, 0) < 1:
+            retries[unit] = retries.get(unit, 0) + 1
+            subprocess.run(["systemctl", "--user", "start", "--no-block", unit], check=False)
+            log_feedback(f"AUTO-RETRY [{unit}] attempt={retries[unit]}")
+            actions += 1
+        else:
+            arm = "Sales" if "sales" in unit else ("Mail" if "mail" in unit else "Ops")
+            active_issues[aid] = (arm, f"ALARM (FEHLER): {unit}", f"Systemd-Job {unit} ist nach Auto-Retry weiterhin fehlgeschlagen.", unit)
+
+    failed_units = {l.split()[0] for l in (r.stdout or "").splitlines() if l.split()}
+    for u in list(retries.keys()):
+        if u.endswith(".service") and u not in failed_units:
+            retries.pop(u, None)
+
+    if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "check_private_dead_mans_switch"):
+        active_issues.update(PRIVATE_HOOKS.check_private_dead_mans_switch(existing, retries, load_json))
+
+    for aid, (arm, thema, reason, unit) in active_issues.items():
+        if aid not in existing or existing[aid].get("status") != "offen":
+            extra_fields = (
+                PRIVATE_HOOKS.dead_man_extra_fields(aid, retries)
+                if (PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "dead_man_extra_fields"))
+                else {}
+            )
+            card = {
+                "arm": arm, "thema": thema[:110], "status": "offen", "braucht": "klick",
+                "erstellt": now_iso(), "quelle": "dead-mans-switch", "unit": unit or "",
+                **(extra_fields or {}),
+                "karte": {
+                    "typ": "text",
+                    "text": f"{reason}\n\nAktion: 'retry' startet den Job neu (falls Systemd-Job), 'ignore' quittiert die Meldung.",
+                    "knoepfe": ["retry", "ignore"] if unit else ["ok"],
+                    "warum": "Dead-Man's Switch: kein stilles Versagen im Hintergrund",
+                    "haengt_daran": f"Zuverlässigkeit von {arm}",
+                },
+            }
+            tafel("set", f"meldungen/{aid}", json.dumps(card, ensure_ascii=False))
+            log_feedback(f"DEAD-MAN-ALERT [{aid}]: {reason}")
+            actions += 1
+
+    for cid, m in existing.items():
+        if m.get("quelle") == "dead-mans-switch" and cid.startswith("alert-") and not cid.startswith("alert-demote-"):
+            if m.get("status") == "offen" and cid not in active_issues:
+                tafel("update", f"meldungen/{cid}", json.dumps({
+                    "status": "erledigt", "ergebnis": "auto_resolved", "resolved_at": now_iso(),
+                }, ensure_ascii=False))
+                log_feedback(f"DEAD-MAN-RESOLVED [{cid}]")
+                actions += 1
+
+    save_json(RETRY_FILE, retries)
+    return actions
+
+
+def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, brief: str) -> str:
+    """Execute an E2E role step via agy (read-only/drafts, never send/delete/pay) and post a result card."""
+    prompt = (
+        f"Du bist der E2E-Agent für {role_name} ({ORG_NAME}, Arbeitsordner: {role_dir}).\n"
+        "WICHTIG: Niemals Mails senden, niemals löschen, nichts bezahlen. Arbeite die folgende Aufgabe E2E aus und liefere ein konkretes, entscheidungsreifes Ergebnis auf Deutsch (max. 12 Zeilen):\n"
+        "- Kurzbefund (Fakten aus Dateien/Kontext)\n"
+        "- Konkrete Empfehlung (Option A / Option B)\n"
+        "- Was passiert nach Klick auf 'Freigeben'\n\n"
+        f"Aufgabe:\n{brief}\n"
+    )
+    r = subprocess.run(
+        [AGY, "-p", prompt, "--model", "gemini-4-neon-low", "--mode", "accept-edits",
+         "--settings", AGY_SETTINGS, "--output-format", "text", "--disable-slash-commands"],
+        cwd=str(HOME / "projects" / role_dir), capture_output=True, text=True, timeout=240, check=False,
+    )
+    result_text = (r.stdout or "").strip()[:2200]
+    if not result_text:
+        err_hint = (r.stderr or "").strip()[:240]
+        log_feedback(f"ERROR e2e_role_step {role_name} ({card_id}) rc={r.returncode}: {err_hint}")
+        raise RuntimeError(f"e2e_role_step {role_name} empty output (rc={r.returncode}): {err_hint}")
+    out_card = {
+        "arm": role_name, "thema": f"Ergebnis ({role_name}): {thema}"[:110],
+        "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "queue-e2e",
+        "karte": {
+            "typ": "text", "text": result_text, "knoepfe": ["ja", "nein"],
+            "warum": f"Automatische E2E-Ausarbeitung nach deiner Freigabe ({card_id})",
+            "haengt_daran": "Nächster Schritt nach deiner Entscheidung",
+        },
+    }
+    res_id = f"e2e-{card_id}"
+    rc, msg = post_board_card(res_id, out_card)
+    if rc == 2:
+        log_feedback(f"CARD GATE BLOCKED [{res_id}]: {msg}")
+        return f"blocked_by_gate->{res_id}"
+    return f"e2e_card->{res_id}"
+
+
+def _helpers() -> dict:
+    return {"tafel": tafel, "now_iso": now_iso, "log_feedback": log_feedback, "run_e2e_role_step": run_e2e_role_step}
+
+
+def process_mail_card(m: dict) -> str:
+    cid = m["id"]
+    msg_id = cid.removeprefix("mail-train-")
+    ergebnis = (m.get("ergebnis") or "").lower()
+    notiz = (m.get("notiz") or "").strip()
+    thema = m.get("thema") or cid
+    text = ((m.get("karte") or {}).get("text") or "")
+    rule_then = (m.get("rule_then") or "").strip()
+    actions_taken = []
+
+    if ergebnis in ("ja", "approve", "done"):
+        # Honor owner's edited `rule_then` FIRST so changing "Archivieren" -> "In Inbox lassen" never archives!
+        effective = rule_then.lower() if rule_then else (thema + " " + text).lower()
+        low_t = (thema + " " + text).lower()
+        keep_in_inbox = any(k in effective for k in (
+            "in inbox", "inbox lassen", "behalten", "nicht archivieren", "kein archivieren", "nicht aus inbox",
+        ))
+        wants_archive = (not keep_in_inbox) and ("archivieren" in effective or "aus inbox" in effective)
+
+        if wants_archive and "linkedin" in low_t:
+            r = subprocess.run([OCTO_MAIL, "label", msg_id, "--add", "Agent/Sales", "--add", "Agent/Seen", "--remove", "INBOX"], capture_output=True, text=True, check=False)
+            actions_taken.append("archived+Agent/Sales" if r.returncode == 0 else f"label_err:{r.returncode}")
+        elif wants_archive:
+            extra_lbl = PRIVATE_HOOKS.extra_archive_label(low_t) if (PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "extra_archive_label")) else None
+            if not extra_lbl:
+                extra_lbl = "Agent/Admin" if any(k in low_t for k in ("google", "security", "alert", "invoice")) else "Agent/FYI"
+            r = subprocess.run([OCTO_MAIL, "label", msg_id, "--add", extra_lbl, "--add", "Agent/Seen", "--remove", "INBOX"], capture_output=True, text=True, check=False)
+            actions_taken.append(f"archived+{extra_lbl}" if r.returncode == 0 else f"label_err:{r.returncode}")
+        elif not keep_in_inbox and PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "handle_private_mail_card"):
+            priv_res = PRIVATE_HOOKS.handle_private_mail_card(m, low_t, _helpers())
+            actions_taken.append(priv_res or "confirmed_in_inbox")
+        else:
+            actions_taken.append("confirmed_in_inbox")
+
+    append_golden({
+        "ts": now_iso(), "card_id": cid, "msg_id": msg_id, "thema": thema,
+        "owner_decision": ergebnis, "owner_note": notiz, "proposal": text[:600], "actions_taken": actions_taken,
+    })
+    st = record_style_correction(m)
+    if st:
+        actions_taken.append(st)
+    gd = save_gmail_draft_if_requested(m)
+    if gd:
+        actions_taken.append(gd)
+    warum_txt = ((m.get("karte") or {}).get("warum") or "").lower()
+    is_new_situation = bool(notiz.startswith("REGEL:") or re.search(r"\b(unbekannt|neu|neue|neuer|erstmalig|first time)\b", warum_txt))
+    if ergebnis in ("ja", "approve", "done") and notiz.startswith("REGEL:"):
+        rl = record_learned_rule(thema, notiz.removeprefix("REGEL:").strip(), job_key="mail-triage")
+        if rl:
+            actions_taken.append(rl)
+    update_autonomy("mail-triage", approved=(ergebnis in ("ja", "approve", "done")), has_correction=bool(notiz or st), is_new_situation=is_new_situation)
+    if notiz:
+        log_feedback(f"MAIL NOTE [{cid}] ({ergebnis}): {notiz}")
+    return ", ".join(actions_taken) or f"recorded({ergebnis})"
+
+
+def record_style_correction(m: dict) -> str:
+    k = m.get("karte") or {}
+    ai_draft = (k.get("draft") or "").strip()
+    owner_final = (m.get("text_neu") or "").strip()
+    notiz = (m.get("notiz") or "").strip()
+    if not ai_draft or (not owner_final and not notiz):
+        return ""
+    changed = bool(owner_final and owner_final != ai_draft)
+    if not changed and not notiz:
+        return ""
+
+    STYLE_MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "ts": now_iso(), "card_id": m.get("id", ""), "arm": m.get("arm", ""),
+        "category": m.get("style_category") or m.get("quelle") or "general",
+        "thema": m.get("thema", ""), "decision": m.get("ergebnis", ""),
+        "changed": changed, "note": notiz,
+        "ai_draft": ai_draft[:1800], "owner_final": (owner_final or ai_draft)[:1800],
+    }
+    with STYLE_MEMORY_FILE.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    rows = []
+    for line in STYLE_MEMORY_FILE.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            pass
+    md = [
+        f"# Learned Voice & Style Guide — {OWNER_NAME} ({ORG_NAME})", "",
+        f"Model- & harness-neutral few-shot corrections from real edits on `{BOARD_URL}`.",
+        "Avoid generic AI clichés. Match the exact brevity and tone below.", "",
+    ]
+    for idx, r in enumerate(reversed(rows[-8:]), 1):
+        md.append(f"## Example {idx} ({r.get('category','general')} · {r.get('ts','')[:10]})")
+        if r.get("note"):
+            md.append(f"- **Rule/Note:** {r['note']}")
+        if r.get("changed"):
+            final_txt = r.get("owner_final") or next((v for k, v in r.items() if k.endswith("_final") and v), "")
+            md.append(f"- **AI Draft (avoid):** {r['ai_draft'][:400].replace(chr(10), ' / ')}")
+            md.append(f"- **Final (target):** {final_txt[:400].replace(chr(10), ' / ')}")
+        md.append("")
+    STYLE_GUIDE_FILE.write_text("\n".join(md), encoding="utf-8")
+    log_feedback(f"STYLE LEARNED [{m.get('id','')}] changed={changed} note={notiz[:80]}")
+    return "style_learned"
+
+
+def save_gmail_draft_if_requested(m: dict) -> str:
+    to_addr = (m.get("draft_to") or "").strip()
+    ergebnis = (m.get("ergebnis") or "").lower()
+    if not to_addr or ergebnis not in ("ja", "draft", "approve"):
+        return ""
+    body = (m.get("text_neu") or (m.get("karte") or {}).get("draft") or "").strip()
+    if not body:
+        return ""
+    subj = (m.get("draft_subject") or m.get("thema") or "Re:").strip()
+    cmd = [OCTO_MAIL, "draft", "--to", to_addr, "--subject", subj, "--body", body]
+    if m.get("draft_thread_id"):
+        cmd.extend(["--thread-id", str(m["draft_thread_id"])])
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if r.returncode == 0:
+        log_feedback(f"GMAIL DRAFT SAVED [{m.get('id','')}] -> {to_addr}")
+        if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "sync_crm"):
+            PRIVATE_HOOKS.sync_crm(email=to_addr, event="email_drafted", status="Drafted", direction="outbound", note=f"Gmail-Entwurf: {subj[:80]}")
+        return f"gmail_draft->{to_addr}"
+    log_feedback(f"ERROR gmail_draft [{m.get('id','')}] rc={r.returncode}: {(r.stderr or '')[:120]}")
+    return f"gmail_draft_err:{r.returncode}"
+
+
+def push_buffer_if_requested(m: dict) -> str:
+    if not m.get("buffer_push"):
+        return ""
+    if is_emergency_stopped("linkedin-posting"):
+        return "blocked_by_stopp:linkedin-posting"
+    ergebnis = (m.get("ergebnis") or "").lower()
+    if ergebnis not in ("now", "queue", "ja", "approve", "done", "draft"):
+        return ""
+    k = m.get("karte") or {}
+    body = (m.get("text_neu") or k.get("draft") or "").strip()
+    if not body:
+        return ""
+    img_url = (k.get("bild_url") or k.get("bild") or "").strip()
+    due_at = (m.get("buffer_due_at") or "").strip()
+    if ergebnis == "now":
+        mode, save_draft = "shareNow", "false"
+    elif ergebnis == "draft":
+        mode, save_draft = "addToQueue", "true"
+    elif due_at:
+        mode, save_draft = "customScheduled", "false"
+    else:
+        mode, save_draft = "addToQueue", "false"
+    try:
+        sys.path.insert(0, str(HOME / "projects/octo/goals/content/tools"))
+        import buffer_push as bp
+        c = bp.config()
+        key = bp.read_key(c)
+        due_part = f",dueAt:{bp.gq(due_at)}" if (mode == "customScheduled" and due_at) else ""
+        assets_part = f",assets:[{{image:{{url:{bp.gq(img_url)}}}}}]" if img_url else ""
+        q = (
+            f"mutation{{createPost(input:{{text:{bp.gq(body)},channelId:{bp.gq(c['channel_id'])},"
+            f"schedulingType:automatic,mode:{mode}{due_part},saveToDraft:{save_draft}{assets_part}}})"
+            "{... on PostActionSuccess{post{id status dueAt}} ... on MutationError{message}}}"
+        )
+        res = bp.call(key, q)
+        cp = (res.get("data") or {}).get("createPost") or {}
+        pid = (cp.get("post") or {}).get("id")
+        if pid:
+            log_feedback(f"BUFFER {mode.upper()} [{m.get('id','')}] -> post={pid} (img={bool(img_url)})")
+            return f"buffer_{mode}->{pid}"
+        err = cp.get("message") or str(res)[:120]
+        log_feedback(f"ERROR buffer_push [{m.get('id','')}]: {err}")
+        return f"buffer_err:{err[:60]}"
+    except Exception as e:
+        log_feedback(f"ERROR buffer_push [{m.get('id','')}]: {e}")
+        return f"buffer_err:{e}"
+
+
+def process_other_card(m: dict) -> str:
+    cid = m["id"]
+    arm = (m.get("arm") or "ceo").lower()
+    ergebnis = m.get("ergebnis") or ""
+    notiz = (m.get("notiz") or "").strip()
+    thema = m.get("thema") or cid
+    actions = []
+
+    for fn in (record_style_correction, save_gmail_draft_if_requested, push_buffer_if_requested):
+        res = fn(m)
+        if res:
+            actions.append(res)
+
+    if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "handle_private_other_card"):
+        actions.extend(PRIVATE_HOOKS.handle_private_other_card(m, ergebnis, _helpers()))
+
+    if m.get("quelle") == "marketing-draft" and ergebnis in ("done", "ja", "approve"):
+        pq_dir = HOME / "projects/octo/goals/content/publish_queue"
+        pq_dir.mkdir(parents=True, exist_ok=True)
+        final_post = (m.get("text_neu") or (m.get("karte") or {}).get("draft") or "").strip()
+        if final_post:
+            out_md = pq_dir / f"{cid}.md"
+            out_md.write_text(f"# {thema}\n\nStatus: approved ({now_iso()})\n\n{final_post}\n", encoding="utf-8")
+            log_feedback(f"PUBLISH QUEUE SAVED [{cid}] -> {out_md}")
+            actions.append(f"publish_queue->{out_md.name}")
+
+    if notiz:
+        qref = enqueue_bus_task(arm, f"Board-Kommentar zu '{thema}' ({ergebnis}): {notiz}", card_id=cid, card_thema=thema)
+        log_feedback(f"CARD NOTE [{cid}] -> {qref}: {notiz}")
+        actions.append(qref)
+
+    if m.get("quelle") == "autonomy-promo" and cid.startswith("promo-"):
+        pm = re.match(r"^promo-([a-z0-9-]+)-s(\d+)$", cid)
+        if pm:
+            p_job, p_stage = pm.group(1), int(pm.group(2))
+            st_all = load_json(AUTONOMY_FILE, {})
+            if p_job in st_all:
+                max_st = JOB_MAX_STAGE.get(p_job, st_all[p_job].get("max_stage", 3))
+                if ergebnis.lower() in ("ja", "approve", "done"):
+                    st_all[p_job]["stage"] = min(p_stage, max_st)
+                    actions.append(f"promoted->{p_job}:s{st_all[p_job]['stage']}")
+                else:
+                    actions.append(f"promo_declined->{p_job}")
+                st_all[p_job]["streak"] = 0
+                st_all[p_job]["updated_at"] = now_iso()
+                save_json(AUTONOMY_FILE, st_all)
+                tafel("set", "system/autonomy", json.dumps(st_all, ensure_ascii=False))
+                sync_job_rules()
+
+    if m.get("quelle") not in ("dead-mans-switch", "autonomy-promo"):
+        job_key = autonomy_key_for_card(m)
+        if job_key in JOB_MAX_STAGE:
+            is_approve = ergebnis.lower() not in ("nein", "skip", "ignore", "ablehnen", "cancel", "no")
+            is_new_sit = bool(notiz.startswith("REGEL:"))
+            if is_approve and is_new_sit:
+                rl = record_learned_rule(thema, notiz.removeprefix("REGEL:").strip(), job_key=job_key)
+                if rl:
+                    actions.append(rl)
+            update_autonomy(job_key, approved=is_approve, has_correction=bool(notiz or ("style_learned" in actions)), is_new_situation=is_new_sit)
+            actions.append(f"autonomy->{job_key}")
+
+    for cm in list_col("chat"):
+        if cm.get("card_id") == cid and not cm.get("archived"):
+            tafel("update", f"chat/{cm['id']}", json.dumps({"archived": True, "archived_at": now_iso()}))
+    if actions:
+        return ", ".join(actions)
+    log_feedback(f"CARD DECIDED [{cid}] ({arm}): {ergebnis}")
+    return "logged"
+
+
+def process_training_msg(c: dict) -> str:
+    cid = c["id"]
+    frage = (c.get("frage") or "").strip()
+    log_feedback(f"JOB TRAINING [{cid}]: {frage}")
+    append_golden({"ts": now_iso(), "chat_id": cid, "type": "job_training", "feedback": frage})
+    ans = "✓ Trainings-Feedback gespeichert (Golden-Test-Log + Regel-Queue). Wird beim nächsten Lauf berücksichtigt."
+    tafel("update", f"chat/{cid}", json.dumps({"status": "erledigt", "arm": "Brain", "antwort": ans, "antwort_zeit": now_iso()}, ensure_ascii=False))
+    return "training_saved"
+
+
+def bridge_board_out(meldungen: list[dict] | None = None) -> int:
+    """Bridge new arm board-out/t-*.json cards into Firestore meldungen/."""
+    existing = {m.get("id") for m in (meldungen if meldungen is not None else list_col("meldungen"))}
+    pushed = 0
+    board_files = list((HOME / "projects").glob("*/board-out/t-*.json")) + list((HOME / "projects/octo/goals").glob("*/board-out/t-*.json"))
+    for bf in sorted(board_files):
+        raw_arm = bf.parent.parent.name
+        arm = BOARD_OUT_ARM_MAP.get(raw_arm, raw_arm)
+        cid = f"b-{arm.lower()}-{bf.stem}"
+        if cid in existing:
+            continue
+        try:
+            d = json.loads(bf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if d.get("date") and d["date"] < "2026-11-19":
+            continue
+        targets = d.get("targets") or []
+        links = "\n".join(f"{t.get('label','Link')}: {t.get('url','')}" for t in targets if t.get("url"))
+        body = (d.get("text") or d.get("note") or "") + (f"\n\n{links}" if links else "")
+        card = {
+            "arm": arm, "thema": d.get("title") or bf.stem, "status": "offen",
+            "braucht": "owner_action" if d.get("art") == "do" else "klick",
+            "erstellt": now_iso(), "quelle": "board-out",
+            "karte": {
+                "typ": "text", "text": body.strip(), "knoepfe": d.get("buttons") or ["done", "skip"],
+                "kanal": d.get("channel") or "", "job_id": d.get("job_id") or "",
+            },
+        }
+        rc, _ = post_board_card(cid, card)
+        if rc == 0:
+            pushed += 1
+            existing.add(cid)
+    return pushed
+
+
+def _whitelisted_goal_argv(check_cmd: str) -> list[str] | None:
+    """Strict local allowlist for goal check commands (zero arbitrary shell=True execution from Firestore)."""
+    s = (check_cmd or "").strip()
+    goal_bin = str(HOME / ".local/bin/octo-goal-check")
+    if s.startswith(goal_bin + " ") or s.startswith("octo-goal-check "):
+        arg = s.split()[-1]
+        if arg in ("inbox", "legal", "content", "ops"):
+            return [goal_bin, arg]
+    for entry in (CORE_CFG.get("goal_check_allowlist") or []):
+        match = str(entry.get("match") or "")
+        req = str(entry.get("require") or "")
+        if match and match in s and (not req or req in s):
+            argv = [os.path.expanduser(str(a)) for a in (entry.get("argv") or [])]
+            for fl in (entry.get("optional_flags") or []):
+                if str(fl) in s:
+                    argv.append(str(fl))
+            return argv if argv else None
+    return None
+
+
+def active_stopps() -> set[str]:
+    names: set[str] = set()
+    for s in list_col("stopps"):
+        if s.get("aufgehoben") or s.get("aktiv") is False or str(s.get("status") or "").lower() in ("aufgehoben", "inactive", "done"):
+            continue
+        name = str(s.get("name") or "").strip().lower()
+        if name:
+            names.add(name)
+    return names
+
+
+def is_emergency_stopped(scope: str = "all") -> bool:
+    stops = active_stopps()
+    if {"all", "global", "octo"} & stops:
+        return True
+    return scope != "all" and scope.lower() in stops
+
+
+def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
+    """Universal Goal-Loop engine (exit codes: 0=done, 3=healthy, 2=needs_owner, 1=error)."""
+    qid = str(q.get("id") or "")
+    status = str(q.get("status") or "")
+    is_waiting = status.startswith("waiting_for_")
+    if not qid or (status != "watching" and not is_waiting):
+        return False
+
+    now = now_iso()
+    if is_waiting:
+        esc_id = str(q.get("escalation_card_id") or "")
+        card = meld_by_id.get(esc_id)
+        if not esc_id or card is None or card.get("status") == "erledigt":
+            decision = str((card or {}).get("ergebnis") or "deleted").lower()
+            pause_min = 240 if decision in ("skip", "nein") else 15
+            resume_at = (datetime.now(timezone.utc) + timedelta(minutes=pause_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            tafel("update", f"queue/{qid}", json.dumps({
+                "status": "watching", "consecutive_errors": 0, "last_owner_decision": decision,
+                "next_check_at": resume_at, "resumed_at": now,
+            }, ensure_ascii=False))
+            log_feedback(f"GOAL RESUMED [{qid}] ({decision}, next={resume_at})")
+            return True
+        return False
+
+    next_at = str(q.get("next_check_at") or "")
+    if next_at and now < next_at:
+        return False
+
+    goal_txt = str(q.get("goal") or qid).strip()
+    argv = _whitelisted_goal_argv(str(q.get("check_cmd") or "").strip())
+    if not argv:
+        log_feedback(f"GOAL REJECTED [{qid}]: non-whitelisted check_cmd")
+        return False
+    arm = str(q.get("arm") or "Ops").strip()
+    job_key = str(q.get("job_key") or f"goal-{arm.lower()}").strip()
+    every_min = max(5, int(q.get("check_every_min") or 60))
+    golden_every = max(1, int(q.get("golden_every") or ROUTINE_TARGET))
+    max_retries = max(1, int(q.get("max_auto_retries") or 2))
+    next_ts = (datetime.now(timezone.utc) + timedelta(minutes=every_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    try:
+        r = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=90, check=False)
+        rc = r.returncode
+        out_full = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+    except subprocess.TimeoutExpired:
+        rc, out_full = 1, "check_cmd timed out after 90s"
+    except Exception as exc:
+        rc, out_full = 1, f"check_cmd failed: {exc}"
+
+    lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
+    summary = (lines[0] if lines else f"rc={rc}")[:220]
+
+    if rc == 0:
+        tafel("update", f"queue/{qid}", json.dumps({
+            "status": "done", "done_at": now, "last_checked_at": now, "last_rc": 0, "last_summary": summary, "consecutive_errors": 0,
+        }, ensure_ascii=False))
+        append_golden({"ts": now, "kind": "goal_done", "job_key": job_key, "goal_id": qid, "summary": summary, "ok": True})
+        update_autonomy(job_key, approved=True, has_correction=False)
+        tafel("set", f"chat/done-{qid}", json.dumps({
+            "arm": arm, "status": "erledigt", "antwort_zeit": now,
+            "antwort": f"✓ **Ziel erreicht ({arm}):** {goal_txt}\nErgebnis: {summary}",
+        }, ensure_ascii=False))
+        log_feedback(f"GOAL DONE [{qid}] -> {summary}")
+        return True
+
+    if rc == 3:
+        clean_runs = int(q.get("clean_runs") or 0) + 1
+        if clean_runs % golden_every == 0:
+            append_golden({"ts": now, "kind": "goal_golden_check", "job_key": job_key, "goal_id": qid, "clean_runs": clean_runs, "summary": summary, "ok": True})
+            update_autonomy(job_key, approved=True, has_correction=False)
+        tafel("update", f"queue/{qid}", json.dumps({
+            "status": "watching", "clean_runs": clean_runs, "consecutive_errors": 0,
+            "last_checked_at": now, "next_check_at": next_ts, "last_rc": 3, "last_summary": summary[:240],
+        }, ensure_ascii=False))
+        log_feedback(f"GOAL TICK [{qid}] clean={clean_runs} -> {summary}")
+        return True
+
+    def _post_goal_card_safe(esc_id: str, card_obj: dict) -> bool:
+        try:
+            p_rc, _ = post_board_card(esc_id, card_obj, allow_alarm=True)
+            if p_rc == 0:
+                return True
+        except Exception as exc:
+            log_feedback(f"GOAL CARD GATE ERR [{esc_id}]: {exc}")
+        t_rc, _, _ = tafel("set", f"meldungen/{esc_id}", json.dumps(card_obj, ensure_ascii=False))
+        return t_rc == 0
+
+    if rc == 2:
+        esc_id = f"goal-ask-{qid}"
+        posted = _post_goal_card_safe(esc_id, {
+            "arm": arm, "thema": f"Ziel braucht Direktion: {goal_txt[:65]}",
+            "status": "offen", "braucht": "klick", "erstellt": now, "quelle": "goal-loop",
+            "karte": {
+                "typ": "text",
+                "text": f"Ziel: {goal_txt}\n\nAktueller Check:\n{out_full[-1000:]}\n\nNach deinem Klick läuft der Goal-Loop automatisch weiter (Skip pausiert 4h).",
+                "knoepfe": ["ok", "skip"], "warum": "Goal-Loop braucht einmalig deine Richtung",
+                "haengt_daran": f"Setzt Ziel {qid} danach selbstständig fort",
+            },
+        })
+        tafel("update", f"queue/{qid}", json.dumps({
+            "status": "waiting_for_owner" if posted else "watching",
+            "escalation_card_id": esc_id if posted else "",
+            "last_checked_at": now, "next_check_at": next_ts, "last_rc": 2,
+            "last_summary": (summary if posted else f"Karte nicht gepostet: {summary}")[:240],
+        }, ensure_ascii=False))
+        log_feedback(f"GOAL NEEDS OWNER [{qid}] -> {esc_id} (posted={posted})")
+        return True
+
+    errs = int(q.get("consecutive_errors") or 0) + 1
+    if errs <= max_retries:
+        retry_ts = (datetime.now(timezone.utc) + timedelta(minutes=min(15, every_min))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        tafel("update", f"queue/{qid}", json.dumps({
+            "status": "watching", "consecutive_errors": errs, "last_checked_at": now,
+            "next_check_at": retry_ts, "last_rc": rc, "last_summary": f"Retry {errs}/{max_retries}: {summary}"[:240],
+        }, ensure_ascii=False))
+        log_feedback(f"GOAL RETRY [{qid}] {errs}/{max_retries} -> {summary}")
+        return True
+
+    esc_id = f"goal-ask-{qid}"
+    update_autonomy(job_key, approved=False, has_correction=True)
+    posted = _post_goal_card_safe(esc_id, {
+        "arm": arm, "thema": f"Ziel klemmt nach {max_retries}× Prüfung: {goal_txt[:55]}",
+        "status": "offen", "braucht": "klick", "erstellt": now, "quelle": "goal-loop",
+        "karte": {
+            "typ": "text",
+            "text": f"Ziel: {goal_txt}\n\nCheck scheiterte {errs}× (rc={rc}):\n{out_full[-1000:]}\n\nBitte kurze Direktion/Notiz, dann macht der Loop weiter.",
+            "knoepfe": ["ok", "skip"], "warum": "Wiederholter Fehler — Übergabe an Owner",
+            "haengt_daran": f"Ziel {qid} pausiert bis zu deiner Entscheidung",
+        },
+    })
+    tafel("update", f"queue/{qid}", json.dumps({
+        "status": "waiting_for_owner" if posted else "watching",
+        "escalation_card_id": esc_id if posted else "",
+        "consecutive_errors": errs, "last_checked_at": now, "next_check_at": next_ts,
+        "last_rc": rc, "last_summary": f"Eskaliert: {summary}"[:240],
+    }, ensure_ascii=False))
+    log_feedback(f"GOAL ESCALATED [{qid}] after {errs} errors -> {esc_id} (posted={posted})")
+    return True
+
+
+def _route_queue_role(low_q: str) -> tuple[str, str]:
+    for r in ROLE_ROUTES:
+        if any(str(w) in low_q for w in (r.get("keywords") or [])):
+            return str(r.get("dir") or "ceo"), str(r.get("name") or "CEO")
+    return "ceo", "CEO"
+
+
+def main() -> int:
+    processed = 0
+    errors = 0
+    tafel("set", "system/live_toast", json.dumps({
+        "job": "octo-queue-worker", "status": "running", "summary": "prüft Queue, Mails & Jobs…", "ts": now_iso(),
+    }, ensure_ascii=False))
+
+    if is_emergency_stopped():
+        log_feedback("NOT-AUS AKTIV (stopps/*) — Queue-Worker pausiert")
+        tafel("set", "system/queue_status", json.dumps({
+            "aktualisiert": now_iso(), "verarbeitet_zuletzt": 0, "fehler": 0, "not_aus": True,
+            "golden_tests": sum(1 for _ in open(GOLDEN_FILE)) if GOLDEN_FILE.exists() else 0,
+        }, ensure_ascii=False))
+        print("octo-queue-worker: NOT-AUS active, skipped all steps")
+        return 0
+
+    all_meldungen = list_col("meldungen")
+
+    for step_name, fn in (
+        ("bridge_board_out", lambda: bridge_board_out(all_meldungen)),
+        ("check_dead_mans_switch", lambda: check_dead_mans_switch(all_meldungen)),
+    ):
+        try:
+            processed += fn()
+        except Exception as e:
+            errors += 1
+            log_feedback(f"ERROR {step_name}: {e}")
+
+    if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "run_private_pre_cycle"):
+        try:
+            p_add, e_add = PRIVATE_HOOKS.run_private_pre_cycle(_helpers())
+            processed += p_add
+            errors += e_add
+        except Exception as e:
+            errors += 1
+            log_feedback(f"ERROR private_pre_cycle: {e}")
+
+    retries = load_json(RETRY_FILE, {})
+    for m in all_meldungen:
+        if m.get("status") != "erledigt" or m.get("applied"):
+            continue
+        cid = m.get("id", "")
+        if m.get("quelle") == "kern" or cid.startswith("goal-ask-"):
+            continue
+        if m.get("quelle") == "dead-mans-switch" and (m.get("ergebnis") or "").lower() == "retry" and m.get("unit"):
+            u = str(m["unit"]).strip()
+            if u.startswith("octo-") or u == "mail-routing.service":
+                subprocess.run(["systemctl", "--user", "start", "--no-block", u], timeout=15, check=False)
+                res_txt = f"restarted:{u}"
+            else:
+                res_txt = f"rejected_unit:{u}"
+            tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": res_txt}, ensure_ascii=False))
+            processed += 1
+            continue
+        if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "handle_private_decided_card"):
+            try:
+                priv_res = PRIVATE_HOOKS.handle_private_decided_card(m, _helpers())
+                if priv_res is not None:
+                    tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": priv_res}, ensure_ascii=False))
+                    processed += 1
+                    continue
+            except Exception as e:
+                errors += 1
+                cnt = int(retries.get(cid) or 0) + 1
+                retries[cid] = cnt
+                save_json(RETRY_FILE, retries)
+                log_feedback(f"ERROR private_card/{cid} ({cnt}/2): {e}")
+                if cnt >= 2:
+                    tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": f"failed:{str(e)[:120]}"}, ensure_ascii=False))
+                continue
+
+        decided_ts = str(m.get("entschieden") or m.get("erstellt") or "")
+        is_core_job = autonomy_key_for_card(m) in JOB_MAX_STAGE and m.get("quelle") != "dead-mans-switch" and decided_ts >= "2026-11-22T10:00:00Z"
+        if not (cid.startswith("mail-train-") or m.get("quelle") in ("marketing-draft", "autonomy-promo") or is_core_job or (m.get("notiz") or "").strip() or (m.get("text_neu") or "").strip()):
+            continue
+        try:
+            res = process_mail_card(m) if cid.startswith("mail-train-") else process_other_card(m)
+            tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": res}, ensure_ascii=False))
+            if cid in retries:
+                retries.pop(cid, None)
+                save_json(RETRY_FILE, retries)
+            processed += 1
+        except Exception as e:
+            errors += 1
+            cnt = int(retries.get(cid) or 0) + 1
+            retries[cid] = cnt
+            save_json(RETRY_FILE, retries)
+            log_feedback(f"ERROR meldungen/{cid} ({cnt}/2): {e}")
+            if cnt >= 2:
+                tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": f"failed_after_2_retries:{str(e)[:120]}"}, ensure_ascii=False))
+
+    for c in list_col("chat"):
+        if c.get("status") != "offen" or c.get("antwort") or not (c.get("frage") or "").strip().startswith("[TRAINING"):
+            continue
+        try:
+            process_training_msg(c)
+            processed += 1
+        except Exception as e:
+            errors += 1
+            log_feedback(f"ERROR chat/{c.get('id')}: {e}")
+
+    if not is_emergency_stopped():
+        meld_by_id = {str(m.get("id") or ""): m for m in all_meldungen if m.get("id")}
+        for q in list_col("queue"):
+            if q.get("mode") == "until_done":
+                try:
+                    if process_until_done_goal(q, meld_by_id):
+                        processed += 1
+                except Exception as e:
+                    errors += 1
+                    log_feedback(f"ERROR goal/{q.get('id')}: {e}")
+                continue
+            if q.get("status") != "pending":
+                continue
+            qid = q["id"]
+            payload = q.get("payload") or {}
+            task_txt = str(payload.get("task") or q.get("type") or qid).strip()
+            try:
+                tafel("update", f"queue/{qid}", json.dumps({"status": "running", "started_at": now_iso()}, ensure_ascii=False))
+                tafel("set", "system/live_toast", json.dumps({"job": f"queue/{qid}", "status": "running", "summary": task_txt[:90], "ts": now_iso()}, ensure_ascii=False))
+                role_dir, role_name = _route_queue_role((task_txt + " " + str(payload.get("card_thema") or "")).lower())
+                brief = f"Auftrag aus der zentralen Bus-Queue ({qid}):\n{task_txt}\n" + (f"Bezugs-Karte: {payload.get('card_id')} ({payload.get('card_thema')})\n" if payload.get("card_id") else "")
+                res = run_e2e_role_step(role_dir, role_name, qid, task_txt[:85], brief)
+                tafel("update", f"queue/{qid}", json.dumps({"status": "done", "done_at": now_iso(), "result": res, "role": role_name}, ensure_ascii=False))
+                tafel("set", f"chat/done-{qid}", json.dumps({
+                    "arm": role_name, "status": "erledigt", "antwort_zeit": now_iso(),
+                    "antwort": f"✓ Queue-Auftrag abgeschlossen ({role_name}): {task_txt[:100]}\nErgebniskarte liegt jetzt auf `1. AKTIONEN` (`{res}`).",
+                }, ensure_ascii=False))
+                log_feedback(f"QUEUE EXECUTED [{qid}] ({role_name}) -> {res}")
+                processed += 1
+            except Exception as e:
+                errors += 1
+                tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": str(e)[:200]}, ensure_ascii=False))
+                log_feedback(f"ERROR queue/{qid}: {e}")
+
+    tafel("set", "system/queue_status", json.dumps({
+        "aktualisiert": now_iso(), "verarbeitet_zuletzt": processed, "fehler": errors,
+        "golden_tests": sum(1 for _ in open(GOLDEN_FILE)) if GOLDEN_FILE.exists() else 0,
+    }, ensure_ascii=False))
+    tafel("set", "system/live_toast", json.dumps({
+        "job": "octo-queue-worker", "status": "error" if errors else "ok",
+        "summary": f"{processed} Event(s) verarbeitet" + (f", {errors} Fehler" if errors else " · alles grün"),
+        "ts": now_iso(),
+    }, ensure_ascii=False))
+    print(f"octo-queue-worker: processed={processed} errors={errors}")
+    return 0 if errors == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

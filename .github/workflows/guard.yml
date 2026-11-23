@@ -1,0 +1,11 @@
+# Runs the neutrality guard and OSS cleanliness test on every push and pull request.
+name: guard
+on: [push, pull_request]
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2 (pinned to the commit)
+        with: { fetch-depth: 0 }
+      - run: python3 -m unittest tests/test_oss_clean.py
+      - run: python3 core/octo-guard --history

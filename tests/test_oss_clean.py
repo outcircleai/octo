@@ -1,0 +1,63 @@
+"""Automated OSS-Cleanliness gate for Octo Core.
+
+Ensures zero private company/owner/customer identifiers ever leak into
+the open-source Octo Core (`board/app.py`, `board/static/*.html`, `core/octo-*`).
+Reads instance-specific blocklist from `~/.config/octo/guard-strings.txt` (kept outside the repo).
+"""
+import os
+import pathlib
+import re
+import unittest
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+BUILTIN_RULES = [
+    ("absolute home path", re.compile(r"/home/(?!you\b)[a-z][a-z0-9_-]*")),
+    ("owner projects path", re.compile(r"~/" + "projects")),
+]
+
+
+def _load_local_rules() -> list[tuple[str, re.Pattern]]:
+    rules = list(BUILTIN_RULES)
+    lf = os.environ.get("OCTO_GUARD_FILE") or os.path.expanduser("~/.config/octo/guard-strings.txt")
+    if os.path.isfile(lf):
+        with open(lf, encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if s.startswith("w:"):
+                    rules.append((f"guard word '{s[2:]}'", re.compile(r"\b" + re.escape(s[2:]) + r"\b", re.I)))
+                else:
+                    rules.append((f"guard string '{s}'", re.compile(re.escape(s), re.I)))
+    return rules
+
+
+class TestOssClean(unittest.TestCase):
+    def test_zero_private_leaks_in_core(self):
+        rules = _load_local_rules()
+        targets = [
+            REPO / "board/app.py",
+            REPO / "config/octo.example.json",
+            *sorted(
+                p for p in (REPO / "board/static").glob("*.html")
+                if p.name != "index.html"
+            ),
+            *sorted(
+                p for p in (REPO / "core").glob("octo-*")
+                if p.name != "octo-guard"
+            ),
+        ]
+        self.assertGreaterEqual(len(targets), 7, "Expected core scripts to be present in repo")
+        leaks = []
+        for path in targets:
+            txt = path.read_text(encoding="utf-8")
+            for lineno, line in enumerate(txt.splitlines(), 1):
+                for label, rx in rules:
+                    m = rx.search(line)
+                    if m:
+                        leaks.append(f"{path.relative_to(REPO)}:{lineno}: {label}: {m.group(0)!r}")
+        self.assertEqual(leaks, [], "Private references leaked into OSS Core:\n" + "\n".join(leaks))
+
+
+if __name__ == "__main__":
+    unittest.main()
