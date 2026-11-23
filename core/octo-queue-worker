@@ -946,6 +946,30 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         return True
 
     if rc == 3:
+        # Anti-Exit-0-Lie Guard: if a throughput goal sets max_stagnant_hours > 0 and its
+        # real outcome summary has not changed for > max_stagnant_hours, escalate to rc=2!
+        max_stag_h = float(q.get("max_stagnant_hours") or 0)
+        prev_sig = str(q.get("last_outcome_sig") or "")
+        sig_changed_at = str(q.get("last_outcome_changed_at") or q.get("created_at") or now)
+        cur_sig = summary.strip()
+        if cur_sig != prev_sig:
+            sig_changed_at = now
+        elif max_stag_h > 0:
+            try:
+                dt_chg = datetime.fromisoformat(sig_changed_at.replace("Z", "+00:00"))
+                stag_h = (datetime.now(timezone.utc) - dt_chg).total_seconds() / 3600.0
+                if stag_h >= max_stag_h:
+                    rc = 2
+                    out_full = (
+                        f"STILLSTAND (Anti-Exit-0-Lie Guard): Outcome seit {stag_h:.0f}h unverändert "
+                        f"(Limit {max_stag_h:.0f}h) obwohl Verifier rc=3 meldet:\n{summary}\n\n"
+                        "Prüfe den echten Output (nicht nur ob der Worker lief)."
+                    )
+                    summary = f"Stillstand ({stag_h:.0f}h unverändert): {summary}"[:220]
+            except Exception:
+                pass
+
+    if rc == 3:
         clean_runs = int(q.get("clean_runs") or 0) + 1
         if clean_runs % golden_every == 0:
             append_golden({"ts": now, "kind": "goal_golden_check", "job_key": job_key, "goal_id": qid, "clean_runs": clean_runs, "summary": summary, "ok": True})
@@ -955,6 +979,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("idle_green", summary, {
             "status": "watching", "clean_runs": clean_runs, "consecutive_errors": 0,
             "last_checked_at": now, "next_check_at": rest_ts, "last_rc": 3, "last_summary": summary[:240],
+            "last_outcome_sig": cur_sig[:240], "last_outcome_changed_at": sig_changed_at,
         }), ensure_ascii=False))
         log_feedback(f"GOAL TICK [{qid}] clean={clean_runs} -> {summary}")
         return True

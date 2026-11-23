@@ -63,6 +63,13 @@ python3 -m unittest tests/test_oss_clean.py
 ```
 Open your board URL, log in with Google, and click **`🎯 + Neues Goal starten`** under **2. BUSINESS** (or run `octo-setup add-goal`).
 
+## Design Principle: Monitor Results, Not Workers (Anti-Exit-0-Lie)
+
+Long-running agent loops fail silently when monitoring checks *whether a worker ran* (`exit 0`) instead of *whether real output moved*. Octo enforces this in two ways:
+
+1. **Activation Lint (`octo-setup activate-goal`):** Refuses `check.py` verifiers that only check `systemctl is-active` / `pgrep` without reading a real end-state outcome (DB, API, file count, HTTP status).
+2. **Engine Stall-Guard (`max_stagnant_hours` in `core/octo-queue-worker`):** Set `"max_stagnant_hours": 24` on throughput goals in Firestore `queue/goal-*`. If the verifier keeps returning `rc=3` ("healthy") while the outcome summary stays unchanged past the threshold, Octo automatically escalates a **🟡 Silent-Stall** card to **1. Actions**.
+
 ## Neutrality & Private Extensions
 
 - **Pre-commit Guard (`.githooks/pre-commit`):** Runs `tests/test_oss_clean.py` on every commit.

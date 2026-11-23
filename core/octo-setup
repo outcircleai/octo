@@ -226,6 +226,9 @@ def cmd_add_goal(args) -> int:
             f'#!/usr/bin/env python3\n'
             f'"""Objective verifier for goal: {goal_name}\n'
             f'GREEN criterion: {green_def}\n'
+            f'RULE — MONITOR RESULTS, NOT WORKERS (Anti-Exit-0-Lie):\n'
+            f'  Never check only whether a daemon/timer/script exited 0.\n'
+            f'  Always verify the real end-state outcome (DB count, inbox count, HTTP 200, sent items).\n'
             f'Exit codes: 3 = GREEN (healthy, rest), 2 = GAP (needs owner 1-click), 0 = DONE, 1 = ERROR.\n'
             f'Optional: add heal.py in this same folder for bounded self-healing on exit code 1.\n'
             f'"""\n'
@@ -321,6 +324,26 @@ def cmd_activate_goal(args) -> int:
     slug = slugify(args.slug)
     env = dict(os.environ, OCTO_CONFIG=str(cfg_path))
     if not args.force:
+        # Static lint: warn/block worker-only verifiers ("Monitor Results, Not Workers")
+        ws_dir = pathlib.Path(os.path.expanduser("~/.local/share/octo/workspace"))
+        try:
+            _ws = (json.loads(cfg_path.read_text(encoding="utf-8")).get("core") or {}).get("workspace_dir")
+            if _ws:
+                ws_dir = pathlib.Path(os.path.expanduser(str(_ws)))
+        except Exception:
+            pass
+        chk_file = ws_dir / "goals" / slug / "check.py"
+        if chk_file.is_file():
+            src = chk_file.read_text(encoding="utf-8", errors="replace")
+            has_worker_chk = bool(re.search(r"systemctl\s+.*is-active|pgrep|pidof", src))
+            has_result_chk = bool(re.search(r"firestore|sqlite|json\.load|requests\.|urllib|httpx|stat\(\)|glob\(|count|len\(", src))
+            if has_worker_chk and not has_result_chk:
+                print(
+                    f"Refused: {chk_file} only checks worker/process liveness (Exit-0-Lie risk).\n"
+                    "Rule: Monitor RESULTS (real output count/API/DB/artifact), not workers. Pass --force to override.",
+                    file=sys.stderr,
+                )
+                return 1
         chk = subprocess.run([str(BIN_DIR / "octo-goal-check"), slug], env=env, capture_output=True, text=True, check=False)
         out = ((chk.stdout or "") + " " + (chk.stderr or "")).strip()
         if chk.returncode == 1 and "NOT IMPLEMENTED YET" in out:
