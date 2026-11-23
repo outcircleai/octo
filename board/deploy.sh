@@ -14,7 +14,7 @@ PROJECT=$(cfg project); REGION=$(cfg region); SERVICE=$(cfg service); BUCKET=$(c
 EMAILS=$(cfg allowed_emails); CLIENT_ID=$(cfg google_client_id); DGSECRET=$(cfg deepgram_secret); VOICE=$(cfg voice); VOICE=${VOICE:-aura-2-julius-de}
 CSP_IMG_HOSTS=$(python3 -I -c "import json;c=json.load(open('$CONF'));h=(c.get('core') or {}).get('csp_img_hosts') or [];print(' '.join(x for x in h if isinstance(x,str)))")
 STOPPS_B64=$(python3 -I -c "import base64,json;c=json.load(open('$CONF'));print(base64.b64encode(json.dumps(c.get('stopps') or []).encode()).decode())")
-ENABLED_MODULES=$(python3 -I -c "import json;c=json.load(open('$CONF'));m=c.get('enabled_modules') or (c.get('core') or {}).get('enabled_modules') or [];print(','.join(str(x).strip().lower() for x in m if isinstance(x,str) and x.strip()))")
+ENABLED_MODULES=$(python3 -I -c "import json;c=json.load(open('$CONF'));m=c.get('enabled_modules') or (c.get('core') or {}).get('enabled_modules') or [];print(' '.join(str(x).strip().lower() for x in m if isinstance(x,str) and x.strip()))")
 CANON=$(python3 -I -c "import json,re;u=(json.load(open('$CONF')).get('url') or '').strip().rstrip('/');print(u if re.match(r'^https://[a-z0-9][a-z0-9.-]*\$',u) else '')")   # official address: other hosts are redirected there
 SDIR=$(python3 -I -c "import json,os;print(os.path.expanduser(json.load(open('$CONF'))['secret_dir']))")
 

@@ -62,7 +62,7 @@ def _load_stopps_cfg():
 STOPPS_CFG = _load_stopps_cfg()
 ENABLED_MODULES = [
     m.strip().lower()
-    for m in os.environ.get("ENABLED_MODULES", "").split(",")
+    for m in re.split(r"[\s,]+", os.environ.get("ENABLED_MODULES", ""))
     if re.fullmatch(r"[a-z0-9-]{1,40}", m.strip().lower())
 ]
 TTL = 30 * 24 * 3600
