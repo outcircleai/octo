@@ -57,7 +57,6 @@ def _load_stopps_cfg():
         except Exception:
             pass
     return [
-        {"name": "linkedin-posting", "label": "LinkedIn-Posts"},
         {"name": "all", "label": "Alle Aktionen"},
     ]
 STOPPS_CFG = _load_stopps_cfg()
@@ -671,7 +670,7 @@ def api_board_config():
 @app.route("/avatar/<path:name>")
 def avatar_asset(name):
     need_auth()
-    if not re.fullmatch(r"avatar-[a-z0-9_-]+\.(png|jpg|jpeg|webp)", name):
+    if not re.fullmatch(r"avatar-[a-z0-9_-]+\.(png|jpg|jpeg|webp|mp4|webm)", name):
         abort(404)
     return send_from_directory(ROOT, name)
 
@@ -766,17 +765,59 @@ def api_meeting_active():
     return jsonify(data)
 
 
-@app.route("/api/meeting/<token>")
+@app.route("/api/meeting/<token>", methods=["GET", "DELETE"])
 def api_meeting_live(token):
     need_auth()
     if not re.fullmatch(r"m-[a-f0-9]{10,24}", token or ""):
         abort(404)
-    snap = db.document("meeting_live/" + token).get()
+    ref = db.document("meeting_live/" + token)
+    if request.method == "DELETE":
+        for s in ref.collection("inbox").limit(500).stream():
+            s.reference.delete()
+        ref.delete()
+        return jsonify(ok=True, deleted=token)
+    snap = ref.get()
     if not snap.exists:
         abort(404)
     data = snap.to_dict() or {}
     data["token"] = token
     return jsonify(data)
+
+
+@app.route("/api/meeting/<token>/tool", methods=["POST"])
+def api_meeting_tool_call(token):
+    need_auth()
+    if not re.fullmatch(r"m-[a-f0-9]{10,24}", token or ""):
+        abort(404)
+    body = request.get_json(force=True, silent=True) or {}
+    name = str(body.get("name") or "").strip()
+    if name not in ("ask_neon", "update_sketch", "create_octo_card"):
+        abort(400)
+    call_id = "tc-" + uuid.uuid4().hex[:12]
+    args = body.get("args") if isinstance(body.get("args"), dict) else {}
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    db.collection("meeting_live/" + token + "/inbox").add({
+        "type": "tool_call",
+        "call_id": call_id,
+        "name": name,
+        "args": args,
+        "mode": "private",
+        "processed": False,
+        "ts": now,
+    })
+    return jsonify(ok=True, call_id=call_id)
+
+
+@app.route("/api/meeting/<token>/tool/<call_id>")
+def api_meeting_tool_result(token, call_id):
+    need_auth()
+    if not re.fullmatch(r"m-[a-f0-9]{10,24}", token or "") or not re.fullmatch(r"tc-[a-f0-9]{8,24}", call_id or ""):
+        abort(404)
+    snap = db.document(f"meeting_live/{token}/tool_results/{call_id}").get()
+    if not snap.exists:
+        return jsonify(done=False)
+    d = snap.to_dict() or {}
+    return jsonify(done=bool(d.get("done")), result=str(d.get("result") or ""))
 
 
 @app.route("/api/meeting/<token>/inbox", methods=["POST"])

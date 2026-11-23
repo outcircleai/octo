@@ -134,7 +134,7 @@
     <a href="/" style="font-family:var(--mono);font-size:11.5px;font-weight:800;color:var(--ink);text-decoration:none;margin-left:auto">← Octo Board</a>
   </div>
 
-  <div class="session-bar" style="background:#eef2ff">
+  <div id="teams-bar" class="session-bar" style="background:#eef2ff" hidden>
     <span style="font-family:var(--mono);font-size:11px;font-weight:800;color:#1e3a8a">TEAMS:</span>
     <input id="teams-url" type="url" placeholder="Microsoft-Teams-Link hier einfügen…" style="flex:1;min-width:220px;font-size:13px;padding:6px 10px;border:1.5px solid #1e3a8a;border-radius:6px;background:#fff" />
     <button class="primary" onclick="joinTeamsCall()">🚀 Bot holen</button>
@@ -148,6 +148,13 @@
     <button onclick="document.getElementById('snap-file').click()">📸 Foto / Folie</button>
     <input id="snap-file" type="file" accept="image/*" capture="environment" style="display:none" onchange="handleSnapFile(event)" />
     <button id="btn-pause" onclick="togglePause()">⏸ Pause</button>
+    <select id="sel-voice" onchange="localStorage.setItem('octo_voice', this.value)" title="Stimme für Co-Pilot">
+      <option value="aura-2-elara-de">Stimme: Elara (seriös)</option>
+      <option value="aura-2-aurelia-de">Stimme: Aurelia (natürlich)</option>
+      <option value="aura-2-kara-de">Stimme: Kara (warm)</option>
+      <option value="aura-2-viktoria-de">Stimme: Viktoria (fröhlich)</option>
+      <option value="aura-2-fabian-de">Stimme: Fabian (männlich)</option>
+    </select>
     <select id="sel-view" onchange="setView(this.value)">
       <option value="auto">Layout: Auto</option>
       <option value="flow">Ablauf</option>
@@ -225,6 +232,10 @@
 
     if (navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
       document.getElementById("btn-screen").style.display = "inline-block";
+    }
+    const savedVoice = localStorage.getItem("octo_voice");
+    if (savedVoice && document.getElementById("sel-voice")) {
+      document.getElementById("sel-voice").value = savedVoice;
     }
 
     const esc = s => String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -467,9 +478,10 @@
       const decs = (st.decisions || []).slice(0, 5).join("; ");
       const openQ = (st.missing_topics || []).filter(t => t.status !== "resolved").slice(0, 4).map(t => t.question).join("; ");
       return [
-        "Du bist die schlagfertige, pragmatische KI-Co-Pilotin für das Octo Board.",
-        "DEINE ROLLE: Du bist der schnelle Sprach-Router (<1s). Einfache Rückfragen und kurzen Gesprächsfluss klärst du direkt in 1-2 Sätzen.",
-        "HARTE REGEL FÜR TIEFE THEMEN & SKETCHES: Sobald nach tiefem Nachdenken, Webseiten/Web-Recherche, Architektur, Zahlen/ROI, Code, Repos/Octo-Daten ODER nach einem Sketch/Diagramm/Board-Update gefragt wird, rate NIEMALS selbst — rufe SOFORT `ask_neon`, `update_sketch` oder `create_octo_card` auf! Sag vorher 1 kurzen Satz wie 'Moment, ich lass Neon das kurz prüfen…'.",
+        "Du bist dein schlagfertiger, pragmatischer KI-Co-Pilot im Privat-/Auto-Sparring.",
+        "DEINE ROLLE: Du bist der schnelle Sprach-Router (<1s). Nur kurzen Smalltalk oder einfache Rückfragen beantwortest du direkt in 1-2 Sätzen.",
+        "VERBOTEN: Sage NIEMALS 'Ich habe keinen Zugriff auf Live-Daten, Internet, Projekte oder Dateien'!",
+        "PFLICHT-REGEL: Sobald der Nutzer nach Projekten (Repos, CRM, Zahlen, Octo), aktuellen Web-Infos/Webseiten, tiefer Strategie/Architektur/Code ODER nach einem Sketch/Diagramm/einer Octo-Karte fragt, MUSST du SOFORT `ask_neon`, `update_sketch` oder `create_octo_card` aufrufen. Überbrücke mit 1 kurzen Satz ('Moment, ich prüfe das direkt…').",
         "Antworte IMMER auf Deutsch, extrem knapp und natürlich (max. 2-3 gesprochene Sätze), brutal ehrlich, ohne Konzern-Floskeln.",
         st.title ? `Aktuelles Meeting-Board (${st.view_type || "flow"}, v${st.version || 0}): ${st.title}. ${st.summary || ""}` : "",
         decs ? `Festgehalten: ${decs}` : "",
@@ -554,7 +566,10 @@
       if (copilotActive) { stopAllCapture(true); return; }
       stopAllCapture(false);
       try {
-        setCopilotUi("thinking", "Verbinde mit Co-Pilot…");
+        setCopilotUi("thinking", "Verbinde mit Maya…");
+        if (token) {
+          fetch(`/api/meeting/${encodeURIComponent(token)}/activate`, {method: "POST", credentials: "same-origin"}).catch(() => {});
+        }
         mediaStream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
         if ("wakeLock" in navigator) { try { wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {} }
 
@@ -623,8 +638,8 @@
                   }
                 ]
               },
-              speak: {provider: {type: "deepgram", model: "aura-2-viktoria-de"}},
-              greeting: "Hi, ich bin deine Octo-Co-Pilotin. Für schnelle Fragen antworte ich sofort – für tiefe Themen, Websuche und Sketches schalte ich live Gemini 4 Neon ein."
+              speak: {provider: {type: "deepgram", model: (document.getElementById("sel-voice")?.value || "aura-2-elara-de")}},
+              greeting: "Hi! Ich bin dein Octo Co-Pilot. Für schnelle Fragen antworte ich sofort – für Projekte, Websuche und Sketches schalte ich live das Backend ein."
             }
           }));
 

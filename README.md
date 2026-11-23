@@ -1,58 +1,71 @@
 # Octo — Personal AI Control Board (Open-Source Core)
 
-**Octo** is a lightweight, harness-agnostic control board for solo founders and small teams running autonomous AI agents on a Linux VM. Instead of letting agents run blindly or juggling chat tabs, Octo gives you:
+**Octo** is a lightweight, harness-agnostic control board for solo founders and small teams running autonomous AI agents on a Linux VM.
 
-- **1-Click Action Board (`board/`):** Mobile-friendly web UI (`board/static/board.html`, Cloud Run + Firestore + Google OAuth) with **1. Actions**, **2. Business**, **3. Live Brain Chat**, and **4. Radar**.
-- **Earned Autonomy (2-Class Model):** Harmless, reversible routines earn Autopilot after **5/5** clean approvals; new situations & external sends/payments always stay **1-Click** (and never unfairly reset your routine streak).
-- **2-Stage Card Quality Gate (`core/octo-post-card`):** Every new board card passes a deterministic hard-check + fast AI self-review (`PASS / REWRITE / BLOCK`) before it reaches the owner's screen.
-- **Universal Goal Loops (`core/octo-goal-check`):** Declarative `until_done` loops that check real state (inbox, ops health, content buffer, deadlines) and only alert when action is needed.
-- **Clean Core ↔ Private Separation:** Zero company-specific logic in this repo. All personal/business rules, custom connectors, and instance settings live outside the repo in `~/.config/octo/<instance>.json` and an optional `private_hooks_module`.
+- **1-Click Action Board (`board/`):** Mobile-friendly web UI (`board/static/board.html`, Cloud Run + Firestore + Google OAuth) with **1. Actions**, **2. Business (Goals)**, **3. Live Brain Chat**, and **4. Radar**.
+- **Work-Driven Goals & Earned Autonomy:** Harmless, reversible routines earn On-the-Loop Autopilot after **5/5** clean approvals; new situations & external sends/payments stay **Human-in-the-Loop (1-Click)**.
+- **2-Stage Card Quality Gate (`core/octo-post-card`):** Deterministic hard-check + AI self-review (`PASS / REWRITE / BLOCK`) before any card reaches your screen.
+- **Agentic Goal Wizard:** Click `🎯 + Neues Goal starten` in the board chat (or run `octo-setup add-goal`) to create work-driven goals without manual cron setup.
+- **Clean Core ↔ Private Separation:** Zero company-specific logic in this repo. Runtime state lives outside the repo in `~/.local/share/octo/workspace` and `~/.config/octo/<instance>.json`.
 
 ## Repository Layout
 
 ```text
 octo/
-├── board/      # Cloud Run + Firestore web board (app.py, static/board.html, deploy.sh, Dockerfile)
-├── core/       # Agent engine (octo-chat-daemon, octo-queue-worker, octo-post-card, octo-goal-check, octo-schedule-view, octo-setup, octo-store, octo-guard)
-├── config/     # Neutral instance config template (octo.example.json)
-├── tests/      # OSS cleanliness & leak tests (test_oss_clean.py)
+├── board/      # Cloud Run + Firestore web board (app.py, static/board.html, deploy.sh, grant-roles.sh, Dockerfile)
+├── core/       # Agent engine (octo-setup, octo-chat-daemon, octo-queue-worker, octo-post-card, octo-goal-check, octo-schedule-view, octo-store, octo-guard)
+├── config/     # Minimal neutral instance config template (octo.example.json)
+├── tests/      # OSS cleanliness & anti-leak tests (test_oss_clean.py)
 ├── .githooks/  # Pre-commit & pre-push neutrality guards
 └── LICENSE     # MIT
 ```
 
-## 5-Minute Quickstart (Fresh VM)
+## 5-Minute Quickstart (Fresh Linux VM + Empty GCP Project)
 
-1. **Clone & enable the OSS leak guard:**
-   ```bash
-   git clone <repo-url> octo
-   cd octo
-   git config core.hooksPath .githooks
-   ```
-2. **Create your private instance config (outside the repo):**
-   ```bash
-   mkdir -p ~/.config/octo
-   cp config/octo.example.json ~/.config/octo/my-instance.json
-   # Edit ~/.config/octo/my-instance.json with your GCP project, allowed_emails, org_name, and optional private_hooks_module
-   ```
-3. **Install the core scripts:**
-   ```bash
-   mkdir -p ~/.local/bin
-   ln -sfn "$PWD/core"/octo-* ~/.local/bin/
-   ```
-4. **Deploy the board to Cloud Run:**
-   ```bash
-   ./board/deploy.sh my-instance
-   ```
-5. **Run the built-in OSS cleanliness check:**
-   ```bash
-   python3 -m unittest tests/test_oss_clean.py
-   ```
+### 1. Prerequisites
+- Linux VM with `python3` (3.11+), `git`, `gcloud` CLI (authenticated), and an agent CLI (`agy` or `claude`).
+- A **fresh, empty GCP project** with billing linked, Firestore (Native Mode), a GCS bucket, and these APIs enabled:
+  ```bash
+  gcloud services enable \
+    run.googleapis.com cloudbuild.googleapis.com firestore.googleapis.com \
+    storage.googleapis.com secretmanager.googleapis.com \
+    artifactregistry.googleapis.com compute.googleapis.com \
+    --project <YOUR_PROJECT_ID>
+  ```
+
+### 2. Clone & run the guided installer (`octo-setup init`)
+```bash
+git clone <repo-url> octo
+cd octo
+git config core.hooksPath .githooks
+./core/octo-setup init
+```
+`octo-setup init` creates `~/.config/octo/<instance>.json` (and `config.json` symlink), links `core/octo-*` into `~/.local/bin/`, creates an isolated Python venv at `~/.local/share/octo/venv`, writes safe `agy` settings into `~/.local/share/octo/workspace`, and generates the systemd user units.
+
+### 3. Grant minimal service-account roles & deploy the board
+```bash
+./board/grant-roles.sh <instance> --apply
+./board/deploy.sh <instance>
+```
+`deploy.sh` automatically saves the generated Cloud Run URL (`https://<service>-<projectNumber>.<region>.run.app`) into your config and sets `CANONICAL_URL`. Add that exact URL to your Google OAuth Client's **Authorized JavaScript origins**.
+
+### 4. Start the local daemons
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now octo-chat-daemon.service octo-queue-worker.timer
+```
+
+### 5. Verify & create your first Goal
+```bash
+python3 -m unittest tests/test_oss_clean.py
+```
+Open your board URL, log in with Google, and click **`🎯 + Neues Goal starten`** under **2. BUSINESS** (or run `octo-setup add-goal`).
 
 ## Neutrality & Private Extensions
 
 - **Pre-commit Guard (`.githooks/pre-commit`):** Runs `tests/test_oss_clean.py` on every commit.
-- **Pre-push Guard (`.githooks/pre-push` & `core/octo-guard`):** Scans outgoing commits for e-mails, home paths, project numbers, secrets, and your local blocklist (`~/.config/octo/guard-strings.txt`).
-- **Private Hooks:** Put all company-specific logic (CRM sync, custom alerts, product health checks) in your own private repo/module and point `core.private_hooks_module` in `~/.config/octo/<instance>.json` to it.
+- **Pre-push Guard (`.githooks/pre-push` & `core/octo-guard`):** Scans outgoing commits for e-mails, personal paths, project numbers, secrets, and `~/.config/octo/guard-strings.txt`.
+- **Private Hooks:** Put all company-specific logic in your own private repo and point `core.private_hooks_module` in `~/.config/octo/<instance>.json` to it.
 
 ## License
 

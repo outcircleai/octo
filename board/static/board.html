@@ -337,17 +337,25 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
         <div id="register-list" style="display:grid;gap:10px;margin-top:4px"></div>
       </div>
 
-      <div class="section-title" id="t-sec-biz">Geschäft · Produkte</div>
-      <div id="campaigns-wrap" style="display:grid;gap:10px"></div>
+      <div id="sec-campaigns">
+        <div class="section-title" id="t-sec-biz">Geschäft · Produkte</div>
+        <div id="campaigns-wrap" style="display:grid;gap:10px"></div>
+      </div>
 
-      <div class="section-title">Content-Kalender · Geplante Beiträge (LinkedIn &amp; X · editierbar)</div>
-      <div class="role-card" id="content-cal-wrap">Lade Content-Kalender…</div>
+      <div id="sec-cal">
+        <div class="section-title">Content-Kalender · Geplante Beiträge</div>
+        <div class="role-card" id="content-cal-wrap">Lade Content-Kalender…</div>
+      </div>
 
-      <div class="section-title">Laufende Dienste · Fixkosten &amp; Kündigungsfristen</div>
-      <div class="role-card" id="services-wrap">Lade Dienste &amp; Kosten…</div>
+      <div id="sec-services">
+        <div class="section-title">Laufende Dienste · Fixkosten &amp; Kündigungsfristen</div>
+        <div class="role-card" id="services-wrap">Lade Dienste &amp; Kosten…</div>
+      </div>
 
-      <div class="section-title">CRM · Kontakte &amp; Verlauf</div>
-      <div class="role-card" id="crm-wrap">Lade CRM-Verlauf…</div>
+      <div id="sec-crm">
+        <div class="section-title">CRM · Kontakte &amp; Verlauf</div>
+        <div class="role-card" id="crm-wrap">Lade CRM-Verlauf…</div>
+      </div>
     </section>
 
     <!-- TAB 3 / DESKTOP RIGHT SIDEBAR: ALWAYS-ON COCKPIT CHAT -->
@@ -421,14 +429,11 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
 
       <div class="section-title" id="t-sec-conn">Angeschlossene Systeme &amp; Rechte</div>
       <div class="role-card" id="radar-connectors">
-        <div style="display:grid;gap:6px;font-size:13px">
-          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span><b>Gmail</b> (octo-mail) <span class="role-meta" id="conn-mail-sync"></span></span><span class="zone gruen">Lesen · Labels · Entwürfe (kein Senden)</span></div>
-          <div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap"><span><b>Google Calendar &amp; Drive</b></span><span class="zone gruen">Nur Lesen</span></div>
-          <div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap"><span><b>Stripe</b> (octo-stripe)</span><span class="zone gruen">Nur Lesen (Summen)</span></div>
-          <div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap"><span><b>KI-Runner</b> (Chat &amp; Queue)</span><span class="zone gelb" id="conn-runner-status">Lade Runner-Config…</span></div>
+        <div id="conn-rows" style="display:grid;gap:6px;font-size:13px">
+          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span><b>KI-Runner</b> (Chat &amp; Queue)</span><span class="zone gelb" id="conn-runner-status">Lade Runner-Config…</span></div>
         </div>
         <div style="font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:8px">
-          <b>Harte Grenzen (nie ohne Menschen-Klick):</b> Geld überweisen · Verträge schließen · Kundendaten löschen · ungeprüft nach außen senden.
+          <b>Harte Grenzen (nie ohne Menschen-Klick):</b> Geld überweisen · Verträge schließen · Daten löschen · ungeprüft nach außen senden.
         </div>
       </div>
 
@@ -448,11 +453,10 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
         </div>
       </div>
 
-      <div class="section-title">Architektur &amp; Blind-Read Reviews</div>
+      <div class="section-title">Architektur &amp; System</div>
       <div class="role-card" style="gap:8px">
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <a class="btn small" style="flex:1" href="/architecture">📐 Architektur &amp; Funktion</a>
-          <a class="btn small" style="flex:1" href="/review/20112026">🧪 Blind-Read Review (Opus 5.5)</a>
         </div>
       </div>
     </section>
@@ -1121,15 +1125,19 @@ async function loadAll(){
   const agentCostTxt = agentBilled7 > 0 ? `$${agentBilled7.toFixed(2)}` : "$0,00";
   const agentCostSub = u7
     ? `${t.agentCost7d} · $${agentEquiv7.toFixed(0)} Abo-Äq.`
-    : `${t.agentCost7d} (AI Ultra)`;
+    : `${t.agentCost7d}`;
 
   const repLabel = String(replies) === "1" ? t.replies : t.repliesPl;
-  $("#biz-kpis").innerHTML = `
-    <div class="kpi-box"><b>${esc(rev)}</b><small>${esc(t.rev)}</small></div>
-    <div class="kpi-box" onclick="openUsageRadar()" title="Klick für Modell-Aufschlüsselung & Token-Vorausrechnung"><b>${esc(agentCostTxt)}</b><small>${esc(agentCostSub)}</small></div>
-    <div class="kpi-box"><b>${esc(realFixMo)}</b><small>${esc(t.costMo)}</small></div>
-    <div class="kpi-box"><b>${esc(replies)}</b><small>${esc(repLabel)}</small></div>
-  `;
+  const hasAnyBizData = Boolean(kamp.length || (svcDoc && svcDoc.services && svcDoc.services.length) || u7);
+  if($("#biz-kpis")){
+    $("#biz-kpis").hidden = !hasAnyBizData;
+    $("#biz-kpis").innerHTML = `
+      <div class="kpi-box"><b>${esc(rev)}</b><small>${esc(t.rev)}</small></div>
+      <div class="kpi-box" onclick="openUsageRadar()" title="Klick für Modell-Aufschlüsselung & Token-Vorausrechnung"><b>${esc(agentCostTxt)}</b><small>${esc(agentCostSub)}</small></div>
+      <div class="kpi-box"><b>${esc(realFixMo)}</b><small>${esc(t.costMo)}</small></div>
+      <div class="kpi-box"><b>${esc(replies)}</b><small>${esc(repLabel)}</small></div>
+    `;
+  }
 
   const bizCards = kamp.map((c, ci) => {
     const metrics = (c.zahlen||[]).map(z => `${z.kurz||z.label}: ${z.wert}${z.ziel!=null?'/'+z.ziel:''}`).join(", ");
@@ -1141,16 +1149,18 @@ async function loadAll(){
       </div>
     </div>`;
   });
+  if($("#sec-campaigns")) $("#sec-campaigns").hidden = bizCards.length === 0;
   $("#campaigns-wrap").innerHTML = bizCards.join("");
 
-  // Content Calendar (planned & editable LinkedIn/X posts — even before release!)
+  // Content Calendar (hidden cleanly when empty on fresh instances)
   window.__calDoc = calDoc;
   const calWrap = $("#content-cal-wrap");
   if(calWrap){
     const posts = (calDoc && Array.isArray(calDoc.posts)) ? calDoc.posts : [];
     const activePosts = posts.filter(p => (p.status || "") !== "withdrawn");
+    if($("#sec-cal")) $("#sec-cal").hidden = activePosts.length === 0;
     if(!activePosts.length){
-      calWrap.innerHTML = `<div style="font-size:13px;color:var(--muted)">Keine geplanten Beiträge in der Queue.</div>`;
+      calWrap.innerHTML = "";
     } else {
       const cRows = activePosts.map(p => {
         const cls = p.status==="ready"||p.status==="buffer" ? "gruen" : (p.status==="review" ? "gelb" : "");
@@ -1182,12 +1192,13 @@ async function loadAll(){
     }
   }
 
-  // Paid Services, Fixed Costs & Cancellation Terms
+  // Paid Services, Fixed Costs & Cancellation Terms (hidden when empty)
   const svcWrap = $("#services-wrap");
   if(svcWrap){
     const items = svcDoc?.services || [];
+    if($("#sec-services")) $("#sec-services").hidden = items.length === 0;
     if(!items.length){
-      svcWrap.innerHTML = `<div style="font-size:13px;color:var(--muted)">Noch keine Dienste-Liste gepflegt.</div>`;
+      svcWrap.innerHTML = "";
     } else {
       const creditsHtml = svcDoc.gcp_credits_note
         ? `<div style="font-size:12px;color:var(--green);background:var(--green-bg);border:1px solid var(--green-border);padding:7px 10px;margin-bottom:6px">${esc(svcDoc.gcp_credits_note)}</div>`
@@ -1208,11 +1219,13 @@ async function loadAll(){
     }
   }
 
-  // CRM Pipeline & Contact Timeline
+  // CRM Pipeline & Contact Timeline (hidden when empty)
   const crmWrap = $("#crm-wrap");
   if(crmWrap){
-    if(!crmDoc || !Array.isArray(crmDoc.active)){
-      crmWrap.innerHTML = `<div style="font-size:13px;color:var(--muted)">Noch kein CRM-Snapshot vorhanden.</div>`;
+    const hasCrm = Boolean(crmDoc && Array.isArray(crmDoc.active) && crmDoc.active.length);
+    if($("#sec-crm")) $("#sec-crm").hidden = !hasCrm;
+    if(!hasCrm){
+      crmWrap.innerHTML = "";
     } else {
       const cnt = crmDoc.counts || {};
       const chips = ["Replied","Messaged","Accepted","Drafted","Invite_Sent","Uncontacted"]
@@ -1266,7 +1279,7 @@ async function loadAll(){
   const evalChecks = Array.isArray(evalsDoc?.checks) ? evalsDoc.checks : [];
   const evalPassed = evalsDoc?.passed ?? evalChecks.filter(c => c.pass).length;
   const evalTotal = evalsDoc?.total ?? evalChecks.length;
-  const evalOk = evalTotal > 0 ? (evalPassed === evalTotal && evalsDoc?.status === "pass") : false;
+  const evalOk = evalTotal > 0 ? (evalPassed === evalTotal && evalsDoc?.status === "pass") : true;
   const qErr = Number(queueDoc?.fehler || 0);
   const allHealthOk = evalOk && errTimers === 0 && qErr === 0;
   const svcDate = svcDoc?.updated_at ? fmtCardTime(svcDoc.updated_at) : "—";
@@ -1318,12 +1331,21 @@ async function loadAll(){
     <div style="display:grid;gap:7px;margin-top:4px">${checksHtml}</div>
   `;
 
-  // Live connectors updates
-  if($("#conn-mail-sync")){
-    $("#conn-mail-sync").textContent = schedDoc?.mail_status?.updated_at ? `(Sync: ${fmtCardTime(schedDoc.mail_status.updated_at)})` : "";
-  }
-  if($("#conn-runner-status")){
-    $("#conn-runner-status").textContent = chatCfg?.runner ? `${chatCfg.runner} · ${chatCfg.default_model || ""}` : "Keine Live-Config";
+  // Live connectors (honest: only show реально connected services, zero fake green badges!)
+  const connRows = $("#conn-rows");
+  if(connRows){
+    const rows = [];
+    const runnerBadge = chatCfg?.runner
+      ? `<span class="zone gruen">${esc(chatCfg.runner)} · ${esc(chatCfg.default_model || "Standard")}</span>`
+      : `<span class="zone gelb">Nicht verbunden</span>`;
+    rows.push(`<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span><b>KI-Runner</b> (Chat &amp; Queue)</span>${runnerBadge}</div>`);
+    if(schedDoc?.mail_status?.updated_at){
+      rows.push(`<div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap"><span><b>Mail-Sync</b> <span class="role-meta">(Sync: ${esc(fmtCardTime(schedDoc.mail_status.updated_at))})</span></span><span class="zone gruen">Aktiv (Lesen · Labels · Entwürfe)</span></div>`);
+    }
+    if(rows.length === 1){
+      rows.push(`<div style="font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:6px">Noch keine weiteren externen Connectors angebunden.</div>`);
+    }
+    connRows.innerHTML = rows.join("");
   }
 
   // Single Source of Truth: Earned Autonomy lives directly inside each Goal in Tab 2 (BUSINESS).

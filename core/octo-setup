@@ -131,25 +131,29 @@ def cmd_init(args) -> int:
     email = ask("Your Google login email", "you@example.com")
     project = ask("GCP Project ID (use a fresh empty GCP project!)", f"{inst}-octo")
     bucket = ask("GCS Bucket name (voice/attachments)", f"{project}-media")
+    client_id = ask("Google OAuth Client ID (optional, press Enter to set later)", "")
     lang = ask("Board language (en / de)", "en").lower()
     if lang not in ("en", "de"):
         lang = "en"
 
-    ws_dir = HOME / "octo"
+    ws_dir = HOME / ".local/share/octo/workspace"
     example_path = REPO / "config/octo.example.json"
     cfg = json.loads(example_path.read_text(encoding="utf-8"))
     cfg["title"] = org
     cfg["header"] = org
     cfg["project"] = project
     cfg["bucket"] = bucket
-    cfg["url"] = ""  # Filled after Cloud Run deploy (avoids 308 redirect to example.com!)
+    cfg["url"] = ""  # Auto-populated by board/deploy.sh after first Cloud Run deploy
     cfg["allowed_emails"] = [email]
+    if client_id:
+        cfg["google_client_id"] = client_id
     cfg["sprache"] = lang
     cfg.setdefault("core", {})
     cfg["core"]["board_title"] = org
     cfg["core"]["org_name"] = org
     cfg["core"]["owner_name"] = owner
     cfg["core"]["workspace_dir"] = str(ws_dir)
+    cfg["core"]["chat_persona_file"] = str(ws_dir / "persona.md")
     cfg["core"]["history_cutoff_iso"] = now_iso()
 
     CFG_DIR.mkdir(parents=True, exist_ok=True)

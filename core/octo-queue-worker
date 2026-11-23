@@ -1108,6 +1108,16 @@ def main() -> int:
                 tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": str(e)[:200]}, ensure_ascii=False))
                 log_feedback(f"ERROR queue/{qid}: {e}")
 
+    # Keep system/zeitplan fresh even on fresh instances without a separate octo-schedule-view.timer
+    sched_bin = pathlib.Path(__file__).resolve().parent / "octo-schedule-view"
+    if sched_bin.exists():
+        r_state = load_json(RETRY_FILE, {})
+        last_sv = float(r_state.get("last_schedule_view_ts") or 0)
+        if (time.time() - last_sv) >= 300 or processed > 0:
+            subprocess.run([str(sched_bin)], env=ENV, capture_output=True, text=True, timeout=30, check=False)
+            r_state["last_schedule_view_ts"] = int(time.time())
+            save_json(RETRY_FILE, r_state)
+
     tafel("set", "system/queue_status", json.dumps({
         "aktualisiert": now_iso(), "verarbeitet_zuletzt": processed, "fehler": errors,
         "golden_tests": sum(1 for _ in open(GOLDEN_FILE)) if GOLDEN_FILE.exists() else 0,

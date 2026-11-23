@@ -58,6 +58,25 @@ class TestOssClean(unittest.TestCase):
                         leaks.append(f"{path.relative_to(REPO)}:{lineno}: {label}: {m.group(0)!r}")
         self.assertEqual(leaks, [], "Private references leaked into OSS Core:\n" + "\n".join(leaks))
 
+    def test_no_fake_connectors_or_dead_links(self):
+        forbidden = [
+            "/review/20112026",
+            "141 Alt-Schnipsel",
+            "octo-stripe",
+            "AI Ultra",
+            "UStVA",
+            "Stimme für Maya",
+        ]
+        hits = []
+        for p in sorted((REPO / "board/static").glob("*.html")):
+            if p.name == "index.html":
+                continue
+            txt = p.read_text(encoding="utf-8")
+            for needle in forbidden:
+                if needle in txt:
+                    hits.append(f"{p.relative_to(REPO)}: forbidden string {needle!r}")
+        self.assertEqual(hits, [], "Fake/legacy B2B artifacts found in OSS UI:\n" + "\n".join(hits))
+
     def test_zero_legacy_filenames(self):
         """Ensure no legacy German or version-suffixed filenames exist in the OSS repo."""
         import subprocess

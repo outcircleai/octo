@@ -3,156 +3,57 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Architektur &amp; Funktion · Octo Board</title>
+<title>Octo — Architektur &amp; Funktionsweise</title>
 <style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:#f5f4f0;color:#111;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;line-height:1.55;-webkit-font-smoothing:antialiased}
-.wrap{max-width:880px;margin:0 auto;padding:28px 20px 72px}
-header{border-bottom:2px solid #111;padding-bottom:14px;margin-bottom:28px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
-.brand{font-size:20px;font-weight:900;letter-spacing:-.03em;text-decoration:none;color:#111}
-.brand span{color:#e30613}
-.back-btn{border:1.5px solid #111;background:#fff;color:#111;padding:6px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:800;text-decoration:none}
-.back-btn:hover{background:#111;color:#fff}
-h1{font-size:clamp(26px,4.2vw,40px);font-weight:900;line-height:1.08;letter-spacing:-.025em;margin-bottom:14px}
-.lead{font-size:16.5px;color:#3f3f46;max-width:740px;margin-bottom:26px}
-.callout{border-left:5px solid #e30613;background:#fff;border-top:1px solid rgba(17,17,17,.14);border-right:1px solid rgba(17,17,17,.14);border-bottom:1px solid rgba(17,17,17,.14);padding:16px 20px;margin-bottom:34px}
-section{margin-bottom:42px}
-.eyebrow{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;font-weight:800;text-transform:uppercase;letter-spacing:.1em;color:#e30613;margin-bottom:6px}
-h2{font-size:23px;font-weight:800;letter-spacing:-.015em;margin-bottom:12px}
-p{margin-bottom:12px;color:#27272a}
-.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-top:12px}
-.grid-3{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:12px}
-.card{background:#fff;border:1.5px solid #111;padding:18px 20px;box-shadow:4px 4px 0 rgba(17,17,17,.08)}
-.card h3{font-size:16px;font-weight:800;margin-bottom:6px}
-.card p{font-size:14px;color:#3f3f46;margin-bottom:0}
-.badge{display:inline-block;background:#111;color:#fff;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:800;padding:2px 8px;margin-bottom:8px;letter-spacing:.04em}
-.badge.red{background:#e30613}
-.badge.green{background:#15803d}
-table{width:100%;border-collapse:collapse;background:#fff;border:1.5px solid #111;margin-top:12px;font-size:14px}
-th,td{text-align:left;padding:11px 14px;border-bottom:1px solid rgba(17,17,17,.14);vertical-align:top}
-th{background:#111;color:#fff;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;text-transform:uppercase;letter-spacing:.06em}
-tr:last-child td{border-bottom:0}
-.flow{background:#fff;border:2px solid #111;padding:20px 16px;box-shadow:5px 5px 0 #111;margin-top:14px}
-.flow-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
-.node{flex:1;min-width:150px;border:1.5px solid #111;background:#f5f4f0;padding:12px 14px;text-align:center}
-.node.dark{background:#111;color:#fff}
-.node.red{border-color:#e30613;background:#fef2f2}
-.node b{display:block;font-size:13.5px;margin-bottom:3px}
-.node small{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;opacity:.85}
-.arrow{font-weight:900;font-size:20px;color:#e30613}
-footer{margin-top:44px;padding-top:16px;border-top:1px solid rgba(17,17,17,.15);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#52525b;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+  :root{--bg:#f5f4f0;--card:#fff;--ink:#111;--muted:#52525b;--line:#d4d4d8;--green:#15803d;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,-apple-system,sans-serif;padding:24px 16px}
+  .wrap{max-width:860px;margin:0 auto;display:grid;gap:16px}
+  .card{background:var(--card);border:2px solid var(--ink);padding:18px 20px}
+  h1,h2{margin:0 0 8px;letter-spacing:-.02em}
+  h1{font-size:24px} h2{font-size:17px}
+  .muted{color:var(--muted);font-size:13.5px}
+  code{font-family:var(--mono);font-size:12.5px;background:var(--bg);padding:1px 5px;border:1px solid var(--line)}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:8px}
+  th,td{text-align:left;padding:8px 6px;border-top:1px solid var(--line)}
+  th{font-family:var(--mono);font-size:11.5px;color:var(--muted);text-transform:uppercase}
+  a.btn{display:inline-block;border:2px solid var(--ink);padding:6px 12px;text-decoration:none;color:var(--ink);font-weight:700;font-size:13px;background:var(--card)}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <header>
-    <a class="brand" href="/">Octo<span>.</span> ARCHITEKTUR &amp; FUNKTION</a>
-    <a class="back-btn" href="/">← Zurück zum Board</a>
-  </header>
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+    <h1>📐 Octo — Architektur &amp; Funktionsweise</h1>
+    <a class="btn" href="/">← Zurück zum Board</a>
+  </div>
 
-  <h1>Wie Octo v3 arbeitet: 6 E2E-Jobs, 1 Event-Queue &amp; Skript vor KI</h1>
-  <p class="lead">
-    Die komplette Funktionsweise dieses Boards auf einer Seite: welche Jobs hier laufen, wie aus deinem Feedback Golden Tests werden, wie die zentrale Queue jede Sackgasse verhindert — und wann ein Skript statt KI läuft.
-  </p>
+  <div class="card">
+    <h2>1. Ein einziges Modell: Goals → Earned Autonomy</h2>
+    <p class="muted">Octo simuliert keine fiktiven Abteilungen. Jede Aufgabe ist ein <b>Goal</b> mit objektivem Verifier (<code>check.py</code>), klaren Sicherheitsgrenzen und einer sichtbaren Live-Timeline.</p>
+    <ul>
+      <li><b>Human-in-the-Loop (Stufe 1–2):</b> Der Agent bereitet vor und legt nach Prüfung durch das Card-Gate eine 1-Klick-Karte auf <b>1. AKTIONEN</b>.</li>
+      <li><b>On-the-Loop / Autopilot (Stufe 3):</b> Nur reversible, harmlose Routinen dürfen nach <b>5/5</b> sauberen Durchläufen Autopilot verdienen. Bei einem Fehler fällt der Job sofort zurück auf 1-Klick.</li>
+      <li><b>Harte Grenzen:</b> Externes Senden, Geldüberweisungen und Löschen bleiben dauerhaft 1-Klick (<code>max_stage = 2</code>) und lassen sich jederzeit per <b>NOT-AUS</b> (<code>stopps/</code>) blockieren.</li>
+    </ul>
+  </div>
 
-  <!-- 1. SKRIPT VS KI -->
-  <section>
-    <div class="eyebrow">01 · Skript vs. KI (Harness-Entscheidung)</div>
-    <h2>Wann läuft ein Skript — und wann denkt eine KI?</h2>
-    <p>
-      Der Harness (<code>octo-run</code> + <code>octo-queue-worker</code>) ruft <strong>niemals blind</strong> ein teures KI-Modell auf. Pro Aufgabe gilt strikt eine 3-Stufen-Regel:
-    </p>
-    <div class="grid-3">
-      <div class="card">
-        <span class="badge green">1. SKRIPT (€0,00)</span>
-        <h3>Feste, eindeutige Regeln</h3>
-        <p>Immer wenn die Regel 100 % eindeutig ist (Backups, Stripe-Summen, bekannte Absender wie LinkedIn-Benachrichtigungen, SHA256-Checks). Kostet <strong>0 Cent</strong>, halluziniert nie.</p>
-      </div>
-      <div class="card">
-        <span class="badge red">2. KI („THINKING“)</span>
-        <h3>Neu, frei oder mehrdeutig</h3>
-        <p>Nur wenn der Eingang unstrukturiert ist — z. B. eine juristische Anfrage bewerten, ein Kunden-Ticket verstehen oder einen individuellen Outreach-Entwurf schreiben.</p>
-      </div>
-      <div class="card">
-        <span class="badge">3. KI BAUT SKRIPT</span>
-        <h3>Golden Test → festes Programm</h3>
-        <p>Sobald Training + Golden Tests zeigen, dass ein Unter-Fall immer gleich läuft, wird er als feste Regel ins Skript gegossen. Ab dann erledigt ihn das Skript für <strong>€0,00</strong>.</p>
-      </div>
-    </div>
-  </section>
-
-  <!-- 2. 6 E2E JOBS -->
-  <section>
-    <div class="eyebrow">02 · 6 Echte E2E-Jobs statt 141 Alt-Schnipsel</div>
-    <h2>Warum „ungestuft“ weg ist und jeder Job Ende-zu-Ende läuft</h2>
-    <p>
-      Ein Job ist niemals ein Einzel-Handgriff, sondern der komplette Strom von <strong>Eingang bis Ergebnis</strong> — mit eigenen Freigabe-Stufen pro Unter-Fall. Reine System-Technik (Backups, Disk-Checks, Zähler) bleibt unsichtbar in <code>4. RADAR</code>.
-    </p>
+  <div class="card">
+    <h2>2. Kern-Komponenten (Open-Source Core)</h2>
     <table>
-      <thead>
-        <tr><th>#</th><th>E2E-Job</th><th>Rolle</th><th>Eingang → Ergebnis</th></tr>
-      </thead>
+      <thead><tr><th>Komponente</th><th>Pfad</th><th>Aufgabe</th></tr></thead>
       <tbody>
-        <tr><td><b>1</b></td><td><b>Postfach-Triage &amp; Routing</b></td><td>Backoffice</td><td>Offene Inbox → Routine archiviert, unklare/wichtige Mails als Trainings-Karte</td></tr>
-        <tr><td><b>2</b></td><td><b>Kunden-Support (Tickets)</b></td><td>Delivery</td><td>Neues Ticket → Antwort-Entwurf &amp; Bug-Weitergabe</td></tr>
-        <tr><td><b>3</b></td><td><b>Belege &amp; Buchhaltung</b></td><td>Finance</td><td>Drive-Eingang / Rechnungen → benannt, abgelegt, UStVA vorbereitet</td></tr>
-        <tr><td><b>4</b></td><td><b>Sales Outreach &amp; Follow-ups</b></td><td>Growth</td><td>Leads &amp; Antworten → Entwürfe + Follow-up-Tasks</td></tr>
-        <tr><td><b>5</b></td><td><b>LinkedIn &amp; Content</b></td><td>Growth</td><td>Story-Bank → fertiger Entwurf &amp; Buffer-Batch nach Freigabe</td></tr>
-        <tr><td><b>6</b></td><td><b>Produkt-Betrieb</b></td><td>Product</td><td>Health, Follow-up &amp; Shadow-Qualität (<code>gemini-4-hydrogen</code>)</td></tr>
+        <tr><td><b>Web-Board &amp; API</b></td><td><code>board/app.py</code>, <code>board/static/board.html</code></td><td>Cloud-Run-Oberfläche mit Google-Login, 1-Klick-Karten, Live-Chat &amp; Not-Aus</td></tr>
+        <tr><td><b>Brain-Chat Daemon</b></td><td><code>core/octo-chat-daemon</code></td><td>Echtzeit-Firestore-Listener für Live-Chat &amp; geführten 4-Fragen-Goal-Wizard</td></tr>
+        <tr><td><b>Queue &amp; Goal Worker</b></td><td><code>core/octo-queue-worker</code></td><td>Verarbeitet 1-Klick-Entscheidungen, Goal-Loops, Earned Autonomy &amp; Dead-Man's Switch</td></tr>
+        <tr><td><b>Card Quality Gate</b></td><td><code>core/octo-post-card</code></td><td>2-Stufen-Filter (<code>PASS / REWRITE / BLOCK</code>) vor jeder neuen Board-Karte</td></tr>
+        <tr><td><b>Setup &amp; Schedule</b></td><td><code>core/octo-setup</code>, <code>core/octo-schedule-view</code></td><td>Geführter Instanz-/Goal-Installer &amp; Live-Status-Sync nach <code>system/zeitplan</code></td></tr>
       </tbody>
     </table>
-  </section>
+  </div>
 
-  <!-- 3. 3-STUFEN TRAINING -->
-  <section>
-    <div class="eyebrow">03 · Training, Golden Tests &amp; Routine-Tests</div>
-    <h2>Wie Aufgaben sicher in die nächste Autonomie-Stufe wachsen</h2>
-    <div class="grid-3">
-      <div class="card">
-        <span class="badge">STUFE 1 · TRAINING</span>
-        <h3>Klick + optionaler Satz</h3>
-        <p>Agent schlägt vor → du tippst <strong>✓ Freigeben</strong> oder schreibst 1 Satz <strong>Korrektur</strong>. Jeder Fall landet automatisch in <code>golden_tests.jsonl</code>.</p>
-      </div>
-      <div class="card">
-        <span class="badge red">STUFE 2 · BEREIT</span>
-        <h3>Beweis erbracht</h3>
-        <p>Nach 5–10 unveränderten Treffern + Golden Test 100 % grün schaltet das Board die Passkey-Freigabe für die nächste Stufe frei.</p>
-      </div>
-      <div class="card">
-        <span class="badge green">STUFE 3 · AUTONOM</span>
-        <h3>Läuft im Routine-Test</h3>
-        <p>Läuft allein im Kosten-Deckel. Fällt ein periodischer Routine-Test auf den Golden-Fällen durch, springt der Fall sofort zurück auf <code>TRAINING</code>.</p>
-      </div>
-    </div>
-    <p style="margin-top:12px;font-size:13.5px;color:#52525b">
-      <strong>Harte rote Linien (immer MENSCH):</strong> Geld überweisen, Verträge abschließen, Kundendaten löschen, ungeprüft nach außen senden.
-    </p>
-  </section>
-
-  <!-- 4. EVENT QUEUE -->
-  <section>
-    <div class="eyebrow">04 · Zentrale Event-Queue (0 Sackgassen)</div>
-    <h2>Wie jeder Klick, jeder Kommentar &amp; jeder Chat wirklich ankommt</h2>
-    <p>
-      Kein Klick und kein Kommentar versickert mehr: Der zentrale <code>octo-queue-worker</code> (läuft alle 2 Minuten) sammelt alle erledigten Karten, Kommentare (<code>notiz</code>), offene <code>3. CHAT</code>-Nachrichten und <code>queue/*</code>-Events ein, führt die Aktion deterministisch oder per <code>agy</code> aus und speichert jeden Fall als Golden Test.
-    </p>
-    <div class="flow">
-      <div class="flow-row">
-        <div class="node"><b>1. Board / Mail</b><small>Klick · Kommentar · Chat</small></div>
-        <div class="arrow">→</div>
-        <div class="node dark"><b>2. Event-Queue</b><small>pending → done | failed</small></div>
-        <div class="arrow">→</div>
-        <div class="node"><b>3. Queue-Worker</b><small>alle 2 Min · Skript vor KI</small></div>
-        <div class="arrow">→</div>
-        <div class="node red"><b>4. Wirkung &amp; Test</b><small>Mail/Task + Golden Test</small></div>
-      </div>
-    </div>
-  </section>
-
-  <footer>
-    <span>OCTO // v3 ARCHITEKTUR</span>
-    <span><a href="/" style="color:#111">← Zurück zum Board</a></span>
-  </footer>
+  <div class="card">
+    <h2>3. Saubere Trennung: Core vs. Private Instanz</h2>
+    <p class="muted">Das öffentliche Repo enthält ausschließlich den neutralen Core. Alle eigenen Daten, Goals, Persona, gelernten Regeln und optionalen <code>private_hooks</code> liegen außerhalb des Repos in <code>~/.config/octo/&lt;instance&gt;.json</code> und <code>~/.local/share/octo/workspace</code>.</p>
+  </div>
 </div>
 </body>
 </html>

@@ -128,6 +128,20 @@ gcloud run deploy "$SERVICE" --source . --region "$REGION" --project "$PROJECT" 
 URL=$(gcloud run services describe "$SERVICE" --region "$REGION" --project "$PROJECT" --format='value(status.url)')
 PNUM=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')
 ORIGIN="https://$SERVICE-$PNUM.$REGION.run.app"
+if [ -z "$CANON" ]; then
+  python3 - "$CONF" "$ORIGIN" <<'PY'
+import json, sys
+p, origin = sys.argv[1], sys.argv[2]
+c = json.load(open(p, encoding="utf-8"))
+if not c.get("url"):
+    c["url"] = origin
+    with open(p, "w", encoding="utf-8") as fh:
+        json.dump(c, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+PY
+  gcloud run services update "$SERVICE" --region "$REGION" --project "$PROJECT" --update-env-vars "CANONICAL_URL=$ORIGIN" --quiet >/dev/null 2>&1 || true
+  echo "  Saved url=$ORIGIN to $CONF and set CANONICAL_URL."
+fi
 echo; echo "  Board: $ORIGIN"
-echo "  Use exactly this address as 'Authorized JavaScript origin' of the OAuth client and as \"url\" in the configuration."
-echo "  ($URL answers too, but the Google login fails there because that origin is not registered.)"
+echo "  Add this exact address as 'Authorized JavaScript origin' in your Google OAuth client."
+echo "  ($URL answers too, but Google login fails there unless that origin is also registered.)"
