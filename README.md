@@ -2,7 +2,7 @@
 
 **Octo** is a lightweight, harness-agnostic control board for solo founders and small teams running autonomous AI agents on a Linux VM. Instead of letting agents run blindly or juggling chat tabs, Octo gives you:
 
-- **1-Click Action Board (`board/`):** Mobile-friendly web UI (`board/static/v2.html`, Cloud Run + Firestore + Google OAuth) with **1. Actions**, **2. Business**, **3. Live Brain Chat**, and **4. Radar**.
+- **1-Click Action Board (`board/`):** Mobile-friendly web UI (`board/static/board.html`, Cloud Run + Firestore + Google OAuth) with **1. Actions**, **2. Business**, **3. Live Brain Chat**, and **4. Radar**.
 - **Earned Autonomy (2-Class Model):** Harmless, reversible routines earn Autopilot after **5/5** clean approvals; new situations & external sends/payments always stay **1-Click** (and never unfairly reset your routine streak).
 - **2-Stage Card Quality Gate (`core/octo-post-card`):** Every new board card passes a deterministic hard-check + fast AI self-review (`PASS / REWRITE / BLOCK`) before it reaches the owner's screen.
 - **Universal Goal Loops (`core/octo-goal-check`):** Declarative `until_done` loops that check real state (inbox, ops health, content buffer, deadlines) and only alert when action is needed.
@@ -12,8 +12,8 @@
 
 ```text
 octo/
-├── board/      # Cloud Run + Firestore web board (app.py, static/v2.html, deploy.sh, Dockerfile)
-├── core/       # v3 agent engine (octo-chat-daemon, octo-queue-worker, octo-post-card, octo-goal-check, octo-schedule-view, tafel, octo-guard)
+├── board/      # Cloud Run + Firestore web board (app.py, static/board.html, deploy.sh, Dockerfile)
+├── core/       # Agent engine (octo-chat-daemon, octo-queue-worker, octo-post-card, octo-goal-check, octo-schedule-view, octo-setup, octo-store, octo-guard)
 ├── config/     # Neutral instance config template (octo.example.json)
 ├── tests/      # OSS cleanliness & leak tests (test_oss_clean.py)
 ├── .githooks/  # Pre-commit & pre-push neutrality guards
@@ -38,7 +38,6 @@ octo/
    ```bash
    mkdir -p ~/.local/bin
    ln -sfn "$PWD/core"/octo-* ~/.local/bin/
-   ln -sfn "$PWD/core/tafel" ~/.local/bin/tafel
    ```
 4. **Deploy the board to Cloud Run:**
    ```bash

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""octo-setup: Guided 3-minute setup & Goal-to-Autonomy wizard for Octo Core v3.
+"""octo-setup: Guided 3-minute setup & Goal-to-Autonomy wizard for Octo.
 
 Commands:
   octo-setup init       Create ~/.config/octo/<instance>.json, link core scripts, optional board deploy
@@ -18,7 +18,7 @@ HOME = pathlib.Path.home()
 REPO = pathlib.Path(__file__).resolve().parents[1]
 CFG_DIR = HOME / ".config/octo"
 BIN_DIR = HOME / ".local/bin"
-TAFEL = str(REPO / "core/tafel")
+TAFEL = str(REPO / "core/octo-store")
 
 
 def now_iso() -> str:
@@ -51,7 +51,7 @@ def link_core_scripts() -> list[str]:
 
 
 def cmd_init(args) -> int:
-    print("\n=== Octo Core v3 — Instance Setup Wizard ===\n")
+    print("\n=== Octo — Instance Setup Wizard ===\n")
     inst = slugify(args.instance or ask("Instance name (e.g. my-company)", "my-octo"))
     org = ask("Organization / brand name", inst.title())
     owner = ask("Your name", "Owner")
@@ -89,7 +89,7 @@ def cmd_init(args) -> int:
 
 
 def cmd_add_goal(args) -> int:
-    print("\n=== Octo Core v3 — Add Work-Driven Goal (Earned Autonomy) ===\n")
+    print("\n=== Octo — Add Work-Driven Goal (Earned Autonomy) ===\n")
     cfg_path = pathlib.Path(os.environ.get("OCTO_CONFIG", str(CFG_DIR / "config.json"))).expanduser()
     if not cfg_path.exists():
         cands = sorted(CFG_DIR.glob("*.json"))

@@ -5,10 +5,10 @@
 #   roles/storage.objectAdmin on the recordings bucket only (photos, recordings)
 # Granting rights is a security change: SETUP.md says to ask the owner first. After granting, the service is restarted
 # (new revision), because a running instance keeps answering 403 until it is replaced.
-# Usage: tafel/grant-roles.sh <instance> [--apply]
+# Usage: board/grant-roles.sh <instance> [--apply]
 set -euo pipefail
-INSTANZ="${1:?usage: tafel/grant-roles.sh <instance> [--apply]}"; APPLY="${2:-}"
-CONF="$HOME/.config/octo/$INSTANZ.json"
+INSTANCE="${1:?usage: board/grant-roles.sh <instance> [--apply]}"; APPLY="${2:-}"
+CONF="$HOME/.config/octo/$INSTANCE.json"
 [[ -f "$CONF" ]] || { echo "Configuration missing: $CONF" >&2; exit 1; }
 cfg() { python3 -c "import json;print(json.load(open('$CONF')).get('$1',''))"; }
 PROJECT=$(cfg project); REGION=$(cfg region); SERVICE=$(cfg service); BUCKET=$(cfg bucket)

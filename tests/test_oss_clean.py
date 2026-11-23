@@ -58,6 +58,17 @@ class TestOssClean(unittest.TestCase):
                         leaks.append(f"{path.relative_to(REPO)}:{lineno}: {label}: {m.group(0)!r}")
         self.assertEqual(leaks, [], "Private references leaked into OSS Core:\n" + "\n".join(leaks))
 
+    def test_zero_legacy_filenames(self):
+        """Ensure no legacy German or version-suffixed filenames exist in the OSS repo."""
+        import subprocess
+        out = subprocess.check_output(["git", "-C", str(REPO), "ls-files"], text=True)
+        bad_patterns = re.compile(
+            r"(^|/)(tafel|aktion|freigabe_grant|ja_grant|karte_grant|architektur|v2\.html|core_v3)(\.|$)",
+            re.I,
+        )
+        bad = [f for f in out.splitlines() if bad_patterns.search(f)]
+        self.assertEqual(bad, [], "Legacy/German/versioned filenames found in OSS repo:\n" + "\n".join(bad))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,7 @@ import sys
 from datetime import datetime, timezone
 
 HOME = pathlib.Path.home()
-TAFEL = str(HOME / ".local/share/octo/target/bin/tafel")
+TAFEL = str(pathlib.Path(__file__).resolve().parent / "octo-store")
 AGY = str(HOME / ".local/bin/agy")
 AGY_SETTINGS = str(HOME / "projects/octo/queue-agy-settings.json")
 GATE_LOG = HOME / "projects/octo/card_gate.log"
@@ -133,7 +133,8 @@ def ai_review(cid: str, card: dict) -> dict:
         f"1. Versteht {OWNER_NAME} in 3 Sekunden, worum es geht (kurzes Deutsch, kein Konzern-Blabla)?\n"
         "2. Ist klar erkennbar, was nach dem Klick REAL passiert?\n"
         "3. Kein Theater / kein Schein-Button / kein unplausibler Widerspruch (z. B. sinnlose Beförderung ohne Verhaltensänderung, Fehlertext als Ja/Nein-Karte)?\n"
-        "4. Keine sensiblen Keys/Passwörter?\n\n"
+        "4. Keine sensiblen Keys/Passwörter?\n"
+        "5. Bei REWRITE: Alle URLs/Links (https://...) aus dem Originaltext MÜSSEN 1:1 erhalten bleiben.\n\n"
         "Antworte AUSSCHLIESSLICH mit gültigem JSON (ohne Markdown-Text drumherum):\n"
         '{"verdict":"PASS"|"REWRITE"|"BLOCK","reason":"1 kurzer deutscher Satz",'
         '"thema":"nur bei REWRITE, sonst leer","text":"nur bei REWRITE, sonst leer",'

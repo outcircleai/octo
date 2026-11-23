@@ -20,7 +20,7 @@ import sys
 from datetime import datetime, timezone
 
 HOME = pathlib.Path.home()
-TAFEL = str(HOME / ".local/share/octo/target/bin/tafel")
+TAFEL = str(pathlib.Path(__file__).resolve().parent / "octo-store")
 CONFIG = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
 
 

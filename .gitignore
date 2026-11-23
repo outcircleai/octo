@@ -1,10 +1,6 @@
 __pycache__/
 *.pyc
 board/static/index.html
-tafel/static/index.html
 board/private_reviews/
-tafel/private_reviews/
 board/static/media/
-tafel/static/media/
 board/static/avatar-*.png
-tafel/static/avatar-*.png

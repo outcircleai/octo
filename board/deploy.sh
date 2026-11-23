@@ -2,12 +2,12 @@
 # Deploys the Octo board to Cloud Run. The service is publicly reachable (--allow-unauthenticated); access is enforced by the
 # page itself: Google login only, only allowed_emails. In an organisation that restricts public principals, a project-level
 # exception is needed first (SETUP.md step 7).
-# Usage: tafel/deploy.sh <instance> [--build-only]   (configuration: ~/.config/octo/<instance>.json)
-# --build-only builds the page (static/index.html) and stops: no cloud call.
-# Page = page.html + configuration -> static/index.html; data lives in Firestore in the instance's project.
+# Usage: board/deploy.sh <instance> [--build-only]   (configuration: ~/.config/octo/<instance>.json)
+# --build-only builds the classic page (static/index.html) and stops: no cloud call.
+# Main UI: static/board.html; Classic/Passkey UI: page.html + configuration -> static/index.html.
 set -euo pipefail
-INSTANZ="${1:?usage: tafel/deploy.sh <instance> [--build-only]}"   # no default instance: nothing personal is assumed
-CONF="$HOME/.config/octo/$INSTANZ.json"
+INSTANCE="${1:?usage: board/deploy.sh <instance> [--build-only]}"   # no default instance: nothing personal is assumed
+CONF="$HOME/.config/octo/$INSTANCE.json"
 [[ -f "$CONF" ]] || { echo "Configuration missing: $CONF (template: config/octo.example.json)" >&2; exit 1; }
 cfg() { python3 -I -c "import json,sys;c=json.load(open('$CONF'));v=c.get('$1','');print(','.join(v) if isinstance(v,list) else v)"; }
 PROJECT=$(cfg project); REGION=$(cfg region); SERVICE=$(cfg service); BUCKET=$(cfg bucket)
@@ -25,7 +25,7 @@ if [[ ! -f "$SDIR/session_secret" ]]; then
 fi
 SEC=$(cat "$SDIR/session_secret")
 
-echo "==> Building page ($INSTANZ)"; echo "    official address (CANONICAL_URL): ${CANON:-none: no redirect}"
+echo "==> Building page ($INSTANCE)"; echo "    official address (CANONICAL_URL): ${CANON:-none: no redirect}"
 CONF="$CONF" python3 -I - <<'PY'
 import json, os, html, re
 c = json.load(open(os.environ["CONF"]))
@@ -104,7 +104,7 @@ PY
 
 [[ "${2:-}" == "--build-only" ]] && { echo "Built static/index.html (--build-only), nothing deployed."; exit 0; }
 [[ -n "$CLIENT_ID" ]] || echo "WARNING: google_client_id is empty in $CONF: login will not work (SETUP.md step 6 comes before step 7)." >&2
-./grant-roles.sh "$INSTANZ" || echo "Note: rights of the service account are incomplete (see above); run tafel/grant-roles.sh $INSTANZ --apply" >&2
+./grant-roles.sh "$INSTANCE" || echo "Note: rights of the service account are incomplete (see above); run board/grant-roles.sh $INSTANCE --apply" >&2
 
 gcloud storage buckets describe "gs://$BUCKET" --project "$PROJECT" >/dev/null 2>&1 \
   || gcloud storage buckets create "gs://$BUCKET" --project "$PROJECT" --location "$REGION" --uniform-bucket-level-access --quiet

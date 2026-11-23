@@ -3,7 +3,7 @@
 
 Access only through Google login (the ID token is verified, the e-mail must be in ALLOWED_EMAILS),
 then a signed cookie. The page talks to Firestore through /api; Brain reads and
-writes the same documents with bin/tafel.
+writes the same documents with core/octo-store.
 """
 import base64
 import hashlib
@@ -18,13 +18,13 @@ from datetime import datetime, timezone
 from flask import Flask, abort, jsonify, make_response, redirect, request, send_from_directory
 from google.cloud import firestore, storage
 
+import actions
+import approval_grant
 import canonical
+import card_grant
 import exec_grant
-import ja_grant
-import karte_grant
-import freigabe_grant
 import readcache
-import aktion
+import yes_grant
 
 app = Flask(__name__)
 CACHE = readcache.ReadCache()   # short-lived answers for the page's polling reads; any write through this API clears it
@@ -209,16 +209,16 @@ def api_exec_grant():
 
 @app.route("/api/ja", methods=["POST"])
 def api_ja():
-    """Relays the owner's passkey-signed "Ja" for a level-2 card; signs nothing itself (bin/tafel-verify-ja decides later whether a "ja" is genuine)."""
+    """Relays the owner's passkey-signed approval for a level-2 card; signs nothing itself."""
     need_auth()
     if not request.is_json: return jsonify(error="application/json required"), 415
     if not exec_grant.same_origin(request.headers.get("Origin"), request.headers.get("X-Forwarded-Proto"), request.scheme, request.host): return jsonify(error="wrong origin"), 403
     body = request.get_json(force=True, silent=True) or {}
     rid = str(body.get("id") or "")
-    snap = db.document("meldungen/" + rid).get() if ja_grant.ID_RE.match(rid) else None
+    snap = db.document("meldungen/" + rid).get() if yes_grant.ID_RE.match(rid) else None
     try:
-        grant, nonce = ja_grant.create_grant(rid=rid, doc=snap.to_dict() if snap is not None and snap.exists else None, body=body, email=authed(), allowed=ALLOWED)
-    except ja_grant.GrantError as e:
+        grant, nonce = yes_grant.create_grant(rid=rid, doc=snap.to_dict() if snap is not None and snap.exists else None, body=body, email=authed(), allowed=ALLOWED)
+    except yes_grant.GrantError as e:
         return jsonify(error=e.msg), e.code
     gid = f"{rid}-{nonce[:12]}"
     db.document("ja_grants/" + gid).set(grant)
@@ -228,48 +228,45 @@ def api_ja():
 
 @app.route("/api/karte", methods=["POST"])
 def api_karte():
-    """Relays the owner's answer to a signed core Karte (karten/<id>); signs and verifies nothing (bin/octo-verify and the gate decide).
-    The Freigabe is created once and never overwritten; an answered Karte is never answered again."""
+    """Relays the owner's answer to a signed core card; signs and verifies nothing."""
     need_auth()
     if not request.is_json: return jsonify(error="application/json required"), 415
     if not exec_grant.same_origin(request.headers.get("Origin"), request.headers.get("X-Forwarded-Proto"), request.scheme, request.host): return jsonify(error="wrong origin"), 403
     body = request.get_json(force=True, silent=True) or {}
     kid = str(body.get("karte_id") or "")
     if isinstance(body, dict) and body.get("antwort") == "nein" and not owner_note(body): return jsonify(error="write your feedback first (why Nein)"), 400   # the owner's rule of 11-14
-    snap = db.document("karten/" + kid).get() if karte_grant.ID_RE.match(kid) else None
+    snap = db.document("karten/" + kid).get() if card_grant.ID_RE.match(kid) else None
     try:
-        grant, antwort = karte_grant.create(kid, snap.to_dict() if snap is not None and snap.exists else None, body, datetime.now(timezone.utc))
-    except karte_grant.GrantError as e:
+        grant, antwort = card_grant.create(kid, snap.to_dict() if snap is not None and snap.exists else None, body, datetime.now(timezone.utc))
+    except card_grant.GrantError as e:
         return jsonify(error=e.msg), e.code
     if grant is not None:
         try: db.document("freigaben/" + antwort["freigabe_id"]).create(grant)
-        except Exception: return jsonify(error="this Freigabe exists already"), 409
+        except Exception: return jsonify(error="this approval exists already"), 409
     note = owner_note(body)
-    if note: antwort["feedback"] = note[:2000]          # beside the signature, never inside it (octo.karte/1: antwort.feedback)
-    antwort["via"] = "relay"          # Security on 16a: only an answer the relay wrote may become a lesson in a Rolle's board-in
-    try: db.document("karten/" + kid).update({"antwort": antwort}, option=db.write_option(last_update_time=snap.update_time))   # only the Karte we checked unanswered (Security N2 of 15t)
+    if note: antwort["feedback"] = note[:2000]
+    antwort["via"] = "relay"
+    try: db.document("karten/" + kid).update({"antwort": antwort}, option=db.write_option(last_update_time=snap.update_time))
     except Exception: return jsonify(error="this card changed meanwhile"), 409
     return jsonify(ok=True)
 
 
-RATE = aktion.Rate()
+RATE = actions.Rate()
 
 
 @app.route("/api/aktion", methods=["POST"])
 def api_aktion():
-    """The owner's actions from the target picture's views (tafel/aktion.py): take back, into the handover, accelerate, a raise request,
-    "nicht mehr fragen", and the verdict on a judge card with his edited text. Only the owner's login and the board's own Origin; the body is
-    capped before it is read; at most 20 a minute. Each action becomes ONE owner_aktionen/<id> (writer owner) that the core turns into one event."""
-    body = request.get_json(force=True, silent=True) if request.is_json and (request.content_length or 0) <= aktion.MAX_BODY else None
+    """The owner's actions from board views (board/actions.py)."""
+    body = request.get_json(force=True, silent=True) if request.is_json and (request.content_length or 0) <= actions.MAX_BODY else None
     card = None
-    if isinstance(body, dict) and body.get("aktion") == "fall" and authed() and isinstance(body.get("karte"), str) and aktion.KARTE.match(body["karte"]):
+    if isinstance(body, dict) and body.get("aktion") == "fall" and authed() and isinstance(body.get("karte"), str) and actions.KARTE.match(body["karte"]):
         snap = db.document("meldungen/" + body["karte"]).get(); card = snap.to_dict() if snap.exists else None
     now = datetime.now(timezone.utc)
-    code, answer, doc, upd = aktion.handle(authed(), ALLOWED, request.headers.get("Origin"), request.headers.get("X-Forwarded-Proto"), request.scheme, request.host,
-                                           request.content_length, request.is_json, body, now.timestamp(), now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z", RATE, card)
+    code, answer, doc, upd = actions.handle(authed(), ALLOWED, request.headers.get("Origin"), request.headers.get("X-Forwarded-Proto"), request.scheme, request.host,
+                                            request.content_length, request.is_json, body, now.timestamp(), now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z", RATE, card)
     if code != 200: return jsonify(answer), code
     if upd is not None:
-        try: db.document("meldungen/" + body["karte"]).update(upd, option=db.write_option(last_update_time=snap.update_time))     # only the card we checked open
+        try: db.document("meldungen/" + body["karte"]).update(upd, option=db.write_option(last_update_time=snap.update_time))
         except Exception: return jsonify(error="this card changed meanwhile"), 409
     db.document("owner_aktionen/" + doc[0]).create(doc[1])
     return jsonify(answer)
@@ -286,16 +283,16 @@ def owner_note(body):
 
 @app.route("/api/freigabe", methods=["POST"])
 def api_freigabe():
-    """Relays the owner's passkey-signed approval of a batch or a switch on a bridge card; signs nothing itself (tafel-verify-freigabe decides whether it is genuine)."""
+    """Relays the owner's passkey-signed approval of a batch or a switch on a bridge card; signs nothing itself."""
     need_auth()
     if not request.is_json: return jsonify(error="application/json required"), 415
     if not exec_grant.same_origin(request.headers.get("Origin"), request.headers.get("X-Forwarded-Proto"), request.scheme, request.host): return jsonify(error="wrong origin"), 403
     body = request.get_json(force=True, silent=True) or {}
     rid = str(body.get("id") or "")
-    snap = db.document("meldungen/" + rid).get() if freigabe_grant.ID_RE.match(rid) else None
+    snap = db.document("meldungen/" + rid).get() if approval_grant.ID_RE.match(rid) else None
     try:
-        grant, nonce = freigabe_grant.create_grant(rid=rid, doc=snap.to_dict() if snap is not None and snap.exists else None, body=body, email=authed(), allowed=ALLOWED)
-    except freigabe_grant.GrantError as e:
+        grant, nonce = approval_grant.create_grant(rid=rid, doc=snap.to_dict() if snap is not None and snap.exists else None, body=body, email=authed(), allowed=ALLOWED)
+    except approval_grant.GrantError as e:
         return jsonify(error=e.msg), e.code
     gid = f"{rid}-{nonce[:12]}"
     db.document("freigaben/" + gid).set(grant)
@@ -961,7 +958,7 @@ def icon(n):
 def index():
     if not authed():
         return LOGIN % (GBTN % CLIENT_ID if CLIENT_ID else "<p>Google login is not set up yet.</p>")
-    target = "v2.html" if os.path.isfile(os.path.join(ROOT, "v2.html")) else "index.html"
+    target = "board.html" if os.path.isfile(os.path.join(ROOT, "board.html")) else "index.html"
     r = send_from_directory(ROOT, target)
     r.headers["X-Octo-Page"] = "1"
     return r
@@ -990,11 +987,11 @@ def review_page(slug):
     return r
 
 
-@app.route("/architektur")
-def architektur():
+@app.route("/architecture")
+def architecture():
     if not authed():
         return LOGIN % (GBTN % CLIENT_ID if CLIENT_ID else "<p>Google login is not set up yet.</p>")
-    r = send_from_directory(ROOT, "architektur.html")
+    r = send_from_directory(ROOT, "architecture.html")
     r.headers["X-Octo-Page"] = "1"
     return r
 

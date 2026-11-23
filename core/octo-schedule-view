@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 HOME = pathlib.Path.home()
 JOBS_DIR = HOME / ".local/share/octo/jobs"
-TAFEL = HOME / ".local/share/octo/target/bin/tafel"
+TAFEL = pathlib.Path(__file__).resolve().parent / "octo-store"
 CONFIG = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
 
 
