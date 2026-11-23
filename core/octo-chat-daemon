@@ -633,10 +633,13 @@ def build_prompt(frage: str, c: dict, has_session: bool, att_paths: list[str], s
     )
     persona = PERSONA_FILE.read_text(encoding="utf-8").strip() + "\n" if PERSONA_FILE.is_file() else default_persona
     formatting_hint = (
-        "\nCHAT-FORMATIERUNG (gilt für alle Antworten im Octo Board-Chat):\n"
+        "\nCHAT-FORMATIERUNG (gilt für alle Antworten im Octo Board-Chat — der Nutzer liest im Browser, NICHT im Terminal!):\n"
+        "- Reviews, Analysen, Statusberichte und Architektur-Pläne IMMER direkt vollständig und grafisch sauber hier im Chat aufbereiten "
+        "(Markdown-Tabellen, Ampeln `🔴/🟡/🟢`, klare Überschriften, knappe Stichpunkte). "
+        "NIEMALS auf lokale `.md`-Dateien, Artifact-Dateien oder `/tmp`-Pfade als Ersatz für den eigentlichen Inhalt verweisen!\n"
         "- Texte zum Kopieren (Antworten, E-Mails, Kommentare, Posts, Prompts) IMMER als reinen Code-Block ```text\\n...\\n``` "
         "(reiner Text ohne Markdown-Sternchen) — die UI zeigt dann automatisch einen 1-Klick-Kopieren-Button.\n"
-        "- Lokale Dateien und Ordner sauber als Inline-Code `` `pfad/zur/datei` `` nennen (NIEMALS `file://`-Markdown-Links).\n"
+        "- Lokale Dateien und Ordner nur bei Bedarf als Inline-Code `` `pfad/zur/datei` `` nennen (NIEMALS `file://`-Markdown-Links).\n"
         "- Externe Web-Links immer als saubere klickbare Markdown-Links `[Kurzlabel](https://...)`.\n"
     )
     goal_wizard_hint = (

@@ -230,10 +230,13 @@ details.box summary{cursor:pointer;font-family:var(--mono);font-weight:700;color
 .chat-copy-btn:hover{border-color:var(--ink);background:var(--bg)}
 .chat-code-wrap pre{border:0;margin:0;background:transparent}
 .chat-code-wrap.is-text pre{white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:13.5px;line-height:1.5;padding:10px 12px}
-.chat-tbl-wrap{overflow-x:auto;margin:8px 0}
-.chat-md table{width:100%;border-collapse:collapse;font-size:12.5px}
-.chat-md th,.chat-md td{border:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top}
-.chat-md th{background:var(--surface);font-weight:800}
+.chat-tbl-wrap{overflow-x:auto;margin:10px 0;border:1px solid var(--line);border-radius:6px;background:var(--card)}
+.chat-md table{width:100%;border-collapse:collapse;font-size:12.5px;line-height:1.45}
+.chat-md th,.chat-md td{border-bottom:1px solid var(--line);border-right:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
+.chat-md th:last-child,.chat-md td:last-child{border-right:0}
+.chat-md tbody tr:last-child td{border-bottom:0}
+.chat-md tbody tr:nth-child(even) td{background:var(--bg)}
+.chat-md th{background:var(--surface);font-weight:800;white-space:nowrap}
 .chat-img{max-width:100%;max-height:280px;object-fit:contain;border:1px solid var(--line);border-radius:3px;margin-top:8px;display:block;cursor:zoom-in;background:#fff}
 .usage-pill{font-family:var(--mono);font-size:10.5px;color:var(--muted)}
 .msg-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:8px;padding-top:6px;border-top:1px dashed var(--line)}
@@ -2209,7 +2212,7 @@ function renderChatMd(raw){
   if(!raw) return "";
   const blocks = [];
   const copyLbl = (typeof curLang !== "undefined" && curLang === "en") ? "📋 Copy" : "📋 Kopieren";
-  let s = String(raw).replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+  let s = String(raw).replace(/\r\n?/g, "\n").replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
     const idx = blocks.length;
     const cleanLang = (lang || "").trim().toLowerCase();
     const isText = !cleanLang || ["text", "txt", "copy", "plain", "md", "markdown"].includes(cleanLang);
@@ -2247,20 +2250,24 @@ function renderChatMd(raw){
   // Bold & italic
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
   s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
-  // Markdown tables (after inline code/bold/italic so cells get formatted)
-  s = s.replace(/(?:^|\n)(\|.+\|\n\|[\s:|-]+\|\n(?:\|.+\|(?:\n|$))+)/g, (_, tbl) => {
-    const rows = tbl.trim().split("\n").map(r => r.replace(/^\||\|$/g, "").split("|").map(c => c.trim()));
-    if(rows.length < 3) return tbl;
-    const head = "<tr>" + rows[0].map(c => `<th>${c}</th>`).join("") + "</tr>";
-    const body = rows.slice(2).map(r => "<tr>" + r.map(c => `<td>${c}</td>`).join("") + "</tr>").join("");
+  // Markdown tables (supports alignment, escaped pipes \| and <br> inside cells)
+  s = s.replace(/(?:^|\n)(\|[^\n]+\|\n\|[\s:|-]+\|\n(?:\|[^\n]+\|(?:\n|$))+)/g, (_, tbl) => {
+    const splitRow = (line) => line.replace(/^\||\|$/g, "").replace(/\\\|/g, "@@PIPE@@").split("|").map(c =>
+      c.trim().replace(/@@PIPE@@/g, "|").replace(/&lt;br\s*\/?&gt;/gi, "<br>")
+    );
+    const lines = tbl.trim().split("\n");
+    if(lines.length < 3) return tbl;
+    const aligns = splitRow(lines[1]).map(c => (c.startsWith(":") && c.endsWith(":")) ? "center" : (c.endsWith(":") ? "right" : "left"));
+    const head = "<tr>" + splitRow(lines[0]).map((c, i) => `<th style="text-align:${aligns[i]||'left'}">${c}</th>`).join("") + "</tr>";
+    const body = lines.slice(2).map(r => "<tr>" + splitRow(r).map((c, i) => `<td style="text-align:${aligns[i]||'left'}">${c}</td>`).join("") + "</tr>").join("");
     const idx = blocks.length;
     blocks.push(`<div class="chat-tbl-wrap"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>`);
     return `\n@@BLOCK${idx}@@\n`;
   });
   // Horizontal rules
-  s = s.replace(/^---+$/gm, "<hr>");
+  s = s.replace(/^\s*---+\s*$/gm, "<hr>");
   // Headings
-  s = s.replace(/^###\s+(.+)$/gm, "<h4>$1</h4>").replace(/^##\s+(.+)$/gm, "<h3>$1</h3>");
+  s = s.replace(/^###\s+(.+)$/gm, "<h4>$1</h4>").replace(/^##\s+(.+)$/gm, "<h3>$1</h3>").replace(/^#\s+(.+)$/gm, "<h3>$1</h3>");
   // Blockquotes (escaped &gt;)
   s = s.replace(/(?:^|\n)((?:&gt;\s?.*(?:\n|$))+)/g, (_, q) => {
     const inner = q.trim().split("\n").map(l => l.replace(/^&gt;\s?/, "")).join("<br>");
