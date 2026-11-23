@@ -144,6 +144,33 @@ class TestOctoKernel(unittest.TestCase):
         self.assertEqual(final_card["karte"]["typ"], "text")
         self.assertEqual(final_card["karte"]["knoepfe"], ["ja", "nein"])
 
+    def test_octo_setup_connect_google_and_cfg_resolution(self):
+        import importlib.machinery
+        import importlib.util
+        import json
+        import os
+        import types
+        from unittest import mock
+        loader = importlib.machinery.SourceFileLoader("octo_setup_mod", str(REPO / "core/octo-setup"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"OCTO_CONFIG": ""}):
+            tdp = pathlib.Path(td)
+            mod.CFG_DIR = tdp
+            cfg_file = tdp / "privat.json"
+            cfg_file.write_text(json.dumps({"core": {}}), encoding="utf-8")
+            oauth_src = tdp / "client_secret.json"
+            oauth_src.write_text(json.dumps({"installed": {"client_id": "cid-123", "client_secret": "csec-456"}}), encoding="utf-8")
+            args = types.SimpleNamespace(oauth_json=str(oauth_src), rclone_remote="", non_interactive=True)
+            rc = mod.cmd_connect_google(args)
+            self.assertEqual(rc, 0)
+            self.assertTrue((tdp / "google-oauth-desktop.json").is_file())
+            updated = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(updated["core"]["google_oauth_client_json"], str(tdp / "google-oauth-desktop.json"))
+            # _resolve_cfg_path must ignore google-oauth-desktop.json and return privat.json
+            self.assertEqual(mod._resolve_cfg_path(), cfg_file)
+
     def test_lease_expiry_detection(self):
         self.assertTrue(octo_kernel.is_lease_expired({"lease_until": "2020-01-01T00:00:00Z"}))
         self.assertFalse(octo_kernel.is_lease_expired({"lease_until": "2099-01-01T00:00:00Z"}))

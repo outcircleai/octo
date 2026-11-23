@@ -294,11 +294,30 @@ def cmd_add_goal(args) -> int:
     return 0
 
 
+def _resolve_cfg_path() -> pathlib.Path:
+    env_p = os.environ.get("OCTO_CONFIG", "").strip()
+    if env_p:
+        p = pathlib.Path(os.path.expanduser(env_p))
+        if p.is_file():
+            return p
+    default_p = CFG_DIR / "config.json"
+    if default_p.is_file():
+        return default_p
+    cands = []
+    for p in sorted(CFG_DIR.glob("*.json")):
+        if p.name == "google-oauth-desktop.json":
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and ("core" in d or "project" in d):
+                cands.append(p)
+        except Exception:
+            continue
+    return cands[0] if cands else default_p
+
+
 def cmd_activate_goal(args) -> int:
-    cfg_path = pathlib.Path(os.path.expanduser(os.environ.get("OCTO_CONFIG", "")))
-    if not cfg_path.is_file():
-        cands = sorted(CONF_DIR.glob("*.json"))
-        cfg_path = cands[0] if cands else CONF_DIR / "config.json"
+    cfg_path = _resolve_cfg_path()
     slug = slugify(args.slug)
     env = dict(os.environ, OCTO_CONFIG=str(cfg_path))
     if not args.force:
@@ -333,10 +352,7 @@ def cmd_connect_google(args) -> int:
     print("  2. OAuth consent screen -> Test users -> ADD YOUR OWN GOOGLE EMAIL (otherwise Error 403: access_denied!).")
     print("  3. Credentials -> Create Credentials -> OAuth client ID -> Application type: Desktop app -> Download JSON.\n")
 
-    cfg_path = pathlib.Path(os.path.expanduser(os.environ.get("OCTO_CONFIG", "")))
-    if not cfg_path.is_file():
-        cands = sorted(CONF_DIR.glob("*.json"))
-        cfg_path = cands[0] if cands else CONF_DIR / "config.json"
+    cfg_path = _resolve_cfg_path()
 
     src_raw = args.oauth_json or ask("Path to downloaded GCP Desktop OAuth JSON file")
     src = pathlib.Path(os.path.expanduser(src_raw))
@@ -354,8 +370,8 @@ def cmd_connect_google(args) -> int:
         print(f"ERROR: Invalid OAuth JSON ({exc})", file=sys.stderr)
         return 1
 
-    dst = CONF_DIR / "google-oauth-desktop.json"
-    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    dst = CFG_DIR / "google-oauth-desktop.json"
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
     dst.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     dst.chmod(0o600)
     print(f"✓ Saved Desktop OAuth credentials (0600): {dst}")
