@@ -14,6 +14,7 @@ PROJECT=$(cfg project); REGION=$(cfg region); SERVICE=$(cfg service); BUCKET=$(c
 EMAILS=$(cfg allowed_emails); CLIENT_ID=$(cfg google_client_id); DGSECRET=$(cfg deepgram_secret); VOICE=$(cfg voice); VOICE=${VOICE:-aura-2-julius-de}
 CSP_IMG_HOSTS=$(python3 -I -c "import json;c=json.load(open('$CONF'));h=(c.get('core') or {}).get('csp_img_hosts') or [];print(' '.join(x for x in h if isinstance(x,str)))")
 STOPPS_B64=$(python3 -I -c "import base64,json;c=json.load(open('$CONF'));print(base64.b64encode(json.dumps(c.get('stopps') or []).encode()).decode())")
+ENABLED_MODULES=$(python3 -I -c "import json;c=json.load(open('$CONF'));m=c.get('enabled_modules') or (c.get('core') or {}).get('enabled_modules') or [];print(','.join(str(x).strip().lower() for x in m if isinstance(x,str) and x.strip()))")
 CANON=$(python3 -I -c "import json,re;u=(json.load(open('$CONF')).get('url') or '').strip().rstrip('/');print(u if re.match(r'^https://[a-z0-9][a-z0-9.-]*\$',u) else '')")   # official address: other hosts are redirected there
 SDIR=$(python3 -I -c "import json,os;print(os.path.expanduser(json.load(open('$CONF'))['secret_dir']))")
 
@@ -123,7 +124,7 @@ echo "==> Deploying $SERVICE to $REGION"
 gcloud run deploy "$SERVICE" --source . --region "$REGION" --project "$PROJECT" \
   --allow-unauthenticated --min-instances 0 --max-instances 2 --memory 512Mi --cpu 1 \
   --concurrency 40 --timeout 60 "${SECRETS[@]}" \
-  --set-env-vars "SESSION_SECRET=$SEC,ALLOWED_EMAILS=$EMAILS,GOOGLE_CLIENT_ID=$CLIENT_ID,BUCKET=$BUCKET,TTS_VOICE=$VOICE,CANONICAL_URL=$CANON,CSP_IMG_HOSTS=$CSP_IMG_HOSTS,STOPPS_B64=$STOPPS_B64" --quiet
+  --set-env-vars "SESSION_SECRET=$SEC,ALLOWED_EMAILS=$EMAILS,GOOGLE_CLIENT_ID=$CLIENT_ID,BUCKET=$BUCKET,TTS_VOICE=$VOICE,CANONICAL_URL=$CANON,CSP_IMG_HOSTS=$CSP_IMG_HOSTS,STOPPS_B64=$STOPPS_B64,ENABLED_MODULES=$ENABLED_MODULES" --quiet
 
 URL=$(gcloud run services describe "$SERVICE" --region "$REGION" --project "$PROJECT" --format='value(status.url)')
 PNUM=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')

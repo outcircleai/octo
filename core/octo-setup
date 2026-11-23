@@ -190,7 +190,7 @@ def cmd_add_goal(args) -> int:
     print(f"Using config: {cfg_path}\n")
 
     ni = bool(args.non_interactive)
-    goal_name = args.name or ("" if ni else ask("1. Goal name (e.g. 'Inbox Zero', 'Weekly LinkedIn Buffer')"))
+    goal_name = args.name or ("" if ni else ask("1. Goal name (e.g. 'Server Health', 'Daily Summary')"))
     if not goal_name:
         print("Aborted: goal name is required.", file=sys.stderr)
         return 1

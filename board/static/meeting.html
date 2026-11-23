@@ -13,49 +13,73 @@
     }
     * { box-sizing: border-box; }
     body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font); min-height: 100dvh; display: flex; flex-direction: column; }
-    header { background: var(--card); border-bottom: 2px solid var(--ink); padding: 12px 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-    .brand { display: flex; align-items: center; gap: 10px; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); animation: pulse 2s infinite; flex-shrink: 0; }
+    header { position: sticky; top: 0; z-index: 50; background: var(--card); border-bottom: 1.5px solid var(--ink); padding: 10px 20px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; min-height: 68px; }
+    .hdr-left { display: flex; flex-direction: column; min-width: 180px; max-width: 340px; }
+    .brand { display: flex; align-items: center; gap: 9px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); animation: pulse 2s infinite; flex-shrink: 0; }
     .dot.paused { background: var(--amber); animation: none; }
     .dot.busy { background: var(--blue); animation: pulse .7s infinite; }
     @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
-    h1 { margin: 0; font-size: 18px; font-weight: 800; letter-spacing: -.02em; }
-    .summary { font-size: 13px; color: var(--muted); margin-top: 2px; }
-    .meta { font-family: var(--mono); font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .pill { font-family: var(--mono); font-size: 11px; font-weight: 800; padding: 3px 8px; border-radius: 4px; background: var(--ink); color: #fff; }
+    h1 { margin: 0; font-size: 16.5px; font-weight: 800; letter-spacing: -.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .hdr-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .hdr-sub a { color: var(--ink); text-decoration: none; font-weight: 700; }
+    .hdr-sub a:hover { text-decoration: underline; }
+
+    /* Single calm Swiss 3-way segmented control */
+    .hdr-center { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .seg { display: inline-flex; background: #f3f4f6; border: 1px solid #e5e7eb; border-radius: 8px; padding: 3px; gap: 2px; }
+    .seg button { border: none; background: transparent; color: #4b5563; font-size: 13px; font-weight: 700; padding: 6px 14px; border-radius: 6px; cursor: pointer; transition: all .14s ease; }
+    .seg button:hover { color: var(--ink); background: rgba(255,255,255,.7); }
+    .seg button.active { background: var(--ink); color: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+    .seg button.active.talk-on { background: var(--red); color: #fff; }
+    .run-ctl { display: none; align-items: center; gap: 6px; }
+    .run-ctl.show { display: inline-flex; }
+
+    .hdr-right { display: flex; align-items: center; gap: 8px; position: relative; }
+    .scope-btn { font-family: var(--mono); font-size: 11.5px; font-weight: 800; padding: 7px 11px; border: 1.5px solid #d1d5db; background: #fff; color: var(--ink); border-radius: 6px; letter-spacing: .04em; text-transform: uppercase; }
+    .scope-btn.ext { border-color: var(--blue); color: var(--blue); background: #eff6ff; }
+    .opt-btn { font-size: 13px; font-weight: 700; padding: 7px 12px; border: 1.5px solid var(--ink); background: #fff; color: var(--ink); border-radius: 6px; }
+    .opt-menu { position: absolute; top: calc(100% + 8px); right: 0; width: 320px; max-width: 92vw; background: #fff; border: 1.5px solid var(--ink); border-radius: 8px; padding: 14px; box-shadow: 0 16px 40px rgba(0,0,0,.16); display: none; flex-direction: column; gap: 12px; z-index: 100; }
+    .opt-menu.open { display: flex; }
+    .opt-sec { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid #f3f4f6; }
+    .opt-sec:last-child { border-bottom: none; padding-bottom: 0; }
+    .opt-lbl { font-family: var(--mono); font-size: 10px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+    .opt-row { display: flex; gap: 6px; align-items: center; }
+    .opt-menu input[type="url"], .opt-menu select { width: 100%; font-size: 12.5px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; background: #fff; }
+    .opt-menu button { font-size: 12px; padding: 6px 10px; border-width: 1px; }
+
+    .pill { font-family: var(--mono); font-size: 10.5px; font-weight: 800; padding: 2px 7px; border-radius: 4px; background: var(--ink); color: #fff; }
     .pill.paused { background: var(--amber); }
     .pill.busy { background: var(--blue); }
     .pill.slide { background: #1e3a8a; color: #dbeafe; }
 
-    .session-bar { background: #f3f4f6; border-bottom: 1px solid var(--line); padding: 8px 18px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .session-bar select { max-width: 360px; flex: 1; min-width: 180px; }
-    .toolbar { background: #fff; border-bottom: 1px solid var(--line); padding: 10px 18px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    button, select { font-family: var(--font); font-size: 13px; font-weight: 700; border: 1.5px solid var(--ink); background: #fff; color: var(--ink); border-radius: 6px; padding: 7px 11px; cursor: pointer; }
+    button, select { font-family: var(--font); font-size: 13px; font-weight: 700; border: 1.5px solid var(--ink); background: #fff; color: var(--ink); border-radius: 6px; padding: 6px 11px; cursor: pointer; }
     button:hover { background: #f3f4f6; }
     button.primary { background: var(--ink); color: #fff; }
     button.active { background: var(--red); border-color: var(--red); color: #fff; }
     button.mini { font-size: 11px; padding: 3px 8px; border-width: 1px; margin-top: 6px; }
-    .hint { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: auto; }
 
-    main { flex: 1; display: grid; grid-template-columns: 245px minmax(0, 1.75fr) minmax(290px, 1fr); gap: 16px; padding: 16px 18px; align-items: start; }
-    @media (max-width: 1100px) { main { grid-template-columns: 1fr; } .hint { margin-left: 0; width: 100%; } }
-    .meetings-col { background: var(--card); border: 1.5px solid var(--ink); padding: 12px; display: flex; flex-direction: column; gap: 10px; max-height: calc(100dvh - 190px); overflow-y: auto; }
+    main { flex: 1; display: grid; grid-template-columns: 245px minmax(0, 1.75fr) minmax(290px, 1fr); gap: 16px; padding: 16px 20px; align-items: start; }
+    @media (max-width: 1100px) { main { grid-template-columns: 1fr; padding: 12px; } header { padding: 10px 12px; } }
+    .meetings-col { background: var(--card); border: 1px solid #e5e7eb; border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 10px; max-height: calc(100dvh - 150px); overflow-y: auto; }
     .m-list { display: flex; flex-direction: column; gap: 6px; }
-    .m-item { display: flex; align-items: flex-start; gap: 6px; padding: 8px 9px; border: 1px solid var(--line); border-radius: 6px; background: #fafafa; cursor: pointer; transition: border-color .12s ease, background .12s ease; }
+    .m-item { display: flex; align-items: flex-start; gap: 6px; padding: 8px 9px; border: 1px solid #e5e7eb; border-radius: 6px; background: #fafafa; cursor: pointer; transition: border-color .12s ease, background .12s ease; }
     .m-item:hover { border-color: var(--ink); background: #fff; }
     .m-item.active { border: 2px solid var(--ink); background: #fff; }
     .m-info { flex: 1; min-width: 0; }
     .m-title { font-size: 12.5px; font-weight: 700; color: var(--ink); line-height: 1.3; word-break: break-word; }
     .m-meta { font-family: var(--mono); font-size: 10px; color: var(--muted); margin-top: 3px; }
-    .m-del { flex-shrink: 0; width: 22px; height: 22px; padding: 0; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 15px; line-height: 1; border-radius: 4px; display: flex; align-items: center; justify-content: center; }
+    .m-del { flex-shrink: 0; width: 22px; height: 22px; padding: 0; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 15px; line-height: 1; border-radius: 4px; display: flex; align-items: center; justify-content: center; opacity: .35; }
+    .m-item:hover .m-del, .m-item.active .m-del { opacity: 1; }
     .m-del:hover { color: var(--red); border-color: #fecdd3; background: #fff1f2; }
     .del-toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 9999; background: #111827; color: #fff; border: 2px solid var(--red); border-radius: 8px; padding: 12px 16px; display: none; align-items: center; gap: 12px; box-shadow: 0 14px 40px rgba(0,0,0,.35); max-width: 92vw; }
     .del-toast.show { display: flex; }
     .del-toast-txt { font-size: 13px; font-weight: 600; }
     .del-toast button.danger { background: var(--red); border-color: var(--red); color: #fff; padding: 6px 12px; }
     .del-toast button.cancel { background: transparent; border-color: #4b5563; color: #e5e7eb; padding: 6px 10px; }
-    .panel { background: var(--card); border: 1.5px solid var(--ink); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-    .sec { font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); display: flex; justify-content: space-between; }
+    .panel { background: var(--card); border: 1px solid #e5e7eb; border-radius: 6px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .panel.main-board { border: 1.5px solid var(--ink); }
+    .sec { font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     #stage { flex: 1; min-height: 320px; display: flex; flex-direction: column; justify-content: center; overflow: auto; }
     #stage svg { max-width: 100%; height: auto; margin: 0 auto; }
 
@@ -116,78 +140,106 @@
 </head>
 <body>
   <header>
-    <div>
+    <div class="hdr-left">
       <div class="brand"><span id="dot" class="dot"></span><h1 id="title">Octo Live-Companion</h1></div>
-      <div class="summary" id="summary">Verbinde mit deiner geschützten Live-Session…</div>
+      <div class="hdr-sub">
+        <a href="/">← Octo</a>
+        <span>·</span>
+        <span id="cost-pill" title="Echte Deepgram-Kosten + agy Calls/Tokens (0 € Abo)">0,00 € · agy 0</span>
+        <span id="slide-pill" class="pill slide" style="display:none">FOLIE</span>
+        <span id="status-pill" class="pill" style="display:none">LIVE</span>
+      </div>
     </div>
-    <div class="meta">
-      <span id="slide-pill" class="pill slide" style="display:none">FOLIE EINGELESEN</span>
-      <span id="status-pill" class="pill">LIVE</span>
-      <span id="meta">wartet…</span>
+
+    <div class="hdr-center">
+      <div class="seg" role="group" aria-label="Modus">
+        <button id="btn-mode-listen" onclick="setLiveMode('listen')" title="Nur zuhören (~0,35 €/h)">Listen</button>
+        <button id="btn-mode-sketch" onclick="setLiveMode('sketch')" title="Zuhören + 5-Layout-Board & Rückfragen">Sketch</button>
+        <button id="btn-mode-talk" onclick="setLiveMode('talk')" title="Live-Gespräch mit Maya (~0,07 €/Min.)">Talk (Maya)</button>
+      </div>
+      <div id="run-ctl" class="run-ctl">
+        <button id="btn-pause" onclick="togglePause()" style="border-color:#d1d5db">Pause</button>
+        <button id="btn-stop-all" class="active" onclick="stopAllCapture(true)">Stopp</button>
+      </div>
+    </div>
+
+    <div class="hdr-right">
+      <button id="btn-scope" class="scope-btn" onclick="toggleScope()" title="Datenzugriff für Neon: Privat = deine Projekte/Octo · Extern = 0 Privatdaten">PRIVAT</button>
+      <button id="btn-opt" class="opt-btn" onclick="toggleOptMenu(event)">⋯ Optionen</button>
+
+      <div id="opt-menu" class="opt-menu" onclick="event.stopPropagation()">
+        <div id="teams-bar" class="opt-sec" hidden>
+          <span class="opt-lbl">Teams-Meeting beitreten (immer Extern)</span>
+          <input id="teams-url" type="url" placeholder="Microsoft-Teams-Link einfügen…" />
+          <div class="opt-row">
+            <button class="primary" style="flex:1" onclick="joinTeamsCall();closeOptMenu()">Bot holen</button>
+            <button onclick="leaveTeamsCall();closeOptMenu()">Rauswerfen</button>
+          </div>
+        </div>
+
+        <div class="opt-sec">
+          <span class="opt-lbl">Stimme &amp; Layout</span>
+          <select id="sel-voice" onchange="localStorage.setItem('octo_voice', this.value)">
+            <option value="aura-2-elara-de">Stimme: Elara (seriös)</option>
+            <option value="aura-2-aurelia-de">Stimme: Aurelia (natürlich)</option>
+            <option value="aura-2-kara-de">Stimme: Kara (warm)</option>
+            <option value="aura-2-viktoria-de">Stimme: Viktoria (fröhlich)</option>
+            <option value="aura-2-fabian-de">Stimme: Fabian (männlich)</option>
+          </select>
+          <select id="sel-view" onchange="setView(this.value)">
+            <option value="auto">Layout: Auto</option>
+            <option value="flow">Ablauf</option>
+            <option value="compare">Vergleich</option>
+            <option value="cards">Cluster</option>
+            <option value="timeline">Plan</option>
+            <option value="metrics">Zahlen &amp; ROI</option>
+          </select>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;cursor:pointer;margin-top:2px">
+            <input id="chk-sketch" type="checkbox" checked onchange="toggleSketchFlag(this.checked)" /> Live-Board im Talk-Modus mitzeichnen
+          </label>
+        </div>
+
+        <div class="opt-sec">
+          <span class="opt-lbl">Aktionen &amp; Export</span>
+          <div class="opt-row" style="flex-wrap:wrap">
+            <button id="btn-screen" style="display:none;flex:1" onclick="toggleScreen();closeOptMenu()">Fenster-Watch</button>
+            <button style="flex:1" onclick="sendControl('followup');closeOptMenu()">Follow-up → Octo</button>
+            <button style="flex:1" onclick="copyMarkdown();closeOptMenu()">Kopieren</button>
+          </div>
+        </div>
+
+        <div class="opt-sec">
+          <span class="opt-lbl">Status</span>
+          <div id="live-status" style="font-family:var(--mono);font-size:11px;color:var(--muted)">Bereit · Strg+V fügt Screenshots ein</div>
+          <div id="meta" style="font-family:var(--mono);font-size:10.5px;color:var(--muted)">wartet…</div>
+        </div>
+      </div>
     </div>
   </header>
 
-  <div class="session-bar">
-    <button class="primary" onclick="createNewMeeting()">+ Neues Meeting</button>
-    <button onclick="sendControl('followup')" title="Erstellt Follow-up-Mail-Entwurf direkt auf 1. AKTIONEN in Octo">✉️ Follow-up → Octo</button>
-    <button onclick="copyMarkdown()">📋 Kopieren</button>
-    <a href="/" style="font-family:var(--mono);font-size:11.5px;font-weight:800;color:var(--ink);text-decoration:none;margin-left:auto">← Octo Board</a>
-  </div>
-
-  <div id="teams-bar" class="session-bar" style="background:#eef2ff" hidden>
-    <span style="font-family:var(--mono);font-size:11px;font-weight:800;color:#1e3a8a">TEAMS:</span>
-    <input id="teams-url" type="url" placeholder="Microsoft-Teams-Link hier einfügen…" style="flex:1;min-width:220px;font-size:13px;padding:6px 10px;border:1.5px solid #1e3a8a;border-radius:6px;background:#fff" />
-    <button class="primary" onclick="joinTeamsCall()">🚀 Bot holen</button>
-    <button onclick="leaveTeamsCall()">⏹ Rauswerfen</button>
-  </div>
-
-  <div class="toolbar">
-    <button id="btn-mic" class="primary" onclick="toggleMic()">🎙️ Mikro (nur hören)</button>
-    <button id="btn-copilot-top" onclick="toggleCopilot()">🗣️ Mit Co-Pilot sprechen</button>
-    <button id="btn-screen" style="display:none" onclick="toggleScreen()">🖥️ Fenster-Watch</button>
-    <button onclick="document.getElementById('snap-file').click()">📸 Foto / Folie</button>
-    <input id="snap-file" type="file" accept="image/*" capture="environment" style="display:none" onchange="handleSnapFile(event)" />
-    <button id="btn-pause" onclick="togglePause()">⏸ Pause</button>
-    <select id="sel-voice" onchange="localStorage.setItem('octo_voice', this.value)" title="Stimme für Co-Pilot">
-      <option value="aura-2-elara-de">Stimme: Elara (seriös)</option>
-      <option value="aura-2-aurelia-de">Stimme: Aurelia (natürlich)</option>
-      <option value="aura-2-kara-de">Stimme: Kara (warm)</option>
-      <option value="aura-2-viktoria-de">Stimme: Viktoria (fröhlich)</option>
-      <option value="aura-2-fabian-de">Stimme: Fabian (männlich)</option>
-    </select>
-    <select id="sel-view" onchange="setView(this.value)">
-      <option value="auto">Layout: Auto</option>
-      <option value="flow">Ablauf</option>
-      <option value="compare">Vergleich</option>
-      <option value="cards">Cluster</option>
-      <option value="timeline">Plan</option>
-      <option value="metrics">Zahlen &amp; ROI</option>
-    </select>
-    <span class="hint" id="live-status">Bereit · Tipp: Strg+V fügt Screenshots ein</span>
-  </div>
-
   <main>
     <nav class="meetings-col" aria-label="Vergangene Meetings">
-      <div class="sec"><span>Meetings</span><span id="m-count">0</span></div>
+      <div class="sec">
+        <span>Meetings · <span id="m-count">0</span></span>
+        <button class="primary" style="font-size:11px;padding:3px 8px" onclick="createNewMeeting()">+ Neu</button>
+      </div>
       <div id="m-list" class="m-list"></div>
     </nav>
-    <section class="panel">
+    <section class="panel main-board">
       <div class="sec"><span id="view-label">Live-Visualisierung</span><span id="ver">v0</span></div>
+      <div id="summary" style="font-size:13px;color:var(--muted);margin-top:-6px"></div>
       <div id="stage">Lade Board…</div>
     </section>
     <aside style="display:flex;flex-direction:column;gap:16px">
-      <section class="copilot-card">
+      <section class="copilot-card" style="cursor:pointer" onclick="setLiveMode(currentLiveMode==='talk'?'idle':'talk')" title="Klick zum Starten/Stoppen von Maya">
         <div id="copilot-ring" class="copilot-ring">
           <img src="/avatar/avatar-copilot.png" alt="Co-Pilot" onerror="this.style.display='none'" />
           <video id="vid-idle" src="/avatar/avatar-idle.mp4" autoplay loop muted playsinline style="position:absolute;inset:3px;width:calc(100% - 6px);height:calc(100% - 6px);object-fit:cover;border-radius:50%;opacity:0;transition:opacity .18s ease" onloadeddata="this.dataset.ready='1';if(!document.getElementById('copilot-ring').classList.contains('speaking'))this.style.opacity='1'"></video>
           <video id="vid-talk" src="/avatar/avatar-talk.mp4" autoplay loop muted playsinline style="position:absolute;inset:3px;width:calc(100% - 6px);height:calc(100% - 6px);object-fit:cover;border-radius:50%;opacity:0;transition:opacity .18s ease" onloadeddata="this.dataset.ready='1'"></video>
         </div>
         <div class="copilot-info">
-          <div class="copilot-name">
-            <span id="copilot-state">CO-PILOT · LIVE</span>
-            <button id="btn-copilot" class="copilot-btn" onclick="toggleCopilot()">🗣️ Start</button>
-          </div>
-          <div id="copilot-say" class="copilot-say">Tippe auf Start für ein echtes Live-Gespräch (&lt;1s Latenz) über dein Board.</div>
+          <div class="copilot-name"><span id="copilot-state">MAYA · LIVE</span></div>
+          <div id="copilot-say" class="copilot-say">Klick auf „Talk (Maya)“ oben oder auf mein Bild zum Sprechen.</div>
         </div>
       </section>
       <section class="panel">
@@ -203,8 +255,10 @@
 
   <div id="live-heard"></div>
   <form class="livebar" onsubmit="sendManualNote(event)">
-    <input id="manual-note" placeholder="Kurze Notiz eintippen + Enter (erweitert das aktuelle Meeting)…" />
-    <button type="submit">Senden</button>
+    <input id="manual-note" placeholder="Notiz eintippen + Enter oder Strg+V für Screenshot…" />
+    <input id="snap-file" type="file" accept="image/*" capture="environment" style="display:none" onchange="handleSnapFile(event)" />
+    <button type="button" onclick="document.getElementById('snap-file').click()" title="Foto / Folie einlesen" style="border-color:var(--line)">📸</button>
+    <button type="submit" class="primary">Senden</button>
   </form>
 
   <div id="del-toast" class="del-toast" role="alertdialog" aria-live="assertive">
@@ -224,11 +278,13 @@
     const pathParts = location.pathname.split("/").filter(Boolean);
     let token = (pathParts.length >= 2 && /^m-[a-f0-9]{10,24}$/.test(pathParts[1])) ? pathParts[1] : "";
     let lastSig = "", lastState = null;
-    let isPaused = false;
+    let isPaused = false, accessScope = "private", scopeLocked = false, sketchEnabled = true;
+    let currentLiveMode = "idle"; // idle | listen | sketch | talk
     let micActive = false, screenActive = false, copilotActive = false;
     let dgWs = null, mediaRecorder = null, kaTimer = null, mediaStream = null, screenStream = null, wakeLock = null;
     let copilotWs = null, copilotInCtx = null, copilotOutCtx = null, copilotKa = null, copilotNextPlay = 0, copilotSources = [];
     let screenTimer = null, lastThumb = null;
+    let usageTimer = null, usageLastTs = 0, usageKind = "";
 
     if (navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
       document.getElementById("btn-screen").style.display = "inline-block";
@@ -256,10 +312,13 @@
           const dt = (m.updated_at || "").slice(5, 16).replace("T", " ");
           const active = m.token === token ? " active" : "";
           const title = (m.title || m.token).slice(0, 52);
+          const scopeIco = m.access_scope === "external" ? "🌍 " : "";
+          const eur = Number(m.cost_eur || 0);
+          const costTxt = eur > 0 ? ` · ${eur.toFixed(2).replace(".", ",")} €` : "";
           return `<div class="m-item${active}" onclick="switchMeeting('${esc(m.token)}')">
             <div class="m-info">
-              <div class="m-title">${esc(title)}</div>
-              <div class="m-meta">${esc(dt)} · v${esc(m.version || 0)}</div>
+              <div class="m-title">${scopeIco}${esc(title)}</div>
+              <div class="m-meta">${esc(dt)} · v${esc(m.version || 0)}${costTxt}</div>
             </div>
             <button type="button" class="m-del" title="Meeting löschen" onclick="event.stopPropagation();askDeleteMeeting('${esc(m.token)}','${esc(title).replace(/'/g,"\\'")}')">×</button>
           </div>`;
@@ -584,10 +643,11 @@
         copilotWs = new WebSocket("wss://agent.deepgram.com/v1/agent/converse", ["bearer", dgTok]);
         copilotWs.binaryType = "arraybuffer";
         copilotActive = true;
-        document.getElementById("btn-copilot").className = "copilot-btn active";
-        document.getElementById("btn-copilot").textContent = "⏹ Stop";
-        document.getElementById("btn-copilot-top").className = "active";
-        document.getElementById("btn-copilot-top").textContent = "⏹ Co-Pilot stoppen";
+        currentLiveMode = "talk";
+        updateModeButtons();
+        startUsageTracker("voice");
+        const bcop = document.getElementById("btn-copilot");
+        if (bcop) { bcop.className = "copilot-btn active"; bcop.textContent = "⏹ Stop"; }
 
         copilotWs.onopen = () => {
           copilotWs.send(JSON.stringify({
@@ -734,9 +794,105 @@
       }
     }
 
+    function startUsageTracker(kind) {
+      flushUsageNow();
+      usageKind = kind;
+      usageLastTs = Date.now();
+      if (usageTimer) clearInterval(usageTimer);
+      usageTimer = setInterval(flushUsageNow, 15000);
+    }
+
+    function flushUsageNow() {
+      if (!usageKind || !usageLastTs) return;
+      const now = Date.now();
+      const dt = (now - usageLastTs) / 1000;
+      usageLastTs = now;
+      if (dt < 1.0) return;
+      const payload = {type: "usage_ping", stt_delta_s: usageKind === "stt" ? dt : 0, voice_delta_s: usageKind === "voice" ? dt : 0};
+      postInbox(payload).catch(() => {});
+    }
+
+    function stopUsageTracker() {
+      flushUsageNow();
+      if (usageTimer) { clearInterval(usageTimer); usageTimer = null; }
+      usageKind = ""; usageLastTs = 0;
+    }
+
+    function toggleOptMenu(ev) {
+      if (ev) ev.stopPropagation();
+      document.getElementById("opt-menu")?.classList.toggle("open");
+    }
+    function closeOptMenu() {
+      document.getElementById("opt-menu")?.classList.remove("open");
+    }
+    document.addEventListener("click", closeOptMenu);
+
+    function updateModeButtons() {
+      const bl = document.getElementById("btn-mode-listen");
+      const bs = document.getElementById("btn-mode-sketch");
+      const bt = document.getElementById("btn-mode-talk");
+      const rc = document.getElementById("run-ctl");
+      if (bl) bl.className = currentLiveMode === "listen" ? "active" : "";
+      if (bs) bs.className = currentLiveMode === "sketch" ? "active" : "";
+      if (bt) bt.className = currentLiveMode === "talk" ? "active talk-on" : "";
+      if (rc) rc.className = currentLiveMode !== "idle" ? "run-ctl show" : "run-ctl";
+    }
+
+    async function toggleSketchFlag(checked) {
+      sketchEnabled = !!checked;
+      await sendControl("set_sketch", sketchEnabled ? "1" : "0");
+      if (micActive) {
+        currentLiveMode = sketchEnabled ? "sketch" : "listen";
+        updateModeButtons();
+      }
+    }
+
+    async function toggleScope() {
+      if (scopeLocked) {
+        setStatus("🔒 Externes Teams-Meeting: Datenzugriff bleibt gesperrt.");
+        return;
+      }
+      const next = accessScope === "external" ? "private" : "external";
+      accessScope = next;
+      await sendControl("set_scope", next);
+      if (copilotActive && copilotWs && copilotWs.readyState === 1) {
+        try { copilotWs.send(JSON.stringify({type: "UpdatePrompt", prompt: buildCopilotPrompt()})); } catch (_) {}
+      }
+    }
+
+    async function setLiveMode(mode) {
+      if (mode === "idle") { stopAllCapture(true); return; }
+      if (mode === currentLiveMode) { stopAllCapture(true); return; }
+      if (mode === "listen" || mode === "sketch") {
+        const wantSketch = (mode === "sketch");
+        sketchEnabled = wantSketch;
+        const chk = document.getElementById("chk-sketch");
+        if (chk) chk.checked = wantSketch;
+        sendControl("set_sketch", wantSketch ? "1" : "0");
+        // Seamless switch between listen <-> sketch without dropping Deepgram EU STT!
+        if (micActive && dgWs && dgWs.readyState === 1) {
+          currentLiveMode = mode;
+          updateModeButtons();
+          setStatus(wantSketch ? "📐 Live: Zuhören + Sketch & Fragen" : "👂 Live: Nur Zuhören (~0,35 €/h)");
+          return;
+        }
+        currentLiveMode = mode;
+        updateModeButtons();
+        await toggleMic();
+        return;
+      }
+      if (mode === "talk") {
+        currentLiveMode = "talk";
+        updateModeButtons();
+        await toggleCopilot();
+      }
+    }
+
     function stopAllCapture(doFlush = true) {
       const wasActive = micActive || screenActive || copilotActive;
+      stopUsageTracker();
       micActive = false; screenActive = false; copilotActive = false;
+      currentLiveMode = "idle";
       if (screenTimer) { clearInterval(screenTimer); screenTimer = null; }
       if (kaTimer) { clearInterval(kaTimer); kaTimer = null; }
       if (copilotKa) { clearInterval(copilotKa); copilotKa = null; }
@@ -749,14 +905,11 @@
       if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
       if (screenStream) { screenStream.getTracks().forEach(t => t.stop()); screenStream = null; }
       if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
-      document.getElementById("btn-mic").className = "primary";
-      document.getElementById("btn-mic").textContent = "🎙️ Mikro (nur hören)";
-      document.getElementById("btn-screen").className = "";
-      document.getElementById("btn-screen").textContent = "🖥️ Fenster-Watch";
-      document.getElementById("btn-copilot").className = "copilot-btn";
-      document.getElementById("btn-copilot").textContent = "🗣️ Start";
-      document.getElementById("btn-copilot-top").className = "";
-      document.getElementById("btn-copilot-top").textContent = "🗣️ Mit Co-Pilot sprechen";
+      const bscr = document.getElementById("btn-screen");
+      if (bscr) { bscr.className = ""; bscr.textContent = "🖥️ Fenster-Watch"; }
+      const bcop = document.getElementById("btn-copilot");
+      if (bcop) { bcop.className = "copilot-btn"; bcop.textContent = "🗣️ Start"; }
+      updateModeButtons();
       setCopilotUi("");
       if (wasActive && doFlush) {
         sendControl("flush");
@@ -769,11 +922,13 @@
       if (micActive) { stopAllCapture(true); return; }
       stopAllCapture(false);
       try {
+        if (token) fetch(`/api/meeting/${encodeURIComponent(token)}/activate`, {method: "POST", credentials: "same-origin"}).catch(() => {});
         mediaStream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}});
         if ("wakeLock" in navigator) { try { wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {} }
         micActive = true;
-        document.getElementById("btn-mic").className = "active";
-        document.getElementById("btn-mic").textContent = "⏹ Mikro stoppen";
+        currentLiveMode = sketchEnabled ? "sketch" : "listen";
+        updateModeButtons();
+        startUsageTracker("stt");
         await startDeepgramFromStream(mediaStream);
       } catch (e) {
         stopAllCapture(false);
@@ -931,9 +1086,28 @@
           loadMeetingList();
         }
         lastState = d;
-        const sig = JSON.stringify([d.version, d.title, d.view_type, d.view_data, d.flow_svg, d.missing_topics, d.decisions, d.paused, d.busy, d.busy_text, d.last_screen_note]);
+        const sig = JSON.stringify([d.version, d.title, d.view_type, d.view_data, d.flow_svg, d.missing_topics, d.decisions, d.paused, d.busy, d.busy_text, d.last_screen_note, d.access_scope, d.scope_locked, d.sketch_enabled, d.usage]);
         if (sig === lastSig) return;
         lastSig = sig;
+
+        // Sync scope, sketch flag & live cost pill
+        accessScope = d.access_scope === "external" ? "external" : "private";
+        scopeLocked = !!d.scope_locked;
+        sketchEnabled = d.sketch_enabled !== false;
+        const chkSk = document.getElementById("chk-sketch");
+        if (chkSk) chkSk.checked = sketchEnabled;
+        const bSc = document.getElementById("btn-scope");
+        if (bSc) {
+          bSc.textContent = scopeLocked ? "LOCKED · EXTERN" : (accessScope === "external" ? "EXTERN" : "PRIVAT");
+          bSc.className = accessScope === "external" ? "scope-btn ext" : "scope-btn";
+        }
+        const u = d.usage || {};
+        const eur = Number(u.cost_eur || 0).toFixed(2).replace(".", ",");
+        const tokK = Math.round(((u.agy_in_tokens || 0) + (u.agy_out_tokens || 0)) / 1000);
+        const cp = document.getElementById("cost-pill");
+        if (cp) cp.textContent = `${eur} € · agy ${u.agy_calls || 0} (${tokK}k tok)`;
+        const spHdr = document.getElementById("status-pill");
+        if (spHdr) spHdr.style.display = (d.busy || d.paused) ? "inline-block" : "none";
 
         document.getElementById("title").textContent = d.title || "Octo Live-Companion";
         document.getElementById("summary").textContent = d.summary || "";

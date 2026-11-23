@@ -225,16 +225,15 @@ def main():
     jobs = load_jobs()
     timers = list_timers()
     entries = []
+    extra_timers = set(CORE_CFG.get("extra_timers") or [])
     for t in timers:
         unit = t.get("unit") or ""
         act = t.get("activates") or ""
-        if not (unit.startswith("octo-job-") or unit in ("mail-routing.timer", "octo-nightly-evals.timer", "octo-weekly-growth-review.timer")):
+        if not (unit.startswith("octo-job-") or unit in extra_timers):
             continue
-        if unit == "mail-routing.timer":
-            jid, kind, folder = "mail-routing", "agy", str(INBOX_DIR)
-        elif unit in ("octo-nightly-evals.timer", "octo-weekly-growth-review.timer"):
+        if unit in extra_timers and not unit.startswith("octo-job-"):
             jid = unit.removesuffix(".timer")
-            kind = "agy" if "growth" in jid else "script"
+            kind = "agy" if any(k in jid for k in ("growth", "routing", "agent")) else "script"
             folder = ""
         else:
             jid = unit.removeprefix("octo-job-").removesuffix(".timer")

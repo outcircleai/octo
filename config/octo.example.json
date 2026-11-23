@@ -11,6 +11,7 @@
   "deepgram_secret": "deepgram-api-key",
   "secret_dir": "~/.config/octo/secrets",
   "sprache": "en",
+  "enabled_modules": [],
   "core": {
     "board_title": "Octo",
     "org_name": "My Workspace",

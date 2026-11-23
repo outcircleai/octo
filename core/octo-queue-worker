@@ -76,52 +76,12 @@ def _load_private_hooks():
 
 PRIVATE_HOOKS = _load_private_hooks()
 
-DEFAULT_JOB_POLICY = {
-    "mail-triage": {
-        "auto": "Spur A: eindeutig gelernte Routine-Mails archivieren & labeln (nie senden, nie löschen)",
-        "click": "Spur B/C: neue Absender, Leads, Rückfragen & Antwort-Entwürfe",
-        "sources": ["projects/octo/learned_rules.md [mail-triage]", "projects/octo/goals/inbox/timer/routing.md"],
-    },
-    "sales-outreach": {
-        "auto": "Sync & Draft-Erstellung in Gmail-Entwürfen",
-        "click": "Jeder externe Mail- oder DM-Versand (max. Stufe 2)",
-        "sources": ["JOB_MAX_STAGE=2"],
-    },
-    "linkedin-content": {
-        "auto": "Buffer-Status-Check & Stil-Diff-Lernen",
-        "click": "Post-Freigabe & Terminplanung",
-        "sources": ["octo-queue-worker", "projects/octo/style_guide_learned.md"],
-    },
-    "legal-finance": {
-        "auto": "Fristen-Check & Beleg-Vorprüfung",
-        "click": "Überweisungen & rechtliche Freigaben (max. Stufe 2)",
-        "sources": ["JOB_MAX_STAGE=2"],
-    },
-    "support-tickets": {
-        "auto": "Ticket-Eingang überwachen",
-        "click": "Jede Kundenantwort als 1-Klick-Entwurf (max. Stufe 2)",
-        "sources": ["JOB_MAX_STAGE=2"],
-    },
-}
-JOB_POLICY = {**DEFAULT_JOB_POLICY, **(CORE_CFG.get("job_policy") or {})}
-
-DEFAULT_JOB_MAX_STAGE = {
-    "sales-outreach": 2,
-    "legal-finance": 2,
-    "support-tickets": 2,
-    "mail-triage": 3,
-    "linkedin-content": 3,
-}
-JOB_MAX_STAGE = {**DEFAULT_JOB_MAX_STAGE, **(CORE_CFG.get("job_max_stage") or {})}
-BOARD_OUT_ARM_MAP = {
-    "content": "Marketing", "marketing": "Marketing",
-    "finance-legal": "Legal", "support": "Support", "inbox": "Mail",
-    **(CORE_CFG.get("board_out_arm_map") or {}),
-}
-ROLE_ROUTES = CORE_CFG.get("role_routes") or [
-    {"keywords": ["legal", "steuer", "rechnung", "invoice", "finanz"], "dir": "octo/goals/finance-legal", "name": "Legal"},
-    {"keywords": ["marketing", "post", "artikel", "visual", "blog"], "dir": "octo/goals/content", "name": "Marketing"},
-]
+JOB_POLICY = dict(CORE_CFG.get("job_policy") or {})
+JOB_MAX_STAGE = dict(CORE_CFG.get("job_max_stage") or {})
+BOARD_OUT_ARM_MAP = dict(CORE_CFG.get("board_out_arm_map") or {})
+ROLE_ROUTES = list(CORE_CFG.get("role_routes") or [])
+AUTONOMY_KEY_MAP = dict(CORE_CFG.get("autonomy_key_map") or {})
+RESTART_ALLOWLIST = set(CORE_CFG.get("restart_allowlist") or [])
 
 
 def now_iso() -> str:
@@ -257,22 +217,20 @@ def record_learned_rule(when_txt: str, then_txt: str, job_key: str = "mail-triag
 
 
 def autonomy_key_for_card(m: dict) -> str:
+    if m.get("job_key"):
+        return str(m["job_key"]).strip()
     cid = str(m.get("id") or "").lower()
     arm = str(m.get("arm") or "").lower()
     if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "autonomy_key_override"):
         ov = PRIVATE_HOOKS.autonomy_key_override(cid, arm)
         if ov:
             return ov
-    if arm == "sales" or cid.startswith("outreach-"):
-        return "sales-outreach"
-    if cid.startswith("mail-") or arm == "mail":
-        return "mail-triage"
-    if arm == "marketing" or cid.startswith(("post-", "linkedin-")):
-        return "linkedin-content"
-    if arm == "support" or cid.startswith("ticket-"):
-        return "support-tickets"
-    if arm in ("finance", "legal"):
-        return "legal-finance"
+    for prefix, key in (AUTONOMY_KEY_MAP.get("id_prefixes") or {}).items():
+        if cid.startswith(str(prefix).lower()):
+            return str(key)
+    arm_map = AUTONOMY_KEY_MAP.get("arms") or {}
+    if arm in arm_map:
+        return str(arm_map[arm])
     clean = re.sub(r"[^a-z0-9]+", "-", arm).strip("-")
     return clean or "ops"
 
@@ -613,8 +571,9 @@ def save_gmail_draft_if_requested(m: dict) -> str:
 def push_buffer_if_requested(m: dict) -> str:
     if not m.get("buffer_push"):
         return ""
-    if is_emergency_stopped("linkedin-posting"):
-        return "blocked_by_stopp:linkedin-posting"
+    stopp_key = str(m.get("stopp_key") or "all")
+    if is_emergency_stopped(stopp_key):
+        return f"blocked_by_stopp:{stopp_key}"
     ergebnis = (m.get("ergebnis") or "").lower()
     if ergebnis not in ("now", "queue", "ja", "approve", "done", "draft"):
         return ""
@@ -1019,7 +978,7 @@ def main() -> int:
             continue
         if m.get("quelle") == "dead-mans-switch" and (m.get("ergebnis") or "").lower() == "retry" and m.get("unit"):
             u = str(m["unit"]).strip()
-            if u.startswith("octo-") or u == "mail-routing.service":
+            if u.startswith("octo-") or u in RESTART_ALLOWLIST:
                 subprocess.run(["systemctl", "--user", "start", "--no-block", u], timeout=15, check=False)
                 res_txt = f"restarted:{u}"
             else:

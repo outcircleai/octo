@@ -342,7 +342,7 @@ class ChatRunnerAdapter(abc.ABC):
 
 
 class AgyAdapter(ChatRunnerAdapter):
-    """Runner backed by local `agy` CLI (€0 Google AI Ultra subscription)."""
+    """Runner backed by local `agy` CLI."""
 
     name = "agy"
     MODELS = [
@@ -632,6 +632,13 @@ def build_prompt(frage: str, c: dict, has_session: bool, att_paths: list[str], s
         "- Neue Board-Karte vorschlagen → am Ende in `<CARD>{\"thema\":\"...\",\"arm\":\"...\",\"text\":\"...\"}</CARD>`.\n"
     )
     persona = PERSONA_FILE.read_text(encoding="utf-8").strip() + "\n" if PERSONA_FILE.is_file() else default_persona
+    formatting_hint = (
+        "\nCHAT-FORMATIERUNG (gilt für alle Antworten im Octo Board-Chat):\n"
+        "- Texte zum Kopieren (Antworten, E-Mails, Kommentare, Posts, Prompts) IMMER als reinen Code-Block ```text\\n...\\n``` "
+        "(reiner Text ohne Markdown-Sternchen) — die UI zeigt dann automatisch einen 1-Klick-Kopieren-Button.\n"
+        "- Lokale Dateien und Ordner sauber als Inline-Code `` `pfad/zur/datei` `` nennen (NIEMALS `file://`-Markdown-Links).\n"
+        "- Externe Web-Links immer als saubere klickbare Markdown-Links `[Kurzlabel](https://...)`.\n"
+    )
     goal_wizard_hint = (
         "\nAGENTIC GOAL-WIZARD (falls der Nutzer ein neues Goal/Ziel anlegen will):\n"
         "- Stelle kurz & nacheinander genau 4 Fragen (kein Takt-Gefrickel!): "
@@ -640,7 +647,7 @@ def build_prompt(frage: str, c: dict, has_session: bool, att_paths: list[str], s
         "`octo-setup add-goal --non-interactive --name \"...\" --arm \"...\" --green \"...\" --auto \"...\" --click \"...\" --max-stage <2|3>` gefolgt von `octo-schedule-view`.\n"
     )
     return (
-        f"{persona}{goal_wizard_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}\n"
+        f"{persona}{formatting_hint}{goal_wizard_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}\n"
         f"Aktuelle Nachricht im Octo Board-Chat:\n{frage}\n"
     )
 

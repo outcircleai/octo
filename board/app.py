@@ -60,6 +60,11 @@ def _load_stopps_cfg():
         {"name": "all", "label": "Alle Aktionen"},
     ]
 STOPPS_CFG = _load_stopps_cfg()
+ENABLED_MODULES = [
+    m.strip().lower()
+    for m in os.environ.get("ENABLED_MODULES", "").split(",")
+    if re.fullmatch(r"[a-z0-9-]{1,40}", m.strip().lower())
+]
 TTL = 30 * 24 * 3600
 COOKIE = "tafel"
 db = firestore.Client()
@@ -664,7 +669,7 @@ def meeting_live_page(token=None):
 @app.route("/api/board-config")
 def api_board_config():
     need_auth()
-    return jsonify(stopps=STOPPS_CFG)
+    return jsonify(stopps=STOPPS_CFG, enabled_modules=ENABLED_MODULES)
 
 
 @app.route("/avatar/<path:name>")
@@ -687,6 +692,8 @@ def api_meeting_list():
             "updated_at": str(d.get("updated_at") or ""),
             "version": int(d.get("version") or 0),
             "view_type": str(d.get("view_type") or "flow"),
+            "access_scope": str(d.get("access_scope") or "private"),
+            "cost_eur": float((d.get("usage") or {}).get("cost_eur") or 0.0),
         })
     items.sort(key=lambda x: x["updated_at"], reverse=True)
     return jsonify(items=items[:40])
@@ -827,14 +834,17 @@ def api_meeting_inbox(token):
         abort(404)
     body = request.get_json(force=True, silent=True) or {}
     etype = str(body.get("type") or "").strip().lower()
-    if etype not in ("transcript", "control", "snap"):
+    if etype not in ("transcript", "control", "snap", "usage_ping"):
         abort(400)
     doc = {
         "type": etype,
         "processed": False,
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    if etype == "transcript":
+    if etype == "usage_ping":
+        doc["stt_delta_s"] = max(0.0, min(600.0, float(body.get("stt_delta_s") or 0.0)))
+        doc["voice_delta_s"] = max(0.0, min(600.0, float(body.get("voice_delta_s") or 0.0)))
+    elif etype == "transcript":
         txt = str(body.get("text") or "").strip()[:4000]
         if not txt:
             return jsonify(ok=True, ignored=True)

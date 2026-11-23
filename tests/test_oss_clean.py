@@ -66,16 +66,27 @@ class TestOssClean(unittest.TestCase):
             "AI Ultra",
             "UStVA",
             "Stimme für Maya",
+            "ELSTER",
+            "In Buffer:",
+            "sales-outreach",
+            "linkedin-content",
+            "legal-finance",
+            "support-tickets",
+            "mail-routing",
+        ]
+        targets = [
+            REPO / "board/app.py",
+            REPO / "config/octo.example.json",
+            *sorted(p for p in (REPO / "board/static").glob("*.html") if p.name != "index.html"),
+            *sorted(p for p in (REPO / "core").glob("octo-*") if p.name != "octo-guard"),
         ]
         hits = []
-        for p in sorted((REPO / "board/static").glob("*.html")):
-            if p.name == "index.html":
-                continue
+        for p in targets:
             txt = p.read_text(encoding="utf-8")
             for needle in forbidden:
                 if needle in txt:
-                    hits.append(f"{p.relative_to(REPO)}: forbidden string {needle!r}")
-        self.assertEqual(hits, [], "Fake/legacy B2B artifacts found in OSS UI:\n" + "\n".join(hits))
+                    hits.append(f"{p.relative_to(REPO)}: forbidden hardcoded topic/artifact {needle!r}")
+        self.assertEqual(hits, [], "Fake/hardcoded B2B artifacts found in OSS Core:\n" + "\n".join(hits))
 
     def test_zero_legacy_filenames(self):
         """Ensure no legacy German or version-suffixed filenames exist in the OSS repo."""

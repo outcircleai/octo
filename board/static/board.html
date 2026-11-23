@@ -216,11 +216,24 @@ details.box summary{cursor:pointer;font-family:var(--mono);font-weight:700;color
 .chat-md{white-space:normal;line-height:1.5}
 .chat-md p{margin:0 0 6px}.chat-md p:last-child{margin-bottom:0}
 .chat-md h3,.chat-md h4{margin:8px 0 4px;font-size:14px;font-weight:800}
-.chat-md ul{margin:4px 0 6px 18px;padding:0}
+.chat-md ul,.chat-md ol{margin:4px 0 6px 18px;padding:0}
 .chat-md li{margin:2px 0}
+.chat-md hr{border:0;border-top:1px solid var(--line);margin:10px 0}
+.chat-md blockquote{margin:6px 0;padding:6px 10px;border-left:3px solid var(--ink);background:var(--surface);color:var(--fg)}
 .chat-md code{font-family:var(--mono);font-size:12px;background:var(--surface);padding:1px 4px;border:1px solid var(--line);border-radius:2px}
+.chat-md code.chat-file-ref{color:var(--ink);font-weight:600}
 .chat-md pre{background:var(--surface);border:1px solid var(--line);padding:8px 10px;overflow-x:auto;font-family:var(--mono);font-size:12px;margin:6px 0;white-space:pre}
 .chat-md pre code{background:none;border:0;padding:0}
+.chat-code-wrap{border:1px solid var(--line);background:var(--surface);border-radius:3px;margin:8px 0;overflow:hidden}
+.chat-code-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border-bottom:1px solid var(--line);background:var(--bg);font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+.chat-copy-btn{font-family:var(--mono);font-size:11px;padding:2px 8px;background:var(--surface);border:1px solid var(--line);color:var(--ink);cursor:pointer;border-radius:3px;font-weight:600}
+.chat-copy-btn:hover{border-color:var(--ink);background:var(--bg)}
+.chat-code-wrap pre{border:0;margin:0;background:transparent}
+.chat-code-wrap.is-text pre{white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:13.5px;line-height:1.5;padding:10px 12px}
+.chat-tbl-wrap{overflow-x:auto;margin:8px 0}
+.chat-md table{width:100%;border-collapse:collapse;font-size:12.5px}
+.chat-md th,.chat-md td{border:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top}
+.chat-md th{background:var(--surface);font-weight:800}
 .chat-img{max-width:100%;max-height:280px;object-fit:contain;border:1px solid var(--line);border-radius:3px;margin-top:8px;display:block;cursor:zoom-in;background:#fff}
 .usage-pill{font-family:var(--mono);font-size:10.5px;color:var(--muted)}
 .msg-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:8px;padding-top:6px;border-top:1px dashed var(--line)}
@@ -315,7 +328,7 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
     <section class="panel" id="tab-heute">
       <div id="cards-wrap"><div class="role-card">Lade offene Aktionen…</div></div>
 
-      <div class="section-title" id="t-sec-feedback">Aktuelles Feedback (Mail &amp; Routine)</div>
+      <div class="section-title" id="t-sec-feedback">Aktuelles Feedback (Queue &amp; Routine)</div>
       <div id="feedback-wrap" class="role-card"><div style="color:var(--muted);font-size:13px">Lade letztes Ergebnis…</div></div>
 
       <details class="box">
@@ -474,7 +487,7 @@ const $ = s => document.querySelector(s);
 const I18N = {
   de: {
     meta: "Modell: Gemini (wechselbar)",
-    stop: "NOT-AUS", tab1: "1. AKTIONEN", tab2: "2. BUSINESS", tab3: "3. CHAT", tab4: "4. RADAR",
+    stop: "NOT-AUS", tab1: "1. AKTIONEN", tab2: "2. GOALS", tab3: "3. CHAT", tab4: "4. RADAR",
     open: "Offen", jobs: "Bereiche", fixed: "Fixkosten", doneLog: "Erledigt (Log)",
     inboxTitle: "✓ INBOX ZERO — ALLE BEREICHE GRÜN",
     inboxSub: n => `Aktuell wartet keine Aktion auf dich. Alle ${n} Aufgaben-Bereiche laufen im Deckel.`,
@@ -483,15 +496,15 @@ const I18N = {
     approve: "✓ Freigeben", done: "✓ Erledigt", reject: "✕ Ablehnen", skip: "✕ Überspringen",
     passkeyBtn: "🔑 Mit Passkey freigeben", openCard: "Offene Karte", details: "Details öffnen",
     chatPlaceholder: "Nachricht an Octo…", send: "Senden", logout: "Abmelden",
-    rev: "Netto-Umsatz", replies: "Gespräch / Mo", repliesPl: "Gespräche / Mo", costMo: "Business-Fix / Mo", agentCost7d: "Agenten-Kosten (7d)",
-    savedMo: "Ersparnis / Monat", trackedJobs: "Aufgaben-Bereiche",
-    secAutonomy: "Laufende Bereiche & Jobs (live von VM)",
-    secBiz: "Geschäft · Produkte",
+    rev: "Umsatz", replies: "Gespräch / Mo", repliesPl: "Gespräche / Mo", costMo: "Fixkosten / Mo", agentCost7d: "Agenten-Kosten (7d)",
+    savedMo: "Ersparnis / Monat", trackedJobs: "Bereiche",
+    secAutonomy: "Laufende Goals & Bereiche (live von VM)",
+    secBiz: "Projekte & Kennzahlen",
     stages: { active:"Aktiv", allein:"Autonom", probe:"1-Klick", schatten:"Shadow", bei_dir:"Manuell", aus:"Pausiert", ungestuft:"Offen" },
   },
   en: {
     meta: "Model: Gemini (swappable)",
-    stop: "KILL SWITCH", tab1: "1. ACTIONS", tab2: "2. BUSINESS", tab3: "3. CHAT", tab4: "4. RADAR",
+    stop: "KILL SWITCH", tab1: "1. ACTIONS", tab2: "2. GOALS", tab3: "3. CHAT", tab4: "4. RADAR",
     open: "Open", jobs: "Areas", fixed: "Fixed", doneLog: "Done (Log)",
     inboxTitle: "✓ INBOX ZERO — ALL AREAS GREEN",
     inboxSub: n => `No action waiting on you right now. All ${n} areas are running within cap.`,
@@ -500,10 +513,10 @@ const I18N = {
     approve: "✓ Approve", done: "✓ Done", reject: "✕ Reject", skip: "✕ Skip",
     passkeyBtn: "🔑 Approve with Passkey", openCard: "Open card", details: "Open details",
     chatPlaceholder: "Message to Octo…", send: "Send", logout: "Sign out",
-    rev: "Net revenue", replies: "Reply / mo", repliesPl: "Replies / mo", costMo: "Business fixed / mo", agentCost7d: "Agent spend (7d)",
-    savedMo: "Saved / month", trackedJobs: "Business areas",
-    secAutonomy: "Running Areas & Jobs (live from VM)",
-    secBiz: "Business · Products",
+    rev: "Revenue", replies: "Reply / mo", repliesPl: "Replies / mo", costMo: "Fixed / mo", agentCost7d: "Agent spend (7d)",
+    savedMo: "Saved / month", trackedJobs: "Areas",
+    secAutonomy: "Running Goals & Areas (live from VM)",
+    secBiz: "Projects & Metrics",
     stages: { active:"Active", allein:"Autonomous", probe:"1-Click", schatten:"Shadow", bei_dir:"Manual", aus:"Paused", ungestuft:"Open" },
   }
 };
@@ -746,7 +759,19 @@ function renderRegister(){
   `;
 
   if(!areas.length){
-    $("#register-list").innerHTML = `<div style="font-size:13px;color:var(--muted)">Keine aktiven Ziele in <code>system/zeitplan</code> gefunden.</div>`;
+    $("#register-list").innerHTML = `
+      <div style="padding:14px;background:var(--bg);border:1px dashed var(--ink);display:grid;gap:8px">
+        <div style="font-size:15px;font-weight:800">${curLang==="en" ? "🚀 Welcome to your Octo System" : "🚀 Willkommen in deinem Octo-System"}</div>
+        <div style="font-size:13px;color:var(--muted);line-height:1.5">
+          ${curLang==="en"
+            ? "No goals or modules are wired yet. Start a short onboarding talk in chat — Octo will ask about your setup (personal, company, projects…) and propose a tailored starter system."
+            : "Noch keine Goals oder Module fest verdrahtet. Starte kurz den Onboarding-Talk im Chat — Octo fragt nach deinem Einsatzbereich (Privat, Firma, Projekte …) und schlägt dir ein passendes Start-System vor."}
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">
+          <button class="btn small primary" type="button" onclick="startOnboardingTalk()">💬 ${curLang==="en" ? "Start Onboarding Talk" : "Onboarding-Talk starten"}</button>
+          <button class="btn small" type="button" onclick="startNewJobChat()">🎯 ${curLang==="en" ? "Add a Goal directly" : "Direkt ein Goal anlegen"}</button>
+        </div>
+      </div>`;
     return;
   }
 
@@ -1106,7 +1131,8 @@ async function loadAll(){
     `<div class="ctx-clickable" data-ctx-id="done-${esc(d.id)}" data-ctx-thema="Erledigt (${esc(d.arm||"")}): ${esc(d.thema||d.id)}" data-ctx-details="Ergebnis: ${esc(d.ergebnis||d.status)} | Notiz: ${esc(d.notiz||"")}"><span class="t">${esc((d.entschieden||d.erstellt||"").slice(5,16).replace("T"," "))}</span><span><b>${esc(d.arm||"")}:</b> ${esc(d.thema||d.id)} (${esc(d.ergebnis||d.status)})</span></div>`
   ).join("") || "<div>Noch keine Einträge.</div>";
 
-  // TAB 2: BUSINESS (100% live verified figures — no hardcoded fake fallbacks!)
+  // TAB 2: GOALS & OPTIONAL MODULES (opt-in via enabled_modules — default empty on fresh OSS instances)
+  const enabledMods = new Set(Array.isArray(boardCfg?.enabled_modules) ? boardCfg.enabled_modules : []);
   const kamp = gesch?.kampagnen || [];
   let rev = "€0,00", replies = "0";
   const allNums = [];
@@ -1128,35 +1154,35 @@ async function loadAll(){
     : `${t.agentCost7d}`;
 
   const repLabel = String(replies) === "1" ? t.replies : t.repliesPl;
-  const hasAnyBizData = Boolean(kamp.length || (svcDoc && svcDoc.services && svcDoc.services.length) || u7);
+  const hasAnyBizData = enabledMods.has("kpis") && Boolean(kamp.length || (svcDoc && svcDoc.services && svcDoc.services.length) || u7);
   if($("#biz-kpis")){
     $("#biz-kpis").hidden = !hasAnyBizData;
-    $("#biz-kpis").innerHTML = `
+    $("#biz-kpis").innerHTML = hasAnyBizData ? `
       <div class="kpi-box"><b>${esc(rev)}</b><small>${esc(t.rev)}</small></div>
       <div class="kpi-box" onclick="openUsageRadar()" title="Klick für Modell-Aufschlüsselung & Token-Vorausrechnung"><b>${esc(agentCostTxt)}</b><small>${esc(agentCostSub)}</small></div>
       <div class="kpi-box"><b>${esc(realFixMo)}</b><small>${esc(t.costMo)}</small></div>
       <div class="kpi-box"><b>${esc(replies)}</b><small>${esc(repLabel)}</small></div>
-    `;
+    ` : "";
   }
 
-  const bizCards = kamp.map((c, ci) => {
+  const bizCards = enabledMods.has("campaigns") ? kamp.map((c, ci) => {
     const metrics = (c.zahlen||[]).map(z => `${z.kurz||z.label}: ${z.wert}${z.ziel!=null?'/'+z.ziel:''}`).join(", ");
     return `
-    <div class="role-card ctx-clickable" data-ctx-id="camp-${ci}" onclick="selectChatCtx('camp-${ci}','Produkt: ${esc((c.name||"").replace(/'/g,""))}','Owner: ${esc((c.owner||"").replace(/'/g,""))} | Zahlen: ${esc(metrics.replace(/'/g,""))}',this)">
+    <div class="role-card ctx-clickable" data-ctx-id="camp-${ci}" onclick="selectChatCtx('camp-${ci}','Projekt: ${esc((c.name||"").replace(/'/g,""))}','Owner: ${esc((c.owner||"").replace(/'/g,""))} | Zahlen: ${esc(metrics.replace(/'/g,""))}',this)">
       <div class="role-top"><b>${esc(c.name)}</b><span class="role-meta">${esc(c.owner||"")}</span></div>
       <div class="jobs-list">
         ${(c.zahlen||[]).map(z => `<span class="job-chip">${esc(z.kurz||z.label)}: <b>${esc(z.wert)}</b>${z.ziel!=null?`/${esc(z.ziel)}`:""}</span>`).join("")}
       </div>
     </div>`;
-  });
+  }) : [];
   if($("#sec-campaigns")) $("#sec-campaigns").hidden = bizCards.length === 0;
   $("#campaigns-wrap").innerHTML = bizCards.join("");
 
-  // Content Calendar (hidden cleanly when empty on fresh instances)
+  // Optional Module: Content Calendar (enabled_modules: ["content-calendar"])
   window.__calDoc = calDoc;
   const calWrap = $("#content-cal-wrap");
   if(calWrap){
-    const posts = (calDoc && Array.isArray(calDoc.posts)) ? calDoc.posts : [];
+    const posts = (enabledMods.has("content-calendar") && calDoc && Array.isArray(calDoc.posts)) ? calDoc.posts : [];
     const activePosts = posts.filter(p => (p.status || "") !== "withdrawn");
     if($("#sec-cal")) $("#sec-cal").hidden = activePosts.length === 0;
     if(!activePosts.length){
@@ -1166,7 +1192,7 @@ async function loadAll(){
         const cls = p.status==="ready"||p.status==="buffer" ? "gruen" : (p.status==="review" ? "gelb" : "");
         return `<details style="border-top:1px solid var(--line);padding:8px 2px">
           <summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;list-style:none">
-            <span><b style="font-family:var(--mono)">${esc(p.date||"—")}</b> · <span class="badge-solid" style="font-size:10px">${esc((p.channel||"linkedin").toUpperCase())}</span> <b>${esc(p.title||p.id)}</b></span>
+            <span><b style="font-family:var(--mono)">${esc(p.date||"—")}</b> · <span class="badge-solid" style="font-size:10px">${esc((p.channel||"post").toUpperCase())}</span> <b>${esc(p.title||p.id)}</b></span>
             <span class="zone ${cls}" style="font-size:10.5px">${esc(p.status||"review")}</span>
           </summary>
           <div style="margin-top:8px;display:grid;gap:8px">
@@ -1187,15 +1213,15 @@ async function loadAll(){
         </details>`;
       }).join("");
       calWrap.innerHTML = `
-        <div class="role-top"><b>Geplante Beiträge (${activePosts.length})</b><span class="role-meta">In Buffer: ${esc(calDoc.in_buffer ?? 0)} · Klick zum Aufklappen &amp; Bearbeiten</span></div>
+        <div class="role-top"><b>Geplante Beiträge (${activePosts.length})</b><span class="role-meta">Geplant: ${esc(calDoc.in_buffer ?? 0)} · Klick zum Aufklappen &amp; Bearbeiten</span></div>
         <div>${cRows}</div>`;
     }
   }
 
-  // Paid Services, Fixed Costs & Cancellation Terms (hidden when empty)
+  // Optional Module: Paid Services & Fixed Costs (enabled_modules: ["services"])
   const svcWrap = $("#services-wrap");
   if(svcWrap){
-    const items = svcDoc?.services || [];
+    const items = enabledMods.has("services") ? (svcDoc?.services || []) : [];
     if($("#sec-services")) $("#sec-services").hidden = items.length === 0;
     if(!items.length){
       svcWrap.innerHTML = "";
@@ -1219,10 +1245,10 @@ async function loadAll(){
     }
   }
 
-  // CRM Pipeline & Contact Timeline (hidden when empty)
+  // Optional Module: CRM Pipeline & Contact Timeline (enabled_modules: ["crm"])
   const crmWrap = $("#crm-wrap");
   if(crmWrap){
-    const hasCrm = Boolean(crmDoc && Array.isArray(crmDoc.active) && crmDoc.active.length);
+    const hasCrm = enabledMods.has("crm") && Boolean(crmDoc && Array.isArray(crmDoc.active) && crmDoc.active.length);
     if($("#sec-crm")) $("#sec-crm").hidden = !hasCrm;
     if(!hasCrm){
       crmWrap.innerHTML = "";
@@ -1434,7 +1460,7 @@ async function savePoolCalibration(poolId){
   });
   if(r.ok){
     window.__usageLimitsDoc = cur;
-    showInstantToast("💾 Stand gespeichert", "Abgleich greift beim nächsten 15-Min-Sync", "ok");
+    showInstantToast("💾 Stand gespeichert", "Abgleich greift beim nächsten Sync", "ok");
   } else {
     showInstantToast("⚠️ Fehler", "Stand konnte nicht gespeichert werden", "err");
   }
@@ -1545,6 +1571,27 @@ function renderUsageSection(){
   wrap.innerHTML = poolsHtml + costHtml;
 }
 
+function startOnboardingTalk(){
+  const tid = "onboarding_" + Date.now();
+  if(typeof ensureThread === "function" && typeof switchThread === "function"){
+    ensureThread(tid, "🚀 Onboarding");
+    switchThread(tid);
+  }
+  const inp = $("#chat-input");
+  if(window.innerWidth < 1024){
+    const chatTabBtn = document.querySelector('nav.tabs button[data-tab="chat"]');
+    if(chatTabBtn) chatTabBtn.click();
+  }
+  if(inp){
+    inp.value = curLang === "en"
+      ? "Let's do a quick onboarding talk! Ask me what I use this Octo instance for (personal, company, projects, folders/tools) and propose a tailored starter system of Goals and connectors."
+      : "Starten wir den Onboarding-Talk! Frag mich kurz, wofür ich diese Octo-Instanz nutze (Privat, Firma/GmbH, Projekte, Ordner/Konten) und schlage mir daraufhin ein passendes Start-System aus Goals & Connectors vor.";
+    inp.focus();
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+  }
+  showInstantToast("🚀 Onboarding-Talk bereit", "Absenden oder direkt mit 🎤 starten", "ok");
+}
+
 function startNewJobChat(){
   const tid = "goal_" + Date.now();
   if(typeof ensureThread === "function" && typeof switchThread === "function"){
@@ -1593,52 +1640,21 @@ async function copyDraft(id, btn){
   try { await navigator.clipboard.writeText(el.value); const old = btn.textContent; btn.textContent = "✓ Kopiert"; setTimeout(()=>btn.textContent=old, 1500); } catch(e){}
 }
 function cardE2EInfo(m, isManual, isAlarm){
-  const id = String(m.id || "").toLowerCase();
   const arm = String(m.arm || "").toLowerCase();
-  if(arm === "sales" && m.draft_to) return {
-    key: "sales-outreach", label: "Sales Outreach",
-    action: "🤖 Agent legt fertigen Entwurf in deinem Gmail-Ordner „Entwürfe“ an (sendet NICHT automatisch).",
-    goal: "Auto-Draft direkt in Gmail ohne Einzelkarte (du klickst nur noch in Gmail auf Senden)."
-  };
-  if(arm === "sales" || id.startsWith("outreach-")) return {
-    key: "sales-outreach", label: "Sales Outreach",
-    action: "👤 Du kopierst & sendest manuell (LinkedIn/Mail) — Klick markiert im CRM als gesendet & trainiert deinen Stil.",
-    goal: "Fertige Tages-Liste mit 1-Klick-Copy (ohne Umschreiben)."
-  };
-  if(id.startsWith("mail-") || arm === "mail") return {
-    key: "mail-triage", label: "Mail-Triage",
-    action: "🤖 Agent archiviert/labelt diese E-Mail sofort in Gmail.",
-    goal: "Voll-Autopilot (archiviert automatisch ohne Karte)."
-  };
-  if(arm === "marketing" || id.startsWith("post-") || id.startsWith("linkedin-")) return {
-    key: "linkedin-content", label: "LinkedIn & Content",
-    action: "🤖 Agent übernimmt deinen Text & plant/speichert die Freigabe.",
-    goal: "Wochen-Batch direkt in Buffer planen."
-  };
-  if(arm === "support" || id.startsWith("ticket-")) return {
-    key: "support-tickets", label: "Kunden-Support",
-    action: "🤖 Agent bereitet Antwort-Entwurf vor (sendet nie direkt).",
-    goal: "Saubere 1-Klick-Entwürfe ohne Nacharbeit."
-  };
-  if(arm === "finance" || arm === "legal") return {
-    key: "legal-finance", label: "Belege & Buchhaltung",
-    action: "👤 Überweisungen & ELSTER bleiben immer manuell — Agent prüft & kontiert vor.",
-    goal: "Max. Stufe 2 (1-Klick-Prüfung)."
-  };
-  if(arm === "product" || arm.endsWith("-ops") || arm.includes("ops")){
-    const opsKey = Object.keys(lastAutonomy || {}).find(k => k.endsWith("-ops")) || "product-ops";
-    return {
-      key: opsKey, label: "Produkt-Betrieb",
-      action: "🤖 Agent führt den Produkt-Schritt aus; Dead-Man's Switch überwacht Fehler.",
-      goal: "Stabiler Dauerbetrieb im Limit."
-    };
-  }
-  return {
-    key: (arm || "ops").replace(/[^a-z0-9]+/g, "-"),
-    label: m.arm || "System",
-    action: isManual ? "👤 Manueller Schritt — Klick quittiert die Erledigung & loggt dein Feedback." : "🤖 Agent führt den beschriebenen Schritt direkt aus.",
-    goal: "Nächste Autonomie-Stufe vorschlagen."
-  };
+  const key = String(m.job_key || m.goal_id || (arm || "ops").replace(/[^a-z0-9]+/g, "-")).replace(/^-|-$/g, "") || "ops";
+  const pol = (window.__jobRulesMap && window.__jobRulesMap[key]) || null;
+  const label = m.arm || (pol && pol.label) || key;
+  const action = (pol && pol.click)
+    ? `🤖 ${pol.click}`
+    : (m.draft_to
+      ? "🤖 Agent bereitet den Entwurf vor (sendet nicht automatisch)."
+      : (isManual
+        ? "👤 Manueller Schritt — Klick quittiert die Erledigung & trainiert deinen Stil."
+        : "🤖 Agent führt den beschriebenen Schritt nach deiner Freigabe aus."));
+  const goal = (pol && pol.auto)
+    ? pol.auto
+    : (isAlarm ? "Dead-Man's Switch überwacht Fehler." : "Nach 5/5 sauberen Routinen: On-the-Loop (Autopilot).");
+  return { key, label, action, goal };
 }
 
 var instantToastUntil = 0;
@@ -1778,6 +1794,28 @@ function clearChatCtx(){
   $("#chat-ctx-bar").hidden = true;
 }
 document.addEventListener("click", (ev) => {
+  const copyBtn = ev.target.closest("button.chat-copy-btn");
+  if(copyBtn){
+    const codeEl = copyBtn.closest(".chat-code-wrap")?.querySelector("pre code");
+    const txt = codeEl ? codeEl.textContent : "";
+    if(txt){
+      const done = () => {
+        const orig = copyBtn.textContent;
+        copyBtn.textContent = curLang === "en" ? "✓ Copied" : "✓ Kopiert";
+        setTimeout(() => { copyBtn.textContent = orig; }, 1600);
+      };
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(txt).then(done).catch(() => {});
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select();
+        try { document.execCommand("copy"); done(); } catch(_) {}
+        ta.remove();
+      }
+    }
+    return;
+  }
   const lb = ev.target.closest("img[data-lightbox-src]");
   if(lb){ openLightbox(lb.dataset.lightboxSrc); return; }
   const ctx = ev.target.closest("[data-ctx-id][data-ctx-thema]");
@@ -2170,9 +2208,17 @@ async function clearChatFlag(cid){
 function renderChatMd(raw){
   if(!raw) return "";
   const blocks = [];
+  const copyLbl = (typeof curLang !== "undefined" && curLang === "en") ? "📋 Copy" : "📋 Kopieren";
   let s = String(raw).replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
     const idx = blocks.length;
-    blocks.push(`<pre><code>${esc(code.trimEnd())}</code></pre>`);
+    const cleanLang = (lang || "").trim().toLowerCase();
+    const isText = !cleanLang || ["text", "txt", "copy", "plain", "md", "markdown"].includes(cleanLang);
+    const barLbl = cleanLang && !["text", "txt", "copy", "plain"].includes(cleanLang) ? esc(cleanLang) : (curLang === "en" ? "Copy & paste" : "Zum Kopieren");
+    blocks.push(
+      `<div class="chat-code-wrap${isText ? " is-text" : ""}">` +
+      `<div class="chat-code-bar"><span>${barLbl}</span><button type="button" class="chat-copy-btn">${copyLbl}</button></div>` +
+      `<pre><code>${esc(code.trimEnd())}</code></pre></div>`
+    );
     return `@@BLOCK${idx}@@`;
   });
   s = esc(s);
@@ -2184,6 +2230,12 @@ function renderChatMd(raw){
     blocks.push(`<img class="chat-img" src="${cleanUrl}" alt="${alt||'Visual'}" data-lightbox="${cleanUrl}">`);
     return `@@BLOCK${idx}@@`;
   });
+  // Local file:// Markdown links [label](file:///path) -> clean file chip instead of raw Markdown
+  s = s.replace(/\[([^\]]+)\]\(file:\/\/\/([^)\s]+)\)/g, (_, lbl, fpath) => {
+    const idx = blocks.length;
+    blocks.push(`<code class="chat-file-ref" title="/${fpath}">📄 ${lbl}</code>`);
+    return `@@BLOCK${idx}@@`;
+  });
   // Markdown links [label](url) -> placeholder so bare-URL pass never corrupts href/label
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, lbl, url) => {
     const idx = blocks.length;
@@ -2192,20 +2244,45 @@ function renderChatMd(raw){
   });
   // Inline code
   s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  // Bold
+  // Bold & italic
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+  s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
+  // Markdown tables (after inline code/bold/italic so cells get formatted)
+  s = s.replace(/(?:^|\n)(\|.+\|\n\|[\s:|-]+\|\n(?:\|.+\|(?:\n|$))+)/g, (_, tbl) => {
+    const rows = tbl.trim().split("\n").map(r => r.replace(/^\||\|$/g, "").split("|").map(c => c.trim()));
+    if(rows.length < 3) return tbl;
+    const head = "<tr>" + rows[0].map(c => `<th>${c}</th>`).join("") + "</tr>";
+    const body = rows.slice(2).map(r => "<tr>" + r.map(c => `<td>${c}</td>`).join("") + "</tr>").join("");
+    const idx = blocks.length;
+    blocks.push(`<div class="chat-tbl-wrap"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>`);
+    return `\n@@BLOCK${idx}@@\n`;
+  });
+  // Horizontal rules
+  s = s.replace(/^---+$/gm, "<hr>");
   // Headings
   s = s.replace(/^###\s+(.+)$/gm, "<h4>$1</h4>").replace(/^##\s+(.+)$/gm, "<h3>$1</h3>");
+  // Blockquotes (escaped &gt;)
+  s = s.replace(/(?:^|\n)((?:&gt;\s?.*(?:\n|$))+)/g, (_, q) => {
+    const inner = q.trim().split("\n").map(l => l.replace(/^&gt;\s?/, "")).join("<br>");
+    return `\n<blockquote>${inner}</blockquote>\n`;
+  });
   // Bullet lists
   s = s.replace(/(?:^|\n)((?:[-*]\s+.+(?:\n|$))+)/g, (_, list) => {
     const items = list.trim().split("\n").map(l => `<li>${l.replace(/^[-*]\s+/, "")}</li>`).join("");
     return `\n<ul>${items}</ul>\n`;
   });
+  // Numbered lists
+  s = s.replace(/(?:^|\n)((?:\d+\.\s+.+(?:\n|$))+)/g, (_, list) => {
+    const items = list.trim().split("\n").map(l => `<li>${l.replace(/^\d+\.\s+/, "")}</li>`).join("");
+    return `\n<ol>${items}</ol>\n`;
+  });
   // Bare URLs (not already inside href/src)
   s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
   s = s.replace(/\n{2,}/g, "</p><p>").replace(/\n/g, "<br>");
-  s = `<p>${s}</p>`.replace(/<p>\s*<(ul|h3|h4|pre)/g, "<$1").replace(/<\/(ul|h3|h4|pre)>\s*<\/p>/g, "</$1>");
-  blocks.forEach((html, idx) => { s = s.replace(`@@BLOCK${idx}@@`, () => html); });
+  s = `<p>${s}</p>`.replace(/<p>\s*<(ul|ol|h3|h4|pre|blockquote|hr|div)/g, "<$1").replace(/<\/(ul|ol|h3|h4|pre|blockquote|div)>\s*<\/p>/g, "</$1>").replace(/<p>\s*<hr>\s*<\/p>/g, "<hr>");
+  for(let idx = blocks.length - 1; idx >= 0; idx--){
+    s = s.replace(`@@BLOCK${idx}@@`, () => blocks[idx]);
+  }
   return s;
 }
 
