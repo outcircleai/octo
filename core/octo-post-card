@@ -15,13 +15,14 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
 
 HOME = pathlib.Path.home()
 TAFEL = str(pathlib.Path(__file__).resolve().parent / "octo-store")
-AGY = str(HOME / ".local/bin/agy")
+AGY = shutil.which("agy") or str(HOME / ".local/bin/agy")
 MODEL = os.environ.get("OCTO_CARD_GATE_MODEL", "gemini-4-hydrogen-low")
 CONFIG_PATH = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
 ENV = dict(os.environ, OCTO_CONFIG=CONFIG_PATH)
@@ -68,6 +69,28 @@ def log_gate(cid: str, verdict: str, reason: str, thema: str = "") -> None:
     line = f"{now_iso()} | {verdict:10s} | {cid} | {thema[:60]} | {reason[:220]}\n"
     with GATE_LOG.open("a", encoding="utf-8") as fh:
         fh.write(line)
+
+
+def normalize_card(card: dict) -> dict:
+    """Fill required display defaults so no card posted via octo-post-card is ever invisible on the board."""
+    out = json.loads(json.dumps(card)) if isinstance(card, dict) else {}
+    if not str(out.get("status") or "").strip():
+        out["status"] = "offen"
+    if not str(out.get("braucht") or "").strip():
+        out["braucht"] = "klick"
+    if not str(out.get("erstellt") or "").strip():
+        out["erstellt"] = now_iso()
+    if not str(out.get("arm") or "").strip():
+        out["arm"] = "Ops"
+    k = out.get("karte")
+    if not isinstance(k, dict):
+        k = {}
+        out["karte"] = k
+    if not str(k.get("typ") or "").strip():
+        k["typ"] = "text"
+    if not isinstance(k.get("knoepfe"), list) or not k["knoepfe"]:
+        k["knoepfe"] = ["ja", "nein"]
+    return out
 
 
 def hard_check(cid: str, card: dict) -> tuple[bool, str]:
@@ -176,13 +199,14 @@ def post_card(cid: str, card: dict, use_ai: bool = True, dry_run: bool = False, 
     """Run 2-stage gate and (unless dry_run or BLOCK) write card to Firestore meldungen/<cid>.
     Returns (verdict, reason, final_card).
     """
-    thema = str(card.get("thema") or "")
-    ok, reason = hard_check(cid, card)
+    norm_card = normalize_card(card) if isinstance(card, dict) else card
+    thema = str(norm_card.get("thema") or "") if isinstance(norm_card, dict) else ""
+    ok, reason = hard_check(cid, norm_card)
     if not ok and not allow_alarm:
         log_gate(cid, "BLOCK_HARD", reason, thema)
-        return "BLOCK", reason, card
+        return "BLOCK", reason, norm_card
 
-    final_card = json.loads(json.dumps(card))
+    final_card = json.loads(json.dumps(norm_card))
     verdict = "PASS"
     v_reason = "hard_check_ok"
 

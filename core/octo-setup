@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import pathlib
+import shutil
 import re
 import subprocess
 import sys
@@ -252,16 +253,18 @@ def cmd_add_goal(args) -> int:
             "sources": [str(check_py), f"JOB_MAX_STAGE={max_stage}"],
         }
         core.setdefault("goal_area_map", {})[f"goal-{slug}"] = arm
+        if str(core.get("default_area") or "").strip() in ("", "General") and arm and arm != "General":
+            core["default_area"] = arm
         allowlist = core.setdefault("goal_check_allowlist", [])
         if not any(e.get("argv") == ["octo-goal-check", slug] for e in allowlist if isinstance(e, dict)):
             allowlist.append({"argv": ["octo-goal-check", slug]})
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    # 3. Register work-driven until_done goal in Firestore (adaptive cadence, no manual cron!)
+    # 3. Register work-driven until_done goal in Firestore (starts in setup_pending so empty scaffold never triggers immediate errors)
     goal_doc = {
         "id": f"goal-{slug}",
         "mode": "until_done",
-        "status": "watching",
+        "status": "setup_pending",
         "arm": arm,
         "job_key": slug,
         "goal": goal_name,
@@ -269,23 +272,116 @@ def cmd_add_goal(args) -> int:
         "check_cmd": f"octo-goal-check {slug}",
         "adaptive_cadence": True,
         "check_every_min": 60,
-        "phase": "checking",
+        "phase": "setup_pending",
+        "last_summary": f"Einrichtung offen: {check_py} implementieren, dann 'octo-setup activate-goal {slug}'",
         "iteration": 0,
         "code_changed": False,
         "test_status": "none",
-        "trace": [{"ts": now_iso(), "phase": "created", "msg": f"Goal angelegt (max. Stufe {max_stage})"}],
+        "trace": [{"ts": now_iso(), "phase": "setup_pending", "msg": f"Goal angelegt (max. Stufe {max_stage}) — wartet auf check.py + Aktivierung"}],
         "created_at": now_iso(),
     }
     env = dict(os.environ, OCTO_CONFIG=str(cfg_path))
     if not args.dry_run and pathlib.Path(TAFEL).exists():
         r = subprocess.run([TAFEL, "set", f"queue/goal-{slug}", json.dumps(goal_doc, ensure_ascii=False)], env=env, capture_output=True, text=True, check=False)
-        fs_msg = "synced to Firestore queue/goal-" + slug if r.returncode == 0 else f"local only (tafel rc={r.returncode})"
+        fs_msg = "synced to Firestore queue/goal-" + slug + " (status=setup_pending)" if r.returncode == 0 else f"local only (tafel rc={r.returncode})"
     else:
         fs_msg = "dry-run (not written to Firestore)"
 
     print(f"\n✓ Goal scaffolded: {check_py}")
     print(f"✓ Policy registered in {cfg_path} (start: Stage 1 Training, max_stage={max_stage})")
     print(f"✓ Loop state: {fs_msg}")
+    print(f"\nNext step: implement {check_py}, then activate with:\n  octo-setup activate-goal {slug}")
+    return 0
+
+
+def cmd_activate_goal(args) -> int:
+    cfg_path = pathlib.Path(os.path.expanduser(os.environ.get("OCTO_CONFIG", "")))
+    if not cfg_path.is_file():
+        cands = sorted(CONF_DIR.glob("*.json"))
+        cfg_path = cands[0] if cands else CONF_DIR / "config.json"
+    slug = slugify(args.slug)
+    env = dict(os.environ, OCTO_CONFIG=str(cfg_path))
+    if not args.force:
+        chk = subprocess.run([str(BIN_DIR / "octo-goal-check"), slug], env=env, capture_output=True, text=True, check=False)
+        out = ((chk.stdout or "") + " " + (chk.stderr or "")).strip()
+        if chk.returncode == 1 and "NOT IMPLEMENTED YET" in out:
+            print(f"Refused: {slug} still runs the TODO scaffold ({out}).\nImplement check.py first or pass --force.", file=sys.stderr)
+            return 1
+        print(f"Verifier pre-check ({slug}): rc={chk.returncode} — {out[:160]}")
+    upd = {
+        "status": "watching",
+        "phase": "checking",
+        "consecutive_errors": 0,
+        "activated_at": now_iso(),
+        "last_summary": "Aktiviert — wartet auf nächsten Worker-Tick",
+    }
+    r = subprocess.run([TAFEL, "update", f"queue/goal-{slug}", json.dumps(upd, ensure_ascii=False)], env=env, capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        print(f"ERROR activating queue/goal-{slug}: {(r.stderr or r.stdout)[:200]}", file=sys.stderr)
+        return 1
+    sv = BIN_DIR / "octo-schedule-view"
+    if sv.exists():
+        subprocess.run([str(sv)], env=env, capture_output=True, check=False)
+    print(f"✓ Goal '{slug}' activated (status=watching).")
+    return 0
+
+
+def cmd_connect_google(args) -> int:
+    print("\n=== Octo — Google Connector Setup (Gmail · Calendar · Drive/rclone) ===\n")
+    print("Prerequisites in Google Cloud Console (APIs & Services):")
+    print("  1. Enable Gmail API, Google Calendar API, and Google Drive API.")
+    print("  2. OAuth consent screen -> Test users -> ADD YOUR OWN GOOGLE EMAIL (otherwise Error 403: access_denied!).")
+    print("  3. Credentials -> Create Credentials -> OAuth client ID -> Application type: Desktop app -> Download JSON.\n")
+
+    cfg_path = pathlib.Path(os.path.expanduser(os.environ.get("OCTO_CONFIG", "")))
+    if not cfg_path.is_file():
+        cands = sorted(CONF_DIR.glob("*.json"))
+        cfg_path = cands[0] if cands else CONF_DIR / "config.json"
+
+    src_raw = args.oauth_json or ask("Path to downloaded GCP Desktop OAuth JSON file")
+    src = pathlib.Path(os.path.expanduser(src_raw))
+    if not src.is_file():
+        print(f"ERROR: OAuth JSON file not found: {src}", file=sys.stderr)
+        return 1
+    try:
+        data = json.loads(src.read_text(encoding="utf-8"))
+        inst_blk = data.get("installed") or data.get("web") or {}
+        cid = str(inst_blk.get("client_id") or "").strip()
+        csec = str(inst_blk.get("client_secret") or "").strip()
+        if not cid or not csec:
+            raise ValueError("missing installed.client_id or installed.client_secret")
+    except Exception as exc:
+        print(f"ERROR: Invalid OAuth JSON ({exc})", file=sys.stderr)
+        return 1
+
+    dst = CONF_DIR / "google-oauth-desktop.json"
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    dst.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    dst.chmod(0o600)
+    print(f"✓ Saved Desktop OAuth credentials (0600): {dst}")
+
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        core = cfg.setdefault("core", {})
+        core["google_oauth_client_json"] = str(dst)
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"✓ Registered google_oauth_client_json in {cfg_path}")
+
+    rclone_bin = shutil.which("rclone")
+    remote = (args.rclone_remote or "").strip()
+    if rclone_bin and not remote and not args.non_interactive:
+        remote = ask("Optional: rclone remote name to configure with your own client_id/secret (leave empty to skip)", "gdrive")
+    if rclone_bin and remote:
+        remotes_out = subprocess.run([rclone_bin, "listremotes"], capture_output=True, text=True, check=False).stdout
+        if f"{remote}:" in remotes_out:
+            subprocess.run([rclone_bin, "config", "update", remote, f"client_id={cid}", f"client_secret={csec}"], check=False)
+            print(f"✓ Updated existing rclone remote '{remote}:' with your private client_id/client_secret (avoids 403 rateLimitExceeded).")
+        else:
+            print(f"Run once to authorize Google Drive via rclone:\n  rclone config create {remote} drive client_id '{cid}' client_secret '<from {dst}>' scope drive.readonly")
+    elif remote and not rclone_bin:
+        print("Note: rclone not installed — skipping Drive remote setup.")
+
+    print("\n✓ Google connector credentials ready for Gmail, Calendar & Drive goals.")
     return 0
 
 
@@ -303,8 +399,21 @@ def main() -> int:
     p_goal.add_argument("--max-stage", type=int, default=0)
     p_goal.add_argument("--non-interactive", action="store_true")
     p_goal.add_argument("--dry-run", action="store_true")
+    p_act = sub.add_parser("activate-goal", help="Activate a setup_pending Goal after implementing check.py")
+    p_act.add_argument("slug", help="Goal slug (e.g. server-health)")
+    p_act.add_argument("--force", action="store_true", help="Activate even if check.py returns 1")
+    p_goog = sub.add_parser("connect-google", help="Configure GCP Desktop OAuth JSON for Gmail, Calendar & optional rclone Drive")
+    p_goog.add_argument("--oauth-json", default="")
+    p_goog.add_argument("--rclone-remote", default="")
+    p_goog.add_argument("--non-interactive", action="store_true")
     args = ap.parse_args()
-    return cmd_init(args) if args.cmd == "init" else cmd_add_goal(args)
+    if args.cmd == "init":
+        return cmd_init(args)
+    if args.cmd == "add-goal":
+        return cmd_add_goal(args)
+    if args.cmd == "activate-goal":
+        return cmd_activate_goal(args)
+    return cmd_connect_google(args)
 
 
 if __name__ == "__main__":

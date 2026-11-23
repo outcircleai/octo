@@ -180,12 +180,13 @@ def list_goals() -> list:
             continue
         st = str(q.get("status") or "")
         is_waiting = st.startswith("waiting_for_")
-        if q.get("mode") != "until_done" or (st != "watching" and not is_waiting):
+        is_setup = st == "setup_pending"
+        if q.get("mode") != "until_done" or (st != "watching" and not is_waiting and not is_setup):
             continue
         gid = q.get("id") or "goal"
         errs = int(q.get("consecutive_errors") or 0)
         clean = int(q.get("clean_runs") or 0)
-        dot = "🟡" if is_waiting else ("🔴" if errs > 0 else "🎯")
+        dot = "🛠️" if is_setup else ("🟡" if is_waiting else ("🔴" if errs > 0 else "🎯"))
         nxt_fmt = last_fmt = None
         for raw, attr in ((q.get("next_check_at"), "nxt"), (q.get("last_checked_at"), "last")):
             if raw:
@@ -197,8 +198,8 @@ def list_goals() -> list:
                         last_fmt = val
                 except Exception:
                     pass
-        summary = str(q.get("last_summary") or "wartet auf ersten Check")
-        zweck = f"{summary} · {clean}× sauber" + (" · wartet auf Freigabe" if is_waiting else "")
+        summary = str(q.get("last_summary") or ("Einrichtung offen (check.py implementieren & aktivieren)" if is_setup else "wartet auf ersten Check"))
+        zweck = summary if is_setup else (f"{summary} · {clean}× sauber" + (" · wartet auf Freigabe" if is_waiting else ""))
         area = GOAL_AREA_MAP.get(gid, q.get("arm") or DEFAULT_AREA)
         out.append({
             "id": gid,
@@ -210,8 +211,8 @@ def list_goals() -> list:
             "next_ts": 1,
             "next": nxt_fmt,
             "last": last_fmt,
-            "status": "wartet" if is_waiting else ("fehler" if errs > 0 else "ok"),
-            "phase": str(q.get("phase") or ("needs_owner" if is_waiting else ("retrying" if errs > 0 else "idle_green"))),
+            "status": "wartet" if (is_waiting or is_setup) else ("fehler" if errs > 0 else "ok"),
+            "phase": "setup_pending" if is_setup else str(q.get("phase") or ("needs_owner" if is_waiting else ("retrying" if errs > 0 else "idle_green"))),
             "iteration": int(q.get("iteration") or 0),
             "code_changed": bool(q.get("code_changed") or False),
             "changed_files": list(q.get("changed_files") or [])[:6],

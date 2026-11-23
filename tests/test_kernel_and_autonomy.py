@@ -128,6 +128,22 @@ class TestOctoKernel(unittest.TestCase):
             st3, _ = octo_kernel.execute_effect(ledger, "g1", "reversible", "k2", state, max_st, set(), flaky)
             self.assertEqual(st3, "DUPLICATE")
 
+    def test_octo_post_card_normalizes_missing_required_fields(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("octo_post_card_mod", str(REPO / "core/octo-post-card"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        minimal = {"thema": "Test-Karte ohne Pflichtfelder", "karte": {"text": "Konkreter Inhalt mit Wirkung."}}
+        verdict, _, final_card = mod.post_card("t-1", minimal, use_ai=False, dry_run=True)
+        self.assertEqual(verdict, "PASS")
+        self.assertEqual(final_card["status"], "offen")
+        self.assertEqual(final_card["braucht"], "klick")
+        self.assertTrue(final_card["erstellt"])
+        self.assertEqual(final_card["karte"]["typ"], "text")
+        self.assertEqual(final_card["karte"]["knoepfe"], ["ja", "nein"])
+
     def test_lease_expiry_detection(self):
         self.assertTrue(octo_kernel.is_lease_expired({"lease_until": "2020-01-01T00:00:00Z"}))
         self.assertFalse(octo_kernel.is_lease_expired({"lease_until": "2099-01-01T00:00:00Z"}))

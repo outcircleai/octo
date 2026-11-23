@@ -1114,8 +1114,7 @@ def _main_locked() -> int:
                 continue
 
         decided_ts = str(m.get("entschieden") or m.get("erstellt") or "")
-        is_core_job = autonomy_key_for_card(m) in JOB_MAX_STAGE and m.get("quelle") != "dead-mans-switch" and decided_ts >= cutoff_iso
-        if not (cid.startswith("mail-train-") or m.get("quelle") in ("marketing-draft", "autonomy-promo", "chat-task-proposal") or is_core_job or (m.get("notiz") or "").strip() or (m.get("text_neu") or "").strip()):
+        if decided_ts and decided_ts < cutoff_iso:
             continue
         try:
             res = process_mail_card(m) if cid.startswith("mail-train-") else process_other_card(m)

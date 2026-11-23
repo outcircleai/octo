@@ -776,12 +776,16 @@ function renderRegister(){
         </div>
       </div>` : "";
 
-  if(!areas.length){
+  const visibleAreas = totalGoals > 0
+    ? areas.filter(a => !(a.rolle === "General" && !a.goal && a.workers.every(w => w.typ === "daemon")))
+    : areas;
+
+  if(!visibleAreas.length){
     $("#register-list").innerHTML = onboardingHtml;
     return;
   }
 
-  $("#register-list").innerHTML = onboardingHtml + areas.map(a => {
+  $("#register-list").innerHTML = onboardingHtml + visibleAreas.map(a => {
     const badgeCls = a.errCount ? "rot" : (a.waitCount ? "gelb" : "gruen");
     const statusTxt = a.errCount ? `${a.errCount} FEHLER` : (a.waitCount ? `${a.waitCount} WARTET` : `${a.workers.length} WORKER`);
     const nextLbl = a.nextRun ? a.nextRun.slice(5, 16) : "—";
@@ -822,6 +826,7 @@ function renderRegister(){
       const g = a.goal;
       const ph = String(g.phase || "idle_green");
       const phaseMap = {
+        setup_pending: "🛠️ Einrichtung offen",
         idle_green: "🟢 GRÜN (ruht)",
         checking: "🔍 Prüft Verifier…",
         thinking: "🧠 Denkt nach…",
@@ -1768,6 +1773,9 @@ async function decideMeld(id, choice){
           body: JSON.stringify(payload)
         });
     if(!res.ok) throw new Error("HTTP " + res.status);
+    if(!aKey || !lastAutonomy || !lastAutonomy[aKey]){
+      showInstantToast("✓ Entscheidung gespeichert", curLang==="en" ? "Queued for worker processing…" : "Wird vom Worker verarbeitet…", "ok");
+    }
     setTimeout(() => { loadAll().then(() => pendingDismissed.delete(id)).catch(()=>{}); }, 400);
   } catch(err) {
     pendingDismissed.delete(id);
