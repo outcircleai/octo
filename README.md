@@ -59,9 +59,12 @@ systemctl --user enable --now octo-chat-daemon.service octo-queue-worker.timer
 
 ### 5. Verify & create your first Goal
 ```bash
+octo-setup doctor          # 0-token readiness gate (use --fix to scaffold missing starter files)
 python3 -m unittest tests/test_oss_clean.py
 ```
-Open your board URL, log in with Google, and click **`🎯 + Neues Goal starten`** under **2. BUSINESS** (or run `octo-setup add-goal`).
+Customize Brain's tone, context, and hard boundaries anytime in `~/.local/share/octo/workspace/persona.md` (auto-created by `octo-setup init` / `octo-setup doctor --fix`, configured via `core.chat_persona_file`).
+
+Open your board URL, log in with Google, and click **`🎯 + Neues Goal starten`** under **2. GOALS** (or run `octo-setup add-goal`).
 
 ## Design Principle: Monitor Results, Not Workers (Anti-Exit-0-Lie)
 

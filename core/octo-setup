@@ -100,6 +100,24 @@ def _ensure_agy_settings(ws_dir: pathlib.Path) -> None:
         }, indent=2) + "\n", encoding="utf-8")
 
 
+def _ensure_persona(persona_path: pathlib.Path, org: str = "Octo", owner: str = "Owner") -> bool:
+    """Create a neutral starter persona.md if absent. Returns True if created."""
+    if persona_path.is_file() and persona_path.stat().st_size > 10:
+        return False
+    persona_path.parent.mkdir(parents=True, exist_ok=True)
+    persona_path.write_text(
+        f"# Brain Persona — {owner} ({org})\n\n"
+        f"<!-- Customize how Brain speaks, your business context, and your hard boundaries. -->\n"
+        f"<!-- Loaded automatically by octo-chat-daemon via core.chat_persona_file. -->\n\n"
+        f"You are Brain — {owner}'s pragmatic AI co-pilot for {org}.\n"
+        f"- Be concise, concrete, and brutally honest. Suggest the simplest working solution first.\n"
+        f"- Never guess silently: flag anything unverified explicitly and only cite files/facts you checked with tools.\n"
+        f"- Hard boundaries: never expose secrets/keys, never send external emails/messages or delete data without explicit approval.\n",
+        encoding="utf-8",
+    )
+    return True
+
+
 def _write_systemd_units(venv_py: pathlib.Path, out_cfg: pathlib.Path) -> pathlib.Path:
     unit_dir = HOME / ".config/systemd/user"
     unit_dir.mkdir(parents=True, exist_ok=True)
@@ -173,11 +191,12 @@ def cmd_init(args) -> int:
 
     linked = link_core_scripts()
     _ensure_agy_settings(ws_dir)
+    _ensure_persona(ws_dir / "persona.md", org=org, owner=owner)
     venv_py = _ensure_venv()
     unit_dir = _write_systemd_units(venv_py, out_cfg)
     print(f"\n✓ Saved config: {out_cfg} (default symlink: {default_cfg})")
     print(f"✓ Linked core scripts in {BIN_DIR}: {', '.join(linked) or '(already present)'}")
-    print(f"✓ Created venv + agy settings in {ws_dir}")
+    print(f"✓ Created venv, agy settings & starter persona.md in {ws_dir}")
     print(f"✓ Wrote systemd user units in {unit_dir}")
     print("\nNext steps:")
     print(f"  1. Deploy board:   {REPO}/board/deploy.sh {inst}")
@@ -442,15 +461,20 @@ def cmd_doctor(args) -> int:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     core = cfg.get("core") or {}
     ws = pathlib.Path(os.path.expanduser(str(core.get("workspace_dir") or "~/.local/share/octo/workspace")))
+    persona = pathlib.Path(os.path.expanduser(str(core.get("chat_persona_file") or (ws / "persona.md"))))
+    if getattr(args, "fix", False):
+        _ensure_agy_settings(ws)
+        if _ensure_persona(persona, org=str(core.get("org_name") or cfg.get("title") or "Octo"), owner=str(core.get("owner_name") or "Owner")):
+            print(f"  [FIXED] Created starter persona.md at {persona}")
     for fname in ("queue-agy-settings.json", "deep-agy-settings.json"):
         p = ws / fname
         try:
             valid = p.is_file() and isinstance(json.loads(p.read_text(encoding="utf-8")), dict)
         except Exception:
             valid = False
-        _chk(fname, valid, str(p) if valid else f"missing or invalid JSON at {p}")
-    persona = pathlib.Path(os.path.expanduser(str(core.get("chat_persona_file") or (ws / "persona.md"))))
-    _chk("persona.md", persona.is_file() and persona.stat().st_size > 10, str(persona))
+        _chk(fname, valid, str(p) if valid else f"missing/invalid at {p} (run: octo-setup doctor --fix)")
+    has_persona = persona.is_file() and persona.stat().st_size > 10
+    _chk("persona.md", has_persona, str(persona) if has_persona else f"missing at {persona} (run: octo-setup doctor --fix)")
 
     for unit in ("octo-chat-daemon.service", "octo-queue-worker.timer"):
         r = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True, check=False)
@@ -503,7 +527,8 @@ def main() -> int:
     p_goog.add_argument("--oauth-json", default="")
     p_goog.add_argument("--rclone-remote", default="")
     p_goog.add_argument("--non-interactive", action="store_true")
-    sub.add_parser("doctor", help="0-token Onboarding Readiness Gate (verify settings, daemons, sync docs, queue)")
+    p_doc = sub.add_parser("doctor", help="0-token Onboarding Readiness Gate (verify settings, daemons, sync docs, queue)")
+    p_doc.add_argument("--fix", action="store_true", help="Auto-scaffold missing starter files (persona.md, agy settings)")
     args = ap.parse_args()
     if args.cmd == "init":
         return cmd_init(args)
