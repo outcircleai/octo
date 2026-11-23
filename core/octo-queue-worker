@@ -282,9 +282,14 @@ def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_s
         next_stage = min(max_st, int(entry.get("stage") or 1) + 1)
         if next_stage > int(entry.get("stage") or 1):
             promo_id = f"promo-{job_key}-s{next_stage}"
-            if LEDGER.claim_effect(f"promo_card:{promo_id}:{entry.get('human_clean', 0)}", {"job_key": job_key, "next_stage": next_stage}):
+            promo_idem = f"promo_card:{promo_id}:{entry.get('human_clean', 0)}"
+            if LEDGER.claim_effect(promo_idem, {"job_key": job_key, "next_stage": next_stage}):
                 card = octo_kernel.build_promotion_card(job_key, entry, next_stage, JOB_POLICY.get(job_key), now_iso())
-                post_board_card(promo_id, card)
+                p_rc, p_msg = post_board_card(promo_id, card)
+                if p_rc == 0:
+                    LEDGER.commit_effect(promo_idem, f"posted:{promo_id}")
+                else:
+                    LEDGER.release_effect(promo_idem, f"post_failed:rc={p_rc}:{p_msg[:80]}")
     return entry
 
 
@@ -596,12 +601,11 @@ def push_buffer_if_requested(m: dict) -> str:
         mode, save_draft = "customScheduled", "false"
     else:
         mode, save_draft = "addToQueue", "false"
-    try:
-        tools_dir = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("buffer_tools_dir") or (OCTO_HOME / "goals/content/tools"))))
-        if not tools_dir.is_dir():
-            return "buffer_tools_missing"
-        if not LEDGER.claim_effect(f"buffer_push:{m.get('id','')}:{mode}", {"card_id": m.get("id", ""), "mode": mode}):
-            return "buffer_already_pushed"
+    tools_dir = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("buffer_tools_dir") or (OCTO_HOME / "goals/content/tools"))))
+    if not tools_dir.is_dir():
+        return "buffer_tools_missing"
+
+    def _do_buffer() -> str:
         sys.path.insert(0, str(tools_dir))
         import buffer_push as bp
         c = bp.config()
@@ -620,11 +624,23 @@ def push_buffer_if_requested(m: dict) -> str:
             log_feedback(f"BUFFER {mode.upper()} [{m.get('id','')}] -> post={pid} (img={bool(img_url)})")
             return f"buffer_{mode}->{pid}"
         err = cp.get("message") or str(res)[:120]
-        log_feedback(f"ERROR buffer_push [{m.get('id','')}]: {err}")
-        return f"buffer_err:{err[:60]}"
+        raise RuntimeError(f"buffer_mutation_error:{err[:80]}")
+
+    try:
+        stopp_key = str(m.get("stopp_key") or "all")
+        st, out = octo_kernel.execute_effect(
+            LEDGER, autonomy_key_for_card(m), "external", f"buffer_push:{m.get('id','')}:{mode}",
+            load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, active_stopps(), _do_buffer,
+            scope=stopp_key, owner_approved=True, meta={"card_id": m.get("id", ""), "mode": mode},
+        )
+        if st == "EXECUTED":
+            return str(out)
+        if st == "DUPLICATE":
+            return "buffer_already_pushed"
+        return f"buffer_blocked:{out}"
     except Exception as e:
         log_feedback(f"ERROR buffer_push [{m.get('id','')}]: {e}")
-        return f"buffer_err:{e}"
+        return f"buffer_err:{str(e)[:80]}"
 
 
 def process_other_card(m: dict) -> str:
@@ -764,7 +780,22 @@ def _whitelisted_goal_argv(check_cmd: str) -> list[str] | None:
 
 
 def active_stopps() -> set[str]:
-    return octo_kernel.active_stopps_from_docs(list_col("stopps"))
+    """Fail-closed NOT-AUS check: if Firestore stopps cannot be read, treat global stop as active."""
+    rc, out, err = tafel("list", "stopps")
+    if rc != 0:
+        log_feedback(f"FAIL-CLOSED NOT-AUS: tafel list stopps failed (rc={rc}): {(err or '')[:120]}")
+        return {"all"}
+    docs = []
+    for ln in out.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            docs.append(json.loads(ln))
+        except Exception as exc:
+            log_feedback(f"FAIL-CLOSED NOT-AUS: stopps parse error: {exc}")
+            return {"all"}
+    return octo_kernel.active_stopps_from_docs(docs)
 
 
 def is_emergency_stopped(scope: str = "all") -> bool:

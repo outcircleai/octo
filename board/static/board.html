@@ -990,7 +990,8 @@ async function loadAll(){
       const warum = kObj.warum || "";
       const haengt = kObj.haengt_daran || "";
       const k = Array.isArray(kObj.knoepfe) && kObj.knoepfe.length ? kObj.knoepfe : ["ja", "nein"];
-      const needsPasskey = Boolean(kObj.signiert || m.signiert);
+      const isPromo = m.quelle === "autonomy-promo" && String(m.id || "").startsWith("promo-");
+      const needsPasskey = !isPromo && Boolean(kObj.signiert || m.signiert);
       const isAlarm = m.quelle === "dead-mans-switch" || /^ALARM\b/i.test(m.thema || "");
       const isManual = !isAlarm && (m.braucht === "owner_action" || m.braucht === "hand" || String(m.braucht || "").endsWith("_tut") || /kannst nur du|nur du kannst/i.test(txt + " " + warum));
       const ts = fmtCardTime(m.erstellt);
