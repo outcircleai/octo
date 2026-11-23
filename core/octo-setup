@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""octo-setup: Guided 3-minute setup & Goal-to-Autonomy wizard for Octo Core v3.
+
+Commands:
+  octo-setup init       Create ~/.config/octo/<instance>.json, link core scripts, optional board deploy
+  octo-setup add-goal   4-question work-driven Goal wizard (no manual cron-takt!) -> goal check + autonomy + Firestore loop
+"""
+import argparse
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+HOME = pathlib.Path.home()
+REPO = pathlib.Path(__file__).resolve().parents[1]
+CFG_DIR = HOME / ".config/octo"
+BIN_DIR = HOME / ".local/bin"
+TAFEL = str(REPO / "core/tafel")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ask(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    val = input(f"{prompt}{suffix}: ").strip()
+    return val or default
+
+
+def slugify(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    return s[:40] or "goal"
+
+
+def link_core_scripts() -> list[str]:
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    linked = []
+    for p in sorted((REPO / "core").glob("*")):
+        if p.is_file() and os.access(p, os.X_OK):
+            dst = BIN_DIR / p.name
+            if dst.is_symlink() or not dst.exists():
+                if dst.is_symlink():
+                    dst.unlink()
+                dst.symlink_to(p)
+                linked.append(p.name)
+    return linked
+
+
+def cmd_init(args) -> int:
+    print("\n=== Octo Core v3 — Instance Setup Wizard ===\n")
+    inst = slugify(args.instance or ask("Instance name (e.g. my-company)", "my-octo"))
+    org = ask("Organization / brand name", inst.title())
+    owner = ask("Your name", "Owner")
+    email = ask("Your Google login email", "you@example.com")
+    project = ask("GCP Project ID (Firestore + Cloud Run)", f"{inst}-octo")
+    bucket = ask("GCS Bucket name (voice/attachments)", f"{project}-media")
+    lang = ask("Board language (en / de)", "en").lower()
+    if lang not in ("en", "de"):
+        lang = "en"
+
+    example_path = REPO / "config/octo.example.json"
+    cfg = json.loads(example_path.read_text(encoding="utf-8"))
+    cfg["title"] = org
+    cfg["header"] = org
+    cfg["project"] = project
+    cfg["bucket"] = bucket
+    cfg["allowed_emails"] = [email]
+    cfg["sprache"] = lang
+    cfg.setdefault("core", {})
+    cfg["core"]["board_title"] = org
+    cfg["core"]["org_name"] = org
+    cfg["core"]["owner_name"] = owner
+
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    out_cfg = CFG_DIR / f"{inst}.json"
+    out_cfg.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    linked = link_core_scripts()
+    print(f"\n✓ Saved config: {out_cfg}")
+    print(f"✓ Linked core scripts in {BIN_DIR}: {', '.join(linked) or '(already present)'}")
+    print("\nNext steps:")
+    print(f"  1. Deploy board:  {REPO}/board/deploy.sh {inst}")
+    print(f"  2. Add 1st goal:  OCTO_CONFIG={out_cfg} octo-setup add-goal")
+    print(f"  3. Start chat:    OCTO_CONFIG={out_cfg} octo-chat-daemon")
+    return 0
+
+
+def cmd_add_goal(args) -> int:
+    print("\n=== Octo Core v3 — Add Work-Driven Goal (Earned Autonomy) ===\n")
+    cfg_path = pathlib.Path(os.environ.get("OCTO_CONFIG", str(CFG_DIR / "config.json"))).expanduser()
+    if not cfg_path.exists():
+        cands = sorted(CFG_DIR.glob("*.json"))
+        if cands:
+            cfg_path = cands[0]
+    print(f"Using config: {cfg_path}\n")
+
+    goal_name = args.name or ask("1. Goal name (e.g. 'Inbox Zero', 'Weekly LinkedIn Buffer')")
+    if not goal_name:
+        print("Aborted: goal name is required.", file=sys.stderr)
+        return 1
+    slug = slugify(goal_name)
+    arm = ask("   Area / Arm label", "Ops")
+    green_def = ask("2. Objective GREEN criterion (how do we know it's done/healthy?)", "0 open items")
+    auto_scope = ask("3. What may run automatically (once earned)?", "Reversible routine checks & filing")
+    click_scope = ask("   What ALWAYS stays 1-Click?", "External sends, payments, destructive actions")
+    max_stage_raw = ask("4. Max Autonomy stage (2 = always 1-Click, 3 = earn Autopilot after 5/5 clean)", "2")
+    max_stage = 3 if str(max_stage_raw).strip() == "3" else 2
+
+    # 1. Scaffold deterministic verifier check.py
+    goal_dir = HOME / "octo/goals" / slug
+    goal_dir.mkdir(parents=True, exist_ok=True)
+    check_py = goal_dir / "check.py"
+    if not check_py.exists():
+        check_py.write_text(
+            f'#!/usr/bin/env python3\n'
+            f'"""Objective verifier for goal: {goal_name}\n'
+            f'GREEN criterion: {green_def}\n'
+            f'Exit codes: 3 = GREEN (healthy, rest), 2 = GAP (needs owner 1-click), 0 = DONE, 1 = ERROR.\n'
+            f'"""\n'
+            f'import sys\n\n'
+            f'def main() -> int:\n'
+            f'    # TODO: replace with your real deterministic check (file/API/count)\n'
+            f'    print("{goal_name}: GREEN ({green_def})")\n'
+            f'    return 3\n\n'
+            f'if __name__ == "__main__":\n'
+            f'    sys.exit(main())\n',
+            encoding="utf-8",
+        )
+        check_py.chmod(0o755)
+
+    # 2. Register policy & max_stage in instance config (if present)
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        core = cfg.setdefault("core", {})
+        core.setdefault("job_max_stage", {})[slug] = max_stage
+        core.setdefault("job_policy", {})[slug] = {
+            "auto": auto_scope,
+            "click": click_scope,
+            "sources": [str(check_py), f"JOB_MAX_STAGE={max_stage}"],
+        }
+        core.setdefault("goal_area_map", {})[f"goal-{slug}"] = arm
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # 3. Register work-driven until_done goal in Firestore (adaptive cadence, no manual cron!)
+    goal_doc = {
+        "id": f"goal-{slug}",
+        "mode": "until_done",
+        "status": "watching",
+        "arm": arm,
+        "job_key": slug,
+        "goal": goal_name,
+        "green_criterion": green_def,
+        "check_cmd": f"octo-goal-check {slug}",
+        "adaptive_cadence": True,
+        "check_every_min": 60,
+        "phase": "idle_green",
+        "iteration": 0,
+        "code_changed": False,
+        "test_status": "none",
+        "trace": [{"ts": now_iso(), "phase": "created", "msg": f"Goal angelegt (max. Stufe {max_stage})"}],
+        "created_at": now_iso(),
+    }
+    env = dict(os.environ, OCTO_CONFIG=str(cfg_path))
+    if not args.dry_run and pathlib.Path(TAFEL).exists():
+        r = subprocess.run([TAFEL, "set", f"queue/goal-{slug}", json.dumps(goal_doc, ensure_ascii=False)], env=env, capture_output=True, text=True, check=False)
+        fs_msg = "synced to Firestore queue/goal-" + slug if r.returncode == 0 else f"local only (tafel rc={r.returncode})"
+    else:
+        fs_msg = "dry-run (not written to Firestore)"
+
+    print(f"\n✓ Goal scaffolded: {check_py}")
+    print(f"✓ Policy registered in {cfg_path} (start: Stage 1 Training, max_stage={max_stage})")
+    print(f"✓ Loop state: {fs_msg}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Octo Core v3 Setup & Goal-to-Autonomy Wizard")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_init = sub.add_parser("init", help="Initialize a new Octo instance")
+    p_init.add_argument("--instance", default="")
+    p_goal = sub.add_parser("add-goal", help="Add a work-driven Goal with Earned Autonomy")
+    p_goal.add_argument("--name", default="")
+    p_goal.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+    return cmd_init(args) if args.cmd == "init" else cmd_add_goal(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

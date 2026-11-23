@@ -830,11 +830,18 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
 
     lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
     summary = (lines[0] if lines else f"rc={rc}")[:220]
+    prev_trace = list(q.get("trace") or [])[-5:]
+    prev_iter = int(q.get("iteration") or 0)
+    adaptive = bool(q.get("adaptive_cadence", True))
+
+    def _with_trace(phase: str, msg: str, extra: dict) -> dict:
+        tr = (prev_trace + [{"ts": now, "phase": phase, "msg": msg[:140]}])[-6:]
+        return {"phase": phase, "iteration": prev_iter + (1 if phase in ("working", "retrying", "needs_owner") else 0), "trace": tr, **extra}
 
     if rc == 0:
-        tafel("update", f"queue/{qid}", json.dumps({
+        tafel("update", f"queue/{qid}", json.dumps(_with_trace("done", summary, {
             "status": "done", "done_at": now, "last_checked_at": now, "last_rc": 0, "last_summary": summary, "consecutive_errors": 0,
-        }, ensure_ascii=False))
+        }), ensure_ascii=False))
         append_golden({"ts": now, "kind": "goal_done", "job_key": job_key, "goal_id": qid, "summary": summary, "ok": True})
         update_autonomy(job_key, approved=True, has_correction=False)
         tafel("set", f"chat/done-{qid}", json.dumps({
@@ -849,10 +856,12 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         if clean_runs % golden_every == 0:
             append_golden({"ts": now, "kind": "goal_golden_check", "job_key": job_key, "goal_id": qid, "clean_runs": clean_runs, "summary": summary, "ok": True})
             update_autonomy(job_key, approved=True, has_correction=False)
-        tafel("update", f"queue/{qid}", json.dumps({
+        rest_min = max(every_min, 60) if adaptive else every_min
+        rest_ts = (datetime.now(timezone.utc) + timedelta(minutes=rest_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        tafel("update", f"queue/{qid}", json.dumps(_with_trace("idle_green", summary, {
             "status": "watching", "clean_runs": clean_runs, "consecutive_errors": 0,
-            "last_checked_at": now, "next_check_at": next_ts, "last_rc": 3, "last_summary": summary[:240],
-        }, ensure_ascii=False))
+            "last_checked_at": now, "next_check_at": rest_ts, "last_rc": 3, "last_summary": summary[:240],
+        }), ensure_ascii=False))
         log_feedback(f"GOAL TICK [{qid}] clean={clean_runs} -> {summary}")
         return True
 
