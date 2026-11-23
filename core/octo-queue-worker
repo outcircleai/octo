@@ -21,17 +21,8 @@ TAFEL = str(pathlib.Path(__file__).resolve().parent / "octo-store")
 POST_CARD = str(HOME / ".local/bin/octo-post-card")
 OCTO_MAIL = str(HOME / ".local/bin/octo-mail")
 AGY = str(HOME / ".local/bin/agy")
-AGY_SETTINGS = str(HOME / "projects/octo/queue-agy-settings.json")
 CONFIG = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
 ENV = dict(os.environ, OCTO_CONFIG=CONFIG)
-
-GOLDEN_FILE = HOME / "projects/octo/goals/inbox/golden_tests.jsonl"
-STYLE_MEMORY_FILE = HOME / "projects/octo/style_memory.jsonl"
-STYLE_GUIDE_FILE = HOME / "projects/octo/style_guide_learned.md"
-FEEDBACK_LOG = HOME / "projects/octo/queue_feedback.log"
-AUTONOMY_FILE = HOME / "projects/octo/autonomy.json"
-LEARNED_RULES_FILE = HOME / "projects/octo/learned_rules.md"
-RETRY_FILE = HOME / "projects/octo/retry_state.json"
 ROUTINE_TARGET = 5
 
 
@@ -47,6 +38,19 @@ def _load_instance_cfg() -> dict:
 
 INSTANCE_CFG = _load_instance_cfg()
 CORE_CFG = INSTANCE_CFG.get("core") or {}
+OCTO_HOME = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("workspace_dir") or ""))) if CORE_CFG.get("workspace_dir") else (
+    pathlib.Path(os.path.expanduser(os.environ["OCTO_HOME"])) if os.environ.get("OCTO_HOME") else (
+        HOME / "projects/octo" if (HOME / "projects/octo").is_dir() else HOME / "octo"
+    )
+)
+AGY_SETTINGS = str(OCTO_HOME / "queue-agy-settings.json")
+GOLDEN_FILE = OCTO_HOME / "goals/inbox/golden_tests.jsonl"
+STYLE_MEMORY_FILE = OCTO_HOME / "style_memory.jsonl"
+STYLE_GUIDE_FILE = OCTO_HOME / "style_guide_learned.md"
+FEEDBACK_LOG = OCTO_HOME / "queue_feedback.log"
+AUTONOMY_FILE = OCTO_HOME / "autonomy.json"
+LEARNED_RULES_FILE = OCTO_HOME / "learned_rules.md"
+RETRY_FILE = OCTO_HOME / "retry_state.json"
 ORG_NAME = str(CORE_CFG.get("org_name") or INSTANCE_CFG.get("title") or "Octo")
 OWNER_NAME = str(CORE_CFG.get("owner_name") or "Owner")
 BOARD_URL = str(INSTANCE_CFG.get("url") or "Octo Board")
@@ -342,6 +346,28 @@ def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_s
     return entry
 
 
+def _unit_error_tail(unit: str) -> str:
+    """Return the last 3 meaningful journalctl lines for a failed user unit (capped)."""
+    try:
+        j = subprocess.run(
+            ["journalctl", "--user", "-u", unit, "-n", "12", "--no-pager", "-o", "cat"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        lines = [ln.strip() for ln in (j.stdout or "").splitlines() if ln.strip()]
+        if not lines:
+            return ""
+        meaningful = [
+            ln for ln in lines
+            if not ln.startswith(("Starting ", "Failed to start ", "Finished ", "Consumed "))
+            and not ln.endswith(("Failed with result 'exit-code'.",))
+        ]
+        picked = (meaningful or lines)[-3:]
+        snippet = "\n".join(picked)
+        return snippet[:320] + ("…" if len(snippet) > 320 else "")
+    except Exception:
+        return ""
+
+
 def check_dead_mans_switch(meldungen: list[dict] | None = None) -> int:
     """Live Dead-Man's Switch: failed systemd user units (+ optional private checks), auto-retry once, auto-resolve."""
     retries = load_json(RETRY_FILE, {})
@@ -365,7 +391,11 @@ def check_dead_mans_switch(meldungen: list[dict] | None = None) -> int:
             actions += 1
         else:
             arm = "Sales" if "sales" in unit else ("Mail" if "mail" in unit else "Ops")
-            active_issues[aid] = (arm, f"ALARM (FEHLER): {unit}", f"Systemd-Job {unit} ist nach Auto-Retry weiterhin fehlgeschlagen.", unit)
+            tail = _unit_error_tail(unit)
+            reason = f"Systemd-Job {unit} ist nach Auto-Retry weiterhin fehlgeschlagen."
+            if tail:
+                reason += f"\n\nLetzter Fehler (journalctl):\n{tail}"
+            active_issues[aid] = (arm, f"ALARM (FEHLER): {unit}", reason, unit)
 
     failed_units = {l.split()[0] for l in (r.stdout or "").splitlines() if l.split()}
     for u in list(retries.keys()):
@@ -388,7 +418,10 @@ def check_dead_mans_switch(meldungen: list[dict] | None = None) -> int:
                 **(extra_fields or {}),
                 "karte": {
                     "typ": "text",
-                    "text": f"{reason}\n\nAktion: 'retry' startet den Job neu (falls Systemd-Job), 'ignore' quittiert die Meldung.",
+                    "text": (
+                        f"{reason}\n\nAktion: 'retry' startet den Job neu, 'ignore' quittiert die Meldung."
+                        if unit else reason
+                    ),
                     "knoepfe": ["retry", "ignore"] if unit else ["ok"],
                     "warum": "Dead-Man's Switch: kein stilles Versagen im Hintergrund",
                     "haengt_daran": f"Zuverlässigkeit von {arm}",
@@ -973,8 +1006,13 @@ def main() -> int:
             log_feedback(f"ERROR private_pre_cycle: {e}")
 
     retries = load_json(RETRY_FILE, {})
+    # Global history-replay guard: ignore un-applied legacy cards older than 7 days (or core.history_cutoff_iso)
+    cutoff_iso = str(CORE_CFG.get("history_cutoff_iso") or (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"))
     for m in all_meldungen:
         if m.get("status") != "erledigt" or m.get("applied"):
+            continue
+        card_ts = str(m.get("entschieden") or m.get("erstellt") or "")
+        if card_ts and card_ts < cutoff_iso:
             continue
         cid = m.get("id", "")
         if m.get("quelle") == "kern" or cid.startswith("goal-ask-"):

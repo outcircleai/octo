@@ -50,41 +50,129 @@ def link_core_scripts() -> list[str]:
     return linked
 
 
+def _preflight() -> list[str]:
+    missing = []
+    for tool in ("python3", "git", "gcloud", "agy"):
+        r = subprocess.run(["which", tool], capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            missing.append(tool)
+    return missing
+
+
+def _ensure_venv() -> pathlib.Path:
+    venv_dir = HOME / ".local/share/octo/venv"
+    py = venv_dir / "bin/python"
+    if not py.exists():
+        print(f"Creating Python venv at {venv_dir} (avoids PEP 668 system-python errors)...")
+        venv_dir.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+    chk = subprocess.run([str(py), "-c", "import google.cloud.firestore, google.cloud.storage"], capture_output=True, check=False)
+    if chk.returncode != 0:
+        print("Installing google-cloud-firestore & google-cloud-storage into venv...")
+        subprocess.run([str(venv_dir / "bin/pip"), "install", "-q", "google-cloud-firestore", "google-cloud-storage"], check=True)
+    return py
+
+
+def _ensure_agy_settings(ws_dir: pathlib.Path) -> None:
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    q_set = ws_dir / "queue-agy-settings.json"
+    if not q_set.exists():
+        q_set.write_text(json.dumps({
+            "allowNonWorkspaceAccess": False,
+            "permissions": {
+                "allow": ["command(ls *)", "command(cat *)", "command(head *)", "command(grep *)", "command(git status*)"],
+                "deny": ["command(rm)", "command(sudo)", "command(ssh)", "command(curl)", "command(git push)"],
+            },
+        }, indent=2) + "\n", encoding="utf-8")
+    d_set = ws_dir / "deep-agy-settings.json"
+    if not d_set.exists():
+        d_set.write_text(json.dumps({
+            "allowNonWorkspaceAccess": True,
+            "permissions": {
+                "allow": ["command(*)"],
+                "deny": ["command(rm)", "command(rmdir)", "command(sudo)", "command(ssh)", "command(dd)", "command(mkfs)"],
+            },
+        }, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_systemd_units(venv_py: pathlib.Path, out_cfg: pathlib.Path) -> pathlib.Path:
+    unit_dir = HOME / ".config/systemd/user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    (unit_dir / "octo-chat-daemon.service").write_text(
+        "[Unit]\nDescription=Octo Brain Chat Daemon\nAfter=network-online.target\n\n"
+        f"[Service]\nType=simple\nEnvironment=OCTO_CONFIG={out_cfg}\n"
+        f"ExecStart={venv_py} {BIN_DIR / 'octo-chat-daemon'}\nRestart=always\nRestartSec=5\n\n"
+        "[Install]\nWantedBy=default.target\n",
+        encoding="utf-8",
+    )
+    (unit_dir / "octo-queue-worker.service").write_text(
+        "[Unit]\nDescription=Octo Queue & Goal Worker\n\n"
+        f"[Service]\nType=oneshot\nEnvironment=OCTO_CONFIG={out_cfg}\n"
+        f"ExecStart={venv_py} {BIN_DIR / 'octo-queue-worker'}\n",
+        encoding="utf-8",
+    )
+    (unit_dir / "octo-queue-worker.timer").write_text(
+        "[Unit]\nDescription=Run Octo Queue & Goal Worker every 2 minutes\n\n"
+        "[Timer]\nOnBootSec=1min\nOnUnitActiveSec=2min\nUnit=octo-queue-worker.service\n\n"
+        "[Install]\nWantedBy=timers.target\n",
+        encoding="utf-8",
+    )
+    return unit_dir
+
+
 def cmd_init(args) -> int:
     print("\n=== Octo — Instance Setup Wizard ===\n")
+    missing = _preflight()
+    if missing:
+        print(f"WARNING: Missing prerequisite tools in PATH: {', '.join(missing)}\n")
     inst = slugify(args.instance or ask("Instance name (e.g. my-company)", "my-octo"))
     org = ask("Organization / brand name", inst.title())
     owner = ask("Your name", "Owner")
     email = ask("Your Google login email", "you@example.com")
-    project = ask("GCP Project ID (Firestore + Cloud Run)", f"{inst}-octo")
+    project = ask("GCP Project ID (use a fresh empty GCP project!)", f"{inst}-octo")
     bucket = ask("GCS Bucket name (voice/attachments)", f"{project}-media")
     lang = ask("Board language (en / de)", "en").lower()
     if lang not in ("en", "de"):
         lang = "en"
 
+    ws_dir = HOME / "octo"
     example_path = REPO / "config/octo.example.json"
     cfg = json.loads(example_path.read_text(encoding="utf-8"))
     cfg["title"] = org
     cfg["header"] = org
     cfg["project"] = project
     cfg["bucket"] = bucket
+    cfg["url"] = ""  # Filled after Cloud Run deploy (avoids 308 redirect to example.com!)
     cfg["allowed_emails"] = [email]
     cfg["sprache"] = lang
     cfg.setdefault("core", {})
     cfg["core"]["board_title"] = org
     cfg["core"]["org_name"] = org
     cfg["core"]["owner_name"] = owner
+    cfg["core"]["workspace_dir"] = str(ws_dir)
+    cfg["core"]["history_cutoff_iso"] = now_iso()
 
     CFG_DIR.mkdir(parents=True, exist_ok=True)
     out_cfg = CFG_DIR / f"{inst}.json"
     out_cfg.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    default_cfg = CFG_DIR / "config.json"
+    if default_cfg.is_symlink() or not default_cfg.exists():
+        if default_cfg.is_symlink():
+            default_cfg.unlink()
+        default_cfg.symlink_to(out_cfg)
+
     linked = link_core_scripts()
-    print(f"\n✓ Saved config: {out_cfg}")
+    _ensure_agy_settings(ws_dir)
+    venv_py = _ensure_venv()
+    unit_dir = _write_systemd_units(venv_py, out_cfg)
+    print(f"\n✓ Saved config: {out_cfg} (default symlink: {default_cfg})")
     print(f"✓ Linked core scripts in {BIN_DIR}: {', '.join(linked) or '(already present)'}")
+    print(f"✓ Created venv + agy settings in {ws_dir}")
+    print(f"✓ Wrote systemd user units in {unit_dir}")
     print("\nNext steps:")
-    print(f"  1. Deploy board:  {REPO}/board/deploy.sh {inst}")
-    print(f"  2. Add 1st goal:  OCTO_CONFIG={out_cfg} octo-setup add-goal")
-    print(f"  3. Start chat:    OCTO_CONFIG={out_cfg} octo-chat-daemon")
+    print(f"  1. Deploy board:   {REPO}/board/deploy.sh {inst}")
+    print(f"  2. Enable daemons: systemctl --user daemon-reload && systemctl --user enable --now octo-chat-daemon.service octo-queue-worker.timer")
+    print(f"  3. Add 1st goal:   Open board URL -> 2. BUSINESS -> '🎯 + Neues Goal starten' (or run: octo-setup add-goal)")
     return 0
 
 
@@ -143,6 +231,9 @@ def cmd_add_goal(args) -> int:
             "sources": [str(check_py), f"JOB_MAX_STAGE={max_stage}"],
         }
         core.setdefault("goal_area_map", {})[f"goal-{slug}"] = arm
+        allowlist = core.setdefault("goal_check_allowlist", [])
+        if not any(e.get("match") == str(check_py) for e in allowlist if isinstance(e, dict)):
+            allowlist.append({"match": str(check_py), "argv": ["python3", str(check_py)]})
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # 3. Register work-driven until_done goal in Firestore (adaptive cadence, no manual cron!)
@@ -154,7 +245,7 @@ def cmd_add_goal(args) -> int:
         "job_key": slug,
         "goal": goal_name,
         "green_criterion": green_def,
-        "check_cmd": f"octo-goal-check {slug}",
+        "check_cmd": f"python3 {check_py}",
         "adaptive_cadence": True,
         "check_every_min": 60,
         "phase": "idle_green",

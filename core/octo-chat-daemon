@@ -63,12 +63,17 @@ def _load_private_hooks():
 
 
 PRIVATE_HOOKS = _load_private_hooks()
+OCTO_HOME = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("workspace_dir") or ""))) if CORE_CFG.get("workspace_dir") else (
+    pathlib.Path(os.path.expanduser(os.environ["OCTO_HOME"])) if os.environ.get("OCTO_HOME") else (
+        HOME / "projects/octo" if (HOME / "projects/octo").is_dir() else HOME / "octo"
+    )
+)
 AGY = str(HOME / ".local/bin/agy")
-FAST_SETTINGS = str(HOME / "projects/octo/queue-agy-settings.json")
-DEEP_SETTINGS = str(HOME / "projects/octo/deep-agy-settings.json")
-STYLE_GUIDE_FILE = HOME / "projects/octo/style_guide_learned.md"
-SILENT_ERRORS_FILE = HOME / "projects/octo/silent_errors.jsonl"
-PERSONA_FILE = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("chat_persona_file") or "~/octo/persona.md")))
+FAST_SETTINGS = str(OCTO_HOME / "queue-agy-settings.json")
+DEEP_SETTINGS = str(OCTO_HOME / "deep-agy-settings.json")
+STYLE_GUIDE_FILE = OCTO_HOME / "style_guide_learned.md"
+SILENT_ERRORS_FILE = OCTO_HOME / "silent_errors.jsonl"
+PERSONA_FILE = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("chat_persona_file") or str(OCTO_HOME / "persona.md"))))
 PROJECT = os.environ.get("OCTO_PROJECT") or INSTANCE_CFG.get("project") or ""
 BUCKET_NAME = os.environ.get("OCTO_BUCKET") or INSTANCE_CFG.get("bucket") or ""
 RUNNER_NAME = os.environ.get("OCTO_CHAT_RUNNER", "agy").strip().lower()
@@ -395,7 +400,7 @@ class AgyAdapter(ChatRunnerAdapter):
         cfg_cwd = str(CORE_CFG.get("chat_cwd") or "").strip()
         cwd_candidates = [
             pathlib.Path(cfg_cwd).expanduser() if cfg_cwd else None,
-            HOME / "projects/ceo",
+            OCTO_HOME,
             HOME,
         ]
         cwd = str(next((p for p in cwd_candidates if p and p.is_dir()), HOME))

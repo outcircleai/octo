@@ -22,29 +22,35 @@ from datetime import datetime, timezone
 HOME = pathlib.Path.home()
 TAFEL = str(pathlib.Path(__file__).resolve().parent / "octo-store")
 AGY = str(HOME / ".local/bin/agy")
-AGY_SETTINGS = str(HOME / "projects/octo/queue-agy-settings.json")
-GATE_LOG = HOME / "projects/octo/card_gate.log"
 MODEL = os.environ.get("OCTO_CARD_GATE_MODEL", "gemini-4-hydrogen-low")
 CONFIG_PATH = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
 ENV = dict(os.environ, OCTO_CONFIG=CONFIG_PATH)
 
 
-def _load_org_owner() -> tuple[str, str]:
+def _load_org_owner() -> tuple[str, str, pathlib.Path]:
+    octo_home = pathlib.Path(os.path.expanduser(os.environ["OCTO_HOME"])) if os.environ.get("OCTO_HOME") else (
+        HOME / "projects/octo" if (HOME / "projects/octo").is_dir() else HOME / "octo"
+    )
     try:
         p = pathlib.Path(CONFIG_PATH).expanduser()
         if p.exists():
             cfg = json.loads(p.read_text(encoding="utf-8"))
             core = cfg.get("core") or {}
+            if core.get("workspace_dir"):
+                octo_home = pathlib.Path(os.path.expanduser(str(core["workspace_dir"])))
             return (
                 str(core.get("org_name") or cfg.get("title") or "Octo"),
                 str(core.get("owner_name") or "Owner"),
+                octo_home,
             )
     except Exception:
         pass
-    return "Octo", "Owner"
+    return "Octo", "Owner", octo_home
 
 
-ORG_NAME, OWNER_NAME = _load_org_owner()
+ORG_NAME, OWNER_NAME, OCTO_HOME = _load_org_owner()
+AGY_SETTINGS = str(OCTO_HOME / "queue-agy-settings.json")
+GATE_LOG = OCTO_HOME / "card_gate.log"
 
 GENERIC_IMPACT_PHRASES = (
     "dein expliziter klick für nächste stufe",
@@ -142,17 +148,19 @@ def ai_review(cid: str, card: dict) -> dict:
         "Nutze PASS wenn die Karte klar & ehrlich ist. Nutze REWRITE wenn sie gut gemeint, aber unklar/wortreich ist. Nutze BLOCK wenn sie peinlich, sinnlos oder kaputt ist."
     )
     try:
+        cmd = [
+            AGY, "-p", prompt,
+            "--model", MODEL,
+            "--mode", "accept-edits",
+            "--output-format", "text",
+            "--disable-slash-commands",
+            "--print-timeout", "45s",
+        ]
+        if pathlib.Path(AGY_SETTINGS).is_file():
+            cmd.extend(["--settings", AGY_SETTINGS])
         r = subprocess.run(
-            [
-                AGY, "-p", prompt,
-                "--model", MODEL,
-                "--mode", "accept-edits",
-                "--settings", AGY_SETTINGS,
-                "--output-format", "text",
-                "--disable-slash-commands",
-                "--print-timeout", "45s",
-            ],
-            cwd=str(HOME / "projects/octo"),
+            cmd,
+            cwd=str(OCTO_HOME if OCTO_HOME.is_dir() else HOME),
             capture_output=True, text=True, timeout=60, check=False,
         )
         parsed = _extract_json_obj(r.stdout or "")

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploys the Octo board to Cloud Run. The service is publicly reachable (--allow-unauthenticated); access is enforced by the
 # page itself: Google login only, only allowed_emails. In an organisation that restricts public principals, a project-level
-# exception is needed first (SETUP.md step 7).
+# exception is needed first (see README.md).
 # Usage: board/deploy.sh <instance> [--build-only]   (configuration: ~/.config/octo/<instance>.json)
 # --build-only builds the classic page (static/index.html) and stops: no cloud call.
 # Main UI: static/board.html; Classic/Passkey UI: page.html + configuration -> static/index.html.
@@ -103,7 +103,7 @@ open("static/index.html", "w", encoding="utf-8").write(head + src + "</body></ht
 PY
 
 [[ "${2:-}" == "--build-only" ]] && { echo "Built static/index.html (--build-only), nothing deployed."; exit 0; }
-[[ -n "$CLIENT_ID" ]] || echo "WARNING: google_client_id is empty in $CONF: login will not work (SETUP.md step 6 comes before step 7)." >&2
+[[ -n "$CLIENT_ID" ]] || echo "WARNING: google_client_id is empty in $CONF: login will not work until you set it." >&2
 ./grant-roles.sh "$INSTANCE" || echo "Note: rights of the service account are incomplete (see above); run board/grant-roles.sh $INSTANCE --apply" >&2
 
 gcloud storage buckets describe "gs://$BUCKET" --project "$PROJECT" >/dev/null 2>&1 \
@@ -114,7 +114,7 @@ SECRET_LIST=()
 if gcloud secrets describe "$DGSECRET" --project "$PROJECT" >/dev/null 2>&1; then
   SECRET_LIST+=("DEEPGRAM_API_KEY=$DGSECRET:latest")
 else
-  echo "Note: secret $DGSECRET is missing, dictation and read-aloud stay off (SETUP.md step 5)"
+  echo "Note: secret $DGSECRET is missing, dictation and read-aloud stay off (optional Deepgram key)."
 fi
 SECRETS=()
 if [ ${#SECRET_LIST[@]} -gt 0 ]; then SECRETS=(--set-secrets "$(IFS=,; echo "${SECRET_LIST[*]}")"); fi

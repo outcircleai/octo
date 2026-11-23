@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 """Brain's access to the Octo board database (Firestore). Project and bucket come from the configuration
-(OCTO_CONFIG, default ~/.config/octo/default.json).
+(OCTO_CONFIG, default ~/.config/octo/config.json).
 
   tafel list <collection> [field=value ...]   documents as JSON lines (optionally filtered; true/false are booleans). A filter may also be
                                           field>value, >=, < or <= (compared as text, e.g. erstellt>2026-11-05T06:00:00Z)
@@ -16,7 +16,7 @@ Paths: collection/document, e.g. chat/c-123 or system/brain. Collection and fiel
 import json, os, re, subprocess, sys, time, urllib.request, urllib.error
 os.environ["PATH"] = "/usr/local/bin:/usr/bin:/bin:/snap/bin"   # root-owned install: nothing from the caller's PATH (owner-writable dirs) may be run
 
-CONFIG = os.path.expanduser(os.environ.get("OCTO_CONFIG", "~/.config/octo/default.json"))
+CONFIG = os.path.expanduser(os.environ.get("OCTO_CONFIG", "~/.config/octo/config.json"))
 _cfg = json.load(open(CONFIG))
 PROJECT = _cfg["project"]
 BUCKET = _cfg["bucket"]

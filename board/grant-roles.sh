@@ -3,7 +3,7 @@
 #   roles/cloudbuild.builds.builder   deploy from source (otherwise 403 storage.objects.get)
 #   roles/datastore.user              Firestore read and write (otherwise the board answers http_500 / 403)
 #   roles/storage.objectAdmin on the recordings bucket only (photos, recordings)
-# Granting rights is a security change: SETUP.md says to ask the owner first. After granting, the service is restarted
+# Granting rights is a security change: ask the owner first. After granting, the service is restarted
 # (new revision), because a running instance keeps answering 403 until it is replaced.
 # Usage: board/grant-roles.sh <instance> [--apply]
 set -euo pipefail
