@@ -125,20 +125,18 @@
         title: document.title,
       };
       if (lastResult) body.result = lastResult;
-      const r = await fetch(`${cfg.boardUrl}/api/ext/session/${encodeURIComponent(cfg.sid)}/poll`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Octo-Ext-Token": cfg.token,
-        },
-        body: JSON.stringify(body),
+      const resp = await new Promise((resolve) => {
+        chrome.runtime.sendMessage(
+          { type: "octo_poll", boardUrl: cfg.boardUrl, sid: cfg.sid, token: cfg.token, body },
+          (res) => resolve(res || { ok: false, status: 0 })
+        );
       });
-      if (r.status === 401 || r.status === 404 || r.status === 410) {
+      if (resp.status === 401 || resp.status === 404 || resp.status === 410) {
         window.__octoStopBridge();
         return;
       }
-      if (!r.ok) return;
-      const data = await r.json();
+      if (!resp.ok) return;
+      const data = resp.data || {};
       if (data.status === "closed") {
         window.__octoStopBridge();
         return;

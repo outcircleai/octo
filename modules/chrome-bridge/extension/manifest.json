@@ -1,8 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Octo Chrome Bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Secure activeTab-only bridge connecting one user-approved browser tab to your own Octo Board.",
+  "background": {
+    "service_worker": "background.js"
+  },
   "permissions": [
     "activeTab",
     "scripting",
