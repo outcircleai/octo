@@ -120,10 +120,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/poll":
             LAST_EXT_SEEN = time.monotonic()
             try:
+                al = list((json.loads(ALLOWLIST_FILE.read_text(encoding="utf-8"))).get("allowlist") or DEFAULT_ALLOWLIST)
+            except Exception:
+                al = list(DEFAULT_ALLOWLIST)
+            try:
                 cmd = CMD_Q.get(timeout=5.0)
-                self._send_json(200, {"cmd": cmd})
+                self._send_json(200, {"cmd": cmd, "allowlist": al})
             except queue.Empty:
-                self._send_json(200, {"cmd": None})
+                self._send_json(200, {"cmd": None, "allowlist": al})
             return
 
         if self.path == "/result":

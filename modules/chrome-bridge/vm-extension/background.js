@@ -177,6 +177,7 @@ async function pollLoop() {
       });
       if (r.ok) {
         const d = await r.json();
+        if (d && Array.isArray(d.allowlist)) CFG.allowlist = d.allowlist;
         if (d && d.cmd) {
           let res;
           try { res = await handleCmd(d.cmd); } catch (e) { res = { ok: false, error: String(e && e.message || e) }; }
