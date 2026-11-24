@@ -34,6 +34,7 @@ CATALOG_PATH = CORE_DIR / "connector_catalog.json"
 CHECKER_BIN = CORE_DIR / "octo-connector-check"
 CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser()
 PROFILES_DIR = pathlib.Path(os.environ.get("OCTO_BROWSER_PROFILES", "~/.local/share/octo/browser-profiles")).expanduser()
+VAULT_DIR = pathlib.Path(os.environ.get("OCTO_VAULT_DIR", "~/.config/octo-secrets/vault")).expanduser()
 VIEWPORT_W = 1024
 VIEWPORT_H = 640
 SESSION_TIMEOUT_S = 600  # 10 minutes hard max
@@ -104,12 +105,23 @@ async def _run_session(db: firestore.Client, sid: str, doc: dict[str, Any]) -> N
     pdir.mkdir(parents=True, exist_ok=True)
     os.chmod(pdir, 0o700)
 
+    def _find_vault_file() -> pathlib.Path | None:
+        vdir = VAULT_DIR / portal_id
+        if vdir.is_dir():
+            files = sorted((f for f in vdir.iterdir() if f.is_file()), key=lambda x: x.stat().st_mtime, reverse=True)
+            if files:
+                return files[0]
+        return None
+
+    vault_f = _find_vault_file()
     print(f"[browser-daemon] Starting isolated session {sid} for portal={portal_id}", flush=True)
     await asyncio.to_thread(ref.update, {
         "status": "active",
         "portal_name": portal_name,
         "width": VIEWPORT_W,
         "height": VIEWPORT_H,
+        "vault_file": vault_f.name if vault_f else "",
+        "notice": "",
         "updated_at": _utc_now(),
     })
 
@@ -119,31 +131,32 @@ async def _run_session(db: firestore.Client, sid: str, doc: dict[str, Any]) -> N
     frame_seq = 0
     logged_in_detected = False
     loop = asyncio.get_running_loop()
-    input_event = asyncio.Event()
+    input_queue: asyncio.Queue[tuple[Any, dict[str, Any]]] = asyncio.Queue()
     close_flag = False
 
     def _on_input_snap(col_snap, changes, read_time):
-        if col_snap:
-            loop.call_soon_threadsafe(input_event.set)
+        for ch in changes:
+            if ch.type.name == "ADDED":
+                loop.call_soon_threadsafe(input_queue.put_nowait, (ch.document.reference, ch.document.to_dict() or {}))
 
     def _on_doc_snap(doc_snap, changes, read_time):
         nonlocal close_flag
         for ds in doc_snap:
             if not ds.exists or (ds.to_dict() or {}).get("status") in ("closing", "closed"):
                 close_flag = True
-                loop.call_soon_threadsafe(input_event.set)
+                loop.call_soon_threadsafe(input_queue.put_nowait, (None, {"type": "close"}))
 
     in_watch = ref.collection("input").on_snapshot(_on_input_snap)
     doc_watch = ref.on_snapshot(_on_doc_snap)
 
-    async def _push_frame(page, force: bool = False) -> None:
+    async def _push_frame(page, force: bool = False, notice: str | None = None) -> None:
         nonlocal last_frame_ts, last_frame_hash, frame_seq, logged_in_detected
         now = time.monotonic()
         if not force and (now - last_frame_ts) < 0.45:
             return
         last_frame_ts = now
         try:
-            jpg = await page.screenshot(type="jpeg", quality=55, full_page=False, timeout=4000)
+            jpg = await page.screenshot(type="jpeg", quality=52, full_page=False, timeout=4000)
             h = hash(jpg)
             cur_url = page.url or ""
             cur_title = ""
@@ -159,21 +172,35 @@ async def _run_session(db: firestore.Client, sid: str, doc: dict[str, Any]) -> N
                 and cur_url != login_url
             ):
                 logged_in_detected = True
-            if force or h != last_frame_hash:
+            if force or h != last_frame_hash or notice is not None:
                 last_frame_hash = h
                 frame_seq += 1
                 b64 = base64.b64encode(jpg).decode("ascii")
                 if len(b64) < 650_000:
-                    await asyncio.to_thread(ref.update, {
+                    upd = {
                         "frame_b64": b64,
                         "frame_seq": frame_seq,
                         "url": cur_url[:300],
                         "title": cur_title,
                         "logged_in_hint": logged_in_detected,
+                        "vault_file": (_find_vault_file().name if _find_vault_file() else ""),
                         "updated_at": _utc_now(),
-                    })
+                    }
+                    if notice is not None:
+                        upd["notice"] = notice
+                    await asyncio.to_thread(ref.update, upd)
         except Exception:
             pass
+
+    async def _attach_file_to_page(page, fpath: pathlib.Path) -> str:
+        try:
+            inp = page.locator('input[type="file"]').first
+            if await inp.count() > 0:
+                await inp.set_input_files(str(fpath), timeout=4000)
+                return f"✓ Datei {fpath.name} automatisch ins Formular eingehängt"
+            return f"Hinweis: Kein Datei-Feld auf dieser Seite gefunden (Datei gespeichert: {fpath.name})"
+        except Exception as e:
+            return f"Datei-Upload Hinweis: {str(e)[:80]}"
 
     async with async_playwright() as pw:
         ctx = None
@@ -194,24 +221,33 @@ async def _run_session(db: firestore.Client, sid: str, doc: dict[str, Any]) -> N
                 await page.goto(login_url, wait_until="domcontentloaded", timeout=20000)
             except Exception as e:
                 print(f"[browser-daemon] goto warn ({portal_id}): {e}", flush=True)
-            await _push_frame(page, force=True)
+            init_notice = ""
+            if vault_f and vault_f.is_file():
+                try:
+                    if await page.locator('input[type="file"]').count() > 0:
+                        init_notice = await _attach_file_to_page(page, vault_f)
+                except Exception:
+                    pass
+            await _push_frame(page, force=True, notice=init_notice)
 
             while time.monotonic() - started < SESSION_TIMEOUT_S and not close_flag:
+                batch: list[tuple[Any, dict[str, Any]]] = []
                 try:
-                    await asyncio.wait_for(input_event.wait(), timeout=0.55)
+                    first = await asyncio.wait_for(input_queue.get(), timeout=0.65)
+                    batch.append(first)
+                    while not input_queue.empty() and len(batch) < 20:
+                        batch.append(input_queue.get_nowait())
                 except asyncio.TimeoutError:
                     pass
-                input_event.clear()
+
                 if close_flag:
                     break
 
-                # Process & IMMEDIATELY DELETE all ephemeral input commands (never log text!)
-                in_docs = await asyncio.to_thread(lambda: list(ref.collection("input").limit(30).stream()))
-                in_docs.sort(key=lambda s: str((s.to_dict() or {}).get("ts") or ""))
                 had_input = False
-                for s in in_docs:
-                    cmd = s.to_dict() or {}
-                    await asyncio.to_thread(s.reference.delete)
+                notice_msg: str | None = None
+                for doc_ref, cmd in batch:
+                    if doc_ref is not None:
+                        asyncio.create_task(asyncio.to_thread(doc_ref.delete))
                     ctype = str(cmd.get("type") or "").lower()
                     had_input = True
                     try:
@@ -222,7 +258,7 @@ async def _run_session(db: firestore.Client, sid: str, doc: dict[str, Any]) -> N
                         elif ctype == "type":
                             txt = str(cmd.get("text") or "")[:300]
                             if txt:
-                                await page.keyboard.type(txt, delay=6)
+                                await page.keyboard.type(txt, delay=4)
                             if cmd.get("enter"):
                                 await page.keyboard.press("Enter")
                         elif ctype == "key":
@@ -234,10 +270,37 @@ async def _run_session(db: firestore.Client, sid: str, doc: dict[str, Any]) -> N
                             y_before = await page.evaluate("window.scrollY")
                             await page.mouse.move(VIEWPORT_W // 2, VIEWPORT_H // 2)
                             await page.mouse.wheel(0, dy)
-                            await asyncio.sleep(0.04)
+                            await asyncio.sleep(0.03)
                             y_after = await page.evaluate("window.scrollY")
                             if y_after == y_before:
                                 await page.evaluate("(d) => window.scrollBy({top: d, behavior: 'instant'})", dy)
+                        elif ctype == "upload_file":
+                            raw_bytes = base64.b64decode(str(cmd.get("content_b64") or ""))
+                            fname = pathlib.Path(str(cmd.get("filename") or "cert.pfx")).name
+                            save_vault = bool(cmd.get("save_vault", True))
+                            if save_vault:
+                                vdir = VAULT_DIR / portal_id
+                                vdir.mkdir(parents=True, exist_ok=True)
+                                os.chmod(VAULT_DIR, 0o700)
+                                os.chmod(vdir, 0o700)
+                                target_f = vdir / fname
+                                target_f.write_bytes(raw_bytes)
+                                os.chmod(target_f, 0o600)
+                                notice_msg = await _attach_file_to_page(page, target_f) + " (im Vault gemerkt)"
+                            else:
+                                tmp_f = pathlib.Path(f"/tmp/octo-up-{sid}-{fname}")
+                                tmp_f.write_bytes(raw_bytes)
+                                os.chmod(tmp_f, 0o600)
+                                try:
+                                    notice_msg = await _attach_file_to_page(page, tmp_f)
+                                finally:
+                                    tmp_f.unlink(missing_ok=True)
+                        elif ctype == "attach_vault":
+                            vf = _find_vault_file()
+                            if vf and vf.is_file():
+                                notice_msg = await _attach_file_to_page(page, vf)
+                            else:
+                                notice_msg = "Kein Zertifikat im Vault gespeichert."
                         elif ctype == "back":
                             await page.go_back(timeout=5000)
                         elif ctype == "reload":
@@ -250,8 +313,8 @@ async def _run_session(db: firestore.Client, sid: str, doc: dict[str, Any]) -> N
                 if close_flag:
                     break
                 if had_input:
-                    await asyncio.sleep(0.06)
-                    await _push_frame(page, force=True)
+                    await asyncio.sleep(0.04)
+                    await _push_frame(page, force=True, notice=notice_msg)
                 else:
                     await _push_frame(page, force=False)
         except Exception as e:
@@ -288,12 +351,55 @@ async def _run_session(db: firestore.Client, sid: str, doc: dict[str, Any]) -> N
         await asyncio.to_thread(subprocess.run, [str(CHECKER_BIN)], check=False, timeout=25)
 
 
+def _process_connector_requests(db: firestore.Client) -> None:
+    try:
+        docs = list(db.collection("connector_requests").limit(10).stream())
+    except Exception:
+        return
+    changed = False
+    for snap in docs:
+        d = snap.to_dict() or {}
+        if d.get("processed"):
+            continue
+        snap.reference.update({"processed": True})
+        if d.get("action") == "add_portal":
+            cid = str(d.get("id") or "").strip().lower()
+            name = str(d.get("name") or cid).strip()
+            url = str(d.get("login_url") or "").strip()
+            if cid and url.startswith("https://"):
+                custom_path = CFG_DIR / "connectors.json"
+                data = {"connectors": []}
+                if custom_path.is_file():
+                    try:
+                        data = json.loads(custom_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        data = {"connectors": []}
+                items = [c for c in (data.get("connectors") or []) if isinstance(c, dict) and c.get("id") != cid]
+                items.append({
+                    "id": cid,
+                    "name": name,
+                    "mode": "browser",
+                    "category": "portal",
+                    "login_url": url,
+                    "session_ephemeral": False,
+                    "api_first_note": "Manuell hinzugefügtes Web-Portal (isoliertes Chrome-Profil).",
+                    "setup_hint": f"octo-connector-check login {cid}",
+                })
+                custom_path.parent.mkdir(parents=True, exist_ok=True)
+                custom_path.write_text(json.dumps({"connectors": items}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                changed = True
+                print(f"[browser-daemon] Added portal connector '{cid}' ({url})", flush=True)
+    if changed and CHECKER_BIN.is_file():
+        subprocess.run([str(CHECKER_BIN)], check=False, timeout=25)
+
+
 async def main() -> None:
     proj = _load_project_id()
     db = firestore.Client(project=proj) if proj else firestore.Client()
     print(f"[browser-daemon] Ready (project={proj or 'default'}, profiles={PROFILES_DIR})", flush=True)
     while True:
         try:
+            await asyncio.to_thread(_process_connector_requests, db)
             docs = await asyncio.to_thread(lambda: list(db.collection("browser_sessions").limit(5).stream()))
             for snap in docs:
                 d = snap.to_dict() or {}

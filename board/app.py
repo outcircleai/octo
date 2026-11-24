@@ -184,7 +184,7 @@ def need_auth():
 
 
 app.config["MAX_CONTENT_LENGTH"] = 45 * 1024 * 1024
-PROTECTED = {"exec_grants", "ja_grants", "freigaben", "queue", "owner_aktionen", "browser_sessions"}   # written only by signed APIs or VM worker CLI, never through the generic data API
+PROTECTED = {"exec_grants", "ja_grants", "freigaben", "queue", "owner_aktionen", "browser_sessions", "connector_requests"}   # written only by signed APIs or VM worker CLI, never through the generic data API
 
 
 def clean(path):
@@ -736,14 +736,21 @@ def api_browser_state(sid):
     need_auth()
     if not re.fullmatch(r"br-[a-f0-9]{10,24}", sid or ""):
         abort(404)
-    snap = db.document("browser_sessions/" + sid).get()
-    if not snap.exists:
-        return jsonify(status="closed")
-    d = snap.to_dict() or {}
-    seq = int(d.get("frame_seq") or 0)
     since = int(request.args.get("since") or 0)
+    wait_s = min(2.0, max(0.0, float(request.args.get("wait") or 0.0)))
+    deadline = time.monotonic() + wait_s
+    ref = db.document("browser_sessions/" + sid)
+    while True:
+        snap = ref.get()
+        if not snap.exists:
+            return jsonify(status="closed")
+        d = snap.to_dict() or {}
+        seq = int(d.get("frame_seq") or 0)
+        if since <= 0 or seq != since or d.get("status") != "active" or time.monotonic() >= deadline:
+            break
+        time.sleep(0.12)
     if since > 0 and seq == since and d.get("status") == "active":
-        return jsonify(status="active", unchanged=True, frame_seq=seq, logged_in_hint=bool(d.get("logged_in_hint", False)))
+        return jsonify(status="active", unchanged=True, frame_seq=seq, logged_in_hint=bool(d.get("logged_in_hint", False)), vault_file=str(d.get("vault_file") or ""))
     return jsonify(
         status=str(d.get("status") or "active"),
         portal_id=str(d.get("portal_id") or ""),
@@ -755,6 +762,8 @@ def api_browser_state(sid):
         width=int(d.get("width") or 1024),
         height=int(d.get("height") or 640),
         logged_in_hint=bool(d.get("logged_in_hint", False)),
+        vault_file=str(d.get("vault_file") or ""),
+        notice=str(d.get("notice") or ""),
         error=str(d.get("error") or ""),
     )
 
@@ -766,7 +775,7 @@ def api_browser_input(sid):
         abort(404)
     body = request.get_json(force=True, silent=True) or {}
     ctype = str(body.get("type") or "").strip().lower()
-    if ctype not in ("click", "type", "key", "scroll", "back", "reload", "close"):
+    if ctype not in ("click", "type", "key", "scroll", "back", "reload", "close", "upload_file", "attach_vault"):
         abort(400)
     cmd = {"type": ctype, "ts": time.strftime("%Y-%m-%dT%H:%M:%S.%fZ", time.gmtime())}
     if ctype == "click":
@@ -779,6 +788,14 @@ def api_browser_input(sid):
         cmd["key"] = str(body.get("key") or "")[:32]
     elif ctype == "scroll":
         cmd["dy"] = int(body.get("dy") or 0)
+    elif ctype == "upload_file":
+        fname = re.sub(r"[^A-Za-z0-9._-]", "_", str(body.get("filename") or "cert.pfx"))[:80]
+        b64 = str(body.get("content_b64") or "").strip()
+        if not b64 or len(b64) > 700_000:
+            return jsonify(error="Datei zu groß (max. 500 KB)"), 413
+        cmd["filename"] = fname
+        cmd["content_b64"] = b64
+        cmd["save_vault"] = bool(body.get("save_vault", True))
     db.collection("browser_sessions/" + sid + "/input").add(cmd)
     if ctype == "close":
         try:
@@ -786,6 +803,26 @@ def api_browser_input(sid):
         except Exception:
             pass
     return jsonify(ok=True)
+
+
+@app.route("/api/connectors/add", methods=["POST"])
+def api_connectors_add():
+    need_auth()
+    body = request.get_json(force=True, silent=True) or {}
+    name = str(body.get("name") or "").strip()[:60]
+    url = str(body.get("login_url") or "").strip()[:300]
+    if not name or not re.match(r"^https://[a-zA-Z0-9.-]+", url):
+        return jsonify(error="Bitte Name und gültige https:// Login-URL angeben"), 400
+    cid = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:32] or ("portal-" + uuid.uuid4().hex[:6])
+    db.collection("connector_requests").add({
+        "action": "add_portal",
+        "id": cid,
+        "name": name,
+        "login_url": url,
+        "processed": False,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    })
+    return jsonify(ok=True, id=cid)
 
 
 @app.route("/api/browser/<sid>/close", methods=["POST"])
