@@ -321,8 +321,7 @@ def main() -> int:
 
     if STORE_BIN.is_file():
         r = subprocess.run(
-            [str(STORE_BIN), "set", "system/connectors"],
-            input=json.dumps(report, ensure_ascii=False),
+            [str(STORE_BIN), "set", "system/connectors", json.dumps(report, ensure_ascii=False)],
             text=True,
             capture_output=True,
             timeout=20,
