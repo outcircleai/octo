@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Octo Core — 0-Token Connector Health Check, API-First Gate & Guided Browser Login.
+
+Checks all configured API/OAuth and isolated browser-profile connectors deterministically
+(zero LLM tokens), writes traffic-light status (green / yellow / red) to Firestore
+`system/connectors`, and enforces the API-first gate during Goal onboarding.
+
+Usage:
+  octo-connector-check                   # Run all checks & publish to Firestore system/connectors
+  octo-connector-check --dry-run         # Print JSON report without writing to Firestore
+  octo-connector-check lookup <service>  # API-First check for Goal onboarding
+  octo-connector-check login <portal_id> # Launch isolated Chrome profile for human 1-click login
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from typing import Any
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+CATALOG_PATH = pathlib.Path(__file__).resolve().parent / "connector_catalog.json"
+STORE_BIN = pathlib.Path(__file__).resolve().parent / "octo-store"
+CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser()
+PROFILES_DIR = pathlib.Path(os.environ.get("OCTO_BROWSER_PROFILES", "~/.local/share/octo/browser-profiles")).expanduser()
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _load_catalog() -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if CATALOG_PATH.is_file():
+        data = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+        items = list(data.get("connectors") or [])
+    custom_path = CFG_DIR / "connectors.json"
+    if custom_path.is_file():
+        try:
+            custom = json.loads(custom_path.read_text(encoding="utf-8"))
+            extra = custom.get("connectors") if isinstance(custom, dict) else custom
+            if isinstance(extra, list):
+                by_id = {c["id"]: c for c in items if isinstance(c, dict) and c.get("id")}
+                for c in extra:
+                    if isinstance(c, dict) and c.get("id"):
+                        by_id[c["id"]] = {**by_id.get(c["id"], {}), **c}
+                items = list(by_id.values())
+        except Exception:
+            pass
+    return items
+
+
+def _find_env_value(key: str) -> str:
+    val = os.environ.get(key, "").strip()
+    if val:
+        return val
+    candidates = [
+        CFG_DIR / "meeting-bot.env",
+        *sorted(pathlib.Path.home().glob(".config/octo-*/meeting-bot.env")),
+    ]
+    for p in candidates:
+        if p.is_file():
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith(f"{key}="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def _read_store_doc(doc_path: str) -> dict[str, Any]:
+    if not STORE_BIN.is_file():
+        return {}
+    try:
+        r = subprocess.run([str(STORE_BIN), "get", doc_path], capture_output=True, text=True, timeout=12, check=False)
+        if r.returncode == 0 and r.stdout.strip().startswith("{"):
+            return json.loads(r.stdout)
+    except Exception:
+        pass
+    return {}
+
+
+def _check_gcloud() -> tuple[str, str]:
+    if not shutil.which("gcloud"):
+        return "red", "gcloud CLI nicht installiert"
+    r = subprocess.run(["gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=value(account)"],
+                       capture_output=True, text=True, timeout=10, check=False)
+    acct = (r.stdout or "").strip().splitlines()
+    if r.returncode == 0 and acct:
+        return "green", f"Aktiv ({acct[0]})"
+    return "red", "Kein aktiver gcloud Account"
+
+
+def _check_gdrive() -> tuple[str, str]:
+    rclone = shutil.which("rclone")
+    if not rclone:
+        return "yellow", "rclone nicht installiert (optional)"
+    rem = subprocess.run([rclone, "listremotes"], capture_output=True, text=True, timeout=8, check=False)
+    remotes = [x.strip() for x in (rem.stdout or "").splitlines() if x.strip()]
+    if not remotes:
+        return "yellow", "Kein Drive-Remote konfiguriert"
+    target = "gdrive:" if "gdrive:" in remotes else remotes[0]
+    probe = subprocess.run([rclone, "lsd", target, "--max-depth", "1", "--contimeout", "6s", "--timeout", "8s"],
+                           capture_output=True, text=True, timeout=12, check=False)
+    if probe.returncode == 0:
+        return "green", f"API OK ({target})"
+    err = (probe.stderr or probe.stdout or "").strip().splitlines()
+    tail = err[-1][:90] if err else "Auth/Token abgelaufen"
+    return "red", f"Drive-Check fehlgeschlagen ({tail})"
+
+
+def _check_google_oauth(kind: str, sched_doc: dict[str, Any]) -> tuple[str, str]:
+    oauth_file = CFG_DIR / "google-oauth.json"
+    mail_ts = str(((sched_doc.get("mail_status") or {}).get("updated_at")) or "")
+    if kind == "gmail" and mail_ts:
+        try:
+            dt = datetime.datetime.fromisoformat(mail_ts.replace("Z", "+00:00"))
+            age_h = (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds() / 3600.0
+            if age_h <= 24:
+                return "green", f"Live-Sync OK (vor {int(age_h)}h)"
+            return "yellow", f"Letzter Sync vor {int(age_h)}h — prüfen"
+        except Exception:
+            return "green", "Live-Sync aktiv"
+    if oauth_file.is_file():
+        return "green", "OAuth-Client konfiguriert"
+    return "yellow", "Noch nicht verbunden (octo-setup connect-google)"
+
+
+def _check_stripe() -> tuple[str, str]:
+    key = _find_env_value("STRIPE_API_KEY")
+    if key:
+        try:
+            req = urllib.request.Request("https://api.stripe.com/v1/balance",
+                                         headers={"Authorization": f"Bearer {key}"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                if resp.status == 200:
+                    return "green", "API OK (Live/Test Key aktiv)"
+        except urllib.error.HTTPError as e:
+            return "red", f"API-Fehler HTTP {e.code}"
+        except Exception as e:
+            return "red", f"Verbindungsfehler: {str(e)[:60]}"
+    stripe_cfg = pathlib.Path.home() / ".config" / "stripe" / "config.toml"
+    if stripe_cfg.is_file():
+        return "green", "Stripe CLI konfiguriert"
+    return "yellow", "Nicht konfiguriert (optional)"
+
+
+def _check_deepgram() -> tuple[str, str]:
+    key = _find_env_value("DEEPGRAM_API_KEY")
+    if not key:
+        return "yellow", "Kein Deepgram-Key konfiguriert (optional)"
+    try:
+        req = urllib.request.Request("https://api.deepgram.com/v1/projects",
+                                     headers={"Authorization": f"Token {key}"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if resp.status == 200:
+                return "green", "API OK (Voice & STT bereit)"
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return "red", f"Key ungültig / abgelaufen (HTTP {e.code})"
+        return "yellow", f"Deepgram HTTP {e.code}"
+    except Exception as e:
+        return "red", f"Netzwerkfehler: {str(e)[:60]}"
+    return "yellow", "Status unklar"
+
+
+def _check_github() -> tuple[str, str]:
+    gh = shutil.which("gh")
+    if gh:
+        r = subprocess.run([gh, "auth", "status"], capture_output=True, text=True, timeout=8, check=False)
+        if r.returncode == 0:
+            return "green", "gh CLI authentifiziert"
+    ssh_key = pathlib.Path.home() / ".ssh" / "id_ed25519"
+    if ssh_key.is_file():
+        return "green", "SSH-Key vorhanden"
+    return "yellow", "Kein GitHub-Token/SSH aktiv"
+
+
+def _check_buffer() -> tuple[str, str]:
+    bf = CFG_DIR / "buffer.json"
+    if bf.is_file() and bf.stat().st_size > 10:
+        return "green", "Konfiguration vorhanden"
+    return "yellow", "Nicht konfiguriert (optional)"
+
+
+def _check_browser_portal(entry: dict[str, Any]) -> tuple[str, str]:
+    cid = str(entry.get("id") or "portal")
+    pdir = PROFILES_DIR / cid
+    meta_file = pdir / "octo_session.json"
+    if not pdir.is_dir():
+        return "yellow", "Noch nicht verbunden — 1-Klick-Login einrichten"
+    if entry.get("session_ephemeral"):
+        last = ""
+        if meta_file.is_file():
+            try:
+                last = str(json.loads(meta_file.read_text(encoding="utf-8")).get("last_login") or "")[:16]
+            except Exception:
+                pass
+        return "yellow", f"Isoliertes Profil bereit (Re-Login bei Bedarf{', zuletzt ' + last if last else ''})"
+    if meta_file.is_file():
+        return "green", "Isoliertes Browser-Profil aktiv"
+    return "yellow", "Profil vorhanden — Login prüfen"
+
+
+def run_all_checks() -> dict[str, Any]:
+    catalog = _load_catalog()
+    sched_doc = _read_store_doc("system/zeitplan")
+    results: list[dict[str, Any]] = []
+
+    for c in catalog:
+        cid = str(c.get("id") or "")
+        mode = str(c.get("mode") or "api").lower()
+        if cid == "gcloud":
+            status, detail = _check_gcloud()
+        elif cid == "gdrive":
+            status, detail = _check_gdrive()
+        elif cid in ("gmail", "gcal"):
+            status, detail = _check_google_oauth(cid, sched_doc)
+        elif cid == "stripe":
+            status, detail = _check_stripe()
+        elif cid == "deepgram":
+            status, detail = _check_deepgram()
+        elif cid == "github":
+            status, detail = _check_github()
+        elif cid == "buffer":
+            status, detail = _check_buffer()
+        elif mode == "browser":
+            status, detail = _check_browser_portal(c)
+        else:
+            status, detail = "yellow", "Kein automatischer Probe-Check hinterlegt"
+
+        results.append({
+            "id": cid,
+            "name": str(c.get("name") or cid),
+            "mode": mode,
+            "category": str(c.get("category") or "other"),
+            "status": status,  # green | yellow | red
+            "detail": detail,
+            "setup_hint": str(c.get("setup_hint") or ""),
+            "api_first_note": str(c.get("api_first_note") or ""),
+        })
+
+    counts = {
+        "green": sum(1 for r in results if r["status"] == "green"),
+        "yellow": sum(1 for r in results if r["status"] == "yellow"),
+        "red": sum(1 for r in results if r["status"] == "red"),
+    }
+    return {
+        "updated_at": _utc_now(),
+        "policy": "api_first",
+        "counts": counts,
+        "connectors": results,
+    }
+
+
+def cmd_lookup(query: str) -> int:
+    q = (query or "").strip().lower()
+    for c in _load_catalog():
+        hay = f"{c.get('id','')} {c.get('name','')} {c.get('category','')}".lower()
+        if q and q in hay:
+            mode = c.get("mode", "api")
+            print(f"[{mode.upper()}] {c['name']} ({c['id']})")
+            print(f"  Empfehlung: {c.get('api_first_note','')}")
+            print(f"  Setup:      {c.get('setup_hint','')}")
+            return 0
+    print(f"[UNKNOWN] '{query}' nicht im API-First-Katalog.")
+    print("  Regel: Erst prüfen ob eine offizielle REST/OAuth-API oder ein MCP-Server existiert.")
+    print("  Nur wenn KEINE API existiert: isoliertes Chrome-Profil über ~/.config/octo/connectors.json anlegen.")
+    return 0
+
+
+def cmd_login(portal_id: str) -> int:
+    entry = next((c for c in _load_catalog() if c.get("id") == portal_id), None)
+    if not entry:
+        print(f"Unbekanntes Portal: {portal_id}", file=sys.stderr)
+        return 1
+    if entry.get("mode") != "browser":
+        print(f"API-First-Regel: '{entry['name']}' nutzt eine offizielle API ({entry.get('setup_hint')}), keinen Browser!")
+        return 1
+    url = str(entry.get("login_url") or "about:blank")
+    pdir = PROFILES_DIR / portal_id
+    pdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(pdir, 0o700)
+    chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+    if not chrome:
+        print("Kein Chrome/Chromium installiert.", file=sys.stderr)
+        return 1
+    print(f"Starte isoliertes Chrome-Profil für {entry['name']} ({pdir}) -> {url}")
+    print("Bitte manuell einloggen (inkl. 2FA/Zertifikat) und danach das Browserfenster schließen.")
+    subprocess.run([chrome, f"--user-data-dir={pdir}", "--no-first-run", url], check=False)
+    (pdir / "octo_session.json").write_text(
+        json.dumps({"id": portal_id, "last_login": _utc_now()}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(pdir / "octo_session.json", 0o600)
+    print(f"✓ Profil gespeichert ({pdir}).")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Octo 0-Token Connector Health Check & API-First Gate")
+    ap.add_argument("cmd", nargs="?", default="check", choices=("check", "lookup", "login"))
+    ap.add_argument("arg", nargs="?", default="")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    if args.cmd == "lookup":
+        return cmd_lookup(args.arg)
+    if args.cmd == "login":
+        return cmd_login(args.arg)
+
+    report = run_all_checks()
+    if args.dry_run:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    if STORE_BIN.is_file():
+        r = subprocess.run(
+            [str(STORE_BIN), "set", "system/connectors"],
+            input=json.dumps(report, ensure_ascii=False),
+            text=True,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        if r.returncode != 0:
+            print(f"octo-store warn: {r.stderr.strip()}", file=sys.stderr)
+            return 1
+    c = report["counts"]
+    print(f"Connectors checked: {c['green']} green · {c['yellow']} yellow · {c['red']} red ({report['updated_at']})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

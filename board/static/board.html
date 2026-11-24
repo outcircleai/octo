@@ -906,7 +906,7 @@ function setRegFilter(k){ regStageFilter = k; renderRegister(); }
 async function loadAll(){
   const modKnown = window.__enabledMods instanceof Set;
   const wantMod = m => !modKnown || window.__enabledMods.has(m);
-  const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg, stoppsRaw] = await Promise.all([
+  const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg, stoppsRaw, connectorsDoc] = await Promise.all([
     getJson("/api/c/meldungen?order=erstellt&dir=desc&limit=120"),
     getJson("/api/c/karten?order=erstellt&dir=desc&limit=40"),
     wantMod("business") ? getJson("/api/d/system/geschaeft") : Promise.resolve(null),
@@ -927,6 +927,7 @@ async function loadAll(){
     getJson("/api/d/system/usage_limits"),
     getJson("/api/board-config"),
     getJson("/api/c/stopps"),
+    getJson("/api/d/system/connectors"),
   ]);
   if(boardCfg && Array.isArray(boardCfg.enabled_modules)){
     window.__enabledMods = new Set(boardCfg.enabled_modules);
@@ -1411,7 +1412,7 @@ async function loadAll(){
     <div style="display:grid;gap:7px;margin-top:4px">${checksHtml}</div>
   `;
 
-  // Live connectors (honest: only show реально connected services, zero fake green badges!)
+  // Live connectors traffic-light (0-token health check from system/connectors)
   const connRows = $("#conn-rows");
   if(connRows){
     const rows = [];
@@ -1419,11 +1420,32 @@ async function loadAll(){
       ? `<span class="zone gruen">${esc(chatCfg.runner)} · ${esc(chatCfg.default_model || "Standard")}</span>`
       : `<span class="zone gelb">Nicht verbunden</span>`;
     rows.push(`<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span><b>KI-Runner</b> (Chat &amp; Queue)</span>${runnerBadge}</div>`);
-    if(schedDoc?.mail_status?.updated_at){
+    const connList = Array.isArray(connectorsDoc?.connectors) ? connectorsDoc.connectors : [];
+    if(connList.length){
+      const cCnt = connectorsDoc.counts || {};
+      const cTs = connectorsDoc.updated_at ? fmtCardTime(connectorsDoc.updated_at) : "—";
+      rows.push(`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap;font-size:12px;color:var(--muted)">
+        <span><b>API-First Ampel</b> · Stand: ${esc(cTs)}</span>
+        <span style="font-family:var(--mono);font-weight:800">🟢 ${cCnt.green||0} · 🟡 ${cCnt.yellow||0} · 🔴 ${cCnt.red||0}</span>
+      </div>`);
+      connList.forEach(c => {
+        const st = String(c.status || "yellow").toLowerCase();
+        const cls = st === "green" ? "gruen" : (st === "red" ? "rot" : "gelb");
+        const dot = st === "green" ? "🟢" : (st === "red" ? "🔴" : "🟡");
+        const modeTag = String(c.mode || "api").toUpperCase();
+        rows.push(`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap">
+          <div style="min-width:0">
+            <b>${dot} ${esc(c.name || c.id)}</b>
+            <span class="job-chip" style="margin-left:5px;font-size:10px;padding:1px 5px">${esc(modeTag)}</span>
+            <div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc(c.detail || "")}</div>
+          </div>
+          <span class="zone ${cls}" style="flex:none">${st === "green" ? "OK" : (st === "red" ? "PRÜFEN" : "HINWEIS")}</span>
+        </div>`);
+      });
+    } else if(schedDoc?.mail_status?.updated_at){
       rows.push(`<div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap"><span><b>Mail-Sync</b> <span class="role-meta">(Sync: ${esc(fmtCardTime(schedDoc.mail_status.updated_at))})</span></span><span class="zone gruen">Aktiv (Lesen · Labels · Entwürfe)</span></div>`);
-    }
-    if(rows.length === 1){
-      rows.push(`<div style="font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:6px">Noch keine weiteren externen Connectors angebunden.</div>`);
+    } else {
+      rows.push(`<div style="font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:6px">Noch keine externen Connector-Checks in <code>system/connectors</code> (starte <code>octo-connector-check</code>).</div>`);
     }
     connRows.innerHTML = rows.join("");
   }
