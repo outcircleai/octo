@@ -193,15 +193,22 @@ def _check_browser_portal(entry: dict[str, Any]) -> tuple[str, str]:
     pdir = PROFILES_DIR / cid
     meta_file = pdir / "octo_session.json"
     if not pdir.is_dir():
-        return "yellow", "Noch nicht verbunden — 1-Klick-Login einrichten"
+        return "yellow", "Noch nicht verbunden — 1-Klick-Login im Board starten"
     if entry.get("session_ephemeral"):
         last = ""
+        age_m = 9999.0
         if meta_file.is_file():
             try:
-                last = str(json.loads(meta_file.read_text(encoding="utf-8")).get("last_login") or "")[:16]
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                last = str(meta.get("last_login") or "")
+                if last:
+                    dt = datetime.datetime.fromisoformat(last.replace("Z", "+00:00"))
+                    age_m = (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds() / 60.0
             except Exception:
                 pass
-        return "yellow", f"Isoliertes Profil bereit (Re-Login bei Bedarf{', zuletzt ' + last if last else ''})"
+        if age_m <= 25.0:
+            return "green", f"Browser-Session aktiv (eingeloggt vor {int(age_m)} Min.)"
+        return "yellow", f"Isoliertes Profil bereit (Re-Login bei Bedarf{', zuletzt ' + last[:16] if last else ''})"
     if meta_file.is_file():
         return "green", "Isoliertes Browser-Profil aktiv"
     return "yellow", "Profil vorhanden — Login prüfen"
@@ -209,6 +216,9 @@ def _check_browser_portal(entry: dict[str, Any]) -> tuple[str, str]:
 
 def run_all_checks() -> dict[str, Any]:
     catalog = _load_catalog()
+    has_real_browser = any(c.get("mode") == "browser" and c.get("id") != "web-portal" for c in catalog)
+    if has_real_browser:
+        catalog = [c for c in catalog if c.get("id") != "web-portal"]
     sched_doc = _read_store_doc("system/zeitplan")
     results: list[dict[str, Any]] = []
 

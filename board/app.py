@@ -184,7 +184,7 @@ def need_auth():
 
 
 app.config["MAX_CONTENT_LENGTH"] = 45 * 1024 * 1024
-PROTECTED = {"exec_grants", "ja_grants", "freigaben", "queue", "owner_aktionen"}   # written only by signed APIs or VM worker CLI, never through the generic data API
+PROTECTED = {"exec_grants", "ja_grants", "freigaben", "queue", "owner_aktionen", "browser_sessions"}   # written only by signed APIs or VM worker CLI, never through the generic data API
 
 
 def clean(path):
@@ -710,6 +710,89 @@ def api_board_config():
 if "meeting" in ENABLED_MODULES:
     import mod_meeting
     app.register_blueprint(mod_meeting.create_meeting_blueprint(db, ROOT, authed, need_auth))
+
+
+# Core: Secure Ephemeral Embedded Browser Login Sessions (CDP Screencast via core/octo-browser-daemon)
+@app.route("/api/browser/start", methods=["POST"])
+def api_browser_start():
+    need_auth()
+    body = request.get_json(force=True, silent=True) or {}
+    pid = str(body.get("portal_id") or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,40}", pid):
+        return jsonify(error="invalid portal_id"), 400
+    sid = "br-" + uuid.uuid4().hex[:12]
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    db.document("browser_sessions/" + sid).set({
+        "portal_id": pid,
+        "status": "starting",
+        "created_at": now,
+        "updated_at": now,
+    })
+    return jsonify(ok=True, session_id=sid)
+
+
+@app.route("/api/browser/<sid>")
+def api_browser_state(sid):
+    need_auth()
+    if not re.fullmatch(r"br-[a-f0-9]{10,24}", sid or ""):
+        abort(404)
+    snap = db.document("browser_sessions/" + sid).get()
+    if not snap.exists:
+        return jsonify(status="closed")
+    d = snap.to_dict() or {}
+    return jsonify(
+        status=str(d.get("status") or "active"),
+        portal_id=str(d.get("portal_id") or ""),
+        portal_name=str(d.get("portal_name") or d.get("portal_id") or ""),
+        url=str(d.get("url") or ""),
+        title=str(d.get("title") or ""),
+        frame_b64=str(d.get("frame_b64") or ""),
+        width=int(d.get("width") or 1280),
+        height=int(d.get("height") or 800),
+        logged_in_hint=bool(d.get("logged_in_hint", False)),
+        error=str(d.get("error") or ""),
+    )
+
+
+@app.route("/api/browser/<sid>/input", methods=["POST"])
+def api_browser_input(sid):
+    need_auth()
+    if not re.fullmatch(r"br-[a-f0-9]{10,24}", sid or ""):
+        abort(404)
+    body = request.get_json(force=True, silent=True) or {}
+    ctype = str(body.get("type") or "").strip().lower()
+    if ctype not in ("click", "type", "key", "scroll", "back", "reload", "close"):
+        abort(400)
+    cmd = {"type": ctype, "ts": time.strftime("%Y-%m-%dT%H:%M:%S.%fZ", time.gmtime())}
+    if ctype == "click":
+        cmd["x"] = int(body.get("x") or 0)
+        cmd["y"] = int(body.get("y") or 0)
+    elif ctype == "type":
+        cmd["text"] = str(body.get("text") or "")[:300]
+        cmd["enter"] = bool(body.get("enter", False))
+    elif ctype == "key":
+        cmd["key"] = str(body.get("key") or "")[:32]
+    elif ctype == "scroll":
+        cmd["dy"] = int(body.get("dy") or 0)
+    db.collection("browser_sessions/" + sid + "/input").add(cmd)
+    if ctype == "close":
+        try:
+            db.document("browser_sessions/" + sid).update({"status": "closing"})
+        except Exception:
+            pass
+    return jsonify(ok=True)
+
+
+@app.route("/api/browser/<sid>/close", methods=["POST"])
+def api_browser_close(sid):
+    need_auth()
+    if not re.fullmatch(r"br-[a-f0-9]{10,24}", sid or ""):
+        abort(404)
+    try:
+        db.document("browser_sessions/" + sid).update({"status": "closing"})
+    except Exception:
+        pass
+    return jsonify(ok=True)
 
 
 @app.route("/api/upload", methods=["POST"])

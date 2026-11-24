@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Octo Core — Secure Ephemeral Embedded Browser Session Daemon (CDP Screencast).
+
+Polls Firestore `browser_sessions` for user-initiated login/confirmation requests from the
+Octo Board UI (`4. RADAR` -> "Im Board öffnen"). Launches an isolated per-portal Chrome
+profile (`~/.local/share/octo/browser-profiles/<portal_id>`, chmod 700), streams live
+viewport frames to the authenticated owner, forwards clicks/keys/scrolls ephemerally,
+and wipes ALL input docs and frames from Firestore immediately on execution/close.
+
+Security guarantees:
+  - Only allowlisted portal IDs from connector_catalog.json / ~/.config/octo/connectors.json.
+  - Zero logging of typed text / passwords / PINs.
+  - Ephemeral input docs are deleted from Firestore immediately upon execution.
+  - Hard 10-minute session timeout; full Firestore session doc wiped on close.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import datetime
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+from typing import Any
+
+from google.cloud import firestore
+from playwright.async_api import async_playwright
+
+CORE_DIR = pathlib.Path(__file__).resolve().parent
+CATALOG_PATH = CORE_DIR / "connector_catalog.json"
+CHECKER_BIN = CORE_DIR / "octo-connector-check"
+CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser()
+PROFILES_DIR = pathlib.Path(os.environ.get("OCTO_BROWSER_PROFILES", "~/.local/share/octo/browser-profiles")).expanduser()
+VIEWPORT_W = 1280
+VIEWPORT_H = 800
+SESSION_TIMEOUT_S = 600  # 10 minutes hard max
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _load_project_id() -> str:
+    cfg_path = pathlib.Path(os.environ.get("OCTO_CONFIG", str(CFG_DIR / "config.json"))).expanduser()
+    if cfg_path.is_file():
+        try:
+            proj = str(json.loads(cfg_path.read_text(encoding="utf-8")).get("project") or "").strip()
+            if proj:
+                return proj
+        except Exception:
+            pass
+    return os.environ.get("OCTO_PROJECT", "").strip()
+
+
+def _load_portals() -> dict[str, dict[str, Any]]:
+    portals: dict[str, dict[str, Any]] = {}
+    for p in (CATALOG_PATH, CFG_DIR / "connectors.json"):
+        if not p.is_file():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            items = raw.get("connectors") if isinstance(raw, dict) else raw
+            if isinstance(items, list):
+                for c in items:
+                    if isinstance(c, dict) and c.get("id") and str(c.get("mode", "")).lower() == "browser":
+                        cid = str(c["id"]).strip()
+                        portals[cid] = {**portals.get(cid, {}), **c}
+        except Exception:
+            pass
+    return portals
+
+
+def _wipe_session_doc(db: firestore.Client, sid: str) -> None:
+    ref = db.document(f"browser_sessions/{sid}")
+    try:
+        for sub in ref.collection("input").limit(200).stream():
+            sub.reference.delete()
+    except Exception:
+        pass
+    try:
+        ref.delete()
+    except Exception:
+        pass
+
+
+async def _run_session(db: firestore.Client, sid: str, doc: dict[str, Any]) -> None:
+    portal_id = str(doc.get("portal_id") or "").strip()
+    portals = _load_portals()
+    entry = portals.get(portal_id)
+    ref = db.document(f"browser_sessions/{sid}")
+
+    if not entry:
+        await asyncio.to_thread(ref.update, {"status": "error", "error": f"Portal '{portal_id}' nicht erlaubt/gefunden"})
+        await asyncio.sleep(5)
+        await asyncio.to_thread(_wipe_session_doc, db, sid)
+        return
+
+    login_url = str(entry.get("login_url") or "about:blank")
+    portal_name = str(entry.get("name") or portal_id)
+    pdir = PROFILES_DIR / portal_id
+    pdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(pdir, 0o700)
+
+    print(f"[browser-daemon] Starting isolated session {sid} for portal={portal_id}", flush=True)
+    await asyncio.to_thread(ref.update, {
+        "status": "active",
+        "portal_name": portal_name,
+        "width": VIEWPORT_W,
+        "height": VIEWPORT_H,
+        "updated_at": _utc_now(),
+    })
+
+    started = time.monotonic()
+    last_frame_ts = 0.0
+    last_frame_hash = 0
+    logged_in_detected = False
+
+    async with async_playwright() as pw:
+        ctx = None
+        try:
+            ctx = await pw.chromium.launch_persistent_context(
+                str(pdir),
+                channel="chrome",
+                headless=True,
+                viewport={"width": VIEWPORT_W, "height": VIEWPORT_H},
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                ],
+            )
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            try:
+                await page.goto(login_url, wait_until="domcontentloaded", timeout=20000)
+            except Exception as e:
+                print(f"[browser-daemon] goto warn ({portal_id}): {e}", flush=True)
+
+            while time.monotonic() - started < SESSION_TIMEOUT_S:
+                # 1) Check if user closed session
+                snap = await asyncio.to_thread(ref.get)
+                if not snap.exists:
+                    break
+                cur = snap.to_dict() or {}
+                if cur.get("status") in ("closing", "closed"):
+                    break
+
+                # 2) Process & IMMEDIATELY DELETE all ephemeral input commands (never log text!)
+                in_docs = await asyncio.to_thread(lambda: list(ref.collection("input").limit(30).stream()))
+                in_docs.sort(key=lambda s: str((s.to_dict() or {}).get("ts") or ""))
+                for s in in_docs:
+                    cmd = s.to_dict() or {}
+                    await asyncio.to_thread(s.reference.delete)
+                    ctype = str(cmd.get("type") or "").lower()
+                    try:
+                        if ctype == "click":
+                            x = max(0, min(VIEWPORT_W - 1, int(cmd.get("x") or 0)))
+                            y = max(0, min(VIEWPORT_H - 1, int(cmd.get("y") or 0)))
+                            await page.mouse.click(x, y)
+                        elif ctype == "type":
+                            txt = str(cmd.get("text") or "")[:300]
+                            if txt:
+                                await page.keyboard.type(txt, delay=12)
+                            if cmd.get("enter"):
+                                await page.keyboard.press("Enter")
+                        elif ctype == "key":
+                            key = str(cmd.get("key") or "")[:32]
+                            if key in ("Enter", "Tab", "Backspace", "Escape", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"):
+                                await page.keyboard.press(key)
+                        elif ctype == "scroll":
+                            dy = max(-900, min(900, int(cmd.get("dy") or 0)))
+                            await page.mouse.wheel(0, dy)
+                        elif ctype == "back":
+                            await page.go_back(timeout=5000)
+                        elif ctype == "reload":
+                            await page.reload(wait_until="domcontentloaded", timeout=10000)
+                        elif ctype == "close":
+                            cur["status"] = "closing"
+                            break
+                    except Exception:
+                        pass
+                if cur.get("status") == "closing":
+                    break
+
+                # 3) Push live viewport frame (~2.5 FPS max, only if changed)
+                now = time.monotonic()
+                if now - last_frame_ts >= 0.4:
+                    last_frame_ts = now
+                    try:
+                        jpg = await page.screenshot(type="jpeg", quality=68, full_page=False, timeout=5000)
+                        h = hash(jpg)
+                        cur_url = page.url or ""
+                        cur_title = ""
+                        try:
+                            cur_title = (await page.title())[:120]
+                        except Exception:
+                            pass
+                        # Simple login-success heuristic (left /login URL on same domain)
+                        if (
+                            not logged_in_detected
+                            and cur_url.startswith("http")
+                            and "/login" not in cur_url.lower()
+                            and "anmeld" not in cur_url.lower()
+                            and cur_url != login_url
+                        ):
+                            logged_in_detected = True
+                        if h != last_frame_hash:
+                            last_frame_hash = h
+                            b64 = base64.b64encode(jpg).decode("ascii")
+                            if len(b64) < 750_000:
+                                await asyncio.to_thread(ref.update, {
+                                    "frame_b64": b64,
+                                    "url": cur_url[:300],
+                                    "title": cur_title,
+                                    "logged_in_hint": logged_in_detected,
+                                    "updated_at": _utc_now(),
+                                })
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.18)
+        except Exception as e:
+            print(f"[browser-daemon] session error ({sid}): {e}", flush=True)
+            try:
+                await asyncio.to_thread(ref.update, {"status": "error", "error": str(e)[:200]})
+                await asyncio.sleep(3)
+            except Exception:
+                pass
+        finally:
+            if ctx is not None:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+
+    # Save last_login metadata in isolated profile & wipe session doc from Firestore
+    meta_path = pdir / "octo_session.json"
+    meta_path.write_text(
+        json.dumps({"id": portal_id, "last_login": _utc_now(), "logged_in_hint": logged_in_detected}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(meta_path, 0o600)
+    await asyncio.to_thread(_wipe_session_doc, db, sid)
+    print(f"[browser-daemon] Closed & wiped session {sid} (portal={portal_id})", flush=True)
+
+    # Refresh Radar traffic lights immediately (0 tokens)
+    if CHECKER_BIN.is_file():
+        await asyncio.to_thread(subprocess.run, [str(CHECKER_BIN)], check=False, timeout=25)
+
+
+async def main() -> None:
+    proj = _load_project_id()
+    db = firestore.Client(project=proj) if proj else firestore.Client()
+    print(f"[browser-daemon] Ready (project={proj or 'default'}, profiles={PROFILES_DIR})", flush=True)
+    while True:
+        try:
+            docs = await asyncio.to_thread(lambda: list(db.collection("browser_sessions").limit(5).stream()))
+            for snap in docs:
+                d = snap.to_dict() or {}
+                if d.get("status") == "starting":
+                    await _run_session(db, snap.id, d)
+        except Exception as e:
+            print(f"[browser-daemon] poll warn: {e}", flush=True)
+        await asyncio.sleep(1.5)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

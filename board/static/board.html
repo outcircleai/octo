@@ -1433,13 +1433,19 @@ async function loadAll(){
         const cls = st === "green" ? "gruen" : (st === "red" ? "rot" : "gelb");
         const dot = st === "green" ? "🟢" : (st === "red" ? "🔴" : "🟡");
         const modeTag = String(c.mode || "api").toUpperCase();
+        const openBtn = (modeTag === "BROWSER")
+          ? `<button type="button" class="btn small primary" style="flex:none" onclick="event.stopPropagation();openLiveBrowser('${esc(c.id)}','${esc(c.name||c.id)}')">🔑 Im Board öffnen</button>`
+          : "";
         rows.push(`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap">
-          <div style="min-width:0">
+          <div style="min-width:0;flex:1">
             <b>${dot} ${esc(c.name || c.id)}</b>
             <span class="job-chip" style="margin-left:5px;font-size:10px;padding:1px 5px">${esc(modeTag)}</span>
             <div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc(c.detail || "")}</div>
           </div>
-          <span class="zone ${cls}" style="flex:none">${st === "green" ? "OK" : (st === "red" ? "PRÜFEN" : "HINWEIS")}</span>
+          <span style="display:inline-flex;align-items:center;gap:6px;flex:none">
+            ${openBtn}
+            <span class="zone ${cls}">${st === "green" ? "OK" : (st === "red" ? "PRÜFEN" : "HINWEIS")}</span>
+          </span>
         </div>`);
       });
     } else if(schedDoc?.mail_status?.updated_at){
@@ -2779,7 +2785,146 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
   }
   btn.addEventListener("click", () => { if(ws){ stop(); if(info) info.textContent = ""; return; } startMic(); });
 })();
+// Live Embedded Browser Modal (CDP Screencast via core/octo-browser-daemon)
+let brSid = "", brTimer = null, brW = 1280, brH = 800;
+async function openLiveBrowser(portalId, portalName){
+  const m = document.getElementById("browser-modal");
+  if(!m) return;
+  document.getElementById("br-title").textContent = portalName || portalId;
+  document.getElementById("br-url").textContent = "Starte isoliertes Chrome-Profil auf VM…";
+  document.getElementById("br-status").textContent = "STARTET";
+  document.getElementById("br-status").className = "zone gelb";
+  document.getElementById("br-frame").style.display = "none";
+  document.getElementById("br-placeholder").style.display = "flex";
+  document.getElementById("br-placeholder").textContent = "⏳ Isolierter Browser startet (~3 Sek.)…";
+  m.hidden = false;
+  try{
+    const r = await fetch("/api/browser/start", {
+      method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({portal_id: portalId})
+    });
+    const d = await r.json();
+    if(!r.ok || !d.session_id) throw new Error(d.error || ("HTTP " + r.status));
+    brSid = d.session_id;
+    if(brTimer) clearInterval(brTimer);
+    brTimer = setInterval(pollLiveBrowser, 650);
+    pollLiveBrowser();
+  }catch(e){
+    document.getElementById("br-placeholder").textContent = "Fehler: " + e.message;
+  }
+}
+async function pollLiveBrowser(){
+  if(!brSid) return;
+  try{
+    const r = await fetch("/api/browser/" + encodeURIComponent(brSid), {cache: "no-store", credentials: "same-origin"});
+    if(!r.ok) return;
+    const d = await r.json();
+    if(d.status === "closed"){ closeLiveBrowser(false); return; }
+    if(d.status === "error"){
+      document.getElementById("br-placeholder").style.display = "flex";
+      document.getElementById("br-placeholder").textContent = "Fehler: " + (d.error || "Unbekannt");
+      return;
+    }
+    if(d.width) brW = d.width;
+    if(d.height) brH = d.height;
+    if(d.url) document.getElementById("br-url").textContent = d.url;
+    const stEl = document.getElementById("br-status");
+    if(d.logged_in_hint){
+      stEl.textContent = "✓ EINGELOGGT ERKANNT";
+      stEl.className = "zone gruen";
+    } else if(d.status === "active"){
+      stEl.textContent = "LIVE · ISOLATED";
+      stEl.className = "zone gruen";
+    }
+    if(d.frame_b64){
+      const img = document.getElementById("br-frame");
+      img.src = "data:image/jpeg;base64," + d.frame_b64;
+      img.style.display = "block";
+      document.getElementById("br-placeholder").style.display = "none";
+    }
+  }catch(_){}
+}
+async function sendBrowserInput(payload){
+  if(!brSid) return;
+  try{
+    await fetch("/api/browser/" + encodeURIComponent(brSid) + "/input", {
+      method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    });
+    setTimeout(pollLiveBrowser, 250);
+  }catch(_){}
+}
+function handleBrowserClick(ev){
+  const img = document.getElementById("br-frame");
+  if(!img || !brSid) return;
+  const rect = img.getBoundingClientRect();
+  if(!rect.width || !rect.height) return;
+  const x = Math.round(((ev.clientX - rect.left) / rect.width) * brW);
+  const y = Math.round(((ev.clientY - rect.top) / rect.height) * brH);
+  sendBrowserInput({type: "click", x, y});
+}
+function handleBrowserWheel(ev){
+  if(!brSid) return;
+  ev.preventDefault();
+  sendBrowserInput({type: "scroll", dy: Math.round(ev.deltaY)});
+}
+function sendBrowserText(ev){
+  ev.preventDefault();
+  const inp = document.getElementById("br-type-input");
+  const txt = inp ? inp.value : "";
+  if(!txt) return;
+  const enter = !!document.getElementById("br-type-enter")?.checked;
+  inp.value = "";
+  sendBrowserInput({type: "type", text: txt, enter});
+}
+function toggleBrowserMask(chk){
+  const inp = document.getElementById("br-type-input");
+  if(inp) inp.type = chk.checked ? "password" : "text";
+}
+async function closeLiveBrowser(notify = true){
+  const sid = brSid;
+  brSid = "";
+  if(brTimer){ clearInterval(brTimer); brTimer = null; }
+  const m = document.getElementById("browser-modal");
+  if(m) m.hidden = true;
+  if(notify && sid){
+    fetch("/api/browser/" + encodeURIComponent(sid) + "/close", {method: "POST", credentials: "same-origin"}).catch(() => {});
+  }
+  setTimeout(loadAll, 1500);
+}
 </script>
+<div id="browser-modal" hidden style="position:fixed;inset:0;z-index:9990;background:rgba(15,23,42,.72);align-items:center;justify-content:center;padding:14px">
+<style>#browser-modal:not([hidden]){display:flex}</style>
+  <div style="background:var(--card);border:2px solid var(--ink);border-radius:8px;width:min(1080px,96vw);max-height:94dvh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 60px rgba(0,0,0,.4)">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border-bottom:1.5px solid var(--ink);flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0">
+        <b id="br-title" style="font-size:14px">Portal</b>
+        <span id="br-status" class="zone gelb">STARTET</span>
+        <span id="br-url" style="font-family:var(--mono);font-size:11px;color:var(--muted);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px">
+        <button type="button" class="btn small" onclick="sendBrowserInput({type:'back'})" title="Zurück">←</button>
+        <button type="button" class="btn small" onclick="sendBrowserInput({type:'reload'})" title="Neu laden">↻</button>
+        <button type="button" class="btn small primary" onclick="closeLiveBrowser(true)">✓ Fertig &amp; Schließen</button>
+      </div>
+    </div>
+    <div style="position:relative;flex:1;min-height:360px;background:#0f172a;display:flex;align-items:center;justify-content:center;overflow:hidden" onwheel="handleBrowserWheel(event)">
+      <div id="br-placeholder" style="color:#cbd5e1;font-family:var(--mono);font-size:13px;padding:24px;text-align:center">⏳ Startet…</div>
+      <img id="br-frame" alt="Live Browser" onclick="handleBrowserClick(event)" style="display:none;max-width:100%;max-height:72dvh;cursor:pointer;user-select:none" />
+    </div>
+    <form onsubmit="sendBrowserText(event)" style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-top:1px solid var(--line);background:var(--bg);flex-wrap:wrap">
+      <span style="font-family:var(--mono);font-size:10.5px;color:var(--muted)" title="Eingaben werden sofort nach Ausführung gelöscht und nie geloggt">🔒 Ephemer:</span>
+      <input id="br-type-input" type="password" autocomplete="off" placeholder="Erst ins Feld oben klicken, dann hier Text/PIN tippen + Senden…" style="flex:1;min-width:200px;padding:6px 9px;border:1px solid var(--line);border-radius:5px;font-size:13px" />
+      <label style="font-size:11.5px;display:inline-flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" checked onchange="toggleBrowserMask(this)" /> Verdecken</label>
+      <label style="font-size:11.5px;display:inline-flex;align-items:center;gap:4px;cursor:pointer"><input id="br-type-enter" type="checkbox" checked /> + Enter</label>
+      <button type="button" class="btn small" onclick="sendBrowserInput({type:'key',key:'Tab'})">Tab</button>
+      <button type="button" class="btn small" onclick="sendBrowserInput({type:'key',key:'Backspace'})">⌫</button>
+      <button type="submit" class="btn small primary">Tippen</button>
+    </form>
+  </div>
+</div>
 <div id="live-toast" class="live-toast" hidden></div>
 </body>
 </html>
