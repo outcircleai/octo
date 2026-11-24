@@ -2,16 +2,19 @@
   if (window.__octoBridgeLoaded) return;
   window.__octoBridgeLoaded = true;
 
-  let active = false, timer = null, cfg = null, startedAt = 0;
+  let active = false, timer = null, cfg = null, startedAt = 0, busy = false;
   const MAX_MS = 15 * 60 * 1000;
-  const CRITICAL_RX = /\b(delete|löschen|entfernen|remove|pay|bezahlen|kaufen|purchase|submit|senden|abschicken|save|speichern|erstellen|create|grant|admin|confirm|bestätigen)\b/i;
+  // Hard irreversible boundaries (ALWAYS require confirmation)
+  const HARD_BOUNDARY_RX = /\b(delete|löschen|entfernen|remove|pay|bezahlen|kaufen|purchase|überweisen|transfer|send money|geld senden)\b/i;
+  // Strict mode additionally confirms save/create/submit
+  const STRICT_RX = /\b(save|speichern|create|erstellen|submit|senden|abschicken|confirm|bestätigen|grant)\b/i;
 
   function removeBanner() {
     const el = document.getElementById("__octo_bridge_banner");
     if (el) el.remove();
   }
 
-  function showBanner(host) {
+  function showBanner(host, mode) {
     removeBanner();
     const b = document.createElement("div");
     b.id = "__octo_bridge_banner";
@@ -22,7 +25,7 @@
       "display:flex", "align-items:center", "gap:8px", "box-shadow:0 10px 30px rgba(0,0,0,.35)"
     ].join(";");
     const txt = document.createElement("span");
-    txt.textContent = `🔴 Octo aktiv (${host})`;
+    txt.textContent = `🔴 Octo ${mode === "auto" ? "⚡Auto" : "🛡️Streng"} (${host})`;
     const btn = document.createElement("button");
     btn.textContent = "Stopp";
     btn.style.cssText = "background:#e11d48;color:#fff;border:none;border-radius:4px;padding:3px 8px;font:700 11px Inter,sans-serif;cursor:pointer";
@@ -36,7 +39,8 @@
     const els = document.querySelectorAll("a, button, input, textarea, select, [role='button']");
     let idx = 0;
     for (const el of els) {
-      if (idx >= 120) break;
+      if (idx >= 140) break;
+      if (el.closest("#__octo_bridge_banner")) continue;
       const rect = el.getBoundingClientRect();
       if (!rect.width || !rect.height) continue;
       if (rect.bottom < 0 || rect.top > window.innerHeight + 600) continue;
@@ -70,7 +74,7 @@
     };
   }
 
-  async function execCmd(cmd) {
+  async function execSingle(cmd) {
     if (!cmd || !cmd.type) return { ok: true };
     if (location.hostname !== cfg.lockedHost) {
       return { ok: false, error: `Domain-Lock verletzt (${location.hostname} != ${cfg.lockedHost})` };
@@ -83,15 +87,20 @@
       return { ok: true, snapshot: takeSnapshot() };
     }
     if (cmd.type === "scroll") {
-      window.scrollBy({ top: Number(cmd.dy || 400), behavior: "smooth" });
+      window.scrollBy({ top: Number(cmd.dy || 400), behavior: "instant" });
       return { ok: true, scrollY: Math.round(window.scrollY) };
+    }
+    if (cmd.type === "wait") {
+      await new Promise((r) => setTimeout(r, Math.min(3000, Math.max(100, Number(cmd.ms || 400)))));
+      return { ok: true };
     }
     if (cmd.type === "click") {
       const el = document.querySelector(`[data-octo-id="${CSS.escape(String(cmd.id || ""))}"]`);
       if (!el) return { ok: false, error: "Element nicht gefunden: " + cmd.id };
       const lbl = (el.innerText || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 60);
-      if (CRITICAL_RX.test(lbl)) {
-        const ok = window.confirm(`Octo möchte klicken auf:\n„${lbl}“\n\nErlauben?`);
+      const needConfirm = HARD_BOUNDARY_RX.test(lbl) || (cfg.mode === "strict" && STRICT_RX.test(lbl));
+      if (needConfirm) {
+        const ok = window.confirm(`Octo Sicherheits-Stopp:\nKlick auf „${lbl}“ erlauben?`);
         if (!ok) return { ok: false, error: "Vom Nutzer abgelehnt" };
       }
       el.scrollIntoView({ block: "center", behavior: "instant" });
@@ -112,18 +121,30 @@
     return { ok: false, error: "Unbekannter Befehl: " + cmd.type };
   }
 
+  async function execCmd(cmd) {
+    if (cmd && cmd.type === "batch" && Array.isArray(cmd.actions)) {
+      const results = [];
+      for (const act of cmd.actions.slice(0, 10)) {
+        const r = await execSingle(act);
+        results.push(r);
+        if (!r.ok) return { ok: false, error: r.error, steps: results };
+        await new Promise((res) => setTimeout(res, 120));
+      }
+      await new Promise((res) => setTimeout(res, 350));
+      return { ok: true, steps: results, snapshot: takeSnapshot() };
+    }
+    return execSingle(cmd);
+  }
+
   async function pollOnce(lastResult = null) {
-    if (!active || !cfg) return;
+    if (!active || !cfg || (busy && !lastResult)) return;
     if (Date.now() - startedAt > MAX_MS) {
       window.__octoStopBridge();
       return;
     }
+    busy = true;
     try {
-      const body = {
-        url: location.href,
-        host: location.hostname,
-        title: document.title,
-      };
+      const body = { url: location.href, host: location.hostname, title: document.title };
       if (lastResult) body.result = lastResult;
       const resp = await new Promise((resolve) => {
         chrome.runtime.sendMessage(
@@ -147,16 +168,17 @@
         if (active) await pollOnce(res);
       }
     } catch (_) {}
+    finally { busy = false; }
   }
 
   window.__octoStartBridge = (c) => {
     cfg = c;
     active = true;
     startedAt = Date.now();
-    showBanner(c.lockedHost);
+    showBanner(c.lockedHost, c.mode || "auto");
     if (timer) clearInterval(timer);
     pollOnce({ ok: true, snapshot: takeSnapshot(), cmd_id: "init" });
-    timer = setInterval(() => pollOnce(null), 1200);
+    timer = setInterval(() => pollOnce(null), 350);
   };
 
   window.__octoStopBridge = () => {

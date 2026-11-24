@@ -4,29 +4,38 @@
   <meta charset="UTF-8" />
   <title>Octo Chrome Bridge</title>
   <style>
-    body { margin: 0; padding: 14px; width: 320px; font-family: Inter, system-ui, sans-serif; background: #f8f9fa; color: #111827; }
+    body { margin: 0; padding: 14px; width: 325px; font-family: Inter, system-ui, sans-serif; background: #f8f9fa; color: #111827; }
     h1 { margin: 0 0 4px; font-size: 15px; font-weight: 800; display: flex; align-items: center; justify-content: space-between; }
-    .sub { font-size: 11.5px; color: #6b7280; margin-bottom: 12px; line-height: 1.35; }
+    .sub { font-size: 11.5px; color: #6b7280; margin-bottom: 10px; line-height: 1.35; }
     label { display: block; font-family: ui-monospace, monospace; font-size: 10px; font-weight: 800; text-transform: uppercase; color: #6b7280; margin: 8px 0 3px; }
-    input { width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1.5px solid #d1d5db; border-radius: 6px; font-size: 12.5px; background: #fff; }
+    input[type="url"], input[type="password"] { width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1.5px solid #d1d5db; border-radius: 6px; font-size: 12.5px; background: #fff; }
+    input[readonly] { background: #f3f4f6; color: #374151; border-color: #e5e7eb; }
     input:focus { outline: none; border-color: #111827; }
+    .mode-box { margin-top: 10px; padding: 8px 10px; background: #fff; border: 1px solid #e5e7eb; border-radius: 6px; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+    .mode-box label { display: flex; align-items: center; gap: 6px; margin: 0; font-family: Inter, sans-serif; font-size: 12px; font-weight: 600; text-transform: none; color: #111827; cursor: pointer; }
     .row { display: flex; gap: 6px; margin-top: 12px; }
     button { flex: 1; padding: 8px 10px; border-radius: 6px; border: 1.5px solid #111827; font-size: 12.5px; font-weight: 700; cursor: pointer; background: #fff; color: #111827; }
     button.primary { background: #111827; color: #fff; }
     button.danger { background: #e11d48; border-color: #e11d48; color: #fff; }
     .status { margin-top: 10px; padding: 8px 10px; border-radius: 6px; font-size: 12px; background: #fff; border: 1px solid #e5e7eb; line-height: 1.35; }
-    .guard { margin-top: 10px; font-size: 11px; color: #4b5563; line-height: 1.35; }
+    .guard { margin-top: 8px; font-size: 10.5px; color: #4b5563; line-height: 1.35; }
   </style>
 </head>
 <body>
-  <h1>Octo<span style="color:#e11d48">.</span> Bridge <span style="font-family:monospace;font-size:10px;color:#6b7280">activeTab</span></h1>
-  <div class="sub">Verbindet <b>nur diesen einen aktiven Tab</b> (Domain-Lock · 15 Min. Auto-Stopp · keine Passwortfelder).</div>
+  <h1>Octo<span style="color:#e11d48">.</span> Bridge <span style="font-family:monospace;font-size:10px;color:#6b7280">v1.1 · activeTab</span></h1>
+  <div class="sub">Verbindet <b>nur diesen einen aktiven Tab</b> (Domain-Lock · 15 Min. Limit · keine Passwortfelder).</div>
 
-  <label for="boardUrl">Octo Board URL</label>
+  <label for="boardUrl">Octo Board URL <span id="urlLockTag" style="color:#15803d"></span></label>
   <input id="boardUrl" type="url" placeholder="https://octo.example.com" />
 
   <label for="pairCode">Pairing-Code (aus 4. RADAR)</label>
   <input id="pairCode" type="password" placeholder="ext-xxxx:token..." />
+
+  <div class="mode-box">
+    <label><input type="radio" name="octoMode" value="auto" checked /> ⚡ Auto-Navigation (klickt frei durch; Stopp nur bei Löschen/Bezahlen)</label>
+    <label><input type="radio" name="octoMode" value="strict" /> 🛡️ Streng (jeder Save/Submit/Create fragt nach)</label>
+    <div id="trustBadge" style="font-size:11px;color:#15803d;display:none"></div>
+  </div>
 
   <div class="row">
     <button id="btnConnect" class="primary" type="button">🔗 Tab freigeben</button>
@@ -34,7 +43,7 @@
   </div>
 
   <div id="status" class="status">Bereit — kein Tab verbunden.</div>
-  <div class="guard">🔒 Keine anderen Tabs sichtbar · Kritische Klicks (Löschen/Senden/Bezahlen/Speichern) verlangen deine Bestätigung im Tab.</div>
+  <div class="guard">🔒 Keine anderen Tabs sichtbar · Löschen, Bezahlen &amp; Überweisen verlangen immer deine Bestätigung.</div>
   <script src="popup.js"></script>
 </body>
 </html>

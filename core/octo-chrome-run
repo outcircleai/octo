@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Octo Fast Browser Navigation Runner (uses lightweight gemini-4-hydrogen-low + batch actions).
+
+Drives a user-approved Octo Chrome Bridge tab at high speed (~1s per step, multi-action
+batches) instead of invoking heavy reasoning models for routine DOM clicking/filling.
+
+Usage:
+  octo-chrome-run "Lege eine neue GA4 Property namens example.com an" --max-steps 8
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+from google.cloud import firestore
+
+CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser()
+FAST_MODEL = os.environ.get("OCTO_CHROME_NAV_MODEL", "gemini-4-hydrogen-low")
+
+
+def _load_project() -> str:
+    p = pathlib.Path(os.environ.get("OCTO_CONFIG", str(CFG_DIR / "config.json"))).expanduser()
+    if p.is_file():
+        try:
+            proj = str(json.loads(p.read_text(encoding="utf-8")).get("project") or "").strip()
+            if proj:
+                return proj
+        except Exception:
+            pass
+    return os.environ.get("OCTO_PROJECT", "").strip()
+
+
+def _send_and_wait(db: firestore.Client, sid: str, cmd: dict, timeout_s: float = 20.0) -> dict:
+    cid = "cmd-" + uuid.uuid4().hex[:10]
+    cmd["cmd_id"] = cid
+    cmd["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S.%fZ", time.gmtime())
+    ref = db.document(f"ext_sessions/{sid}")
+    ref.collection("cmds").document(cid).set(cmd)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        snap = ref.get()
+        if not snap.exists:
+            return {"ok": False, "error": "Session beendet"}
+        lr = (snap.to_dict() or {}).get("last_result") or {}
+        if lr.get("cmd_id") == cid:
+            return lr
+        time.sleep(0.2)
+    return {"ok": False, "error": "Timeout"}
+
+
+def _plan_next(goal: str, snap: dict, history: list[str]) -> dict:
+    agy_bin = os.environ.get("AGY_BIN") or shutil.which("agy") or str(pathlib.Path.home() / ".local" / "bin" / "agy")
+    compact_els = [
+        {"id": e["id"], "tag": e["tag"], "label": e.get("label", ""), "val": e.get("val")}
+        for e in (snap.get("elements") or [])[:90]
+    ]
+    prompt = (
+        "Du bist ein schneller DOM-Navigations-Agent. Führe das Ziel in möglichst wenigen Batch-Schritten aus.\n"
+        f"ZIEL: {goal}\n"
+        f"AKTUELLE SEITE: {snap.get('url')} | {snap.get('title')}\n"
+        f"HEADINGS: {json.dumps(snap.get('headings') or [], ensure_ascii=False)}\n"
+        f"BISHERIGE SCHRITTE: {json.dumps(history[-6:], ensure_ascii=False)}\n"
+        f"SICHTBARE ELEMENTE: {json.dumps(compact_els, ensure_ascii=False)}\n\n"
+        "Antworte NUR mit JSON:\n"
+        '{"done": false, "summary": "kurz", "actions": [{"type": "fill", "id": "o6", "value": "..."}, {"type": "click", "id": "o11"}]}\n'
+        "Wenn das Ziel erreicht ist oder menschliche Eingabe nötig ist: {\"done\": true, \"summary\": \"Ergebnis / Grund\", \"actions\": []}"
+    )
+    res = subprocess.run(
+        [agy_bin, "-p", prompt, "--model", FAST_MODEL, "--output-format", "json", "--disable-slash-commands", "--print-timeout", "25s"],
+        capture_output=True, text=True, timeout=35, check=False,
+    )
+    raw = (res.stdout or "").strip()
+    try:
+        outer = json.loads(raw)
+        if isinstance(outer, dict) and outer.get("response"):
+            raw = str(outer["response"])
+    except Exception:
+        pass
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
+    s, e = raw.find("{"), raw.rfind("}")
+    if s != -1 and e > s:
+        return json.loads(raw[s : e + 1])
+    return {"done": True, "summary": "Konnte nächsten Schritt nicht parsen", "actions": []}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Fast DOM navigation runner on Octo Chrome Bridge")
+    ap.add_argument("goal", help="Natural-language task to perform in the connected tab")
+    ap.add_argument("--max-steps", type=int, default=8)
+    args = ap.parse_args()
+
+    proj = _load_project()
+    db = firestore.Client(project=proj) if proj else firestore.Client()
+    docs = [s for s in db.collection("ext_sessions").limit(10).stream() if (s.to_dict() or {}).get("status") == "active"]
+    if not docs:
+        print("Kein aktiver Chrome-Bridge-Tab verbunden.", file=sys.stderr)
+        return 1
+    docs.sort(key=lambda s: str((s.to_dict() or {}).get("updated_at") or ""), reverse=True)
+    sid = docs[0].id
+
+    history: list[str] = []
+    cur = _send_and_wait(db, sid, {"type": "snapshot"})
+    snap = cur.get("snapshot") or {}
+
+    for step in range(1, args.max_steps + 1):
+        plan = _plan_next(args.goal, snap, history)
+        print(f"[step {step}] {plan.get('summary', '')}", flush=True)
+        if plan.get("done") or not plan.get("actions"):
+            print("DONE:", plan.get("summary", ""))
+            return 0
+        res = _send_and_wait(db, sid, {"type": "batch", "actions": plan["actions"]})
+        history.append(f"{plan.get('summary','')} -> ok={res.get('ok')}")
+        if not res.get("ok"):
+            print("STOPPED:", res.get("error", "Fehler"), file=sys.stderr)
+            return 1
+        snap = res.get("snapshot") or (_send_and_wait(db, sid, {"type": "snapshot"}).get("snapshot") or {})
+    print("Max steps reached.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

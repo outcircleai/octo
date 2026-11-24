@@ -28,7 +28,18 @@ SEC=$(cat "$SDIR/session_secret")
 
 echo "==> Building page ($INSTANCE)"; echo "    official address (CANONICAL_URL): ${CANON:-none: no redirect}"
 if [[ -d "../modules/chrome-bridge/extension" ]]; then
-  python3 -I -c "import os, zipfile; z=zipfile.ZipFile('static/octo-chrome-bridge.zip','w',zipfile.ZIP_DEFLATED); [z.write(os.path.join(r,f), os.path.relpath(os.path.join(r,f),'../modules/chrome-bridge/extension')) for r,_,fs in os.walk('../modules/chrome-bridge/extension') for f in fs]; z.close()"
+  CANON="$CANON" python3 -I - <<'PY'
+import json, os, zipfile
+z = zipfile.ZipFile("static/octo-chrome-bridge.zip", "w", zipfile.ZIP_DEFLATED)
+for r, _, fs in os.walk("../modules/chrome-bridge/extension"):
+    for f in fs:
+        p = os.path.join(r, f)
+        z.write(p, os.path.relpath(p, "../modules/chrome-bridge/extension"))
+canon = (os.environ.get("CANON") or "").strip().rstrip("/")
+if canon:
+    z.writestr("config.json", json.dumps({"boardUrl": canon}, indent=2) + "\n")
+z.close()
+PY
 fi
 CONF="$CONF" python3 -I - <<'PY'
 import json, os, html, re
