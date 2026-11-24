@@ -6,6 +6,7 @@ board/static/media/
 board/static/avatar-*.png
 board/static/mermaid.min.js
 board/static/octo-chrome-bridge.zip
+modules/chrome-bridge/vm-extension/vm_config.json
 modules/meeting/.live_token
 modules/meeting/avatar-*.png
 modules/meeting/avatar-*.mp4

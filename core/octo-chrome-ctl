@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Octo Core CLI — Drive a user-approved Chrome tab via Octo Chrome Bridge.
+"""Octo Core CLI — Drive either the 24/7 VM Chrome Manager (localhost ~20ms) or a paired laptop tab.
 
 Usage:
   octo-chrome-ctl status
-  octo-chrome-ctl snapshot
-  octo-chrome-ctl click <octo_id>
-  octo-chrome-ctl fill <octo_id> "<text>"
-  octo-chrome-ctl scroll <dy>
+  octo-chrome-ctl tabs
+  octo-chrome-ctl open <https://url>
+  octo-chrome-ctl switch <tab_id>
+  octo-chrome-ctl close <tab_id>
+  octo-chrome-ctl snapshot [tab_id]
+  octo-chrome-ctl click <octo_id> [tab_id]
+  octo-chrome-ctl fill <octo_id> "<text>" [tab_id]
+  octo-chrome-ctl scroll <dy> [tab_id]
   octo-chrome-ctl stop
 """
 from __future__ import annotations
@@ -17,11 +21,35 @@ import os
 import pathlib
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 from google.cloud import firestore
 
 CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser()
+VM_BRIDGE_URL = f"http://127.0.0.1:{os.environ.get('OCTO_VM_CHROME_PORT', '8792')}"
+VM_TOKEN_FILE = CFG_DIR / "vm-chrome.token"
+
+
+def _vm_exec(payload: dict) -> dict | None:
+    if not VM_TOKEN_FILE.is_file():
+        return None
+    tok = VM_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    try:
+        h = json.loads(urllib.request.urlopen(f"{VM_BRIDGE_URL}/health", timeout=1.5).read().decode())
+        if not h.get("extension_connected"):
+            return None
+        req = urllib.request.Request(
+            f"{VM_BRIDGE_URL}/exec",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Octo-VM-Token": tok},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=22) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
 
 
 def _load_project() -> str:
@@ -65,31 +93,47 @@ def _send_and_wait(db: firestore.Client, sid: str, cmd: dict, timeout_s: float =
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Control a user-approved Octo Chrome Bridge tab")
-    ap.add_argument("cmd", choices=("status", "snapshot", "click", "fill", "scroll", "stop"))
+    ap = argparse.ArgumentParser(description="Control Octo VM Chrome (24/7) or paired laptop Chrome tab")
+    ap.add_argument("cmd", choices=("status", "tabs", "open", "switch", "close", "snapshot", "click", "fill", "scroll", "stop"))
     ap.add_argument("arg1", nargs="?", default="")
     ap.add_argument("arg2", nargs="?", default="")
+    ap.add_argument("--tab", default="")
     args = ap.parse_args()
 
-    proj = _load_project()
-    db = firestore.Client(project=proj) if proj else firestore.Client()
-    sid, doc = _get_active_session(db)
-    if not sid:
-        print("Kein aktiver Chrome-Bridge-Tab verbunden. Im Board unter 4. RADAR Pairing-Code erzeugen.", file=sys.stderr)
-        return 1
-
-    if args.cmd == "status":
-        print(json.dumps({"sid": sid, "host": doc.get("host"), "url": doc.get("url"), "title": doc.get("title"), "updated_at": doc.get("updated_at")}, ensure_ascii=False, indent=2))
-        return 0
-
     payload: dict = {"type": args.cmd}
-    if args.cmd == "click":
+    if args.tab:
+        payload["tab_id"] = args.tab
+    if args.cmd == "open":
+        payload["url"] = args.arg1
+    elif args.cmd in ("switch", "close"):
+        payload["tab_id"] = args.arg1
+    elif args.cmd == "click":
         payload["id"] = args.arg1
     elif args.cmd == "fill":
         payload["id"] = args.arg1
         payload["value"] = args.arg2
     elif args.cmd == "scroll":
         payload["dy"] = int(args.arg1 or "450")
+
+    # 1) Prefer 24/7 local VM Chrome Manager (~20ms, multi-tab)
+    vm_res = _vm_exec({"type": "tabs"} if args.cmd == "status" else payload)
+    if vm_res is not None:
+        if args.cmd == "status":
+            vm_res = {"mode": "vm-chrome-24x7", **vm_res}
+        print(json.dumps(vm_res, ensure_ascii=False, indent=2))
+        return 0 if vm_res.get("ok") else 1
+
+    # 2) Fallback: paired laptop Chrome tab (Firestore ext_sessions)
+    proj = _load_project()
+    db = firestore.Client(project=proj) if proj else firestore.Client()
+    sid, doc = _get_active_session(db)
+    if not sid:
+        print("Weder VM-Chrome noch Laptop-Chrome-Bridge verbunden.", file=sys.stderr)
+        return 1
+
+    if args.cmd == "status":
+        print(json.dumps({"mode": "laptop-bridge", "sid": sid, "host": doc.get("host"), "url": doc.get("url"), "title": doc.get("title"), "updated_at": doc.get("updated_at")}, ensure_ascii=False, indent=2))
+        return 0
 
     res = _send_and_wait(db, sid, payload)
     print(json.dumps(res, ensure_ascii=False, indent=2))
