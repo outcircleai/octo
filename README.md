@@ -6,16 +6,16 @@
 - **Work-Driven Goals & Earned Autonomy:** Harmless, reversible routines earn On-the-Loop Autopilot after **5/5** clean approvals; new situations & external sends/payments stay **Human-in-the-Loop (1-Click)**.
 - **2-Stage Card Quality Gate (`core/octo-post-card`):** Deterministic hard-check + AI self-review (`PASS / REWRITE / BLOCK`) before any card reaches your screen.
 - **Agentic Goal Wizard:** Click `🎯 + Neues Goal starten` in the board chat (or run `octo-setup add-goal`) to create work-driven goals without manual cron setup.
-- **Live Meeting Companion (`meeting/` + `/meeting`):** Swiss-style live audio transcription, animated 3-slide visual deck (Mermaid architecture with hover examples, 2×2 priority matrix, ROI/KPIs, roadmap, executive 1-pager), real-time voice co-pilot (Deepgram Voice Agent + tool routing), strict `PRIVATE` vs. `EXTERNAL` scope isolation, and optional Teams Web joiner.
+- **Opt-In App Modules (`modules/`):** Core stays minimal by default (`enabled_modules: []`). Optional apps like **`modules/meeting/`** (Live Meeting Companion with 3-slide animated Mermaid deck & voice co-pilot) are enabled only when listed in `enabled_modules`.
 - **Clean Core ↔ Private Separation:** Zero company-specific logic in this repo. Runtime state lives outside the repo in `~/.local/share/octo/workspace` and `~/.config/octo/<instance>.json`.
 
 ## Repository Layout
 
 ```text
 octo/
-├── board/      # Cloud Run + Firestore web board (app.py, static/board.html, static/meeting.html, deploy.sh, Dockerfile)
+├── board/      # Cloud Run + Firestore web board (app.py, static/board.html, optional module blueprints, deploy.sh)
 ├── core/       # Agent engine (octo-setup, octo-chat-daemon, octo-queue-worker, octo-post-card, octo-goal-check, octo-schedule-view, octo-store, octo-guard)
-├── meeting/    # Live Meeting Companion backend (server.py, architect.py, renderer.py, audio_bridge.py, teams_joiner.py)
+├── modules/    # Optional opt-in Octo apps (e.g. modules/meeting/ — off by default)
 ├── config/     # Minimal neutral instance config template (octo.example.json)
 ├── tests/      # OSS cleanliness & anti-leak tests (test_oss_clean.py)
 ├── .githooks/  # Pre-commit & pre-push neutrality guards

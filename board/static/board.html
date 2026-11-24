@@ -296,7 +296,7 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
         <span class="live-pill"><span class="live-dot" id="hdr-dot"></span><span id="hdr-status">LIVE</span></span>
       </div>
       <div class="hdr-right">
-        <a href="/meeting" style="font-family:var(--mono);font-size:11px;font-weight:800;padding:4px 9px;border:1.5px solid var(--ink);border-radius:5px;text-decoration:none;color:var(--ink);background:var(--card)" title="Live-Companion öffnen">🎙️ Meeting</a>
+        <a id="nav-meeting-btn" href="/meeting" hidden style="font-family:var(--mono);font-size:11px;font-weight:800;padding:4px 9px;border:1.5px solid var(--ink);border-radius:5px;text-decoration:none;color:var(--ink);background:var(--card)" title="Live-Companion öffnen">🎙️ Meeting</a>
         <span class="hdr-meta" id="hdr-meta">Modell: Gemini (wechselbar)</span>
         <div class="lang-sw" role="group" aria-label="Language">
           <button type="button" data-set-lang="en">EN</button>
@@ -930,6 +930,8 @@ async function loadAll(){
   ]);
   if(boardCfg && Array.isArray(boardCfg.enabled_modules)){
     window.__enabledMods = new Set(boardCfg.enabled_modules);
+    const mtgBtn = $("#nav-meeting-btn");
+    if(mtgBtn) mtgBtn.hidden = !window.__enabledMods.has("meeting");
   }
   const jobsDoc = null, zielDoc = null, regDoc = null;
   if(boardCfg && Array.isArray(boardCfg.stopps) && boardCfg.stopps.length){

@@ -1,0 +1,12 @@
+{
+  "id": "meeting",
+  "name": "Octo Live Meeting Companion",
+  "version": "1.0.0",
+  "opt_in": true,
+  "enable_config": "enabled_modules: [\"meeting\"]",
+  "route": "/meeting",
+  "blueprint": "board/mod_meeting.py",
+  "systemd_unit": "meeting-bot.service",
+  "required_env": ["DEEPGRAM_API_KEY", "OCTO_PROJECT"],
+  "optional_env": ["OCTO_BOARD_URL", "OCTO_OWNER_NAME", "OCTO_ORG_NAME", "OCTO_COPILOT_NAME"]
+}

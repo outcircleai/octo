@@ -37,6 +37,7 @@ class TestOssClean(unittest.TestCase):
         rules = _load_local_rules()
         targets = [
             REPO / "board/app.py",
+            REPO / "board/mod_meeting.py",
             REPO / "config/octo.example.json",
             *sorted(
                 p for p in (REPO / "board/static").glob("*.html")
@@ -46,7 +47,7 @@ class TestOssClean(unittest.TestCase):
                 p for p in (REPO / "core").glob("octo-*")
                 if p.name != "octo-guard"
             ),
-            *sorted((REPO / "meeting").glob("*.py")),
+            *sorted((REPO / "modules/meeting").glob("*.py")),
         ]
         self.assertGreaterEqual(len(targets), 7, "Expected core scripts to be present in repo")
         leaks = []

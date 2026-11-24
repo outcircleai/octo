@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/octo/meeting
+WorkingDirectory=%h/octo/modules/meeting
 EnvironmentFile=%h/.config/octo/meeting-bot.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=%h/.local/share/octo/venv/bin/python server.py
