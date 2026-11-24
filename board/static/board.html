@@ -2786,17 +2786,19 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
   btn.addEventListener("click", () => { if(ws){ stop(); if(info) info.textContent = ""; return; } startMic(); });
 })();
 // Live Embedded Browser Modal (CDP Screencast via core/octo-browser-daemon)
-let brSid = "", brTimer = null, brW = 1280, brH = 800;
+let brSid = "", brTimer = null, brW = 1024, brH = 640, brSeq = 0, brPollBusy = false;
+let brWheelSum = 0, brWheelTimer = null;
 async function openLiveBrowser(portalId, portalName){
   const m = document.getElementById("browser-modal");
   if(!m) return;
+  brSeq = 0; brWheelSum = 0;
   document.getElementById("br-title").textContent = portalName || portalId;
   document.getElementById("br-url").textContent = "Starte isoliertes Chrome-Profil auf VM…";
   document.getElementById("br-status").textContent = "STARTET";
   document.getElementById("br-status").className = "zone gelb";
   document.getElementById("br-frame").style.display = "none";
   document.getElementById("br-placeholder").style.display = "flex";
-  document.getElementById("br-placeholder").textContent = "⏳ Isolierter Browser startet (~3 Sek.)…";
+  document.getElementById("br-placeholder").textContent = "⏳ Isolierter Browser startet (~2 Sek.)…";
   m.hidden = false;
   try{
     const r = await fetch("/api/browser/start", {
@@ -2808,24 +2810,27 @@ async function openLiveBrowser(portalId, portalName){
     if(!r.ok || !d.session_id) throw new Error(d.error || ("HTTP " + r.status));
     brSid = d.session_id;
     if(brTimer) clearInterval(brTimer);
-    brTimer = setInterval(pollLiveBrowser, 650);
+    brTimer = setInterval(pollLiveBrowser, 260);
     pollLiveBrowser();
   }catch(e){
     document.getElementById("br-placeholder").textContent = "Fehler: " + e.message;
   }
 }
 async function pollLiveBrowser(){
-  if(!brSid) return;
+  if(!brSid || brPollBusy) return;
+  brPollBusy = true;
   try{
-    const r = await fetch("/api/browser/" + encodeURIComponent(brSid), {cache: "no-store", credentials: "same-origin"});
+    const r = await fetch("/api/browser/" + encodeURIComponent(brSid) + "?since=" + brSeq, {cache: "no-store", credentials: "same-origin"});
     if(!r.ok) return;
     const d = await r.json();
     if(d.status === "closed"){ closeLiveBrowser(false); return; }
+    if(d.unchanged) return;
     if(d.status === "error"){
       document.getElementById("br-placeholder").style.display = "flex";
       document.getElementById("br-placeholder").textContent = "Fehler: " + (d.error || "Unbekannt");
       return;
     }
+    if(d.frame_seq) brSeq = d.frame_seq;
     if(d.width) brW = d.width;
     if(d.height) brH = d.height;
     if(d.url) document.getElementById("br-url").textContent = d.url;
@@ -2844,6 +2849,7 @@ async function pollLiveBrowser(){
       document.getElementById("br-placeholder").style.display = "none";
     }
   }catch(_){}
+  finally{ brPollBusy = false; }
 }
 async function sendBrowserInput(payload){
   if(!brSid) return;
@@ -2853,7 +2859,7 @@ async function sendBrowserInput(payload){
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(payload)
     });
-    setTimeout(pollLiveBrowser, 250);
+    setTimeout(pollLiveBrowser, 160);
   }catch(_){}
 }
 function handleBrowserClick(ev){
@@ -2863,12 +2869,27 @@ function handleBrowserClick(ev){
   if(!rect.width || !rect.height) return;
   const x = Math.round(((ev.clientX - rect.left) / rect.width) * brW);
   const y = Math.round(((ev.clientY - rect.top) / rect.height) * brH);
+  // Instant visual click ripple
+  const dot = document.getElementById("br-ripple");
+  if(dot){
+    dot.style.left = (ev.clientX - rect.left) + "px";
+    dot.style.top = (ev.clientY - rect.top) + "px";
+    dot.style.opacity = "1";
+    setTimeout(() => { dot.style.opacity = "0"; }, 260);
+  }
   sendBrowserInput({type: "click", x, y});
 }
 function handleBrowserWheel(ev){
   if(!brSid) return;
   ev.preventDefault();
-  sendBrowserInput({type: "scroll", dy: Math.round(ev.deltaY)});
+  brWheelSum += ev.deltaY;
+  if(!brWheelTimer){
+    brWheelTimer = setTimeout(() => {
+      const dy = Math.max(-1200, Math.min(1200, Math.round(brWheelSum * 1.4)));
+      brWheelSum = 0; brWheelTimer = null;
+      if(Math.abs(dy) >= 20) sendBrowserInput({type: "scroll", dy});
+    }, 110);
+  }
 }
 function sendBrowserText(ev){
   ev.preventDefault();
@@ -2905,6 +2926,8 @@ async function closeLiveBrowser(notify = true){
         <span id="br-url" style="font-family:var(--mono);font-size:11px;color:var(--muted);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
       </div>
       <div style="display:flex;align-items:center;gap:6px">
+        <button type="button" class="btn small" onclick="sendBrowserInput({type:'scroll',dy:-420})" title="Hochscrollen">▲</button>
+        <button type="button" class="btn small" onclick="sendBrowserInput({type:'scroll',dy:420})" title="Runterscrollen">▼</button>
         <button type="button" class="btn small" onclick="sendBrowserInput({type:'back'})" title="Zurück">←</button>
         <button type="button" class="btn small" onclick="sendBrowserInput({type:'reload'})" title="Neu laden">↻</button>
         <button type="button" class="btn small primary" onclick="closeLiveBrowser(true)">✓ Fertig &amp; Schließen</button>
@@ -2912,7 +2935,10 @@ async function closeLiveBrowser(notify = true){
     </div>
     <div style="position:relative;flex:1;min-height:360px;background:#0f172a;display:flex;align-items:center;justify-content:center;overflow:hidden" onwheel="handleBrowserWheel(event)">
       <div id="br-placeholder" style="color:#cbd5e1;font-family:var(--mono);font-size:13px;padding:24px;text-align:center">⏳ Startet…</div>
-      <img id="br-frame" alt="Live Browser" onclick="handleBrowserClick(event)" style="display:none;max-width:100%;max-height:72dvh;cursor:pointer;user-select:none" />
+      <div style="position:relative;display:inline-block">
+        <img id="br-frame" alt="Live Browser" onclick="handleBrowserClick(event)" style="display:none;max-width:100%;max-height:72dvh;cursor:pointer;user-select:none" />
+        <span id="br-ripple" style="position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;border:2.5px solid #3b82f6;background:rgba(59,130,246,.28);pointer-events:none;opacity:0;transition:opacity .22s ease"></span>
+      </div>
     </div>
     <form onsubmit="sendBrowserText(event)" style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-top:1px solid var(--line);background:var(--bg);flex-wrap:wrap">
       <span style="font-family:var(--mono);font-size:10.5px;color:var(--muted)" title="Eingaben werden sofort nach Ausführung gelöscht und nie geloggt">🔒 Ephemer:</span>

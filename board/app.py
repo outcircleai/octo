@@ -740,6 +740,10 @@ def api_browser_state(sid):
     if not snap.exists:
         return jsonify(status="closed")
     d = snap.to_dict() or {}
+    seq = int(d.get("frame_seq") or 0)
+    since = int(request.args.get("since") or 0)
+    if since > 0 and seq == since and d.get("status") == "active":
+        return jsonify(status="active", unchanged=True, frame_seq=seq, logged_in_hint=bool(d.get("logged_in_hint", False)))
     return jsonify(
         status=str(d.get("status") or "active"),
         portal_id=str(d.get("portal_id") or ""),
@@ -747,8 +751,9 @@ def api_browser_state(sid):
         url=str(d.get("url") or ""),
         title=str(d.get("title") or ""),
         frame_b64=str(d.get("frame_b64") or ""),
-        width=int(d.get("width") or 1280),
-        height=int(d.get("height") or 800),
+        frame_seq=seq,
+        width=int(d.get("width") or 1024),
+        height=int(d.get("height") or 640),
         logged_in_hint=bool(d.get("logged_in_hint", False)),
         error=str(d.get("error") or ""),
     )
