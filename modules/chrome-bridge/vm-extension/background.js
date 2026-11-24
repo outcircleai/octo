@@ -35,8 +35,16 @@ function isHostAllowed(urlStr) {
 }
 
 function domSnapshotFn() {
+  const SEL = "a, button, input, textarea, select, [role='button'], [role='menuitem'], [role='textbox'], [contenteditable='true']";
+  function collectDeep(root, out) {
+    for (const el of root.querySelectorAll(SEL)) out.push(el);
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot) collectDeep(el.shadowRoot, out);
+    }
+  }
   const items = [];
-  const els = document.querySelectorAll("a, button, input, textarea, select, [role='button']");
+  const els = [];
+  collectDeep(document, els);
   let idx = 0;
   for (const el of els) {
     if (idx >= 140) break;
@@ -64,7 +72,9 @@ function domSnapshotFn() {
     .map((h) => (h.innerText || "").replace(/\s+/g, " ").trim())
     .filter(Boolean)
     .slice(0, 12);
-  return { url: location.href, host: location.hostname, title: document.title, headings, elements: items };
+  const textRoot = document.querySelector(".msg-s-message-list-content") || document.querySelector("main") || document.body;
+  const text = (textRoot ? textRoot.innerText || "" : "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 6000);
+  return { url: location.href, host: location.hostname, title: document.title, headings, elements: items, text };
 }
 
 function domActionFn(actions, hardRxSource) {
@@ -83,21 +93,131 @@ function domActionFn(actions, hardRxSource) {
         return { ok: false, error: `Sicherheits-Stopp: Klick auf „${lbl}“ erfordert menschliche Freigabe`, steps: results };
       }
       el.scrollIntoView({ block: "center", behavior: "instant" });
-      el.click();
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true }));
+      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+      if (el.tagName === "BUTTON" && (el.getAttribute("type") || "").toLowerCase() === "submit" && el.form && typeof el.form.requestSubmit === "function") {
+        el.form.requestSubmit(el);
+      } else {
+        el.click();
+      }
       results.push({ ok: true, clicked: lbl || act.id });
+    } else if (act.type === "press") {
+      const el = act.id
+        ? document.querySelector(`[data-octo-id="${CSS.escape(String(act.id))}"]`)
+        : (document.activeElement || document.body);
+      if (!el) return { ok: false, error: "Element nicht gefunden: " + act.id, steps: results };
+      el.focus();
+      const key = String(act.key || "Enter");
+      const code = key === "Enter" ? "Enter" : (key === "Escape" ? "Escape" : key);
+      const keyCode = key === "Enter" ? 13 : (key === "Escape" ? 27 : 0);
+      const evInit = { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true };
+      el.dispatchEvent(new KeyboardEvent("keydown", evInit));
+      el.dispatchEvent(new KeyboardEvent("keypress", evInit));
+      el.dispatchEvent(new KeyboardEvent("keyup", evInit));
+      results.push({ ok: true, pressed: key, id: act.id || "active" });
     } else if (act.type === "fill") {
       const el = document.querySelector(`[data-octo-id="${CSS.escape(String(act.id || ""))}"]`);
       if (!el) return { ok: false, error: "Feld nicht gefunden: " + act.id, steps: results };
       const type = (el.getAttribute("type") || "").toLowerCase();
       if (type === "password") return { ok: false, error: "Passwortfelder sind gesperrt", steps: results };
       el.focus();
-      el.value = String(act.value || "");
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
+      const val = String(act.value || "");
+      if (el.isContentEditable) {
+        el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, data: val, inputType: "insertText" }));
+        try {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.execCommand("insertText", false, val);
+        } catch (_) {
+          el.innerText = val;
+        }
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" }));
+        el.dispatchEvent(new KeyboardEvent("keyup", { key: " ", bubbles: true }));
+      } else {
+        el.value = val;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      }
       results.push({ ok: true, filled: act.id });
     }
   }
   return { ok: true, steps: results };
+}
+
+function domFindCenterFn(target, byText, hardRxSource) {
+  const hardRx = new RegExp(hardRxSource, "i");
+  function findDeep(root) {
+    if (!byText) {
+      const hit = root.querySelector(`[data-octo-id="${CSS.escape(String(target || ""))}"]`);
+      if (hit) return hit;
+    } else {
+      const want = String(target || "").trim().toLowerCase();
+      const cands = root.querySelectorAll("button, a, [role='button'], [role='menuitem']");
+      let best = null;
+      for (const c of cands) {
+        const r = c.getBoundingClientRect();
+        if (!r.width || !r.height) continue;
+        const lbl = (c.innerText || c.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+        const low = lbl.toLowerCase();
+        if (low === want || low.endsWith(" " + want) || low.includes(want)) best = c;
+      }
+      if (best) return best;
+      for (const c of root.querySelectorAll("div, span, p, li, label")) {
+        const r = c.getBoundingClientRect();
+        if (!r.width || !r.height || r.width > 420 || r.height > 120) continue;
+        const lbl = (c.innerText || "").replace(/\s+/g, " ").trim().toLowerCase();
+        if (lbl === want || lbl === ("check " + want)) best = c;
+      }
+      if (best) return best;
+    }
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot) {
+        const h = findDeep(el.shadowRoot);
+        if (h) return h;
+      }
+    }
+    return null;
+  }
+  const el = findDeep(document);
+  if (!el) return { ok: false, error: "Element nicht gefunden: " + target };
+  const lbl = (el.innerText || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 60);
+  if (hardRx.test(lbl)) {
+    return { ok: false, error: `Sicherheits-Stopp: Klick auf „${lbl}“ erfordert menschliche Freigabe` };
+  }
+  el.scrollIntoView({ block: "center", behavior: "instant" });
+  const r = el.getBoundingClientRect();
+  if (!r.width || !r.height) return { ok: false, error: "Element nicht sichtbar: " + target };
+  return { ok: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), label: lbl || String(target) };
+}
+
+async function nativeClickTab(tabId, target, byText) {
+  const [{ result: info }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: domFindCenterFn,
+    args: [target, !!byText, HARD_BOUNDARY_RX.source],
+  });
+  if (!info || !info.ok) return info || { ok: false, error: "Element-Suche fehlgeschlagen" };
+  const dbg = { tabId };
+  let attached = false;
+  try {
+    await chrome.debugger.attach(dbg, "1.3");
+    attached = true;
+    await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mouseMoved", x: info.x, y: info.y });
+    await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mousePressed", x: info.x, y: info.y, button: "left", clickCount: 1 });
+    await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mouseReleased", x: info.x, y: info.y, button: "left", clickCount: 1 });
+  } finally {
+    if (attached) {
+      try { await chrome.debugger.detach(dbg); } catch (_) {}
+    }
+  }
+  await new Promise((r) => setTimeout(r, 350));
+  const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId }, func: domSnapshotFn });
+  return { ok: true, tab_id: tabId, steps: [{ native_clicked: info.label, x: info.x, y: info.y, ok: true }], snapshot: snap };
 }
 
 async function resolveTab(tabId) {
@@ -151,6 +271,12 @@ async function handleCmd(cmd) {
   if (t === "snapshot") {
     const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: domSnapshotFn });
     return { ok: true, tab_id: tab.id, snapshot: result };
+  }
+  if (t === "native-click") {
+    return await nativeClickTab(tab.id, cmd.id, false);
+  }
+  if (t === "native-click-text") {
+    return await nativeClickTab(tab.id, cmd.text || cmd.id, true);
   }
 
   const actions = t === "batch" ? (cmd.actions || []) : [cmd];

@@ -25,8 +25,6 @@ import urllib.error
 import urllib.request
 import uuid
 
-from google.cloud import firestore
-
 CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser()
 VM_BRIDGE_URL = f"http://127.0.0.1:{os.environ.get('OCTO_VM_CHROME_PORT', '8792')}"
 VM_TOKEN_FILE = CFG_DIR / "vm-chrome.token"
@@ -94,7 +92,7 @@ def _send_and_wait(db: firestore.Client, sid: str, cmd: dict, timeout_s: float =
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Control Octo VM Chrome (24/7) or paired laptop Chrome tab")
-    ap.add_argument("cmd", choices=("status", "tabs", "open", "switch", "close", "snapshot", "click", "fill", "scroll", "stop"))
+    ap.add_argument("cmd", choices=("status", "tabs", "open", "switch", "close", "snapshot", "click", "native-click", "native-click-text", "fill", "press", "scroll", "stop"))
     ap.add_argument("arg1", nargs="?", default="")
     ap.add_argument("arg2", nargs="?", default="")
     ap.add_argument("--tab", default="")
@@ -107,11 +105,17 @@ def main() -> int:
         payload["url"] = args.arg1
     elif args.cmd in ("switch", "close"):
         payload["tab_id"] = args.arg1
-    elif args.cmd == "click":
+    elif args.cmd in ("click", "native-click"):
         payload["id"] = args.arg1
+    elif args.cmd == "native-click-text":
+        payload["text"] = args.arg1
     elif args.cmd == "fill":
         payload["id"] = args.arg1
         payload["value"] = args.arg2
+    elif args.cmd == "press":
+        payload["key"] = args.arg1 or "Enter"
+        if args.arg2:
+            payload["id"] = args.arg2
     elif args.cmd == "scroll":
         payload["dy"] = int(args.arg1 or "450")
 
@@ -124,6 +128,7 @@ def main() -> int:
         return 0 if vm_res.get("ok") else 1
 
     # 2) Fallback: paired laptop Chrome tab (Firestore ext_sessions)
+    from google.cloud import firestore
     proj = _load_project()
     db = firestore.Client(project=proj) if proj else firestore.Client()
     sid, doc = _get_active_session(db)

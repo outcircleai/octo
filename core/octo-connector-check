@@ -96,6 +96,43 @@ def _check_gcloud() -> tuple[str, str]:
     return "red", "Kein aktiver gcloud Account"
 
 
+def _check_colab() -> tuple[str, str]:
+    colab_bin = shutil.which("colab") or str(pathlib.Path.home() / ".local" / "bin" / "colab")
+    if not pathlib.Path(colab_bin).is_file():
+        return "yellow", "google-colab-cli nicht installiert (optional)"
+    try:
+        r = subprocess.run(
+            [colab_bin, "usage"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "yellow", "Timeout beim Colab-Check (ggf. OAuth-Login abgelaufen)"
+    except Exception as e:
+        return "red", f"Colab-Check Fehler: {str(e)[:60]}"
+    out = (r.stdout or "") + "\n" + (r.stderr or "")
+    if "To authorize colab-cli" in out or "Enter the authorization code" in out:
+        return "yellow", "Nicht eingeloggt (colab usage im Terminal starten)"
+    if r.returncode == 0:
+        bal = ""
+        active = ""
+        for line in (r.stdout or "").splitlines():
+            s = line.strip()
+            if s.lower().startswith("current balance:"):
+                bal = s.split(":", 1)[1].strip()
+            elif s.lower().startswith("active assignments:"):
+                active = s.split(":", 1)[1].strip()
+        if bal:
+            act_txt = f" · {active} aktiv" if active and active != "0" else ""
+            return "green", f"API OK ({bal}{act_txt} · R&D/Batch-GPUs, kein Prod)"
+        return "green", "API OK (R&D/Batch-GPUs, kein Prod)"
+    tail = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip()), "Unbekannter Fehler")
+    return "red", f"Colab-Check fehlgeschlagen ({tail[:70]})"
+
+
 def _check_gdrive() -> tuple[str, str]:
     rclone = shutil.which("rclone")
     if not rclone:
@@ -291,6 +328,8 @@ def run_all_checks() -> dict[str, Any]:
         mode = str(c.get("mode") or "api").lower()
         if cid == "gcloud":
             status, detail = _check_gcloud()
+        elif cid == "colab":
+            status, detail = _check_colab()
         elif cid == "gdrive":
             status, detail = _check_gdrive()
         elif cid == "gsc":
