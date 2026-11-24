@@ -115,7 +115,7 @@ def _check_gdrive() -> tuple[str, str]:
 
 
 def _check_google_oauth(kind: str, sched_doc: dict[str, Any]) -> tuple[str, str]:
-    oauth_file = CFG_DIR / "google-oauth.json"
+    oauth_file = next((p for p in (CFG_DIR / "google-oauth-desktop.json", CFG_DIR / "google-oauth.json") if p.is_file()), None)
     mail_ts = str(((sched_doc.get("mail_status") or {}).get("updated_at")) or "")
     if kind == "gmail" and mail_ts:
         try:
@@ -126,8 +126,8 @@ def _check_google_oauth(kind: str, sched_doc: dict[str, Any]) -> tuple[str, str]
             return "yellow", f"Letzter Sync vor {int(age_h)}h — prüfen"
         except Exception:
             return "green", "Live-Sync aktiv"
-    if oauth_file.is_file():
-        return "green", "OAuth-Client konfiguriert"
+    if oauth_file:
+        return "green", f"OAuth-Client konfiguriert ({oauth_file.name})"
     return "yellow", "Noch nicht verbunden (octo-setup connect-google)"
 
 
