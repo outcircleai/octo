@@ -5,6 +5,7 @@ board/private_reviews/
 board/static/media/
 board/static/avatar-*.png
 board/static/mermaid.min.js
+board/static/octo-chrome-bridge.zip
 modules/meeting/.live_token
 modules/meeting/avatar-*.png
 modules/meeting/avatar-*.mp4

@@ -167,6 +167,9 @@ def logout():
 @app.before_request
 def _csrf_same_origin():
     """Uniform same-origin CSRF protection for ALL mutating /api/* routes (simple, zero missed endpoints)."""
+    # Token-authenticated Chrome Bridge poll route uses X-Octo-Ext-Token (no cookies!)
+    if re.fullmatch(r"/api/ext/session/ext-[a-f0-9]{10,24}/poll", request.path or ""):
+        return None
     if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.path.startswith("/api/"):
         origin = request.headers.get("Origin")
         if origin:
@@ -184,7 +187,7 @@ def need_auth():
 
 
 app.config["MAX_CONTENT_LENGTH"] = 45 * 1024 * 1024
-PROTECTED = {"exec_grants", "ja_grants", "freigaben", "queue", "owner_aktionen", "browser_sessions", "connector_requests"}   # written only by signed APIs or VM worker CLI, never through the generic data API
+PROTECTED = {"exec_grants", "ja_grants", "freigaben", "queue", "owner_aktionen", "browser_sessions", "connector_requests", "ext_sessions"}   # written only by signed APIs or VM worker CLI, never through the generic data API
 
 
 def clean(path):
@@ -823,6 +826,74 @@ def api_connectors_add():
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     })
     return jsonify(ok=True, id=cid)
+
+
+# Core: Secure activeTab-only Octo Chrome Bridge (15-min ephemeral pairing token)
+@app.route("/api/ext/download")
+def api_ext_download():
+    need_auth()
+    r = send_from_directory(ROOT, "octo-chrome-bridge.zip", as_attachment=True, download_name="octo-chrome-bridge.zip")
+    return r
+
+
+@app.route("/api/ext/pair", methods=["POST"])
+def api_ext_pair():
+    need_auth()
+    sid = "ext-" + uuid.uuid4().hex[:12]
+    tok = uuid.uuid4().hex + uuid.uuid4().hex[:16]
+    tok_hash = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+    now_ts = int(time.time())
+    db.document("ext_sessions/" + sid).set({
+        "status": "active",
+        "token_hash": tok_hash,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts)),
+        "expires_at": now_ts + 900,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts)),
+    })
+    return jsonify(ok=True, session_id=sid, pair_code=f"{sid}:{tok}", expires_in=900)
+
+
+@app.route("/api/ext/session/<sid>/poll", methods=["OPTIONS", "POST"])
+def api_ext_poll(sid):
+    origin = request.headers.get("Origin") or "*"
+    def _cors(resp):
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Octo-Ext-Token"
+        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        return resp
+    if request.method == "OPTIONS":
+        return _cors(make_response("", 204))
+    if not re.fullmatch(r"ext-[a-f0-9]{10,24}", sid or ""):
+        return _cors(make_response(jsonify(error="not found"), 404))
+    tok = str(request.headers.get("X-Octo-Ext-Token") or "").strip()
+    ref = db.document("ext_sessions/" + sid)
+    snap = ref.get()
+    if not snap.exists:
+        return _cors(make_response(jsonify(status="closed"), 404))
+    d = snap.to_dict() or {}
+    if int(time.time()) > int(d.get("expires_at") or 0) or d.get("status") == "closed":
+        return _cors(make_response(jsonify(status="closed"), 410))
+    if not tok or not hmac.compare_digest(hashlib.sha256(tok.encode("utf-8")).hexdigest(), str(d.get("token_hash") or "")):
+        return _cors(make_response(jsonify(error="unauthorized"), 401))
+
+    body = request.get_json(force=True, silent=True) or {}
+    upd = {
+        "url": str(body.get("url") or d.get("url") or "")[:300],
+        "host": str(body.get("host") or d.get("host") or "")[:120],
+        "title": str(body.get("title") or d.get("title") or "")[:120],
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    if isinstance(body.get("result"), dict):
+        upd["last_result"] = body["result"]
+    ref.update(upd)
+
+    cmds = list(ref.collection("cmds").limit(5).stream())
+    cmds.sort(key=lambda s: str((s.to_dict() or {}).get("ts") or ""))
+    next_cmd = None
+    if cmds:
+        next_cmd = cmds[0].to_dict() or {}
+        cmds[0].reference.delete()
+    return _cors(make_response(jsonify(status="active", cmd=next_cmd), 200))
 
 
 @app.route("/api/browser/<sid>/close", methods=["POST"])

@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Octo Core CLI — Drive a user-approved Chrome tab via Octo Chrome Bridge.
+
+Usage:
+  octo-chrome-ctl status
+  octo-chrome-ctl snapshot
+  octo-chrome-ctl click <octo_id>
+  octo-chrome-ctl fill <octo_id> "<text>"
+  octo-chrome-ctl scroll <dy>
+  octo-chrome-ctl stop
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import sys
+import time
+import uuid
+
+from google.cloud import firestore
+
+CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser()
+
+
+def _load_project() -> str:
+    p = pathlib.Path(os.environ.get("OCTO_CONFIG", str(CFG_DIR / "config.json"))).expanduser()
+    if p.is_file():
+        try:
+            proj = str(json.loads(p.read_text(encoding="utf-8")).get("project") or "").strip()
+            if proj:
+                return proj
+        except Exception:
+            pass
+    return os.environ.get("OCTO_PROJECT", "").strip()
+
+
+def _get_active_session(db: firestore.Client):
+    docs = list(db.collection("ext_sessions").limit(10).stream())
+    active = [s for s in docs if (s.to_dict() or {}).get("status") == "active"]
+    if not active:
+        return None, None
+    active.sort(key=lambda s: str((s.to_dict() or {}).get("updated_at") or ""), reverse=True)
+    return active[0].id, active[0].to_dict() or {}
+
+
+def _send_and_wait(db: firestore.Client, sid: str, cmd: dict, timeout_s: float = 20.0) -> dict:
+    cid = "cmd-" + uuid.uuid4().hex[:10]
+    cmd["cmd_id"] = cid
+    cmd["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S.%fZ", time.gmtime())
+    ref = db.document(f"ext_sessions/{sid}")
+    ref.collection("cmds").document(cid).set(cmd)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        snap = ref.get()
+        if not snap.exists:
+            return {"ok": False, "error": "Session beendet"}
+        d = snap.to_dict() or {}
+        lr = d.get("last_result") or {}
+        if lr.get("cmd_id") == cid:
+            return lr
+        time.sleep(0.35)
+    return {"ok": False, "error": "Timeout (Tab nicht mehr aktiv?)"}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Control a user-approved Octo Chrome Bridge tab")
+    ap.add_argument("cmd", choices=("status", "snapshot", "click", "fill", "scroll", "stop"))
+    ap.add_argument("arg1", nargs="?", default="")
+    ap.add_argument("arg2", nargs="?", default="")
+    args = ap.parse_args()
+
+    proj = _load_project()
+    db = firestore.Client(project=proj) if proj else firestore.Client()
+    sid, doc = _get_active_session(db)
+    if not sid:
+        print("Kein aktiver Chrome-Bridge-Tab verbunden. Im Board unter 4. RADAR Pairing-Code erzeugen.", file=sys.stderr)
+        return 1
+
+    if args.cmd == "status":
+        print(json.dumps({"sid": sid, "host": doc.get("host"), "url": doc.get("url"), "title": doc.get("title"), "updated_at": doc.get("updated_at")}, ensure_ascii=False, indent=2))
+        return 0
+
+    payload: dict = {"type": args.cmd}
+    if args.cmd == "click":
+        payload["id"] = args.arg1
+    elif args.cmd == "fill":
+        payload["id"] = args.arg1
+        payload["value"] = args.arg2
+    elif args.cmd == "scroll":
+        payload["dy"] = int(args.arg1 or "450")
+
+    res = _send_and_wait(db, sid, payload)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
