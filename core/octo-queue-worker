@@ -407,9 +407,12 @@ def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, b
         "- Was passiert nach Klick auf 'Freigeben'\n\n"
         f"Aufgabe:\n{brief}\n"
     )
+    cmd = [AGY, "-p", prompt, "--model", "gemini-4-neon-low", "--mode", "accept-edits",
+           "--output-format", "text", "--disable-slash-commands"]
+    if pathlib.Path(AGY_SETTINGS).is_file():
+        cmd.extend(["--settings", AGY_SETTINGS])
     r = subprocess.run(
-        [AGY, "-p", prompt, "--model", "gemini-4-neon-low", "--mode", "accept-edits",
-         "--settings", AGY_SETTINGS, "--output-format", "text", "--disable-slash-commands"],
+        cmd,
         cwd=str(run_cwd), capture_output=True, text=True, timeout=240, check=False,
     )
     result_text = (r.stdout or "").strip()[:2200]
@@ -680,9 +683,16 @@ def process_other_card(m: dict) -> str:
                 slug = re.sub(r"[^a-z0-9]+", "-", thema.lower()).strip("-")[:40]
                 pid = f"{now_iso()[:10]}-{slug or cid}"
                 if not any(str(p.get("id") or "") == pid or str(p.get("card_id") or "") == cid for p in posts):
+                    taken = {str(p.get("date") or "") for p in posts if p.get("status") != "withdrawn"}
+                    cur_d = datetime.now(timezone.utc).date()
+                    for _ in range(30):
+                        if cur_d.weekday() < 5 and cur_d.isoformat() not in taken:
+                            break
+                        cur_d += timedelta(days=1)
                     posts.append({
                         "id": pid,
                         "card_id": cid,
+                        "date": cur_d.isoformat(),
                         "title": thema[:120],
                         "channel": "linkedin",
                         "status": "ready",
@@ -692,7 +702,7 @@ def process_other_card(m: dict) -> str:
                     cal["posts"] = posts
                     cal["updated_at"] = now_iso()
                     tafel("set", "system/content_calendar", json.dumps(cal, ensure_ascii=False))
-                    actions.append(f"calendar_added->{pid}")
+                    actions.append(f"calendar_added->{pid}({cur_d.isoformat()})")
             except Exception as e:
                 log_feedback(f"ERROR content_calendar sync [{cid}]: {e}")
 
@@ -1080,8 +1090,34 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
 def _route_queue_role(low_q: str) -> tuple[str, str]:
     for r in ROLE_ROUTES:
         if any(str(w) in low_q for w in (r.get("keywords") or [])):
-            return str(r.get("dir") or "ceo"), str(r.get("name") or "CEO")
-    return "ceo", "CEO"
+            return str(r.get("dir") or "octo"), str(r.get("name") or "Brain")
+    return "octo", "Brain"
+
+
+def _notify_queue_failure(qid: str, target_label: str, task_txt: str, err_msg: str) -> None:
+    """Never let a confirmed queue task die silently: post a visible red error card + chat notice."""
+    now = now_iso()
+    short_err = str(err_msg or "unknown error").strip()[:300]
+    card_id = f"alert-queue-fail-{qid}"
+    post_board_card(card_id, {
+        "arm": target_label or "Brain",
+        "thema": f"❌ Auftrag fehlgeschlagen: {task_txt[:65]}",
+        "status": "offen",
+        "braucht": "klick",
+        "erstellt": now,
+        "quelle": "queue-fail-alert",
+        "karte": {
+            "typ": "text",
+            "text": f"Auftrag ({qid}):\n{task_txt[:400]}\n\nFehler:\n{short_err}\n\nNichts wurde still übersprungen — bitte kurz prüfen oder im Chat klären.",
+            "knoepfe": ["ok"],
+            "warum": "Fehlgeschlagener Queue-Auftrag (kein stilles Scheitern mehr)",
+            "haengt_daran": "Quittiert nur die Fehlermeldung",
+        },
+    }, allow_alarm=True)
+    tafel("set", f"chat/fail-{qid}", json.dumps({
+        "arm": target_label or "Brain", "status": "erledigt", "antwort_zeit": now,
+        "antwort": f"❌ Queue-Auftrag fehlgeschlagen ({target_label or 'Brain'}): {task_txt[:100]}\nFehler: {short_err}",
+    }, ensure_ascii=False))
 
 
 def main() -> int:
@@ -1212,14 +1248,17 @@ def _main_locked() -> int:
                 continue
             if q.get("status") == "running" and octo_kernel.is_lease_expired(q):
                 qid = q["id"]
+                t_txt = str((q.get("payload") or {}).get("task") or q.get("type") or qid).strip()
                 log_feedback(f"STALE LEASE RECOVERED [{qid}] -> failed_lease_expired")
                 tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": "lease_expired_after_crash", "recovered_at": now_iso()}, ensure_ascii=False))
+                _notify_queue_failure(qid, str(q.get("role") or "Brain"), t_txt, "lease_expired_after_crash (Worker-Abbruch / Timeout)")
                 continue
             if q.get("status") != "pending":
                 continue
             qid = q["id"]
             payload = q.get("payload") or {}
             task_txt = str(payload.get("task") or q.get("type") or qid).strip()
+            role_name = "Brain"
             try:
                 lease_until = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
                 tafel("update", f"queue/{qid}", json.dumps({"status": "running", "started_at": now_iso(), "lease_until": lease_until}, ensure_ascii=False))
@@ -1237,6 +1276,7 @@ def _main_locked() -> int:
             except Exception as e:
                 errors += 1
                 tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": str(e)[:200]}, ensure_ascii=False))
+                _notify_queue_failure(qid, role_name, task_txt, str(e))
                 log_feedback(f"ERROR queue/{qid}: {e}")
 
     # Count persistent failed tasks in queue/* so Radar never falsely resets errors to 0 on an empty tick
