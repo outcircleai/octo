@@ -683,10 +683,20 @@ def process_other_card(m: dict) -> str:
                 slug = re.sub(r"[^a-z0-9]+", "-", thema.lower()).strip("-")[:40]
                 pid = f"{now_iso()[:10]}-{slug or cid}"
                 if not any(str(p.get("id") or "") == pid or str(p.get("card_id") or "") == cid for p in posts):
-                    taken = {str(p.get("date") or "") for p in posts if p.get("status") != "withdrawn"}
+                    taken_dates = []
+                    for p in posts:
+                        if p.get("status") == "withdrawn":
+                            continue
+                        ds = str(p.get("date") or "")[:10]
+                        if len(ds) == 10:
+                            try:
+                                taken_dates.append(datetime.fromisoformat(ds).date())
+                            except Exception:
+                                pass
+                    min_gap_days = int(CORE_CFG.get("content_min_gap_days") or 2)
                     cur_d = datetime.now(timezone.utc).date()
-                    for _ in range(30):
-                        if cur_d.weekday() < 5 and cur_d.isoformat() not in taken:
+                    for _ in range(60):
+                        if cur_d.weekday() < 5 and all(abs((cur_d - td).days) >= min_gap_days for td in taken_dates):
                             break
                         cur_d += timedelta(days=1)
                     posts.append({
@@ -699,6 +709,7 @@ def process_other_card(m: dict) -> str:
                         "body": final_post,
                         "created_at": now_iso(),
                     })
+                    posts.sort(key=lambda p: str(p.get("date") or "9999-99-99"))
                     cal["posts"] = posts
                     cal["updated_at"] = now_iso()
                     tafel("set", "system/content_calendar", json.dumps(cal, ensure_ascii=False))
