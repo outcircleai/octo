@@ -181,6 +181,70 @@ def _check_github() -> tuple[str, str]:
     return "yellow", "Kein GitHub-Token/SSH aktiv"
 
 
+def _gcloud_token(scope: str, impersonate_sa: str = "") -> str:
+    if not shutil.which("gcloud"):
+        return ""
+    cmd = ["gcloud", "auth", "print-access-token", f"--scopes={scope}"]
+    if impersonate_sa:
+        cmd.append(f"--impersonate-service-account={impersonate_sa}")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=12, check=False)
+    return (r.stdout or "").strip() if r.returncode == 0 else ""
+
+
+def _check_gsc(entry: dict[str, Any]) -> tuple[str, str]:
+    sa = str(entry.get("impersonate_sa") or "").strip()
+    if not sa:
+        return "yellow", "Kein Reader-Service-Account konfiguriert (connectors.json)"
+    tok = _gcloud_token("https://www.googleapis.com/auth/webmasters.readonly", sa)
+    if not tok:
+        return "red", f"Impersonation fehlgeschlagen ({sa})"
+    try:
+        req = urllib.request.Request(
+            "https://www.googleapis.com/webmasters/v3/sites",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        sites = [s.get("siteUrl") for s in (data.get("siteEntry") or []) if s.get("siteUrl")]
+        if sites:
+            return "green", f"API OK ({len(sites)} Properties: {', '.join(sites[:3])}{'…' if len(sites) > 3 else ''})"
+        return "yellow", f"API OK, aber 0 Properties freigegeben für {sa}"
+    except urllib.error.HTTPError as e:
+        return "red", f"GSC API HTTP {e.code}"
+    except Exception as e:
+        return "red", f"GSC Fehler: {str(e)[:70]}"
+
+
+def _check_ga4(entry: dict[str, Any]) -> tuple[str, str]:
+    sa = str(entry.get("impersonate_sa") or "").strip()
+    if not sa:
+        return "yellow", "Kein GA4 Reader-SA konfiguriert (connectors.json)"
+    tok = _gcloud_token("https://www.googleapis.com/auth/analytics.readonly", sa)
+    if not tok:
+        return "red", f"Impersonation fehlgeschlagen ({sa})"
+    try:
+        req = urllib.request.Request(
+            "https://analyticsadmin.googleapis.com/v1beta/accountSummaries",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        props = [
+            p.get("displayName") or p.get("property")
+            for a in (data.get("accountSummaries") or [])
+            for p in (a.get("propertySummaries") or [])
+        ]
+        if props:
+            return "green", f"API OK ({len(props)} Properties: {', '.join(str(x) for x in props[:3])}{'…' if len(props) > 3 else ''})"
+        return "yellow", f"API erreichbar, aber 0 GA4-Properties freigegeben für {sa}"
+    except urllib.error.HTTPError as e:
+        if e.code == 403:
+            return "yellow", f"GA4 Admin/Data API nicht aktiviert oder Viewer-Recht für {sa} fehlt (HTTP 403)"
+        return "red", f"GA4 API HTTP {e.code}"
+    except Exception as e:
+        return "red", f"GA4 Fehler: {str(e)[:70]}"
+
+
 def _check_buffer() -> tuple[str, str]:
     bf = CFG_DIR / "buffer.json"
     if bf.is_file() and bf.stat().st_size > 10:
@@ -229,6 +293,10 @@ def run_all_checks() -> dict[str, Any]:
             status, detail = _check_gcloud()
         elif cid == "gdrive":
             status, detail = _check_gdrive()
+        elif cid == "gsc":
+            status, detail = _check_gsc(c)
+        elif cid == "ga4":
+            status, detail = _check_ga4(c)
         elif cid in ("gmail", "gcal"):
             status, detail = _check_google_oauth(cid, sched_doc)
         elif cid == "stripe":

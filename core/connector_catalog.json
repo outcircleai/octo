@@ -35,6 +35,22 @@
       "setup_hint": "octo-setup connect-google --rclone-remote gdrive"
     },
     {
+      "id": "gsc",
+      "name": "Google Search Console",
+      "mode": "api",
+      "category": "seo",
+      "api_first_note": "Official Search Console API via keyless SA impersonation or OAuth.",
+      "setup_hint": "Set impersonate_sa for 'gsc' in ~/.config/octo/connectors.json"
+    },
+    {
+      "id": "ga4",
+      "name": "Google Analytics (GA4)",
+      "mode": "api",
+      "category": "analytics",
+      "api_first_note": "Official GA4 Data/Admin API via keyless SA impersonation or OAuth.",
+      "setup_hint": "Enable analyticsdata + analyticsadmin API and grant Viewer role to your reader SA"
+    },
+    {
       "id": "stripe",
       "name": "Stripe",
       "mode": "api",
