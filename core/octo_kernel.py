@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 VALID_SLUG_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
-VALID_ACTION_CLASSES = ("reversible", "external", "destructive")
+VALID_ACTION_CLASSES = ("self_heal", "reversible", "external", "destructive")
 
 
 def now_iso() -> str:
@@ -104,6 +104,8 @@ def decide(
         return Decision("CARD", f"unknown_action_class:{ac}")
     if ac in ("external", "destructive"):
         return Decision("CARD", f"hard_class_limit:{ac}")
+    if ac == "self_heal":
+        return Decision("AUTO", "internal_self_heal")
     entry = autonomy_state.get(job_key) or {}
     stage = int(entry.get("stage") or 1)
     max_stage = int(job_max_stage.get(job_key, entry.get("max_stage") or 2))

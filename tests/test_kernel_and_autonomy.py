@@ -33,6 +33,12 @@ class TestOctoKernel(unittest.TestCase):
         state["my-goal"]["stage"] = 2
         self.assertEqual(octo_kernel.decide("my-goal", "reversible", state, max_st, set()).mode, "CARD")
 
+        # Internal self_heal -> AUTO even at stage 1/max 2, but DENY on emergency stop
+        state["my-goal"]["stage"] = 1
+        max_st["my-goal"] = 2
+        self.assertEqual(octo_kernel.decide("my-goal", "self_heal", state, max_st, set()).mode, "AUTO")
+        self.assertEqual(octo_kernel.decide("my-goal", "self_heal", state, max_st, {"my-goal"}).mode, "DENY")
+
     def test_autonomy_separates_verifier_green_from_human_clean(self):
         state = {}
         # 20 automated verifier_green runs must NEVER increase streak or trigger promotion

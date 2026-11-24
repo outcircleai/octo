@@ -565,11 +565,13 @@ def save_gmail_draft_if_requested(m: dict) -> str:
             PRIVATE_HOOKS.sync_crm(email=to_addr, event="email_drafted", status="Drafted", direction="outbound", note=f"Gmail-Entwurf: {subj[:80]}")
         return f"gmail_draft->{to_addr}"
 
+    ev_ts = str(m.get("entschieden") or m.get("erstellt") or "").strip()[:19]
+    idem_key = f"gmail_draft:{m.get('id','')}:{to_addr}:{ev_ts}" if ev_ts else f"gmail_draft:{m.get('id','')}:{to_addr}"
     try:
         st, out = octo_kernel.execute_effect(
-            LEDGER, autonomy_key_for_card(m), "external", f"gmail_draft:{m.get('id','')}:{to_addr}",
+            LEDGER, autonomy_key_for_card(m), "external", idem_key,
             load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, active_stopps(), _do_draft,
-            scope="mail", owner_approved=True, meta={"card_id": m.get("id", ""), "to": to_addr},
+            scope="mail", owner_approved=True, meta={"card_id": m.get("id", ""), "to": to_addr, "ev_ts": ev_ts},
         )
         if st == "EXECUTED":
             return str(out)
@@ -934,30 +936,33 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
     summary = (lines[0] if lines else f"rc={rc}")[:220]
     adaptive = bool(q.get("adaptive_cadence", True))
 
-    # Policy-gated autonomous Self-Heal on rc == 1 (Stage 3 AUTO runs heal.py; Stage 1/2 requires owner card)
+    # Policy-gated autonomous Self-Heal on rc == 1 (internal remediation only, zero external comms;
+    # still gated by emergency_stop + idempotency ledger via action_class="self_heal").
     if rc == 1:
         errs_now = int(q.get("consecutive_errors") or 0) + 1
         heal_py = OCTO_HOME / "goals" / job_key / "heal.py"
         if heal_py.is_file() and errs_now <= max_retries:
             heal_env = {**run_env, "OCTO_LAST_ERROR": out_full[-1000:], "OCTO_LAST_RC": str(rc)}
             def _do_heal() -> str:
-                hr = subprocess.run([sys.executable, str(heal_py)], shell=False, env=heal_env, capture_output=True, text=True, timeout=60, check=False)
+                hr = subprocess.run([sys.executable, str(heal_py)], shell=False, env=heal_env, capture_output=True, text=True, timeout=120, check=False)
                 if hr.returncode != 0:
                     raise RuntimeError(f"heal.py rc={hr.returncode}: {((hr.stdout or '') + ' ' + (hr.stderr or '')).strip()[:140]}")
                 return ((hr.stdout or "") + " " + (hr.stderr or "")).strip()[:140] or "healed"
             try:
                 hst, hout = octo_kernel.execute_effect(
-                    LEDGER, job_key, "reversible", f"heal:{qid}:{prev_iter}:{errs_now}",
+                    LEDGER, job_key, "self_heal", f"heal:{qid}:{prev_iter}:{errs_now}",
                     load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, _do_heal,
                     scope=arm.lower(), owner_approved=False, meta={"goal_id": qid},
                 )
                 prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal({hst}): {str(hout)[:110]}"}])[-19:]
+                log_feedback(f"GOAL SELF-HEAL [{qid}] {hst} -> {str(hout)[:140]}")
                 if hst == "EXECUTED":
                     rc, out_full = _run_verifier()
                     lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
                     summary = (lines[0] if lines else f"rc={rc}")[:220]
             except Exception as exc:
                 prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal.py error: {exc}"[:140]}])[-19:]
+                log_feedback(f"GOAL SELF-HEAL ERR [{qid}]: {exc}")
 
     # Policy-gated autonomous work.py on rc == 2 (Stage 3 AUTO runs work.py & re-checks; Stage 1/2 posts owner card)
     if rc == 2:
@@ -1277,11 +1282,18 @@ def _main_locked() -> int:
                 role_dir, role_name = _route_queue_role((task_txt + " " + str(payload.get("card_thema") or "")).lower())
                 brief = f"Auftrag aus der zentralen Bus-Queue ({qid}):\n{task_txt}\n" + (f"Bezugs-Karte: {payload.get('card_id')} ({payload.get('card_thema')})\n" if payload.get("card_id") else "")
                 res = run_e2e_role_step(role_dir, role_name, qid, task_txt[:85], brief)
-                tafel("update", f"queue/{qid}", json.dumps({"status": "done", "done_at": now_iso(), "result": res, "role": role_name}, ensure_ascii=False))
-                tafel("set", f"chat/done-{qid}", json.dumps({
-                    "arm": role_name, "status": "erledigt", "antwort_zeit": now_iso(),
-                    "antwort": f"✓ Queue-Auftrag abgeschlossen ({role_name}): {task_txt[:100]}\nErgebniskarte liegt jetzt auf `1. AKTIONEN` (`{res}`).",
-                }, ensure_ascii=False))
+                if str(res).startswith("blocked_by_gate"):
+                    tafel("update", f"queue/{qid}", json.dumps({"status": "blocked", "done_at": now_iso(), "result": res, "role": role_name}, ensure_ascii=False))
+                    tafel("set", f"chat/done-{qid}", json.dumps({
+                        "arm": role_name, "status": "erledigt", "antwort_zeit": now_iso(),
+                        "antwort": f"⚠ Queue-Auftrag ({role_name}) fertig, aber Ergebniskarte wurde vom Card-Gate geblockt (`{res}`). Bitte kurz prüfen.",
+                    }, ensure_ascii=False))
+                else:
+                    tafel("update", f"queue/{qid}", json.dumps({"status": "done", "done_at": now_iso(), "result": res, "role": role_name}, ensure_ascii=False))
+                    tafel("set", f"chat/done-{qid}", json.dumps({
+                        "arm": role_name, "status": "erledigt", "antwort_zeit": now_iso(),
+                        "antwort": f"✓ Queue-Auftrag abgeschlossen ({role_name}): {task_txt[:100]}\nErgebniskarte liegt jetzt auf `1. AKTIONEN` (`{res}`).",
+                    }, ensure_ascii=False))
                 log_feedback(f"QUEUE EXECUTED [{qid}] ({role_name}) -> {res}")
                 processed += 1
             except Exception as e:
