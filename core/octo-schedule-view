@@ -68,7 +68,7 @@ def load_mail_status(goals: list | None = None):
     for g in (goals or []):
         gid = str(g.get("id") or "").lower()
         if "inbox" in gid or "mail" in gid:
-            ts = g.get("last") or ""
+            ts = g.get("last_iso") or g.get("last") or ""
             return {
                 "ok": g.get("status") != "fehler",
                 "at": ts,
@@ -202,11 +202,12 @@ def list_goals() -> list:
         # - status="fehler" (🔴) ONLY when actually escalated WITH an open 1-click card (waiting_for_owner + escalated).
         # - During auto-repair / retries (working/healing/retrying, no card yet), show 🔵 in-progress (never red error without card).
         is_escalated = is_waiting and (ph_raw == "escalated")
-        is_auto_working = (not is_waiting) and (ph_raw in ("working", "healing", "retrying") or errs > 0)
+        is_gate_blocked = (not is_waiting) and (ph_raw == "gate_blocked")
+        is_auto_working = (not is_waiting) and (not is_gate_blocked) and (ph_raw in ("working", "healing", "retrying") or errs > 0)
         dot = (
             "🛠️" if is_setup else (
                 "🔴" if is_escalated else (
-                    "🟡" if is_waiting else (
+                    "🟡" if (is_waiting or is_gate_blocked) else (
                         "🔵" if is_auto_working else "🎯"
                     )
                 )
@@ -241,7 +242,8 @@ def list_goals() -> list:
             "next_ts": 1,
             "next": nxt_fmt,
             "last": last_fmt,
-            "status": "fehler" if is_escalated else ("wartet" if (is_waiting or is_setup) else "ok"),
+            "last_iso": str(q.get("last_checked_at") or ""),
+            "status": "fehler" if is_escalated else ("wartet" if (is_waiting or is_setup or is_gate_blocked) else "ok"),
             "phase": "setup_pending" if is_setup else str(q.get("phase") or ("needs_owner" if is_waiting else ("retrying" if errs > 0 else "idle_green"))),
             "iteration": int(q.get("iteration") or 0),
             "code_changed": bool(q.get("code_changed") or False),

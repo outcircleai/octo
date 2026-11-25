@@ -137,12 +137,14 @@ class TestOctoKernel(unittest.TestCase):
     def test_octo_post_card_normalizes_missing_required_fields(self):
         import importlib.machinery
         import importlib.util
+        from unittest import mock
         loader = importlib.machinery.SourceFileLoader("octo_post_card_mod", str(REPO / "core/octo-post-card"))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
         minimal = {"thema": "Test-Karte ohne Pflichtfelder", "karte": {"text": "Konkreter Inhalt mit Wirkung."}}
-        verdict, _, final_card = mod.post_card("t-1", minimal, use_ai=False, dry_run=True)
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(mod, "GATE_LOG", pathlib.Path(td) / "card_gate.log"):
+            verdict, _, final_card = mod.post_card("t-1", minimal, use_ai=False, dry_run=True)
         self.assertEqual(verdict, "PASS")
         self.assertEqual(final_card["status"], "offen")
         self.assertEqual(final_card["braucht"], "klick")
@@ -709,6 +711,138 @@ class TestOctoKernel(unittest.TestCase):
 
             self.assertEqual(post_calls, [("goal-ask-goal-inbox-triage", False)])
             self.assertFalse(any(w[1].startswith("meldungen/goal-ask-") for w in writes), "Must NOT bypass gate on BLOCK!")
+            q_blocked = [json.loads(w[2]) for w in writes if w[1] == "queue/goal-inbox-triage"][-1]
+            self.assertEqual(q_blocked["phase"], "gate_blocked", "Blocked goal must NEVER silently reset to idle_green")
+
+    def test_issue9_rc2_goal_and_stall_guard_pass_real_gate(self):
+        import importlib.machinery
+        import importlib.util
+        import json
+        from unittest import mock
+
+        pc_loader = importlib.machinery.SourceFileLoader("octo_pc_i9", str(REPO / "core/octo-post-card"))
+        pc_spec = importlib.util.spec_from_loader(pc_loader.name, pc_loader)
+        pc = importlib.util.module_from_spec(pc_spec)
+        pc_loader.exec_module(pc)
+
+        qw_loader = importlib.machinery.SourceFileLoader("octo_qw_i9", str(REPO / "core/octo-queue-worker"))
+        qw_spec = importlib.util.spec_from_loader(qw_loader.name, qw_loader)
+        qw = importlib.util.module_from_spec(qw_spec)
+        qw_loader.exec_module(qw)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            aut_file = tdp / "autonomy.json"
+            aut_file.write_text("{}", encoding="utf-8")
+            ledger = octo_kernel.EffectLedger(tdp / "ledger")
+            writes: list[tuple[str, str, str]] = []
+
+            def fake_tafel(*args):
+                if args and args[0] in ("set", "update"):
+                    writes.append((args[0], args[1], args[2] if len(args) > 2 else ""))
+                return 0, "", ""
+
+            def real_hard_gate(cid, card, allow_alarm=False):
+                with mock.patch.object(pc, "GATE_LOG", tdp / "card_gate.log"):
+                    verdict, reason, _ = pc.post_card(cid, card, use_ai=False, dry_run=True, allow_alarm=allow_alarm)
+                return (0 if verdict != "BLOCK" else 2), f"{verdict}: {reason}"
+
+            # 1) Regular rc=2 goal MUST pass real octo-post-card gate and enter waiting_for_owner/needs_owner
+            q_rc2 = {
+                "id": "goal-billing-check", "job_key": "billing-check", "arm": "Finance",
+                "goal": "Offene Rechnungen prüfen", "status": "watching", "phase": "idle_green",
+                "check_cmd": "octo-goal-check billing-check",
+            }
+            with mock.patch.object(qw, "OCTO_HOME", tdp), \
+                 mock.patch.object(qw, "AUTONOMY_FILE", aut_file), \
+                 mock.patch.object(qw, "LEDGER", ledger), \
+                 mock.patch.object(qw, "active_stopps", return_value=set()), \
+                 mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
+                 mock.patch.object(qw, "post_board_card", side_effect=real_hard_gate), \
+                 mock.patch.object(qw, "_whitelisted_goal_argv", return_value=["/bin/true"]), \
+                 mock.patch.object(qw.subprocess, "run", return_value=mock.Mock(returncode=2, stdout="Rechnung #42 unbezahlt", stderr="")), \
+                 mock.patch.object(qw, "log_feedback"):
+                self.assertTrue(qw.process_until_done_goal(q_rc2, {}))
+            q_upd = [json.loads(w[2]) for w in writes if w[1] == "queue/goal-billing-check"][-1]
+            self.assertEqual(q_upd["status"], "waiting_for_owner")
+            self.assertEqual(q_upd["phase"], "needs_owner")
+
+            # 2) Anti-Exit-0-Lie Stall Guard (max_stagnant_hours) triggers rc=2 -> MUST pass real gate!
+            writes.clear()
+            q_stall = {
+                "id": "goal-outreach", "job_key": "outreach", "arm": "Sales",
+                "goal": "Outreach Replies", "status": "watching", "phase": "idle_green",
+                "check_cmd": "octo-goal-check outreach",
+                "max_stagnant_hours": 12,
+                "last_outcome_sig": "0 replies sent",
+                "last_outcome_changed_at": "2020-01-01T00:00:00Z",
+            }
+            with mock.patch.object(qw, "OCTO_HOME", tdp), \
+                 mock.patch.object(qw, "AUTONOMY_FILE", aut_file), \
+                 mock.patch.object(qw, "LEDGER", ledger), \
+                 mock.patch.object(qw, "active_stopps", return_value=set()), \
+                 mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
+                 mock.patch.object(qw, "post_board_card", side_effect=real_hard_gate), \
+                 mock.patch.object(qw, "_whitelisted_goal_argv", return_value=["/bin/true"]), \
+                 mock.patch.object(qw.subprocess, "run", return_value=mock.Mock(returncode=3, stdout="0 replies sent", stderr="")), \
+                 mock.patch.object(qw, "log_feedback"):
+                self.assertTrue(qw.process_until_done_goal(q_stall, {}))
+            q_st_upd = [json.loads(w[2]) for w in writes if w[1] == "queue/goal-outreach"][-1]
+            self.assertEqual(q_st_upd["status"], "waiting_for_owner")
+            self.assertEqual(q_st_upd["phase"], "needs_owner")
+
+    def test_issue9_gmail_connector_honest_ok_false_and_naive_timestamp(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("octo_cc_i9", str(REPO / "core/octo-connector-check"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cc = importlib.util.module_from_spec(spec)
+        loader.exec_module(cc)
+
+        st_fail, msg_fail = cc._check_google_oauth("gmail", {"mail_status": {"ok": False, "updated_at": "2026-11-25T09:00:00Z", "note": "OAuth revoked"}})
+        self.assertEqual(st_fail, "red")
+        self.assertIn("OAuth revoked", msg_fail)
+
+        # Naive local timestamp >24h old must NOT raise TypeError into fake "green"!
+        st_old, msg_old = cc._check_google_oauth("gmail", {"mail_status": {"ok": True, "updated_at": "2020-01-01 08:00"}})
+        self.assertEqual(st_old, "yellow")
+        self.assertIn("Letzter Sync vor", msg_old)
+
+        # Unparseable timestamp must return yellow, NEVER green
+        st_bad, _ = cc._check_google_oauth("gmail", {"mail_status": {"ok": True, "updated_at": "not-a-date"}})
+        self.assertEqual(st_bad, "yellow")
+
+    def test_issue9_long_rules_word_boundary_and_dynamic_job_rules_sync(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            long_then = " ".join(f"wort{i}" for i in range(60))  # ~400 chars
+            rules, w, t = octo_kernel.save_learned_rule_locked(
+                tdp / "learned_rules.json",
+                tdp / "learned_rules.md",
+                "inbox-triage",
+                "Absender sendet monatliche Abrechnung mit PDF Anhang",
+                long_then,
+                org_name="TestOrg",
+            )
+            self.assertEqual(t, long_then, "400-char rule must NOT be truncated")
+            too_long = " ".join(f"longword{i}" for i in range(100))  # >1000 chars
+            cut = octo_kernel.truncate_at_word(too_long, 600)
+            self.assertLessEqual(len(cut), 600)
+            self.assertTrue(cut.endswith("…"))
+            self.assertNotIn("longwor…", cut, "Must break at word boundary, never mid-word")
+
+            payload = octo_kernel.build_job_rules_payload(rules, {"ops": {"auto": "a", "click": "c", "sources": []}})
+            self.assertIn("ops", payload["jobs"])
+            self.assertIn("inbox-triage", payload["jobs"], "Dynamic job keys must be preserved in system/job_rules")
+
+    def test_issue9_board_app_blocks_case_bypass_and_promotion_verified(self):
+        # Verify static + runtime guard in board/app.py for signed cards and promotion_verified
+        app_src = (REPO / "board/app.py").read_text(encoding="utf-8")
+        self.assertIn('"promotion_verified" in body', app_src)
+        self.assertIn('str(body.get("ergebnis") or "").strip().lower()', app_src)
+        for code in ('"approve"', '"ja"', '"done"', '"now"', '"queue"', '"draft"'):
+            self.assertIn(code, app_src)
 
     def test_issue8_octo_mail_cli_capabilities_and_hard_boundaries(self):
         import os

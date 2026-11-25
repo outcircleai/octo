@@ -184,6 +184,142 @@ class EffectLedger:
             fh.write(line)
 
 
+class StateFileLock:
+    """Short blocking flock guard shared between octo-chat-daemon and octo-queue-worker for JSON state files."""
+
+    def __init__(self, lock_path: pathlib.Path, timeout_s: float = 5.0):
+        self.lock_path = lock_path
+        self.timeout_s = timeout_s
+        self._fh = None
+        self.acquired = False
+
+    def __enter__(self) -> "StateFileLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = open(self.lock_path, "a+", encoding="utf-8")
+        deadline = time.monotonic() + self.timeout_s
+        while True:
+            try:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.acquired = True
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return self
+                time.sleep(0.05)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._fh is not None:
+            try:
+                if self.acquired:
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+                self._fh = None
+
+
+def truncate_at_word(text: str, max_len: int = 600) -> str:
+    """Normalize whitespace and truncate cleanly at a word boundary (never mid-word)."""
+    s = re.sub(r"\s+", " ", str(text or "").strip())
+    if len(s) <= max_len:
+        return s
+    cut = s[: max(1, max_len - 1)]
+    sp = cut.rfind(" ")
+    if sp >= max_len // 2:
+        cut = cut[:sp]
+    return cut.rstrip(" ,;:-") + "…"
+
+
+def build_job_rules_payload(rules: list[dict[str, Any]], job_policy: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build canonical `system/job_rules` payload preserving BOTH configured policies and dynamic learned keys."""
+    by_job: dict[str, list[dict[str, str]]] = {}
+    for r in rules or []:
+        if not isinstance(r, dict):
+            continue
+        jk = str(r.get("job") or "general").strip() or "general"
+        w = str(r.get("when") or "").strip()
+        t = str(r.get("then") or "").strip()
+        if w and t:
+            by_job.setdefault(jk, []).append({"when": w, "then": t})
+    jobs_map: dict[str, Any] = {}
+    for k, v in (job_policy or {}).items():
+        if isinstance(v, dict):
+            jobs_map[k] = {
+                "auto": v.get("auto", ""),
+                "click": v.get("click", ""),
+                "sources": list(v.get("sources") or []),
+                "learned_rules": by_job.get(k, []),
+            }
+    for jk, jrules in by_job.items():
+        if jk not in jobs_map:
+            jobs_map[jk] = {
+                "auto": "Explizit vom Owner bestätigte reversible Regeln (ab Klick #1 aktiv)",
+                "click": "Externe Nachrichten, Löschen, Zahlungen & neue Situationen",
+                "sources": ["learned_rules.json"],
+                "learned_rules": jrules,
+            }
+    return {"updated_at": now_iso(), "jobs": jobs_map}
+
+
+def save_learned_rule_locked(
+    rules_json_path: pathlib.Path,
+    rules_md_path: pathlib.Path,
+    job_key: str,
+    when_txt: str,
+    then_txt: str,
+    *,
+    org_name: str = "Octo",
+    source: str = "",
+    max_len: int = 600,
+    lock_path: pathlib.Path | None = None,
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Atomically upsert a learned rule under a shared flock (prevents chat/worker dual-writer races)."""
+    w = truncate_at_word(when_txt, max_len=max_len)
+    t = truncate_at_word(then_txt, max_len=max_len)
+    jk = (job_key or "general").strip() or "general"
+    if not w or not t:
+        return [], w, t
+    lp = lock_path or (rules_json_path.parent / "state.lock")
+    with StateFileLock(lp):
+        existing: list[dict[str, Any]] = []
+        if rules_json_path.is_file():
+            try:
+                raw = json.loads(rules_json_path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    existing = [
+                        r for r in raw
+                        if isinstance(r, dict) and r.get("when") and r.get("then")
+                    ]
+            except Exception:
+                existing = []
+        existing = [
+            r for r in existing
+            if not (str(r.get("job") or "general") == jk and str(r.get("when") or "").lower() == w.lower())
+        ]
+        rec: dict[str, Any] = {"job": jk, "when": w, "then": t, "updated_at": now_iso()}
+        if source:
+            rec["source"] = source
+        existing.append(rec)
+
+        rules_json_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_j = rules_json_path.with_suffix(".json.tmp")
+        tmp_j.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_j, rules_json_path)
+
+        header = (
+            f"# Gelernte Regeln — {org_name} ({len(existing)} aktive Regeln)\n\n"
+            "Strukturierte Quelle: `learned_rules.json` (kein stilles Abschneiden, Wortgrenze 600 Zeichen).\n\n"
+        )
+        body = "\n".join(
+            f"- **[{r.get('job', 'general')}] WENN:** {r['when']} → **DANN:** {r['then']}"
+            for r in existing
+        ) + "\n"
+        rules_md_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_m = rules_md_path.with_suffix(".md.tmp")
+        tmp_m.write_text(header + body, encoding="utf-8")
+        os.replace(tmp_m, rules_md_path)
+    return existing, w, t
+
+
 def execute_effect(
     ledger: EffectLedger,
     job_key: str,

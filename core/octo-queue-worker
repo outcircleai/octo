@@ -186,25 +186,7 @@ def parse_learned_rules() -> list[dict]:
 
 def sync_job_rules() -> None:
     rules = parse_learned_rules()
-    by_job: dict[str, list[dict]] = {}
-    for r in rules:
-        by_job.setdefault(r["job"], []).append({"when": r["when"], "then": r["then"]})
-    jobs_map: dict[str, dict] = {
-        k: {"auto": v["auto"], "click": v["click"], "sources": v["sources"], "learned_rules": by_job.get(k, [])}
-        for k, v in JOB_POLICY.items()
-    }
-    for jk, jrules in by_job.items():
-        if jk not in jobs_map:
-            jobs_map[jk] = {
-                "auto": "Explizit vom Owner bestätigte reversible Regeln (ab Klick #1 aktiv)",
-                "click": "Externe Nachrichten, Löschen, Zahlungen & neue Situationen",
-                "sources": ["learned_rules.json"],
-                "learned_rules": jrules,
-            }
-    payload = {
-        "updated_at": now_iso(),
-        "jobs": jobs_map,
-    }
+    payload = octo_kernel.build_job_rules_payload(rules, JOB_POLICY)
     try:
         tafel("set", "system/job_rules", json.dumps(payload, ensure_ascii=False))
     except Exception:
@@ -212,21 +194,18 @@ def sync_job_rules() -> None:
 
 
 def record_learned_rule(when_txt: str, then_txt: str, job_key: str = "general") -> str:
-    w = re.sub(r"\s+", " ", (when_txt or "").strip())[:140]
-    t = re.sub(r"\s+", " ", (then_txt or "").strip())[:200]
-    jk = (job_key or "general").strip()
-    if not w or not t:
-        return ""
-    existing = [r for r in parse_learned_rules() if not (r["job"] == jk and r["when"].lower() == w.lower())]
-    existing.append({"job": jk, "when": w, "then": t, "updated_at": now_iso()})
-    save_json(LEARNED_RULES_JSON, existing)
-    header = (
-        f"# Gelernte Regeln — {ORG_NAME} ({len(existing)} aktive Regeln)\n\n"
-        "Strukturierte Quelle: `learned_rules.json` (kein stilles Abschneiden).\n\n"
+    jk = (job_key or "general").strip() or "general"
+    existing, w, t = octo_kernel.save_learned_rule_locked(
+        LEARNED_RULES_JSON,
+        LEARNED_RULES_FILE,
+        jk,
+        when_txt,
+        then_txt,
+        org_name=ORG_NAME,
+        lock_path=OCTO_HOME / "state.lock",
     )
-    body = "\n".join(f"- **[{r['job']}] WENN:** {r['when']} → **DANN:** {r['then']}" for r in existing) + "\n"
-    LEARNED_RULES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    LEARNED_RULES_FILE.write_text(header + body, encoding="utf-8")
+    if not existing:
+        return ""
     try:
         tafel("set", "system/learned_rules", json.dumps({"updated_at": now_iso(), "rules": existing}, ensure_ascii=False))
     except Exception:
@@ -257,7 +236,6 @@ def autonomy_key_for_card(m: dict) -> str:
 
 def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_situation: bool = False, verifier_only: bool = False) -> dict:
     """Earned Autonomy tracker powered by octo_kernel (separates verifier_green from human_clean)."""
-    state = load_json(AUTONOMY_FILE, {})
     max_st = JOB_MAX_STAGE.get(job_key, 3)
     if verifier_only:
         ev = "verifier_green"
@@ -268,10 +246,12 @@ def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_s
     else:
         ev = "human_corrected"
 
-    entry, promo_ready, demoted = octo_kernel.update_autonomy_state(
-        state, job_key, ev, max_stage=max_st, routine_target=ROUTINE_TARGET
-    )
-    save_json(AUTONOMY_FILE, state)
+    with octo_kernel.StateFileLock(OCTO_HOME / "state.lock"):
+        state = load_json(AUTONOMY_FILE, {})
+        entry, promo_ready, demoted = octo_kernel.update_autonomy_state(
+            state, job_key, ev, max_stage=max_st, routine_target=ROUTINE_TARGET
+        )
+        save_json(AUTONOMY_FILE, state)
     tafel("set", "system/autonomy", json.dumps(state, ensure_ascii=False))
     LEDGER.append_event("autonomy_update", {"job_key": job_key, "event": ev, "stage": entry["stage"], "streak": entry["streak"]})
 
@@ -1393,13 +1373,17 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 "text": f"Ziel: {goal_txt}\n\nAktueller Stand:\n{out_full[-1000:]}\n\nNach deinem Klick läuft das Ziel automatisch weiter (Skip pausiert 4h).",
                 "knoepfe": ["ok", "skip"], "warum": "Einmalige Freigabe oder Hinweis für den nächsten Schritt nötig",
                 "haengt_daran": f"Setzt Ziel {qid} danach selbstständig fort",
+                "button_actions": {
+                    "ok": {"type": "run_check", "arm": arm, "task": f"Goal {qid} ({goal_txt[:60]}) prüfen & Lücke beheben: {summary[:140]}"},
+                    "skip": {"type": "dismiss"},
+                },
             },
         }, allow_alarm=False)
-        tafel("update", f"queue/{qid}", json.dumps(_with_trace("needs_owner" if posted else "idle_green", summary, {
+        tafel("update", f"queue/{qid}", json.dumps(_with_trace("needs_owner" if posted else "gate_blocked", summary, {
             "status": "waiting_for_owner" if posted else "watching",
             "escalation_card_id": esc_id if posted else "",
             "last_checked_at": now, "next_check_at": next_ts, "last_rc": 2,
-            "last_summary": (summary if posted else f"Sammel-Karte vom Gate geblockt — konkrete Einzelkarten nötig: {summary}")[:240],
+            "last_summary": (summary if posted else f"Karte vom Quality-Gate geblockt (prüfen): {summary}")[:240],
         }), ensure_ascii=False))
         log_feedback(f"GOAL NEEDS OWNER [{qid}] -> {esc_id} (posted={posted})")
         return True

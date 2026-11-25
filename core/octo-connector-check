@@ -184,16 +184,23 @@ def _find_google_oauth_token(scope_needle: str) -> pathlib.Path | None:
 def _check_google_oauth(kind: str, sched_doc: dict[str, Any]) -> tuple[str, str]:
     oauth_file = next((p for p in (CFG_DIR / "google-oauth-desktop.json", CFG_DIR / "google-oauth.json") if p.is_file()), None)
     mail_status = sched_doc.get("mail_status") or {}
-    mail_ts = str(mail_status.get("updated_at") or mail_status.get("at") or "")
-    if kind == "gmail" and mail_ts:
-        try:
-            dt = datetime.datetime.fromisoformat(mail_ts.replace("Z", "+00:00"))
-            age_h = (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds() / 3600.0
-            if age_h <= 24:
-                return "green", f"Live-Sync OK (vor {int(age_h)}h)"
-            return "yellow", f"Letzter Sync vor {int(age_h)}h — prüfen"
-        except Exception:
-            return "green", "Live-Sync aktiv"
+    mail_ts = str(mail_status.get("updated_at") or mail_status.get("at") or "").strip()
+    if kind == "gmail" and mail_status:
+        if mail_status.get("ok") is False:
+            note = str(mail_status.get("note") or "Sync fehlgeschlagen").strip()[:90]
+            return "red", f"Mail-Sync Fehler ({note})"
+        if mail_ts:
+            try:
+                dt = datetime.datetime.fromisoformat(mail_ts.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    local_tz = datetime.datetime.now().astimezone().tzinfo
+                    dt = dt.replace(tzinfo=local_tz)
+                age_h = max(0.0, (datetime.datetime.now(datetime.timezone.utc) - dt.astimezone(datetime.timezone.utc)).total_seconds() / 3600.0)
+                if age_h <= 24:
+                    return "green", f"Live-Sync OK (vor {int(age_h)}h)"
+                return "yellow", f"Letzter Sync vor {int(age_h)}h — prüfen"
+            except Exception:
+                return "yellow", f"Mail-Sync Zeitstempel unlesbar ({mail_ts[:32]})"
     scope_needle = "gmail" if kind == "gmail" else "calendar"
     tok_file = _find_google_oauth_token(scope_needle)
     if tok_file:

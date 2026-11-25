@@ -429,13 +429,18 @@ def api_doc(doc):
     body = request.get_json(force=True, silent=True)
     if not isinstance(body, dict):
         abort(400)
-    if parts[0] == "meldungen" and len(parts) == 2 and (request.method == "PUT" or body.get("ergebnis") in ("approve", "ja", "done") or "karte" in body):
-        # a signed card (karte.freigabe or signiert:true) is approved only through /api/freigabe; here it cannot be approved, replaced or re-carded
-        old = ref.get()
-        od = old.to_dict() or {} if old.exists else {}
-        k = od.get("karte")
-        if od.get("signiert") or (isinstance(k, dict) and (k.get("freigabe") or k.get("signiert"))):
+    if parts[0] == "meldungen" and len(parts) == 2:
+        # Promotion verification may ONLY be written by /api/autonomy/promote (never generic PATCH/PUT).
+        if "promotion_verified" in body or "promoted_by" in body:
             abort(403)
+        erg_norm = str(body.get("ergebnis") or "").strip().lower()
+        if request.method == "PUT" or erg_norm in ("approve", "ja", "done", "now", "queue", "draft") or "karte" in body:
+            # a signed card (karte.freigabe or signiert:true) is approved only through /api/freigabe; here it cannot be approved, replaced or re-carded
+            old = ref.get()
+            od = old.to_dict() or {} if old.exists else {}
+            k = od.get("karte")
+            if od.get("signiert") or (isinstance(k, dict) and (k.get("freigabe") or k.get("signiert"))):
+                abort(403)
     if request.method == "PUT":
         ref.set(body)
     else:
