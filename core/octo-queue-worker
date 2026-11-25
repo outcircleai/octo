@@ -1178,7 +1178,11 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         return False
 
     next_at = str(q.get("next_check_at") or "")
-    if next_at and now < next_at:
+    work_every_min = int(q.get("work_every_min") or 0)
+    next_work_at = str(q.get("next_work_at") or "")
+    check_due = (not next_at) or (now >= next_at)
+    work_due = (work_every_min > 0) and ((not next_work_at) or (now >= next_work_at))
+    if not check_due and not work_due:
         return False
 
     goal_txt = str(q.get("goal") or qid).strip()
@@ -1193,6 +1197,52 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
     run_env = dict(ENV)
     if q.get("owner_direction"):
         run_env["OCTO_OWNER_DIRECTION"] = str(q["owner_direction"])[:500]
+
+    def _find_goal_script(filename: str) -> pathlib.Path:
+        slug = qid.removeprefix("goal-")
+        for folder in (job_key, slug):
+            if folder:
+                cand = OCTO_HOME / "goals" / folder / filename
+                if cand.is_file():
+                    return cand
+        return OCTO_HOME / "goals" / job_key / filename
+
+    # One-Truth Queue Processor Loop: run goal's own work.py when scheduled (work_every_min)
+    work_py = _find_goal_script("work.py")
+    work_updates: dict = {}
+    if work_due and work_py.is_file():
+        next_w_ts = (datetime.now(timezone.utc) + timedelta(minutes=max(5, work_every_min))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        work_updates = {"last_work_at": now, "next_work_at": next_w_ts}
+        work_env = {**run_env, "OCTO_GOAL_ID": qid, "OCTO_GOAL_JOB_KEY": job_key}
+
+        def _do_scheduled_work() -> str:
+            wr = subprocess.run([sys.executable, str(work_py)], shell=False, env=work_env, capture_output=True, text=True, timeout=180, check=False)
+            out_w = ((wr.stdout or "") + " " + (wr.stderr or "")).strip()[:180]
+            if wr.returncode == 0:
+                return out_w or "work_ok"
+            if wr.returncode == 4:
+                return f"ASYNC:{out_w or 'async_work_running'}"
+            raise RuntimeError(f"work.py rc={wr.returncode}: {out_w[:140]}")
+
+        try:
+            wst, wout = octo_kernel.execute_effect(
+                LEDGER, job_key, "reversible", f"work_tick:{qid}:{now[:15]}",
+                load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, _do_scheduled_work,
+                scope=arm.lower(), owner_approved=False, has_explicit_rule=True, meta={"goal_id": qid, "mode": "scheduled"},
+            )
+            prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work({wst}): {str(wout)[:110]}"}])[-19:]
+            log_feedback(f"GOAL WORK [{qid}] {wst} -> {str(wout)[:140]}")
+            if wst == "EXECUTED" and str(wout).startswith("ASYNC:"):
+                detail = str(wout).removeprefix("ASYNC:").strip()[:160]
+                wait_ts = (datetime.now(timezone.utc) + timedelta(minutes=min(25, every_min))).strftime("%Y-%m-%dT%H:%M:%SZ")
+                tafel("update", f"queue/{qid}", json.dumps(_with_trace("working", f"Arbeitet: {detail}", {
+                    "status": "watching", "last_checked_at": now, "next_check_at": wait_ts,
+                    "last_rc": 4, "last_summary": f"Arbeitet: {detail}"[:240], **work_updates,
+                }), ensure_ascii=False))
+                return True
+        except Exception as exc:
+            prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work.py error: {exc}"[:140]}])[-19:]
+            log_feedback(f"GOAL WORK ERR [{qid}]: {exc}")
 
     def _run_verifier() -> tuple[int, str]:
         try:
@@ -1254,23 +1304,33 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal.py error: {exc}"[:140]}])[-19:]
                 log_feedback(f"GOAL SELF-HEAL ERR [{qid}]: {exc}")
 
-    # Policy-gated autonomous work.py on rc == 2 (Stage 3 AUTO runs work.py & re-checks; Stage 1/2 posts owner card)
+    # Policy-gated autonomous work.py on rc == 2 (runs goal's reversible work.py & re-checks; posts card if gap remains)
     if rc == 2:
-        work_py = OCTO_HOME / "goals" / job_key / "work.py"
         if work_py.is_file():
-            work_env = {**run_env, "OCTO_LAST_OUTPUT": out_full[-1000:]}
+            work_env = {**run_env, "OCTO_LAST_OUTPUT": out_full[-1000:], "OCTO_GOAL_ID": qid, "OCTO_GOAL_JOB_KEY": job_key}
             def _do_work() -> str:
-                wr = subprocess.run([sys.executable, str(work_py)], shell=False, env=work_env, capture_output=True, text=True, timeout=90, check=False)
-                if wr.returncode != 0:
-                    raise RuntimeError(f"work.py rc={wr.returncode}: {((wr.stdout or '') + ' ' + (wr.stderr or '')).strip()[:140]}")
-                return ((wr.stdout or "") + " " + (wr.stderr or "")).strip()[:140] or "worked"
+                wr = subprocess.run([sys.executable, str(work_py)], shell=False, env=work_env, capture_output=True, text=True, timeout=180, check=False)
+                out_w = ((wr.stdout or "") + " " + (wr.stderr or "")).strip()[:160]
+                if wr.returncode == 0:
+                    return out_w or "worked"
+                if wr.returncode == 4:
+                    return f"ASYNC:{out_w or 'async_work_running'}"
+                raise RuntimeError(f"work.py rc={wr.returncode}: {out_w[:140]}")
             try:
                 wst, wout = octo_kernel.execute_effect(
                     LEDGER, job_key, "reversible", f"work:{qid}:{prev_iter}:{now[:13]}",
                     load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, _do_work,
-                    scope=arm.lower(), owner_approved=False, meta={"goal_id": qid},
+                    scope=arm.lower(), owner_approved=False, has_explicit_rule=True, meta={"goal_id": qid},
                 )
                 prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work({wst}): {str(wout)[:110]}"}])[-19:]
+                if wst == "EXECUTED" and str(wout).startswith("ASYNC:"):
+                    detail = str(wout).removeprefix("ASYNC:").strip()[:160]
+                    wait_ts = (datetime.now(timezone.utc) + timedelta(minutes=min(25, every_min))).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    tafel("update", f"queue/{qid}", json.dumps(_with_trace("working", f"Arbeitet: {detail}", {
+                        "status": "watching", "last_checked_at": now, "next_check_at": wait_ts,
+                        "last_rc": 4, "last_summary": f"Arbeitet: {detail}"[:240], **work_updates,
+                    }), ensure_ascii=False))
+                    return True
                 if wst == "EXECUTED":
                     rc, out_full = _run_verifier()
                     lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
@@ -1281,7 +1341,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
     if rc == 0:
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("done", summary, {
             "status": "done", "done_at": now, "last_checked_at": now, "last_rc": 0, "last_summary": summary,
-            "consecutive_errors": 0, "async_heal_waits": 0,
+            "consecutive_errors": 0, "async_heal_waits": 0, **work_updates,
         }), ensure_ascii=False))
         append_golden({"ts": now, "kind": "goal_done", "job_key": job_key, "goal_id": qid, "summary": summary, "ok": True})
         update_autonomy(job_key, approved=True, has_correction=False, verifier_only=True)
@@ -1326,7 +1386,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("idle_green", summary, {
             "status": "watching", "clean_runs": clean_runs, "consecutive_errors": 0, "async_heal_waits": 0,
             "last_checked_at": now, "next_check_at": rest_ts, "last_rc": 3, "last_summary": summary[:240],
-            "last_outcome_sig": cur_sig[:240], "last_outcome_changed_at": sig_changed_at,
+            "last_outcome_sig": cur_sig[:240], "last_outcome_changed_at": sig_changed_at, **work_updates,
         }), ensure_ascii=False))
         log_feedback(f"GOAL TICK [{qid}] clean={clean_runs} -> {summary}")
         return True
@@ -1367,6 +1427,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
             "escalation_card_id": esc_id if posted else "",
             "last_checked_at": now, "next_check_at": next_ts, "last_rc": 2,
             "last_summary": (summary if posted else f"Karte vom Quality-Gate geblockt (prüfen): {summary}")[:240],
+            **work_updates,
         }), ensure_ascii=False))
         log_feedback(f"GOAL NEEDS OWNER [{qid}] -> {esc_id} (posted={posted})")
         return True
@@ -1377,6 +1438,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("retrying", f"Retry {errs}/{max_retries}: {summary}", {
             "status": "watching", "consecutive_errors": errs, "last_checked_at": now,
             "next_check_at": retry_ts, "last_rc": rc, "last_summary": f"Retry {errs}/{max_retries}: {summary}"[:240],
+            **work_updates,
         }), ensure_ascii=False))
         log_feedback(f"GOAL RETRY [{qid}] {errs}/{max_retries} -> {summary}")
         return True

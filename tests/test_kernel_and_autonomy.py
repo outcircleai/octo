@@ -1732,6 +1732,81 @@ function makeReactDom() {
         self.assertEqual(res.returncode, 0, f"Issue #12 fill regression tests failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("ALL_ISSUE12_FILL_TESTS_OK", res.stdout)
 
+    def test_one_truth_goal_work_py_scheduled_and_async(self):
+        import importlib.machinery
+        import importlib.util
+        import json
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("octo_qw_work_mod", str(REPO / "core/octo-queue-worker"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        qw = importlib.util.module_from_spec(spec)
+        loader.exec_module(qw)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            gdir = tdp / "goals" / "demo-work"
+            gdir.mkdir(parents=True)
+            marker = tdp / "work_ran.txt"
+            work_py = gdir / "work.py"
+            work_py.write_text(
+                f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\nprint('work_done_ok')\n",
+                encoding="utf-8",
+            )
+            fake_chk = tdp / "fake-check"
+            fake_chk.write_text("#!/usr/bin/env bash\necho 'Goal green: 10/10'\nexit 3\n", encoding="utf-8")
+            fake_chk.chmod(0o755)
+
+            updates: list[dict] = []
+
+            def fake_tafel(cmd, doc, payload=""):
+                if cmd == "update" and doc == "queue/goal-demo-work":
+                    updates.append(json.loads(payload))
+                return (0, "", "")
+
+            q_doc = {
+                "id": "goal-demo-work",
+                "mode": "until_done",
+                "status": "watching",
+                "arm": "Ops",
+                "job_key": "demo-work",
+                "goal": "Demo One-Truth Work Goal",
+                "check_cmd": "octo-goal-check demo-work",
+                "check_every_min": 60,
+                "work_every_min": 30,
+                "next_check_at": "2099-01-01T00:00:00Z",
+                "next_work_at": "2020-01-01T00:00:00Z",
+            }
+            ledger = octo_kernel.EffectLedger(tdp / "ledger")
+            with mock.patch.object(qw, "OCTO_HOME", tdp), \
+                 mock.patch.object(qw, "AUTONOMY_FILE", tdp / "autonomy.json"), \
+                 mock.patch.object(qw, "LEDGER", ledger), \
+                 mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
+                 mock.patch.object(qw, "active_stopps", return_value=set()), \
+                 mock.patch.object(qw, "_whitelisted_goal_argv", return_value=[str(fake_chk)]), \
+                 mock.patch.object(qw, "log_feedback"):
+                acted = qw.process_until_done_goal(q_doc, {})
+
+            self.assertTrue(acted)
+            self.assertTrue(marker.is_file(), "work.py should execute when work_every_min is due")
+            self.assertTrue(any(u.get("last_work_at") and u.get("next_work_at") for u in updates))
+
+            # Async rc=4 enters bounded `working` phase cleanly
+            work_py.write_text("import sys\nprint('async_hunt_started')\nsys.exit(4)\n", encoding="utf-8")
+            updates.clear()
+            ledger2 = octo_kernel.EffectLedger(tdp / "ledger2")
+            with mock.patch.object(qw, "OCTO_HOME", tdp), \
+                 mock.patch.object(qw, "AUTONOMY_FILE", tdp / "autonomy.json"), \
+                 mock.patch.object(qw, "LEDGER", ledger2), \
+                 mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
+                 mock.patch.object(qw, "active_stopps", return_value=set()), \
+                 mock.patch.object(qw, "_whitelisted_goal_argv", return_value=[str(fake_chk)]), \
+                 mock.patch.object(qw, "log_feedback"):
+                acted2 = qw.process_until_done_goal(q_doc, {})
+
+            self.assertTrue(acted2)
+            self.assertTrue(any(u.get("phase") == "working" and u.get("last_rc") == 4 for u in updates))
+
 
 if __name__ == "__main__":
     unittest.main()
