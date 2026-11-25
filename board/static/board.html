@@ -493,7 +493,6 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
           <button class="theme-opt" data-set-theme="dark" type="button">🌙 Dark<br><small>Minimal</small></button>
         </div>
         <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap">
-          <a class="btn small" style="flex:1" href="/classic">🔑 Classic / Passkey</a>
           <a class="btn small" style="flex:1" href="/logout">Abmelden</a>
         </div>
       </div>
@@ -509,7 +508,7 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
 
   <footer>
     <span>OCTO // OPEN STANDARD v3</span>
-    <span><a href="/classic">Classic</a><a href="/logout" id="t-logout">Abmelden</a></span>
+    <span><a href="/logout" id="t-logout">Abmelden</a></span>
   </footer>
 </div>
 </div>
@@ -1129,9 +1128,7 @@ async function loadAll(){
       if(isDraft){
         const draftLabel = curLang==="en" ? "✍️ Editable Draft (edits train your voice)" : "✍️ Entwurf (direkt editierbar — Änderungen trainieren deinen Stil)";
         const copyDraftBtn = `<button type="button" class="btn" style="padding:3px 8px;font-size:11.5px" data-copy-draft="${esc(m.id)}">${curLang==="en"?"📋 Copy":"📋 Kopieren"}</button>`;
-        const actionBtns = needsPasskey
-          ? `<a class="btn confirm" href="/classic">${esc(t.passkeyBtn)}</a><button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="skip">${esc(t.skip)}</button>${discussBtn}`
-          : k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + discussBtn;
+        const actionBtns = k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + discussBtn;
         return `
         <article class="card ctx-clickable" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="draft" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
           <div class="card-head">
@@ -1172,9 +1169,7 @@ async function loadAll(){
               <textarea rows="2" class="rule-input" id="rule-${esc(m.id)}" data-rule-when="${esc(decRuleWhen)}" data-orig="${esc(decRuleThen)}" data-dirty="0" placeholder="Regel gilt sofort ab Klick #1…">${esc(decRuleThen)}</textarea>
             </div>
           </div>` : "";
-      const actionBtns = needsPasskey
-        ? `<a class="btn confirm" href="/classic">${esc(t.passkeyBtn)}</a><button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="skip">${esc(t.skip)}</button>${discussBtn}`
-        : k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + discussBtn;
+      const actionBtns = k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + discussBtn;
       return `
         <article class="card ctx-clickable ${isAlarm?'alarm':''}" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="decision" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
           <div class="card-head">
@@ -1196,23 +1191,7 @@ async function loadAll(){
           <div class="actions">${actionBtns}</div>
         </article>`;
     });
-    const htmlKarten = openKarten.map(k => `
-      <article class="card">
-        <div class="card-head">
-          <div class="card-meta-left">
-            <span class="badge-solid">${esc(k.rolle || "SYSTEM")}</span>
-            <span class="role-meta">${esc(t.openCard)}</span>
-          </div>
-          <span class="zone gelb">${k.signiert?'🔒 Passkey':'Card'}</span>
-        </div>
-        <h2>${esc(k.frage || k.id)}</h2>
-        ${k.vorschlag ? `<div class="preview-box"><div class="preview-label">${esc(t.preview)}</div>${esc(k.vorschlag)}</div>` : ""}
-        <div class="check-line">${esc(t.checkLine)}</div>
-        <div class="actions">
-          <a class="btn primary" href="/classic">${esc(t.approve)}</a>
-          <a class="btn" href="/classic">${esc(t.details)}</a>
-        </div>
-      </article>`);
+    const htmlKarten = [];
     const savedDirty = {};
   document.querySelectorAll('[data-dirty="1"]').forEach(el => { if(el.id) savedDirty[el.id] = el.value; });
   $("#cards-wrap").innerHTML = htmlMeld.concat(htmlKarten).join("");
@@ -1905,16 +1884,10 @@ async function decideMeld(id, choice){
   }
 
   try {
-    const isPromo = String(id).startsWith("promo-");
-    const res = isPromo
-      ? await fetch("/api/autonomy/promote", {
-          method: "POST", headers: {"Content-Type":"application/json"},
-          body: JSON.stringify({id, ergebnis: payload.ergebnis, notiz: payload.notiz || ""})
-        })
-      : await fetch(`/api/d/meldungen/${encodeURIComponent(id)}`, {
-          method:"PATCH", headers:{"Content-Type":"application/json"},
-          body: JSON.stringify(payload)
-        });
+    const res = await fetch(`/api/d/meldungen/${encodeURIComponent(id)}`, {
+      method:"PATCH", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(payload)
+    });
     if(!res.ok) throw new Error("HTTP " + res.status);
     if(!aKey || !lastAutonomy || !lastAutonomy[aKey]){
       showInstantToast("✓ Entscheidung gespeichert", curLang==="en" ? "Queued for worker processing…" : "Wird vom Worker verarbeitet…", "ok");

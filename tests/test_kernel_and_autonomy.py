@@ -1119,15 +1119,10 @@ class TestOctoKernel(unittest.TestCase):
         dep_src = (REPO / "board/deploy.sh").read_text(encoding="utf-8")
         self.assertIn("DEPLOY_REGION=$REGION", dep_src)
         self.assertIn("DEEPGRAM_HOST=$DGHOST", dep_src)
-        self.assertIn('<script src="/stt.js"></script>', dep_src)
 
-        for rel in ("board/static/board.html", "board/static/meeting.html", "board/page.html"):
+        for rel in ("board/static/board.html", "board/static/meeting.html"):
             txt = (REPO / rel).read_text(encoding="utf-8")
             self.assertIn("window.OctoSTT.createSession", txt, f"{rel} must use shared OctoSTT")
-        page_src = (REPO / "board/page.html").read_text(encoding="utf-8")
-        self.assertIn("if (drainingStt) { drainingStt.destroy(); drainingStt = null; }", page_src)
-        self.assertIn('"NotAllowedError"', page_src)
-        self.assertIn("if (isFatal)", page_src)
         meeting_src = (REPO / "board/static/meeting.html").read_text(encoding="utf-8")
         self.assertIn("if (!micActive) {", meeting_src)
 

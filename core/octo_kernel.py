@@ -394,48 +394,6 @@ def update_autonomy_state(
     return entry, False, False
 
 
-def build_promotion_card(
-    job_key: str,
-    entry: dict[str, Any],
-    next_stage: int,
-    policy_entry: dict[str, Any] | None = None,
-    ts: str | None = None,
-) -> dict[str, Any]:
-    """Generic promotion card for ANY goal (zero hardcoded domain names)."""
-    pol = policy_entry or {}
-    what_changes = str(
-        pol.get("auto")
-        or f"Reversible Routine-Schritte für '{job_key}' laufen künftig im Autopilot (On-the-Loop)."
-    )
-    stays_click = str(
-        pol.get("click")
-        or "Externe & destruktive Aktionen bleiben IMMER 1-Klick. Bei einem Fehler erfolgt sofortige Rückstufung auf Stufe 2."
-    )
-    return {
-        "arm": "Ops",
-        "job_key": job_key,
-        "thema": f"Autopilot bereit: '{job_key}' → Stufe {next_stage}",
-        "status": "offen",
-        "braucht": "klick",
-        "signiert": True,
-        "erstellt": ts or now_iso(),
-        "quelle": "autonomy-promo",
-        "karte": {
-            "typ": "text",
-            "signiert": True,
-            "text": (
-                f"Job '{job_key}' lief {entry.get('streak', 0)}× in Folge sauber ohne Korrektur "
-                f"({entry.get('human_clean', entry.get('golden_tests', 0))} menschlich geprüfte Fälle).\n\n"
-                f"Was ändert sich real nach deiner Freigabe:\n{what_changes}\n\n"
-                f"Was bleibt sicher 1-Klick:\n{stays_click}"
-            ),
-            "knoepfe": ["ja", "nein"],
-            "warum": "5/5 saubere menschlich geprüfte Routinen erreicht",
-            "haengt_daran": what_changes,
-        },
-    }
-
-
 def whitelisted_goal_argv(
     check_cmd: str,
     allowlist: list[dict[str, Any]] | None,

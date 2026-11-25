@@ -64,6 +64,7 @@ def load_runtime_paths(config_path: pathlib.Path = CONFIG_PATH) -> dict[str, Any
     timer_dir = pending_dir.parent
     mt_cfg = core.get("mail_triage") or {}
     prefetch_senders = [str(x).strip().lower() for x in (mt_cfg.get("chat_prefetch_senders") or []) if str(x).strip()]
+    auto_archive_downloads = [x for x in (mt_cfg.get("auto_archive_downloads") or []) if isinstance(x, dict)]
     return {
         "org_name": str(core.get("org_name") or cfg.get("title") or "Octo"),
         "owner_name": str(core.get("owner_name") or "Owner"),
@@ -79,6 +80,7 @@ def load_runtime_paths(config_path: pathlib.Path = CONFIG_PATH) -> dict[str, Any
         "learned_rules": workspace / "learned_rules.md",
         "autonomy_file": workspace / "autonomy.json",
         "chat_prefetch_senders": prefetch_senders,
+        "auto_archive_downloads": auto_archive_downloads,
     }
 
 
@@ -388,6 +390,148 @@ def write_status(status_path: pathlib.Path, ok: bool, note: str) -> None:
     os.replace(tmp, status_path)
 
 
+def auto_download_archive_mails(
+    pending: list[dict[str, Any]],
+    octo_mail: str,
+    rules: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Autonomously download ready data archives via VM Chrome Bridge, run post-hook/backup, and archive mail.
+
+    Fail-closed: if any step fails (bridge offline, button missing, no ZIP landed, post-hook error,
+    or Gmail archive error), the mail stays in `pending` so a clear fallback board card is created.
+    """
+    if not rules or not pending or not VM_TOKEN_FILE.is_file():
+        return pending, []
+
+    def _match_rule(m: dict[str, Any]) -> dict[str, Any] | None:
+        sender = _norm_sender(str(m.get("from") or ""))
+        subj = str(m.get("subject") or "").lower()
+        for r in rules:
+            r_sender = str(r.get("sender") or "").strip().lower()
+            kws = [str(k).strip().lower() for k in (r.get("subject_contains") or []) if str(k).strip()]
+            if r_sender and sender == r_sender and (not kws or any(k in subj for k in kws)):
+                return r
+        return None
+
+    matched_pairs = [(m, _match_rule(m)) for m in pending]
+    if not any(r is not None for _, r in matched_pairs):
+        return pending, []
+
+    tok = VM_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    try:
+        with urllib.request.urlopen(f"{VM_BRIDGE_URL}/health", timeout=2) as hr:
+            hdata = json.loads(hr.read().decode("utf-8"))
+        if not hdata.get("extension_connected"):
+            return pending, []
+    except Exception:
+        return pending, []
+
+    def vm_exec(payload: dict[str, Any]) -> dict[str, Any] | None:
+        req = urllib.request.Request(
+            f"{VM_BRIDGE_URL}/exec",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Octo-VM-Token": tok},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=22) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    downloads_dir = HOME / "Downloads"
+    remaining: list[dict[str, Any]] = []
+    notes: list[str] = []
+
+    for m, rule in matched_pairs:
+        if rule is None:
+            remaining.append(m)
+            continue
+        portal_url = str(rule.get("portal_url") or "").strip()
+        btn_label = str(rule.get("button_label") or "Download archive").strip().lower()
+        gmail_label = str(rule.get("gmail_label") or "Agent/Sales").strip()
+        post_hook = str(rule.get("post_hook") or "").strip()
+        rclone_dest = str(rule.get("rclone_dest") or "").strip()
+        if not portal_url:
+            remaining.append(m)
+            continue
+
+        before = {
+            p.name: (p.stat().st_mtime, p.stat().st_size)
+            for p in (downloads_dir.glob("*.zip") if downloads_dir.is_dir() else [])
+        }
+        tab_id = None
+        downloaded_zip: pathlib.Path | None = None
+        try:
+            opened = vm_exec({"type": "open", "url": portal_url}) or {}
+            tab_id = (opened.get("tab") or {}).get("id")
+            if not opened.get("ok") or not tab_id:
+                raise RuntimeError("open failed")
+            time.sleep(4.5)
+            snap = vm_exec({"type": "snapshot", "tab_id": tab_id}) or {}
+            elems = (snap.get("snapshot") or {}).get("elements") or []
+            btn_id = ""
+            for el in elems:
+                if str(el.get("label") or "").strip().lower() == btn_label:
+                    btn_id = str(el.get("id") or "")
+                    break
+            if not btn_id:
+                raise RuntimeError(f"button '{btn_label}' not found")
+            vm_exec({"type": "native-click", "tab_id": tab_id, "id": btn_id})
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                time.sleep(1.5)
+                if not downloads_dir.is_dir():
+                    continue
+                if list(downloads_dir.glob("*.crdownload")):
+                    continue
+                cands = []
+                for p in downloads_dir.glob("*.zip"):
+                    st = p.stat()
+                    prev = before.get(p.name)
+                    if prev is None or st.st_mtime > prev[0] + 0.5:
+                        cands.append(p)
+                if cands:
+                    cands.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+                    downloaded_zip = cands[0]
+                    break
+            if not downloaded_zip:
+                raise RuntimeError("no ZIP landed in ~/Downloads")
+        except Exception as exc:
+            print(f"octo-mail-triage: auto_archive_download fallback ({m.get('id')}): {exc}", file=sys.stderr)
+            remaining.append(m)
+            continue
+        finally:
+            if tab_id:
+                try:
+                    vm_exec({"type": "close", "tab_id": tab_id})
+                except Exception:
+                    pass
+
+        try:
+            if post_hook:
+                hook_path = os.path.expanduser(post_hook)
+                if os.path.isfile(hook_path) and os.access(hook_path, os.X_OK):
+                    hr = subprocess.run([hook_path], capture_output=True, text=True, timeout=300, check=False)
+                    if hr.returncode != 0:
+                        raise RuntimeError(f"post_hook rc={hr.returncode}: {(hr.stderr or hr.stdout).strip()[:160]}")
+            if rclone_dest and shutil.which("rclone"):
+                subprocess.run(["rclone", "copy", str(downloaded_zip), rclone_dest], capture_output=True, text=True, timeout=180, check=False)
+            all_ids = [str(m.get("id") or "")] + [str(x) for x in (m.get("duplicate_copy_ids") or []) if str(x)]
+            for mid in all_ids:
+                if not mid:
+                    continue
+                lr = subprocess.run(
+                    [octo_mail, "label", mid, "--add", gmail_label, "--add", "Agent/Seen", "--remove", "INBOX"],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                if lr.returncode != 0:
+                    raise RuntimeError(f"gmail label rc={lr.returncode}: {(lr.stderr or lr.stdout).strip()[:160]}")
+            notes.append(f"Auto-Download+Ingest+Archiv: {downloaded_zip.name}")
+        except Exception as exc:
+            print(f"octo-mail-triage: auto_archive_download post-step failed ({m.get('id')}): {exc}", file=sys.stderr)
+            remaining.append(m)
+
+    return remaining, notes
+
+
 def prefetch_chat_threads(pending: list[dict[str, Any]], octo_mail: str, allowed_senders: list[str]) -> str:
     """Optional read-only prefetch of external chat digest threads via local VM Chrome Bridge.
 
@@ -695,12 +839,15 @@ def main() -> int:
         }, indent=2, ensure_ascii=False))
         return 0
 
+    pending, auto_dl_notes = auto_download_archive_mails(pending, octo_mail, paths["auto_archive_downloads"])
+
     if not pending:
         flushed, blocked, failed = flush_pending_cards(paths["pending_dir"], paths["sent_dir"], post_card)
         ok_flag = failed == 0 and blocked == 0
         replied_note = f", {len(skipped_replied)} bereits beantwortet übersprungen" if skipped_replied else ""
-        write_status(paths["status_path"], ok_flag, f"0 neue Inbox-Mails{replied_note} (flushed={flushed}, blocked={blocked}, failed={failed})")
-        print(f"octo-mail-triage: 0 pending inbox mails{replied_note} -> flushed={flushed} blocked={blocked} failed={failed}")
+        auto_note = f", {'; '.join(auto_dl_notes)}" if auto_dl_notes else ""
+        write_status(paths["status_path"], ok_flag, f"0 neue Inbox-Mails{replied_note}{auto_note} (flushed={flushed}, blocked={blocked}, failed={failed})")
+        print(f"octo-mail-triage: 0 pending inbox mails{replied_note}{auto_note} -> flushed={flushed} blocked={blocked} failed={failed}")
         return 0 if ok_flag else 1
 
     if not os.path.isfile(agy_bin):

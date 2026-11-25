@@ -950,28 +950,7 @@ def process_other_card(m: dict) -> str:
         log_feedback(f"CHAT TASK APPROVED [{cid}] -> {qref}")
         actions.append(qref)
 
-    if m.get("quelle") == "autonomy-promo" and cid.startswith("promo-"):
-        pm = re.match(r"^promo-([a-zA-Z0-9._-]+)-s(\d+)$", cid)
-        if pm:
-            p_job, p_stage = pm.group(1), int(pm.group(2))
-            st_all = load_json(AUTONOMY_FILE, {})
-            if p_job in st_all:
-                max_st = JOB_MAX_STAGE.get(p_job, st_all[p_job].get("max_stage", 3))
-                if ergebnis.lower() in ("ja", "approve", "done"):
-                    if not m.get("promotion_verified"):
-                        actions.append(f"promo_rejected_unverified->{p_job}")
-                    else:
-                        st_all[p_job]["stage"] = min(p_stage, max_st)
-                        actions.append(f"promoted->{p_job}:s{st_all[p_job]['stage']}")
-                else:
-                    actions.append(f"promo_declined->{p_job}")
-                st_all[p_job]["streak"] = 0
-                st_all[p_job]["updated_at"] = now_iso()
-                save_json(AUTONOMY_FILE, st_all)
-                tafel("set", "system/autonomy", json.dumps(st_all, ensure_ascii=False))
-                sync_job_rules()
-
-    if m.get("quelle") not in ("dead-mans-switch", "autonomy-promo"):
+    if m.get("quelle") != "dead-mans-switch":
         job_key = autonomy_key_for_card(m)
         k_obj = m.get("karte") or {}
         is_approve = ergebnis.lower() not in REJECT_CHOICES
@@ -1013,47 +992,6 @@ def process_training_msg(c: dict) -> str:
     ans = "✓ Trainings-Feedback gespeichert (Golden-Test-Log + Regel-Queue). Wird beim nächsten Lauf berücksichtigt."
     tafel("update", f"chat/{cid}", json.dumps({"status": "erledigt", "arm": "Brain", "antwort": ans, "antwort_zeit": now_iso()}, ensure_ascii=False))
     return "training_saved"
-
-
-def bridge_board_out(meldungen: list[dict] | None = None) -> int:
-    """Bridge new arm board-out/t-*.json cards into Firestore meldungen/."""
-    existing = {m.get("id") for m in (meldungen if meldungen is not None else list_col("meldungen"))}
-    pushed = 0
-    scan_roots = [pathlib.Path(os.path.expanduser(str(r))) for r in (CORE_CFG.get("board_out_roots") or [str(OCTO_HOME / "goals")])]
-    board_files: list[pathlib.Path] = []
-    for root in scan_roots:
-        if root.is_dir():
-            board_files.extend(root.glob("*/board-out/t-*.json"))
-    date_cutoff = str(CORE_CFG.get("board_out_date_cutoff") or "")
-    for bf in sorted(board_files):
-        raw_arm = bf.parent.parent.name
-        arm = BOARD_OUT_ARM_MAP.get(raw_arm, raw_arm)
-        cid = f"b-{arm.lower()}-{bf.stem}"
-        if cid in existing:
-            continue
-        try:
-            d = json.loads(bf.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if date_cutoff and d.get("date") and d["date"] < date_cutoff:
-            continue
-        targets = d.get("targets") or []
-        links = "\n".join(f"{t.get('label','Link')}: {t.get('url','')}" for t in targets if t.get("url"))
-        body = (d.get("text") or d.get("note") or "") + (f"\n\n{links}" if links else "")
-        card = {
-            "arm": arm, "thema": d.get("title") or bf.stem, "status": "offen",
-            "braucht": "owner_action" if d.get("art") == "do" else "klick",
-            "erstellt": now_iso(), "quelle": "board-out",
-            "karte": {
-                "typ": "text", "text": body.strip(), "knoepfe": d.get("buttons") or ["done", "skip"],
-                "kanal": d.get("channel") or "", "job_id": d.get("job_id") or "",
-            },
-        }
-        rc, _ = post_board_card(cid, card)
-        if rc == 0:
-            pushed += 1
-            existing.add(cid)
-    return pushed
 
 
 def _whitelisted_goal_argv(check_cmd: str) -> list[str] | None:
@@ -1537,7 +1475,6 @@ def _main_locked() -> int:
     all_meldungen = list_col("meldungen")
 
     for step_name, fn in (
-        ("bridge_board_out", lambda: bridge_board_out(all_meldungen)),
         ("check_dead_mans_switch", lambda: check_dead_mans_switch(all_meldungen)),
     ):
         try:
