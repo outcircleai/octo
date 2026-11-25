@@ -315,6 +315,26 @@ def _unit_error_tail(unit: str) -> str:
         return ""
 
 
+def _explain_unit_error(tail: str) -> str:
+    """Translate common systemd/journalctl errors into 1 plain-German sentence for the owner."""
+    low = (tail or "").lower()
+    if "sha256sum" in low or "checksum did not match" in low:
+        return "Ursache: Eine Job-Datei wurde geändert, aber ihre Prüfsumme (SHA256SUMS) nicht aktualisiert."
+    if any(k in low for k in ("quota", "rate limit", "usage limit", "429", "http error 403", "resource_exhausted")):
+        return "Ursache: API- oder Modell-Limit erreicht (temporär — 'Neu starten' hilft meist nach kurzer Pause)."
+    if any(k in low for k in ("401", "unauthorized", "invalid_grant", "token expired", "re-authenticate", "login required")):
+        return "Ursache: Login oder API-Token abgelaufen — Zugriff muss neu autorisiert werden."
+    if any(k in low for k in ("timed out", "timeout", "result 'timeout'")):
+        return "Ursache: Zeitüberschreitung (Timeout) — ein externer Dienst hat zu langsam geantwortet."
+    if any(k in low for k in ("connection refused", "name or service not known", "temporary failure in name resolution", "urlopen error", "network is unreachable")):
+        return "Ursache: Verbindung zu einem Dienst fehlgeschlagen (Netzwerk oder lokaler Server kurz offline)."
+    if any(k in low for k in ("no such file", "filenotfounderror", "command not found")):
+        return "Ursache: Eine benötigte Datei oder ein Programm fehlt auf der VM."
+    if any(k in low for k in ("traceback", "syntaxerror", "modulenotfounderror", "importerror", "keyerror", "typeerror", "valueerror", "attributeerror")):
+        return "Ursache: Programmfehler im Job-Skript (Python-Crash — Details unten)."
+    return "Ursache: Hintergrund-Job brach nach Auto-Retry erneut ab (Details unten)."
+
+
 def check_dead_mans_switch(meldungen: list[dict] | None = None) -> int:
     """Live Dead-Man's Switch: failed systemd user units (+ optional private checks), auto-retry once, auto-resolve."""
     retries = load_json(RETRY_FILE, {})
@@ -339,9 +359,10 @@ def check_dead_mans_switch(meldungen: list[dict] | None = None) -> int:
         else:
             arm = "Sales" if "sales" in unit else ("Mail" if "mail" in unit else "Ops")
             tail = _unit_error_tail(unit)
-            reason = f"Systemd-Job {unit} ist nach Auto-Retry weiterhin fehlgeschlagen."
+            summary = _explain_unit_error(tail)
+            reason = f"{summary}\nJob: {unit} (Auto-Retry 1× fehlgeschlagen)"
             if tail:
-                reason += f"\n\nLetzter Fehler (journalctl):\n{tail}"
+                reason += f"\n\nTechnik-Details (journalctl):\n{tail}"
             active_issues[aid] = (arm, f"ALARM (FEHLER): {unit}", reason, unit)
 
     failed_units = {l.split()[0] for l in (r.stdout or "").splitlines() if l.split()}
@@ -392,7 +413,7 @@ def check_dead_mans_switch(meldungen: list[dict] | None = None) -> int:
 
 
 def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, brief: str) -> str:
-    """Execute an E2E role step via agy (read-only/drafts, never send/delete/pay) and post a result card."""
+    """Execute an E2E role step via agy (read-only/drafts, never send/delete/pay) and post an executable result card."""
     if is_emergency_stopped(role_name.lower()):
         return f"blocked_by_stopp:{role_name.lower()}"
     base_root = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("role_base_dir") or OCTO_HOME)))
@@ -403,8 +424,12 @@ def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, b
         f"Du bist der E2E-Agent für {role_name} ({ORG_NAME}, Arbeitsordner: {run_cwd}).\n"
         "WICHTIG: Niemals Mails senden, niemals löschen, nichts bezahlen. Arbeite die folgende Aufgabe E2E aus und liefere ein konkretes, entscheidungsreifes Ergebnis auf Deutsch (max. 12 Zeilen):\n"
         "- Kurzbefund (Fakten aus Dateien/Kontext)\n"
-        "- Konkrete Empfehlung (Option A / Option B)\n"
-        "- Was passiert nach Klick auf 'Freigeben'\n\n"
+        "- Konkrete Empfehlung (1 klarer Plan)\n"
+        "- Was passiert nach Klick auf 'Ja'\n\n"
+        "Hänge ganz am Ende optional genau einen ausführbaren Klick-Plan in <ACTION>...</ACTION> an (gültiges JSON):\n"
+        '- Umsetzen/Prüfen: <ACTION>{"label":"✓ Plan ausführen","type":"execute_plan","arm":"Ops","task":"Konkreter Umsetzungsauftrag..."}</ACTION>\n'
+        '- Wiedervorlage: <ACTION>{"label":"⏰ Wiedervorlage YYYY-MM-DD","type":"snooze","due":"YYYY-MM-DD","arm":"Ops","task":"Was am Termin geprüft wird..."}</ACTION>\n'
+        '- Erledigt/Archiv: <ACTION>{"label":"📁 Erledigt / archivieren","type":"archive"}</ACTION>\n\n'
         f"Aufgabe:\n{brief}\n"
     )
     cmd = [AGY, "-p", prompt, "--model", "gemini-4-neon-low", "--mode", "accept-edits",
@@ -415,18 +440,47 @@ def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, b
         cmd,
         cwd=str(run_cwd), capture_output=True, text=True, timeout=240, check=False,
     )
-    result_text = (r.stdout or "").strip()[:2200]
+    raw_out = (r.stdout or "").strip()
+    act_spec: dict = {}
+    act_label = "✓ Empfohlenen Plan ausführen"
+    am = re.search(r"<ACTION>(.*?)</ACTION>", raw_out, re.S)
+    if am:
+        try:
+            parsed_act = json.loads(am.group(1).strip())
+            if isinstance(parsed_act, dict) and str(parsed_act.get("type") or "").lower() in ("run_check", "execute_plan", "snooze", "archive", "dismiss"):
+                act_spec = dict(parsed_act)
+                act_label = str(act_spec.pop("label", "") or act_label).strip()[:60]
+        except Exception:
+            act_spec = {}
+        raw_out = re.sub(r"<ACTION>.*?</ACTION>", "", raw_out, flags=re.S).strip()
+    result_text = raw_out[:2200]
     if not result_text:
         err_hint = (r.stderr or "").strip()[:240]
         log_feedback(f"ERROR e2e_role_step {role_name} ({card_id}) rc={r.returncode}: {err_hint}")
         raise RuntimeError(f"e2e_role_step {role_name} empty output (rc={r.returncode}): {err_hint}")
+    if not act_spec:
+        act_spec = {
+            "type": "execute_plan",
+            "arm": role_name,
+            "task": f"Freigegebenen Plan umsetzen ({thema}):\n{result_text[:1200]}",
+        }
+    atype = str(act_spec.get("type") or "execute_plan").lower()
+    if atype == "snooze":
+        impact = f"Archiviert jetzt und legt Wiedervorlage am {str(act_spec.get('due') or act_spec.get('run_at') or 'Zieldatum')[:10]} an"
+    elif atype == "archive":
+        impact = "Markiert den Vorgang als erledigt und archiviert ihn"
+    else:
+        impact = f"Startet automatischen Auftrag ({act_spec.get('arm') or role_name}): {str(act_spec.get('task') or thema)[:120]}"
     out_card = {
         "arm": role_name, "thema": f"Ergebnis ({role_name}): {thema}"[:110],
         "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "queue-e2e",
         "karte": {
-            "typ": "text", "text": result_text, "knoepfe": ["ja", "nein"],
+            "typ": "text", "text": result_text,
+            "knoepfe": ["ja"],
+            "button_labels": {"ja": act_label},
+            "button_actions": {"ja": act_spec},
             "warum": f"Automatische E2E-Ausarbeitung nach deiner Freigabe ({card_id})",
-            "haengt_daran": "Nächster Schritt nach deiner Entscheidung",
+            "haengt_daran": impact,
         },
     }
     res_id = f"e2e-{card_id}"
@@ -441,9 +495,129 @@ def _helpers() -> dict:
     return {"tafel": tafel, "now_iso": now_iso, "log_feedback": log_feedback, "run_e2e_role_step": run_e2e_role_step}
 
 
+def _normalize_due_iso(due_raw: str) -> str:
+    s = (due_raw or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return f"{s}T07:00:00Z"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z", s):
+        return s if len(s) == 20 else s[:-1] + ":00Z"
+    return (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%Y-%m-%dT07:00:00Z")
+
+
+def archive_mail_thread(msg_id: str, label: str = "Agent/FYI", thread_id: str = "") -> str:
+    """Archive ALL inbox copies belonging to the same Gmail thread (never leaves duplicate copies behind)."""
+    tid = (thread_id or "").strip()
+    if not tid and msg_id:
+        rr = subprocess.run([OCTO_MAIL, "read", msg_id], capture_output=True, text=True, timeout=25, check=False)
+        if rr.returncode == 0:
+            try:
+                tid = str(json.loads(rr.stdout or "{}").get("threadId") or "").strip()
+            except Exception:
+                pass
+    target_ids: list[str] = []
+    if tid:
+        lr = subprocess.run([OCTO_MAIL, "list", "-q", "in:inbox", "-n", "50"], capture_output=True, text=True, timeout=25, check=False)
+        if lr.returncode == 0:
+            try:
+                for item in json.loads(lr.stdout or "[]"):
+                    if str(item.get("threadId") or "").strip() == tid and item.get("id"):
+                        target_ids.append(str(item["id"]))
+            except Exception:
+                pass
+    if msg_id and msg_id not in target_ids:
+        target_ids.append(msg_id)
+    if not target_ids:
+        return "archive_no_msg_id"
+    ok_cnt = 0
+    last_rc = 0
+    for mid in target_ids:
+        r = subprocess.run(
+            [OCTO_MAIL, "label", mid, "--add", label, "--add", "Agent/Seen", "--remove", "INBOX"],
+            capture_output=True, text=True, timeout=25, check=False,
+        )
+        if r.returncode == 0:
+            ok_cnt += 1
+        else:
+            last_rc = r.returncode
+    if ok_cnt > 0:
+        return f"archived_thread({ok_cnt})+{label}"
+    return f"label_err:{last_rc}"
+
+
+def execute_button_action(m: dict, choice: str) -> str | None:
+    """Generic executable click-action dispatcher for ALL cards (`button_actions[choice]`).
+
+    Supported action types:
+    - `run_check` / `execute_plan`: enqueue real agent execution in `queue/*` -> posts result card
+    - `snooze`: schedule reminder (`status="scheduled"`, `run_at`) in `queue/*` + archive mail thread
+    - `archive`: archive entire mail thread (or mark done)
+    - `dismiss` / `noop`: close without side effects
+    """
+    ba = (m.get("karte") or {}).get("button_actions") or m.get("button_actions")
+    if not isinstance(ba, dict):
+        return None
+    spec = ba.get(choice) or (ba.get("ja") if choice in ("approve", "done") and "ja" in ba else None)
+    if not isinstance(spec, dict):
+        return None
+    atype = str(spec.get("type") or "").strip().lower()
+    cid = str(m.get("id") or "")
+    thema = str(m.get("thema") or cid)
+    arm = str(spec.get("arm") or m.get("arm") or "Ops").strip()
+    msg_id = cid.removeprefix("mail-train-") if cid.startswith("mail-train-") else str(m.get("msg_id") or "").strip()
+    thread_id = str(m.get("thread_id") or (m.get("karte") or {}).get("thread_id") or "").strip()
+
+    if atype in ("run_check", "execute_plan"):
+        task_txt = str(spec.get("task") or (m.get("karte") or {}).get("text") or thema).strip()
+        qref = enqueue_bus_task(arm, task_txt, card_id=cid, card_thema=thema)
+        parts = [f"{atype}->{qref}"]
+        if msg_id and spec.get("archive_mail"):
+            parts.append(archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/Admin"), thread_id=thread_id))
+        log_feedback(f"CARD ACTION [{cid}] ({choice}/{atype}) -> {', '.join(parts)}")
+        return ", ".join(parts)
+
+    if atype == "snooze":
+        run_at = _normalize_due_iso(str(spec.get("due") or spec.get("run_at") or ""))
+        on_due = str(spec.get("on_due") or "card").strip().lower()
+        task_txt = str(spec.get("task") or f"Wiedervorlage: {thema}").strip()
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", cid).strip("-")[:36] or "card"
+        qid = f"snooze-{slug}-{int(time.time())}"
+        orig_txt = str((m.get("karte") or {}).get("text") or "")[:1800]
+        follow_act = spec.get("follow_action") if isinstance(spec.get("follow_action"), dict) else {
+            "type": "run_check", "arm": arm, "task": task_txt,
+        }
+        rc_s, _, err_s = tafel("set", f"queue/{qid}", json.dumps({
+            "id": qid, "type": "snooze_reminder", "status": "scheduled",
+            "run_at": run_at, "created_at": now_iso(),
+            "payload": {
+                "arm": arm, "task": task_txt, "card_id": cid, "card_thema": thema,
+                "on_due": on_due, "original_text": orig_txt, "follow_action": follow_act,
+            },
+        }, ensure_ascii=False))
+        if rc_s != 0:
+            raise RuntimeError(f"tafel set queue/{qid} failed (rc={rc_s}): {err_s[:120]}")
+        parts = [f"snoozed->{run_at[:10]}({qid})"]
+        if msg_id and spec.get("archive_mail", True):
+            parts.append(archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/Admin"), thread_id=thread_id))
+        log_feedback(f"CARD SNOOZED [{cid}] -> {run_at[:10]} ({qid})")
+        return ", ".join(parts)
+
+    if atype == "archive":
+        if msg_id:
+            res = archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/FYI"), thread_id=thread_id)
+            log_feedback(f"CARD ARCHIVED [{cid}] -> {res}")
+            return res
+        return "archived"
+
+    if atype in ("dismiss", "noop"):
+        return "dismissed"
+
+    return None
+
+
 def process_mail_card(m: dict) -> str:
     cid = m["id"]
     msg_id = cid.removeprefix("mail-train-")
+    thread_id = str(m.get("thread_id") or (m.get("karte") or {}).get("thread_id") or "").strip()
     ergebnis = (m.get("ergebnis") or "").lower()
     notiz = (m.get("notiz") or "").strip()
     thema = m.get("thema") or cid
@@ -451,7 +625,10 @@ def process_mail_card(m: dict) -> str:
     rule_then = (m.get("rule_then") or "").strip()
     actions_taken = []
 
-    if ergebnis in ("ja", "approve", "done"):
+    ba_res = execute_button_action(m, ergebnis)
+    if ba_res is not None:
+        actions_taken.append(ba_res)
+    elif ergebnis in ("ja", "approve", "done"):
         # Honor owner's edited `rule_then` FIRST so changing "Archivieren" -> "In Inbox lassen" never archives!
         effective = rule_then.lower() if rule_then else (thema + " " + text).lower()
         low_t = (thema + " " + text).lower()
@@ -461,14 +638,12 @@ def process_mail_card(m: dict) -> str:
         wants_archive = (not keep_in_inbox) and ("archivieren" in effective or "aus inbox" in effective)
 
         if wants_archive and "linkedin" in low_t:
-            r = subprocess.run([OCTO_MAIL, "label", msg_id, "--add", "Agent/Sales", "--add", "Agent/Seen", "--remove", "INBOX"], capture_output=True, text=True, check=False)
-            actions_taken.append("archived+Agent/Sales" if r.returncode == 0 else f"label_err:{r.returncode}")
+            actions_taken.append(archive_mail_thread(msg_id, label="Agent/Sales", thread_id=thread_id))
         elif wants_archive:
             extra_lbl = PRIVATE_HOOKS.extra_archive_label(low_t) if (PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "extra_archive_label")) else None
             if not extra_lbl:
                 extra_lbl = "Agent/Admin" if any(k in low_t for k in ("google", "security", "alert", "invoice")) else "Agent/FYI"
-            r = subprocess.run([OCTO_MAIL, "label", msg_id, "--add", extra_lbl, "--add", "Agent/Seen", "--remove", "INBOX"], capture_output=True, text=True, check=False)
-            actions_taken.append(f"archived+{extra_lbl}" if r.returncode == 0 else f"label_err:{r.returncode}")
+            actions_taken.append(archive_mail_thread(msg_id, label=extra_lbl, thread_id=thread_id))
         elif not keep_in_inbox and PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "handle_private_mail_card"):
             priv_res = PRIVATE_HOOKS.handle_private_mail_card(m, low_t, _helpers())
             actions_taken.append(priv_res or "confirmed_in_inbox")
@@ -660,6 +835,10 @@ def process_other_card(m: dict) -> str:
         res = fn(m)
         if res:
             actions.append(res)
+
+    ba_res = execute_button_action(m, ergebnis.lower())
+    if ba_res is not None:
+        actions.append(ba_res)
 
     if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "handle_private_other_card"):
         actions.extend(PRIVATE_HOOKS.handle_private_other_card(m, ergebnis, _helpers()))
@@ -1269,6 +1448,47 @@ def _main_locked() -> int:
                 tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": "lease_expired_after_crash", "recovered_at": now_iso()}, ensure_ascii=False))
                 _notify_queue_failure(qid, str(q.get("role") or "Brain"), t_txt, "lease_expired_after_crash (Worker-Abbruch / Timeout)")
                 continue
+            if q.get("status") == "scheduled":
+                run_at = str(q.get("run_at") or "").strip()
+                if not run_at or now_iso() < run_at:
+                    continue
+                qid = q["id"]
+                payload = q.get("payload") or {}
+                on_due = str(payload.get("on_due") or "card").strip().lower()
+                if on_due == "run_check":
+                    tafel("update", f"queue/{qid}", json.dumps({"status": "pending", "woken_at": now_iso()}, ensure_ascii=False))
+                    q["status"] = "pending"
+                else:
+                    arm_s = str(payload.get("arm") or "Ops").strip()
+                    thema_s = str(payload.get("card_thema") or payload.get("task") or qid).strip()
+                    task_s = str(payload.get("task") or thema_s).strip()
+                    orig_s = str(payload.get("original_text") or "").strip()
+                    follow_act = payload.get("follow_action") if isinstance(payload.get("follow_action"), dict) else {
+                        "type": "run_check", "arm": arm_s, "task": task_s,
+                    }
+                    rem_id = f"remind-{qid}"
+                    body_s = f"Wiedervorlage fällig ({run_at[:10]}):\n{task_s}"
+                    if orig_s:
+                        body_s += f"\n\nUrsprünglicher Kontext:\n{orig_s[:1200]}"
+                    rem_card = {
+                        "arm": arm_s, "thema": f"⏰ Wiedervorlage: {thema_s}"[:110],
+                        "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "snooze-reminder",
+                        "karte": {
+                            "typ": "text", "text": body_s,
+                            "knoepfe": ["ja"],
+                            "button_labels": {"ja": "🔍 Jetzt prüfen"},
+                            "button_actions": {"ja": follow_act},
+                            "warum": f"Geplante Wiedervorlage aus {payload.get('card_id') or qid}",
+                            "haengt_daran": f"Startet Prüfung ({arm_s}): {task_s[:140]}",
+                        },
+                    }
+                    rc_p, _ = post_board_card(rem_id, rem_card, allow_alarm=True)
+                    if rc_p != 0:
+                        tafel("set", f"meldungen/{rem_id}", json.dumps(rem_card, ensure_ascii=False))
+                    tafel("update", f"queue/{qid}", json.dumps({"status": "done", "done_at": now_iso(), "result": f"card->{rem_id}"}, ensure_ascii=False))
+                    log_feedback(f"SNOOZE FIRED [{qid}] -> {rem_id}")
+                    processed += 1
+                    continue
             if q.get("status") != "pending":
                 continue
             qid = q["id"]

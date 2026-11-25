@@ -181,6 +181,169 @@ class TestOctoKernel(unittest.TestCase):
         self.assertTrue(octo_kernel.is_lease_expired({"lease_until": "2020-01-01T00:00:00Z"}))
         self.assertFalse(octo_kernel.is_lease_expired({"lease_until": "2099-01-01T00:00:00Z"}))
 
+    def test_queue_worker_button_actions_snooze_check_archive(self):
+        import importlib.machinery
+        import importlib.util
+        import json
+        from unittest import mock
+        loader = importlib.machinery.SourceFileLoader("octo_qw_mod", str(REPO / "core/octo-queue-worker"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        self.assertEqual(mod._normalize_due_iso("2027-01-05"), "2027-01-05T07:00:00Z")
+        self.assertEqual(mod._normalize_due_iso("2027-01-05T08:30Z"), "2027-01-05T08:30:00Z")
+
+        tafel_writes = []
+        def fake_tafel(*args):
+            tafel_writes.append(args)
+            return (0, "", "")
+
+        with mock.patch.object(mod, "tafel", side_effect=fake_tafel), \
+             mock.patch.object(mod, "archive_mail_thread", return_value="archived_thread(2)+Agent/Admin") as m_arch, \
+             mock.patch.object(mod, "log_feedback"):
+            # 1) snooze schedules queue/* with status=scheduled and archives mail thread
+            card_snooze = {
+                "id": "mail-train-abc123",
+                "thread_id": "thr-1",
+                "arm": "Mail",
+                "thema": "Policy Update",
+                "karte": {
+                    "text": "Details...",
+                    "button_actions": {
+                        "ja": {"type": "snooze", "due": "2027-01-05", "arm": "Ops", "task": "Check API limits", "archive_mail": True},
+                    },
+                },
+            }
+            res = mod.execute_button_action(card_snooze, "ja")
+            self.assertIn("snoozed->2027-01-05", res)
+            self.assertIn("archived_thread(2)+Agent/Admin", res)
+            m_arch.assert_called_once()
+            self.assertEqual(tafel_writes[-1][0], "set")
+            self.assertTrue(tafel_writes[-1][1].startswith("queue/snooze-"))
+            qdoc = json.loads(tafel_writes[-1][2])
+            self.assertEqual(qdoc["status"], "scheduled")
+            self.assertEqual(qdoc["run_at"], "2027-01-05T07:00:00Z")
+
+            # 2) run_check enqueues a real bus task
+            card_chk = {
+                "id": "e2e-xyz",
+                "arm": "Ops",
+                "thema": "Check Migration",
+                "karte": {"button_actions": {"ja": {"type": "run_check", "arm": "Ops", "task": "Inspect REST APIs"}}},
+            }
+            res2 = mod.execute_button_action(card_chk, "ja")
+            self.assertIn("run_check->queue->q-", res2)
+
+            # 3) archive archives mail thread
+            card_arch = {
+                "id": "mail-train-def456",
+                "karte": {"button_actions": {"ja": {"type": "archive", "label": "Agent/FYI"}}},
+            }
+            res3 = mod.execute_button_action(card_arch, "ja")
+            self.assertEqual(res3, "archived_thread(2)+Agent/Admin")
+
+            # 4) missing action returns None (backwards compatible)
+            self.assertIsNone(mod.execute_button_action({"id": "legacy-1", "karte": {}}, "ja"))
+
+    def test_chat_daemon_record_chat_learning(self):
+        import importlib.machinery
+        import importlib.util
+        import json
+        from unittest import mock
+        loader = importlib.machinery.SourceFileLoader("octo_cd_mod", str(REPO / "core/octo-chat-daemon"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            mod.LEARNED_RULES_JSON = tdp / "learned_rules.json"
+            mod.LEARNED_RULES_FILE = tdp / "learned_rules.md"
+            mod.GOLDEN_FILE = tdp / "golden_tests.jsonl"
+            mod.AUTONOMY_FILE = tdp / "autonomy.json"
+            mod.JOB_MAX_STAGE = {"mail-triage": 3}
+            mod.AUTONOMY_KEY_MAP = {"id_prefixes": {"mail-": "mail-triage"}}
+            mod.AUTONOMY_FILE.write_text(json.dumps({"mail-triage": {"stage": 2, "streak": 3, "max_stage": 3}}), encoding="utf-8")
+
+            fake_db = mock.MagicMock()
+            msg = mod.record_chat_learning(
+                fake_db,
+                {"when": "Provider policy update > 30d deadline", "then": "Propose snooze 4 weeks prior", "correction": True},
+                card_id="mail-train-123",
+                card_thema="Policy Update",
+                frage="Mach bei sowas immer Wiedervorlage",
+            )
+            self.assertIn("mail-triage", msg)
+            rules = json.loads(mod.LEARNED_RULES_JSON.read_text(encoding="utf-8"))
+            self.assertEqual(len(rules), 1)
+            self.assertEqual(rules[0]["job"], "mail-triage")
+            self.assertEqual(rules[0]["source"], "card_chat")
+            self.assertIn("WENN:", mod.LEARNED_RULES_FILE.read_text(encoding="utf-8"))
+            golden = [json.loads(ln) for ln in mod.GOLDEN_FILE.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(golden[0]["kind"], "chat_rule_learned")
+            aut = json.loads(mod.AUTONOMY_FILE.read_text(encoding="utf-8"))
+            self.assertEqual(aut["mail-triage"]["streak"], 0)
+
+    def test_octo_setup_update_flow(self):
+        import argparse
+        import importlib.machinery
+        import importlib.util
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        setup_path = REPO / "core/octo-setup"
+        loader = importlib.machinery.SourceFileLoader("octo_setup_upd_mod", str(setup_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            cfg_dir = td_p / ".config/octo"
+            cfg_dir.mkdir(parents=True)
+            inst_cfg = cfg_dir / "myinst.json"
+            inst_cfg.write_text(json.dumps({"project": "demo-proj", "core": {}}), encoding="utf-8")
+            (cfg_dir / "config.json").symlink_to(inst_cfg)
+            bin_dir = td_p / ".local/bin"
+
+            calls = []
+            def fake_run(cmd, *a, **kw):
+                calls.append(cmd)
+                if cmd[:4] == ["git", "-C", str(mod.REPO), "status"]:
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if cmd[:4] == ["git", "-C", str(mod.REPO), "pull"]:
+                    return mock.Mock(returncode=0, stdout="Already up to date.\n", stderr="")
+                if cmd[:3] == ["systemctl", "--user", "is-active"]:
+                    rc = 0 if cmd[3] == "octo-chat-daemon.service" else 3
+                    return mock.Mock(returncode=rc, stdout="active\n" if rc == 0 else "inactive\n", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(mod, "CFG_DIR", cfg_dir), \
+                 mock.patch.object(mod, "BIN_DIR", bin_dir), \
+                 mock.patch.object(mod.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), \
+                 mock.patch.object(mod, "cmd_doctor", return_value=0) as m_doc, \
+                 mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("OCTO_CONFIG", None)
+                args = argparse.Namespace(instance="", no_deploy=False, skip_pull=False, remote="", branch="")
+                rc = mod.cmd_update(args)
+                self.assertEqual(rc, 0)
+                m_doc.assert_called_once()
+                self.assertTrue((bin_dir / "octo-setup").is_symlink())
+                self.assertIn([str(mod.REPO / "board/deploy.sh"), "myinst"], calls)
+                self.assertIn(["systemctl", "--user", "restart", "octo-chat-daemon.service"], calls)
+
+            # Dirty working tree must refuse before pulling
+            def dirty_run(cmd, *a, **kw):
+                return mock.Mock(returncode=0, stdout=" M README.md\n", stderr="")
+
+            with mock.patch.object(mod.subprocess, "run", side_effect=dirty_run):
+                args = argparse.Namespace(instance="myinst", no_deploy=True, skip_pull=False, remote="", branch="")
+                self.assertEqual(mod.cmd_update(args), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

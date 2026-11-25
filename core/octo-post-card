@@ -151,6 +151,8 @@ def ai_review(cid: str, card: dict) -> dict:
         "text": str(karte.get("text") or "")[:1800],
         "draft": str(karte.get("draft") or "")[:800],
         "knoepfe": karte.get("knoepfe") or [],
+        "button_labels": karte.get("button_labels") or {},
+        "button_actions": karte.get("button_actions") or {},
         "warum": karte.get("warum") or "",
         "haengt_daran": karte.get("haengt_daran") or "",
     }

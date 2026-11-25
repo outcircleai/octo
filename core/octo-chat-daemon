@@ -74,6 +74,14 @@ FAST_SETTINGS = str(OCTO_HOME / "queue-agy-settings.json")
 DEEP_SETTINGS = str(OCTO_HOME / "deep-agy-settings.json")
 STYLE_GUIDE_FILE = OCTO_HOME / "style_guide_learned.md"
 SILENT_ERRORS_FILE = OCTO_HOME / "silent_errors.jsonl"
+LEARNED_RULES_JSON = OCTO_HOME / "learned_rules.json"
+LEARNED_RULES_FILE = OCTO_HOME / "learned_rules.md"
+GOLDEN_FILE = OCTO_HOME / "golden_tests.jsonl"
+AUTONOMY_FILE = OCTO_HOME / "autonomy.json"
+ORG_NAME = str(CORE_CFG.get("org_name") or INSTANCE_CFG.get("title") or "Octo")
+JOB_POLICY = dict(CORE_CFG.get("job_policy") or {})
+JOB_MAX_STAGE = dict(CORE_CFG.get("job_max_stage") or {})
+AUTONOMY_KEY_MAP = dict(CORE_CFG.get("autonomy_key_map") or {})
 PERSONA_FILE = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("chat_persona_file") or str(OCTO_HOME / "persona.md"))))
 PROJECT = os.environ.get("OCTO_PROJECT") or INSTANCE_CFG.get("project") or ""
 BUCKET_NAME = os.environ.get("OCTO_BUCKET") or INSTANCE_CFG.get("bucket") or ""
@@ -650,10 +658,120 @@ def build_prompt(frage: str, c: dict, has_session: bool, att_paths: list[str], s
         "- Zeige eine 4-Zeilen-Zusammenfassung und führe erst nach Bestätigung aus: "
         "`octo-setup add-goal --non-interactive --name \"...\" --arm \"...\" --green \"...\" --auto \"...\" --click \"...\" --max-stage <2|3>` gefolgt von `octo-schedule-view`.\n"
     )
+    learning_hint = (
+        "\nLERNEN AUS KARTEN-CHAT (WICHTIG):\n"
+        "- Wenn der Nutzer im Chat einen Karten-Plan ablehnt, korrigiert oder vorgibt, wie ähnliche Fälle künftig behandelt werden sollen, "
+        "hänge ganz am Ende deiner Antwort genau einen Tag an: "
+        "`<LEARN>{\"job\":\"<job_key oder general>\",\"when\":\"<Auslöser/Situation>\",\"then\":\"<Gewünschte Behandlung>\",\"correction\":true}</LEARN>`.\n"
+        "- Der Daemon speichert die Regel automatisch dauerhaft in `learned_rules`, `golden_tests` & `autonomy` (und bestätigt es im Chat).\n"
+    )
     return (
-        f"{persona}{formatting_hint}{goal_wizard_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}\n"
+        f"{persona}{formatting_hint}{goal_wizard_hint}{learning_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}\n"
         f"Aktuelle Nachricht im Octo Board-Chat:\n{frage}\n"
     )
+
+
+def _infer_job_key_for_chat(card_id: str, explicit_job: str = "") -> str:
+    if (explicit_job or "").strip():
+        return explicit_job.strip()
+    cid = (card_id or "").lower()
+    for prefix, key in (AUTONOMY_KEY_MAP.get("id_prefixes") or {}).items():
+        if cid.startswith(str(prefix).lower()):
+            return str(key)
+    return "general"
+
+
+def _parse_existing_learned_rules() -> list[dict]:
+    if LEARNED_RULES_JSON.exists():
+        try:
+            data = json.loads(LEARNED_RULES_JSON.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [r for r in data if isinstance(r, dict) and r.get("when") and r.get("then")]
+        except Exception:
+            pass
+    out: list[dict] = []
+    if LEARNED_RULES_FILE.exists():
+        for ln in LEARNED_RULES_FILE.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^- \*\*(?:\[([a-z0-9-]+)\]\s*)?WENN:\*\*\s*(.+?)\s*→\s*\*\*DANN:\*\*\s*(.+)$", ln.strip())
+            if m:
+                out.append({"job": (m.group(1) or "general").strip(), "when": m.group(2).strip(), "then": m.group(3).strip()})
+    return out
+
+
+def _append_golden_record(rec: dict) -> None:
+    try:
+        GOLDEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with GOLDEN_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print(f"[octo-chat-daemon] golden append warn: {e}", file=sys.stderr, flush=True)
+
+
+def record_chat_learning(db: firestore.Client, learn_obj: dict, card_id: str, card_thema: str, frage: str) -> str:
+    """Persist a rule/correction learned from card chat into learned_rules, golden_tests & autonomy."""
+    w = re.sub(r"\s+", " ", str(learn_obj.get("when") or card_thema or "").strip())[:160]
+    t = re.sub(r"\s+", " ", str(learn_obj.get("then") or "").strip())[:240]
+    if not w or not t:
+        return ""
+    jk = _infer_job_key_for_chat(card_id, str(learn_obj.get("job") or ""))
+    is_corr = bool(learn_obj.get("correction", True))
+    ts = now_iso()
+
+    existing = [r for r in _parse_existing_learned_rules() if not (r.get("job") == jk and str(r.get("when") or "").lower() == w.lower())]
+    existing.append({"job": jk, "when": w, "then": t, "updated_at": ts, "source": "card_chat"})
+
+    LEARNED_RULES_JSON.parent.mkdir(parents=True, exist_ok=True)
+    tmp_j = LEARNED_RULES_JSON.with_suffix(".json.tmp")
+    tmp_j.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_j, LEARNED_RULES_JSON)
+
+    header = (
+        f"# Gelernte Regeln — {ORG_NAME} ({len(existing)} aktive Regeln)\n\n"
+        "Strukturierte Quelle: `learned_rules.json` (kein stilles Abschneiden).\n\n"
+    )
+    body = "\n".join(f"- **[{r['job']}] WENN:** {r['when']} → **DANN:** {r['then']}" for r in existing) + "\n"
+    LEARNED_RULES_FILE.write_text(header + body, encoding="utf-8")
+
+    try:
+        db.document("system/learned_rules").set({"updated_at": ts, "rules": existing})
+        if JOB_POLICY:
+            by_job: dict[str, list[dict]] = {}
+            for r in existing:
+                by_job.setdefault(r["job"], []).append({"when": r["when"], "then": r["then"]})
+            db.document("system/job_rules").set({
+                "updated_at": ts,
+                "jobs": {
+                    k: {"auto": v["auto"], "click": v["click"], "sources": v["sources"], "learned_rules": by_job.get(k, [])}
+                    for k, v in JOB_POLICY.items()
+                },
+            })
+    except Exception as e:
+        print(f"[octo-chat-daemon] firestore learned_rules sync warn: {e}", file=sys.stderr, flush=True)
+
+    _append_golden_record({
+        "ts": ts, "kind": "chat_rule_learned", "job_key": jk,
+        "card_id": card_id, "thema": card_thema, "when": w, "then": t,
+        "correction": is_corr, "owner_message": (frage or "")[:300],
+    })
+
+    try:
+        _core_dir = str(pathlib.Path(__file__).resolve().parent)
+        if _core_dir not in sys.path:
+            sys.path.insert(0, _core_dir)
+        import octo_kernel
+        st = json.loads(AUTONOMY_FILE.read_text(encoding="utf-8")) if AUTONOMY_FILE.exists() else {}
+        if jk in st or jk in JOB_MAX_STAGE:
+            max_st = int(JOB_MAX_STAGE.get(jk, (st.get(jk) or {}).get("max_stage", 3)))
+            ev = "human_corrected" if is_corr else "new_situation"
+            octo_kernel.update_autonomy_state(st, jk, ev, max_stage=max_st)
+            tmp_a = AUTONOMY_FILE.with_suffix(".json.tmp")
+            tmp_a.write_text(json.dumps(st, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_a, AUTONOMY_FILE)
+            db.document("system/autonomy").set(st)
+    except Exception as e:
+        print(f"[octo-chat-daemon] autonomy update warn: {e}", file=sys.stderr, flush=True)
+
+    return f"🧠 **Regel gelernt (`{jk}`):** WENN *{w}* → DANN *{t}*"
 
 
 def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
@@ -790,7 +908,31 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                             },
                         })
 
+            learned_notes: list[str] = []
+            for lm in re.finditer(r"<LEARN>(.*?)</LEARN>", raw_ans, re.S):
+                try:
+                    l_obj = json.loads(lm.group(1).strip())
+                    if isinstance(l_obj, dict):
+                        l_msg = record_chat_learning(db, l_obj, str(c.get("card_id") or ""), str(c.get("card_thema") or ""), frage)
+                        if l_msg:
+                            learned_notes.append(l_msg)
+                except Exception as le:
+                    print(f"[octo-chat-daemon] LEARN parse warn: {le}", file=sys.stderr, flush=True)
+            if learned_notes:
+                raw_ans = re.sub(r"<LEARN>.*?</LEARN>", "", raw_ans, flags=re.S).strip()
+            else:
+                raw_ans = re.sub(r"<LEARN>.*?</LEARN>", "", raw_ans, flags=re.S).strip()
+                cid_ctx = str(c.get("card_id") or "").strip()
+                if cid_ctx and not cid_ctx.startswith("area-"):
+                    _append_golden_record({
+                        "ts": now_iso(), "kind": "card_chat_feedback",
+                        "card_id": cid_ctx, "thema": str(c.get("card_thema") or ""),
+                        "owner_message": frage[:500],
+                    })
+
             raw_ans = rewrite_local_images(raw_ans)
+            if learned_notes:
+                raw_ans = (raw_ans + "\n\n" + "\n".join(learned_notes)).strip()
             ans = raw_ans[:24000] or f"Konnte gerade keine Antwort erzeugen ({res.get('error') or 'Timeout'}) — bitte kurz wiederholen."
             trace_final = res.get("trace") or []
             u_final = res.get("usage") or {}

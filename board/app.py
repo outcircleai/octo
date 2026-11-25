@@ -966,9 +966,27 @@ def api_blob(name):
     b = bucket().blob(name)
     if not b.exists():
         abort(404)
-    r = make_response(b.download_as_bytes())
+    b.reload()
     ct = b.content_type or "application/octet-stream"
+    size = b.size or 0
+    rng = request.headers.get("Range", "")
+    if rng.startswith("bytes=") and size > 0 and ct.startswith(("audio/", "video/")):
+        m = re.match(r"bytes=(\d*)-(\d*)", rng)
+        if m:
+            start = int(m.group(1)) if m.group(1) else 0
+            end = int(m.group(2)) if m.group(2) else size - 1
+            end = min(end, size - 1)
+            if start <= end < size:
+                chunk = b.download_as_bytes(start=start, end=end)
+                r = make_response(chunk, 206)
+                r.headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                r.headers["Accept-Ranges"] = "bytes"
+                r.headers["Content-Length"] = str(len(chunk))
+                r.headers["Content-Type"] = ct
+                return r
+    r = make_response(b.download_as_bytes())
     r.headers["Content-Type"] = ct
+    r.headers["Accept-Ranges"] = "bytes"
     if not (ct in ("image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf") or ct.startswith(("audio/", "video/"))):
         r.headers["Content-Disposition"] = "attachment"   # e.g. never serve SVG inline
     return r

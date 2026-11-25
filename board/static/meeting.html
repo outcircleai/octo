@@ -209,8 +209,8 @@
 
     <div class="hdr-center">
       <div class="seg" role="group" aria-label="Modus">
-        <button id="btn-mode-listen" onclick="setLiveMode('listen')" title="Nur zuhören (~0,35 €/h)">Listen</button>
-        <button id="btn-mode-sketch" onclick="setLiveMode('sketch')" title="Zuhören + 5-Layout-Board & Rückfragen">Sketch</button>
+        <button id="btn-mode-listen" onclick="setLiveMode('listen')" title="Raum zuhören + Live-Analyse über Neon Medium (Zusammenfassung, Fragen & Board)">Listen</button>
+        <button id="btn-mode-sketch" onclick="setLiveMode('sketch')" title="Zuhören + 5-Layout-Board & Rückfragen (Neon Medium)">Sketch</button>
         <button id="btn-mode-talk" onclick="setLiveMode('talk')" title="Live-Gespräch mit Maya (~0,07 €/Min.)">Talk (Maya)</button>
       </div>
       <div id="run-ctl" class="run-ctl">
@@ -950,7 +950,7 @@
         if (micActive && dgWs && dgWs.readyState === 1) {
           currentLiveMode = mode;
           updateModeButtons();
-          setStatus(wantSketch ? "📐 Live: Zuhören + Sketch & Fragen" : "👂 Live: Nur Zuhören (~0,35 €/h)");
+          setStatus(wantSketch ? "📐 Live: Zuhören + Sketch & Fragen (Neon Medium)" : "👂 Live: Zuhören + Analyse, Fragen & Board (Neon Medium)");
           return;
         }
         currentLiveMode = mode;

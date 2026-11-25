@@ -289,6 +289,26 @@ def _check_buffer() -> tuple[str, str]:
     return "yellow", "Nicht konfiguriert (optional)"
 
 
+def _check_youtube() -> tuple[str, str]:
+    tok = CFG_DIR / "youtube-token.json"
+    if not tok.is_file():
+        return "yellow", "OAuth noch nicht verbunden (youtube_upload.py auth)"
+    yt_py = pathlib.Path.home() / ".local" / "venvs" / "octo-youtube" / "bin" / "python"
+    script = pathlib.Path.home() / "projects" / "octo" / "goals" / "content" / "tools" / "youtube_upload.py"
+    if yt_py.is_file() and script.is_file():
+        r = subprocess.run([str(yt_py), str(script), "status"], capture_output=True, text=True, timeout=12, check=False)
+        if r.returncode == 0 and r.stdout.strip().startswith("{"):
+            try:
+                d = json.loads(r.stdout)
+                handle = d.get("custom_url") or d.get("title") or "Channel"
+                vids = d.get("videos", "?")
+                return "green", f"API OK ({handle} · {vids} Videos)"
+            except Exception:
+                return "green", "YouTube Data API OK"
+        return "red", f"YouTube Auth prüfen ({(r.stderr or r.stdout or '')[:60].strip()})"
+    return "green", "Token vorhanden"
+
+
 def _check_browser_portal(entry: dict[str, Any]) -> tuple[str, str]:
     cid = str(entry.get("id") or "portal")
     pdir = PROFILES_DIR / cid
@@ -346,6 +366,8 @@ def run_all_checks() -> dict[str, Any]:
             status, detail = _check_github()
         elif cid == "buffer":
             status, detail = _check_buffer()
+        elif cid == "youtube":
+            status, detail = _check_youtube()
         elif mode == "browser":
             status, detail = _check_browser_portal(c)
         else:

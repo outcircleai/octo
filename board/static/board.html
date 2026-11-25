@@ -927,12 +927,13 @@ function renderRegister(){
 function setRegFilter(k){ regStageFilter = k; renderRegister(); }
 
 async function loadAll(){
+  const normMod = s => String(s || "").toLowerCase().replace(/-/g, "_");
   const modKnown = window.__enabledMods instanceof Set;
-  const wantMod = m => !modKnown || window.__enabledMods.has(m);
+  const wantMod = m => !modKnown || window.__enabledMods.has(normMod(m));
   const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg, stoppsRaw, connectorsDoc] = await Promise.all([
     getJson("/api/c/meldungen?order=erstellt&dir=desc&limit=120"),
     getJson("/api/c/karten?order=erstellt&dir=desc&limit=40"),
-    wantMod("business") ? getJson("/api/d/system/geschaeft") : Promise.resolve(null),
+    (wantMod("business") || wantMod("kpis") || wantMod("campaigns")) ? getJson("/api/d/system/geschaeft") : Promise.resolve(null),
     getJson("/api/d/system/evals_status"),
     getJson("/api/chat/threads"),
     getJson("/api/chat/thread/" + encodeURIComponent(activeThreadId)),
@@ -953,7 +954,7 @@ async function loadAll(){
     getJson("/api/d/system/connectors"),
   ]);
   if(boardCfg && Array.isArray(boardCfg.enabled_modules)){
-    window.__enabledMods = new Set(boardCfg.enabled_modules);
+    window.__enabledMods = new Set(boardCfg.enabled_modules.map(normMod));
     const mtgBtn = $("#nav-meeting-btn");
     if(mtgBtn) mtgBtn.hidden = !window.__enabledMods.has("meeting");
   }
@@ -1060,12 +1061,23 @@ async function loadAll(){
       const ts = fmtCardTime(m.erstellt);
       const draftTxt = (kObj.draft || "").trim();
       const bildUrl = kObj.bild_url || kObj.bild || "";
+      const videoUrl = kObj.video_url || kObj.video || (/\.(mp4|webm|mov)(\?.*)?$/i.test(bildUrl) ? bildUrl : "");
+      const mediaPreviewHtml = videoUrl
+        ? `<div class="preview-box" style="padding:8px;text-align:center"><video controls playsinline preload="metadata" onclick="event.stopPropagation()" ${bildUrl && bildUrl !== videoUrl ? `poster="${esc(bildUrl)}"` : ""} src="${esc(videoUrl)}" style="max-width:100%;max-height:420px;border:1px solid var(--line);border-radius:4px;background:#000"></video></div>`
+        : (bildUrl ? `<div class="preview-box" style="padding:8px;text-align:center"><img src="${esc(bildUrl)}" alt="Visual" style="max-width:100%;max-height:340px;object-fit:contain;border:1px solid var(--line);border-radius:4px"></div>` : "");
       const customLabels = kObj.button_labels || {};
       const e2e = cardE2EInfo(m, isManual, isAlarm);
       const aStat = (lastAutonomy && lastAutonomy[e2e.key]) || {streak: 0, learned_edits: 0};
       const streak = Number(aStat.streak || 0);
-      const discussBtn = `<button type="button" class="btn" data-discuss-id="${esc(m.id)}">💬 ${curLang==="en"?"Chat":"Im Chat besprechen"}</button>`;
-      const isTriage = !isAlarm && !draftTxt && ((m.id || "").startsWith("mail-train-") || (m.arm || "").toLowerCase() === "mail");
+      const baObj = (kObj.button_actions && typeof kObj.button_actions === "object")
+        ? kObj.button_actions
+        : (m.button_actions && typeof m.button_actions === "object" ? m.button_actions : null);
+      const hasButtonActions = Boolean(baObj && Object.keys(baObj).length);
+      const discussLabel = hasButtonActions
+        ? (curLang==="en" ? "💬 Discuss / other plan" : "💬 Im Chat besprechen (anderer Plan)")
+        : (curLang==="en" ? "💬 Chat" : "💬 Im Chat besprechen");
+      const discussBtn = `<button type="button" class="btn" data-discuss-id="${esc(m.id)}">${discussLabel}</button>`;
+      const isTriage = !isAlarm && !draftTxt && !hasButtonActions && ((m.id || "").startsWith("mail-train-") || (m.arm || "").toLowerCase() === "mail");
       const isDraft = !isAlarm && Boolean(draftTxt);
 
       // TYPE 1: CLEAN MAIL-TRIAGE / RULE CARD (WENN -> DANN directly editable, zero contradictions)
@@ -1130,7 +1142,7 @@ async function loadAll(){
             <span class="zone ${needsPasskey?'gelb':'gruen'}">${needsPasskey?'🔒 Passkey':'Text prüfen'}</span>
           </div>
           <h2>${esc(m.thema || m.id)}</h2>
-          ${bildUrl ? `<div class="preview-box" style="padding:8px;text-align:center"><img src="${esc(bildUrl)}" alt="Visual" style="max-width:100%;max-height:340px;object-fit:contain;border:1px solid var(--line);border-radius:4px"></div>` : ""}
+          ${mediaPreviewHtml}
           ${txt ? `<div style="font-size:13px;color:var(--muted)">${linkify(txt)}</div>` : ""}
           <div class="preview-box" style="border-color:var(--fg)"><div class="preview-label" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>${draftLabel}</span>${copyDraftBtn}</div><textarea id="draft-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" rows="7" style="width:100%;box-sizing:border-box;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:10px;font-family:inherit;font-size:13.5px;line-height:1.5;resize:vertical">${esc(draftTxt)}</textarea></div>
           <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--amber)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
@@ -1161,10 +1173,10 @@ async function loadAll(){
           </div>
           <h2>${esc(m.thema || m.id)}</h2>
           ${vorschlag ? `<div style="font-size:13.5px;font-weight:700;color:var(--fg)">${esc(vorschlag)}</div>` : ""}
-          ${bildUrl ? `<div class="preview-box" style="padding:8px;text-align:center"><img src="${esc(bildUrl)}" alt="Visual" style="max-width:100%;max-height:340px;object-fit:contain;border:1px solid var(--line);border-radius:4px"></div>` : ""}
+          ${mediaPreviewHtml}
           ${txt ? `<div class="preview-box">${linkify(txt)}</div>` : ""}
           <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--amber)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
-          <input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: kurze Notiz…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">
+          ${hasButtonActions ? "" : `<input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: kurze Notiz…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">`}
           <div class="actions">${actionBtns}</div>
         </article>`;
     });
@@ -1596,7 +1608,7 @@ function renderUsageSection(){
   function renderBar(title, q){
     if(!q) return "";
     const pct = Math.max(0, Math.min(100, Number(q.remaining_pct || 0)));
-    const col = zColor(q.zone);
+    const col = (q.zone === "red" || pct < 20) ? "#dc2626" : (pct < 50 ? "#d97706" : "#16a34a");
     const resetTxt = q.hours_to_reset != null ? `Reset in ${fmtDuration(q.hours_to_reset)}` : "Frei verfügbar";
     let verdict = "";
     if(q.zone === "red"){
@@ -1755,6 +1767,26 @@ function cardEffectSummary(m){
   const id = String(m.id || "").toLowerCase();
   const q = String(m.quelle || "").toLowerCase();
   const parts = [];
+  const ba = (m.karte && m.karte.button_actions && typeof m.karte.button_actions === "object")
+    ? m.karte.button_actions
+    : (m.button_actions && typeof m.button_actions === "object" ? m.button_actions : null);
+  if(ba){
+    for(const [code, spec] of Object.entries(ba)){
+      if(!spec || typeof spec !== "object") continue;
+      const t = String(spec.type || "").toLowerCase();
+      if(t === "snooze"){
+        const d = String(spec.due || spec.run_at || "").slice(0, 10) || "Termin";
+        parts.push(`⏰ Archiviert Thread & legt Wiedervorlage am ${d} an`);
+      } else if(t === "run_check" || t === "execute_plan"){
+        parts.push(`🔍 Startet automatische Prüfung/Ausführung (${spec.arm || m.arm || "Agent"}) & legt Ergebnis-Karte an`);
+      } else if(t === "archive"){
+        parts.push("📁 Archiviert den gesamten E-Mail-Thread");
+      } else if(t === "dismiss" || t === "noop"){
+        parts.push("✕ Schließt die Karte");
+      }
+    }
+    if(parts.length) return { hasAction: true, text: parts.join(" · ") };
+  }
   if(m.draft_to) parts.push(`✉️ Gmail-Entwurf an ${m.draft_to} speichern (sendet nicht automatisch)`);
   if(m.buffer_push) parts.push("📅 Beitrag direkt in Buffer einplanen");
   if(q === "marketing-draft") parts.push("🗓️ Beitrag in 2. BUSINESS → Geplante Beiträge eintragen");

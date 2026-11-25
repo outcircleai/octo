@@ -55,11 +55,13 @@ Deine Aufgabe:
    Aktualisiere ruhig und inkrementell — wirf bestehende wichtige Punkte nicht grundlos weg.
    Korrigiere offensichtliche Sprach-zu-Text-Verhörer sinngemäß (z. B. "Hahnis" → Harness, "Lieder" → Leader, "Claude Foundry" → Azure AI Foundry).
 
-3. Pflege `missing_topics` (max. 5 konkrete, freie offene Fragen passend zum tatsächlichen Thema):
+3. Pflege `missing_topics` (max. 5 **intelligente, gesprächstreibende Fragen & blinde Flecken** passend zum Gespräch):
+   - Denke aktiv wie ein scharfer strategischer Co-Pilot im Raum mit: Welche unausgesprochene Annahme, welcher Widerspruch, welche fehlende Zahl, welches Risiko oder welcher nächste Entscheider bremst sonst später?
+   - Formuliere jede Frage kurz, direkt und sprechbar, sodass sie 1:1 laut in die Runde geworfen werden kann, um das Gespräch spürbar voranzubringen (keine generischen Standard-Floskeln).
    - Wenn eine offene Frage im Gespräch bereits geklärt oder entschieden wurde, setze `status` zwingend auf `"resolved"` und trage die kurze Antwort in `answer` ein!
    - Behalte bestehende `recommendation`-Felder unverändert bei, falls sie schon existieren.
 
-4. Pflege `decisions` (max. 6 kurze, konkrete Erkenntnisse oder Entscheidungen).
+4. Pflege `decisions` (max. 6 kurze, konkrete Erkenntnisse, Hinweise oder Entscheidungen, die als Anker im Gespräch taugen).
 
 Antworte AUSSCHLIESSLICH mit gültigem JSON (kein Markdown-Codeblock, kein Text davor/danach):
 {
@@ -660,9 +662,15 @@ class MeetingArchitect:
             "missing_topics": self.state.missing_topics,
             "decisions": self.state.decisions,
         }
+        recent_chunks = [t for t in self.state.transcript[-9:] if t != new_text][-8:]
+        recent_block = ""
+        if recent_chunks:
+            joined = "\n- ".join(recent_chunks)[-4000:]
+            recent_block = f"LETZTER GESPRÄCHSVERLAUF (Kurzzeit-Kontext):\n- {joined}\n\n"
         return (
             f"{SYSTEM_PROMPT}\n\n"
             f"AKTUELLER STAND:\n{json.dumps(current, ensure_ascii=False, indent=2)}\n\n"
+            f"{recent_block}"
             f"NEUER GESPRÄCHSABSCHNITT:\n{new_text}\n"
         )
 
@@ -673,7 +681,7 @@ class MeetingArchitect:
 
             client = genai.Client(api_key=api_key)
             resp = client.models.generate_content(
-                model=os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen-medium"),
+                model=os.environ.get("GEMINI_MODEL", "gemini-4-neon-medium"),
                 contents=prompt,
             )
             return (resp.text or "").strip()
@@ -681,7 +689,7 @@ class MeetingArchitect:
         # Default: local `agy` CLI (0 EUR API cost, tracks exact tokens via --output-format json)
         return self._run_agy_json(
             prompt,
-            model=os.environ.get("AGY_MODEL", "gemini-4-hydrogen-medium"),
+            model=os.environ.get("AGY_MODEL", "gemini-4-neon-medium"),
             timeout_s=100,
         )
 

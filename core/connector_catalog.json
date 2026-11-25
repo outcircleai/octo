@@ -91,6 +91,14 @@
       "setup_hint": "Configure ~/.config/octo/buffer.json"
     },
     {
+      "id": "youtube",
+      "name": "YouTube Data API (Shorts)",
+      "mode": "api",
+      "category": "marketing",
+      "api_first_note": "Official YouTube Data API v3 (OAuth desktop flow, defaults to private draft upload).",
+      "setup_hint": "Configure OAuth token at ~/.config/octo/youtube-token.json (via Google Desktop OAuth JSON)."
+    },
+    {
       "id": "web-portal",
       "name": "Web Portal (Browser Fallback)",
       "mode": "browser",

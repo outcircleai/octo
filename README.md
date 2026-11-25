@@ -19,6 +19,7 @@ octo/
 ├── config/     # Minimal neutral instance config template (octo.example.json)
 ├── tests/      # OSS cleanliness & anti-leak tests (test_oss_clean.py)
 ├── .githooks/  # Pre-commit & pre-push neutrality guards
+├── PATTERNS.md # Battle-tested agent architecture patterns & field learnings
 └── LICENSE     # MIT
 ```
 
@@ -65,6 +66,16 @@ python3 -m unittest tests/test_oss_clean.py
 Customize Brain's tone, context, and hard boundaries anytime in `~/.local/share/octo/workspace/persona.md` (auto-created by `octo-setup init` / `octo-setup doctor --fix`, configured via `core.chat_persona_file`).
 
 Open your board URL, log in with Google, and click **`🎯 + Neues Goal starten`** under **2. GOALS** (or run `octo-setup add-goal`).
+
+## Updating an Existing Instance
+
+Your instance config (`~/.config/octo/<instance>.json`), `persona.md`, `goals/`, and Firestore stay outside the repo and are never overwritten. To pull the latest Octo Core, refresh CLI symlinks, redeploy the Cloud Run board, and restart active daemons in one command:
+
+```bash
+octo-setup update
+```
+
+Use `--no-deploy` to update only local CLI/daemons without redeploying Cloud Run, or `--instance <name>` if you manage multiple configs.
 
 ## Design Principle: Monitor Results, Not Workers (Anti-Exit-0-Lie)
 

@@ -28,7 +28,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 WEB_INDEX = ROOT / "web" / "index.html"
 VISUAL_PATH = ROOT / "big-picture-demo.png"
 TOKEN_FILE = ROOT / ".live_token"
-BUFFER_INTERVAL_S = max(5, int(os.environ.get("BUFFER_INTERVAL_S", "20")))
+BUFFER_INTERVAL_S = max(5, int(os.environ.get("BUFFER_INTERVAL_S", "35")))
 BUFFER_MIN_CHARS = 25
 FIRESTORE_PROJECT = os.environ.get("OCTO_PROJECT", "").strip()
 BOARD_BASE_URL = os.environ.get("OCTO_BOARD_URL", "http://127.0.0.1:8790").rstrip("/")
@@ -130,9 +130,6 @@ async def _flush_buffer_now(min_chars: int = BUFFER_MIN_CHARS, force: bool = Fal
         delta = " ".join(_transcript_buffer).strip()
         if len(delta) < min_chars:
             return False
-        if not architect.state.sketch_enabled and not force:
-            # Listen-only mode: keep transcript buffered until user enables Sketch
-            return False
         _transcript_buffer.clear()
 
     await broadcast({"type": "status", "message": "Aktualisiere Board & offene Fragen…"})
@@ -149,7 +146,7 @@ async def _flush_buffer_now(min_chars: int = BUFFER_MIN_CHARS, force: bool = Fal
 
 
 async def _buffer_flush_loop() -> None:
-    """Every BUFFER_INTERVAL_S (default 20s), flush buffered live transcript delta to LLM."""
+    """Every BUFFER_INTERVAL_S (default 35s), flush buffered live transcript delta to LLM."""
     while True:
         await asyncio.sleep(BUFFER_INTERVAL_S)
         await _flush_buffer_now(BUFFER_MIN_CHARS)
