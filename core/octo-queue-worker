@@ -25,7 +25,7 @@ import octo_kernel
 HOME = pathlib.Path.home()
 TAFEL = str(CORE_DIR / "octo-store")
 POST_CARD = str(HOME / ".local/bin/octo-post-card")
-OCTO_MAIL = shutil.which("octo-mail") or str(HOME / ".local/bin/octo-mail")
+OCTO_MAIL = str(CORE_DIR / "octo-mail") if (CORE_DIR / "octo-mail").is_file() else (shutil.which("octo-mail") or str(HOME / ".local/bin/octo-mail"))
 AGY = shutil.which("agy") or str(HOME / ".local/bin/agy")
 CONFIG = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
 ENV = dict(os.environ, OCTO_CONFIG=CONFIG)
@@ -189,12 +189,21 @@ def sync_job_rules() -> None:
     by_job: dict[str, list[dict]] = {}
     for r in rules:
         by_job.setdefault(r["job"], []).append({"when": r["when"], "then": r["then"]})
+    jobs_map: dict[str, dict] = {
+        k: {"auto": v["auto"], "click": v["click"], "sources": v["sources"], "learned_rules": by_job.get(k, [])}
+        for k, v in JOB_POLICY.items()
+    }
+    for jk, jrules in by_job.items():
+        if jk not in jobs_map:
+            jobs_map[jk] = {
+                "auto": "Explizit vom Owner bestätigte reversible Regeln (ab Klick #1 aktiv)",
+                "click": "Externe Nachrichten, Löschen, Zahlungen & neue Situationen",
+                "sources": ["learned_rules.json"],
+                "learned_rules": jrules,
+            }
     payload = {
         "updated_at": now_iso(),
-        "jobs": {
-            k: {"auto": v["auto"], "click": v["click"], "sources": v["sources"], "learned_rules": by_job.get(k, [])}
-            for k, v in JOB_POLICY.items()
-        },
+        "jobs": jobs_map,
     }
     try:
         tafel("set", "system/job_rules", json.dumps(payload, ensure_ascii=False))
@@ -550,6 +559,29 @@ def archive_mail_thread(msg_id: str, label: str = "Agent/FYI", thread_id: str = 
     return f"label_err:{last_rc}"
 
 
+REJECT_CHOICES = {"nein", "skip", "ignore", "ablehnen", "cancel", "no"}
+
+
+def _apply_learn_rule_flag(m: dict, spec: dict, choice: str) -> str:
+    """Persist an explicit owner-confirmed rule immediately (click #1) if `learn_rule` or card rule fields apply."""
+    lr = spec.get("learn_rule")
+    k = m.get("karte") or {}
+    is_approve = str(choice or "").strip().lower() not in REJECT_CHOICES
+    has_card_rule_save = bool(is_approve and (m.get("save_rule") or m.get("rule_then")))
+    if not lr and not has_card_rule_save:
+        return ""
+    lr_dict = lr if isinstance(lr, dict) else {}
+    thema = str(m.get("thema") or m.get("id") or "").strip()
+    notiz = str(m.get("notiz") or "").strip()
+    rule_from_note = notiz.removeprefix("REGEL:").strip() if notiz.startswith("REGEL:") else ""
+    job_key = str(lr_dict.get("job") or lr_dict.get("job_key") or autonomy_key_for_card(m)).strip()
+    when_txt = str(m.get("rule_when") or k.get("rule_when") or lr_dict.get("when") or thema).strip()
+    then_txt = str(m.get("rule_then") or rule_from_note or lr_dict.get("then") or k.get("rule_then") or "").strip()
+    if not when_txt or not then_txt:
+        return ""
+    return record_learned_rule(when_txt, then_txt, job_key=job_key)
+
+
 def execute_button_action(m: dict, choice: str) -> str | None:
     """Generic executable click-action dispatcher for ALL cards (`button_actions[choice]`).
 
@@ -557,7 +589,11 @@ def execute_button_action(m: dict, choice: str) -> str | None:
     - `run_check` / `execute_plan`: enqueue real agent execution in `queue/*` -> posts result card
     - `snooze`: schedule reminder (`status="scheduled"`, `run_at`) in `queue/*` + archive mail thread
     - `archive`: archive entire mail thread (or mark done)
+    - `learn_rule`: save explicit rule immediately (effective click #1)
     - `dismiss` / `noop`: close without side effects
+
+    Any action spec may also carry `learn_rule: true | {"when": ..., "then": ..., "job": ...}`
+    to execute the action AND persist the rule atomically in a single click.
     """
     ba = (m.get("karte") or {}).get("button_actions") or m.get("button_actions")
     if not isinstance(ba, dict):
@@ -569,8 +605,14 @@ def execute_button_action(m: dict, choice: str) -> str | None:
     cid = str(m.get("id") or "")
     thema = str(m.get("thema") or cid)
     arm = str(spec.get("arm") or m.get("arm") or "Ops").strip()
-    msg_id = cid.removeprefix("mail-train-") if cid.startswith("mail-train-") else str(m.get("msg_id") or "").strip()
+    msg_id = cid.removeprefix("mail-train-") if cid.startswith("mail-train-") else str(m.get("msg_id") or (m.get("karte") or {}).get("msg_id") or "").strip()
     thread_id = str(m.get("thread_id") or (m.get("karte") or {}).get("thread_id") or "").strip()
+
+    def _with_rule(parts: list[str]) -> str:
+        rl = _apply_learn_rule_flag(m, spec, choice)
+        if rl:
+            parts.append(rl)
+        return ", ".join(parts)
 
     if atype in ("run_check", "execute_plan"):
         task_txt = str(spec.get("task") or (m.get("karte") or {}).get("text") or thema).strip()
@@ -578,8 +620,9 @@ def execute_button_action(m: dict, choice: str) -> str | None:
         parts = [f"{atype}->{qref}"]
         if msg_id and spec.get("archive_mail"):
             parts.append(archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/Admin"), thread_id=thread_id))
-        log_feedback(f"CARD ACTION [{cid}] ({choice}/{atype}) -> {', '.join(parts)}")
-        return ", ".join(parts)
+        out = _with_rule(parts)
+        log_feedback(f"CARD ACTION [{cid}] ({choice}/{atype}) -> {out}")
+        return out
 
     if atype == "snooze":
         run_at = _normalize_due_iso(str(spec.get("due") or spec.get("run_at") or ""))
@@ -604,18 +647,34 @@ def execute_button_action(m: dict, choice: str) -> str | None:
         parts = [f"snoozed->{run_at[:10]}({qid})"]
         if msg_id and spec.get("archive_mail", True):
             parts.append(archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/Admin"), thread_id=thread_id))
-        log_feedback(f"CARD SNOOZED [{cid}] -> {run_at[:10]} ({qid})")
-        return ", ".join(parts)
+        out = _with_rule(parts)
+        log_feedback(f"CARD SNOOZED [{cid}] -> {out}")
+        return out
 
     if atype == "archive":
-        if msg_id:
-            res = archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/FYI"), thread_id=thread_id)
-            log_feedback(f"CARD ARCHIVED [{cid}] -> {res}")
-            return res
-        return "archived"
+        parts = [
+            archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/FYI"), thread_id=thread_id)
+            if msg_id else "archived"
+        ]
+        out = _with_rule(parts)
+        log_feedback(f"CARD ARCHIVED [{cid}] -> {out}")
+        return out
+
+    if atype == "learn_rule":
+        spec_forced = dict(spec)
+        if not spec_forced.get("learn_rule"):
+            spec_forced["learn_rule"] = {
+                "when": spec.get("when", ""),
+                "then": spec.get("then", ""),
+                "job": spec.get("job") or spec.get("job_key") or "",
+            }
+        rl = _apply_learn_rule_flag(m, spec_forced, choice)
+        log_feedback(f"CARD RULE [{cid}] -> {rl or 'rule_empty'}")
+        return rl or "rule_empty"
 
     if atype in ("dismiss", "noop"):
-        return "dismissed"
+        out = _with_rule(["dismissed"])
+        return out
 
     return None
 
@@ -666,13 +725,26 @@ def process_mail_card(m: dict) -> str:
     gd = save_gmail_draft_if_requested(m)
     if gd:
         actions_taken.append(gd)
-    warum_txt = ((m.get("karte") or {}).get("warum") or "").lower()
-    is_new_situation = bool(notiz.startswith("REGEL:") or re.search(r"\b(unbekannt|neu|neue|neuer|erstmalig|first time)\b", warum_txt))
-    if ergebnis in ("ja", "approve", "done") and notiz.startswith("REGEL:"):
-        rl = record_learned_rule(thema, notiz.removeprefix("REGEL:").strip(), job_key="mail-triage")
+    k_obj = m.get("karte") or {}
+    warum_txt = str(k_obj.get("warum") or "").lower()
+    job_key = autonomy_key_for_card(m)
+    if job_key in ("ops", "mail") and not m.get("job_key") and cid.startswith("mail-train-"):
+        job_key = "mail-triage"
+    already_saved_rule = any("rule_saved(" in str(a) for a in actions_taken)
+    rule_when = str(m.get("rule_when") or k_obj.get("rule_when") or thema).strip()
+    rule_then_eff = str(
+        rule_then
+        or (notiz.removeprefix("REGEL:").strip() if notiz.startswith("REGEL:") else "")
+        or k_obj.get("rule_then")
+        or ""
+    ).strip()
+    if ergebnis in ("ja", "approve", "done") and not already_saved_rule and rule_then_eff:
+        rl = record_learned_rule(rule_when, rule_then_eff, job_key=job_key)
         if rl:
             actions_taken.append(rl)
-    update_autonomy("mail-triage", approved=(ergebnis in ("ja", "approve", "done")), has_correction=bool(notiz or st), is_new_situation=is_new_situation)
+            already_saved_rule = True
+    is_new_situation = bool(already_saved_rule or notiz.startswith("REGEL:") or re.search(r"\b(unbekannt|neu|neue|neuer|erstmalig|first time)\b", warum_txt))
+    update_autonomy(job_key, approved=(ergebnis in ("ja", "approve", "done")), has_correction=bool(notiz or st), is_new_situation=is_new_situation)
     if notiz:
         log_feedback(f"MAIL NOTE [{cid}] ({ergebnis}): {notiz}")
     return ", ".join(actions_taken) or f"recorded({ergebnis})"
@@ -904,7 +976,7 @@ def process_other_card(m: dict) -> str:
             except Exception as e:
                 log_feedback(f"ERROR content_calendar sync [{cid}]: {e}")
 
-    if notiz:
+    if notiz and ergebnis.lower() != "auto_resolved":
         qref = enqueue_bus_task(arm, f"Board-Kommentar zu '{thema}' ({ergebnis}): {notiz}", card_id=cid, card_thema=thema)
         log_feedback(f"CARD NOTE [{cid}] -> {qref}: {notiz}")
         actions.append(qref)
@@ -938,13 +1010,23 @@ def process_other_card(m: dict) -> str:
 
     if m.get("quelle") not in ("dead-mans-switch", "autonomy-promo"):
         job_key = autonomy_key_for_card(m)
-        if job_key in JOB_MAX_STAGE:
-            is_approve = ergebnis.lower() not in ("nein", "skip", "ignore", "ablehnen", "cancel", "no")
-            is_new_sit = bool(notiz.startswith("REGEL:"))
-            if is_approve and is_new_sit:
-                rl = record_learned_rule(thema, notiz.removeprefix("REGEL:").strip(), job_key=job_key)
-                if rl:
-                    actions.append(rl)
+        k_obj = m.get("karte") or {}
+        is_approve = ergebnis.lower() not in REJECT_CHOICES
+        already_saved_rule = any("rule_saved(" in str(a) for a in actions)
+        rule_when = str(m.get("rule_when") or k_obj.get("rule_when") or thema).strip()
+        rule_then_eff = str(
+            m.get("rule_then")
+            or (notiz.removeprefix("REGEL:").strip() if notiz.startswith("REGEL:") else "")
+            or (k_obj.get("rule_then") if m.get("save_rule") else "")
+            or ""
+        ).strip()
+        if is_approve and not already_saved_rule and rule_then_eff:
+            rl = record_learned_rule(rule_when, rule_then_eff, job_key=job_key)
+            if rl:
+                actions.append(rl)
+                already_saved_rule = True
+        if job_key in JOB_MAX_STAGE and not cid.startswith("goal-ask-"):
+            is_new_sit = bool(already_saved_rule or notiz.startswith("REGEL:"))
             update_autonomy(job_key, approved=is_approve, has_correction=bool(notiz or ("style_learned" in actions)), is_new_situation=is_new_sit)
             actions.append(f"autonomy->{job_key}")
 
@@ -1075,19 +1157,61 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         if not esc_id or card is None or card.get("status") == "erledigt":
             decision = str((card or {}).get("ergebnis") or "deleted").lower()
             owner_note = str((card or {}).get("notiz") or (card or {}).get("text_neu") or "").strip()[:500]
-            pause_min = 240 if decision in ("skip", "nein") else 15
+            pause_min = 240 if decision in ("skip", "nein") else 0
             resume_at = (datetime.now(timezone.utc) + timedelta(minutes=pause_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            if card is not None and card.get("status") == "erledigt":
-                is_clean_ok = decision not in ("skip", "nein", "ablehnen", "cancel", "no")
+            # Never count generic `goal-ask-*` acks as `human_approved` / autonomy streak!
+            if card is not None and card.get("status") == "erledigt" and not esc_id.startswith("goal-ask-"):
+                is_clean_ok = decision not in REJECT_CHOICES
                 update_autonomy(job_key, approved=is_clean_ok, has_correction=bool(owner_note))
             upd = _with_trace("checking", f"Resumed ({decision})" + (f": {owner_note[:60]}" if owner_note else ""), {
-                "status": "watching", "consecutive_errors": 0, "last_owner_decision": decision,
+                "status": "watching", "consecutive_errors": 0, "async_heal_waits": 0, "last_owner_decision": decision,
                 "owner_direction": owner_note, "next_check_at": resume_at, "resumed_at": now,
             })
             tafel("update", f"queue/{qid}", json.dumps(upd, ensure_ascii=False))
             LEDGER.append_event("goal_resumed", {"goal_id": qid, "decision": decision, "has_note": bool(owner_note)})
             log_feedback(f"GOAL RESUMED [{qid}] ({decision}, next={resume_at})")
             return True
+
+        # Auto-resolve error escalations: never stay frozen forever if the underlying condition healed.
+        is_err_esc = (str(q.get("phase") or "") == "escalated" or int(q.get("last_rc") or 0) == 1)
+        next_at_w = str(q.get("next_check_at") or "")
+        if is_err_esc and (not next_at_w or now >= next_at_w):
+            argv_w = _whitelisted_goal_argv(str(q.get("check_cmd") or "").strip())
+            recheck_min = 15
+            every_w = max(15, int(q.get("check_every_min") or 60))
+            next_recheck_ts = (datetime.now(timezone.utc) + timedelta(minutes=recheck_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            next_green_ts = (datetime.now(timezone.utc) + timedelta(minutes=every_w)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if argv_w:
+                try:
+                    rw = subprocess.run(argv_w, shell=False, env=dict(ENV), capture_output=True, text=True, timeout=90, check=False)
+                    rc_w = rw.returncode
+                    out_w = ((rw.stdout or "") + "\n" + (rw.stderr or "")).strip()
+                    sum_w = ([ln.strip() for ln in out_w.splitlines() if ln.strip()] or [f"rc={rc_w}"])[0][:220]
+                except Exception as exc:
+                    rc_w, sum_w = 1, f"recheck_err:{str(exc)[:100]}"
+                if rc_w in (0, 3):
+                    if esc_id:
+                        tafel("update", f"meldungen/{esc_id}", json.dumps({
+                            "status": "erledigt", "ergebnis": "auto_resolved", "erledigt_zeit": now,
+                            "applied": True, "applied_at": now, "applied_result": "auto_resolved_by_verifier",
+                            "notiz": f"Automatisch behoben: {sum_w}",
+                        }, ensure_ascii=False))
+                    new_phase = "done" if rc_w == 0 else "idle_green"
+                    new_status = "done" if rc_w == 0 else "watching"
+                    upd_w = _with_trace(new_phase, f"Automatisch grün: {sum_w}", {
+                        "status": new_status, "consecutive_errors": 0, "async_heal_waits": 0,
+                        "escalation_card_id": "", "last_checked_at": now, "next_check_at": next_green_ts,
+                        "last_rc": rc_w, "last_summary": sum_w[:240],
+                        **({"done_at": now} if rc_w == 0 else {}),
+                    })
+                    tafel("update", f"queue/{qid}", json.dumps(upd_w, ensure_ascii=False))
+                    LEDGER.append_event("goal_auto_resolved", {"goal_id": qid, "rc": rc_w, "summary": sum_w[:160]})
+                    log_feedback(f"GOAL AUTO-RESOLVED [{qid}] rc={rc_w} -> {sum_w}")
+                    return True
+                tafel("update", f"queue/{qid}", json.dumps({
+                    "last_checked_at": now, "next_check_at": next_recheck_ts,
+                    "last_summary": f"Eskaliert: {sum_w}"[:240],
+                }, ensure_ascii=False))
         return False
 
     next_at = str(q.get("next_check_at") or "")
@@ -1123,24 +1247,42 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
 
     # Policy-gated autonomous Self-Heal on rc == 1 (internal remediation only, zero external comms;
     # still gated by emergency_stop + idempotency ledger via action_class="self_heal").
+    # heal.py exit codes: 0 = fixed synchronously (re-verify now), 4 = async processor active/triggered
+    # (bounded wait in `working` phase, no premature red alarm), other = failure.
     if rc == 1:
         errs_now = int(q.get("consecutive_errors") or 0) + 1
+        async_waits = int(q.get("async_heal_waits") or 0)
+        max_async_waits = max(1, int(q.get("max_async_heal_waits") or 3))
         heal_py = OCTO_HOME / "goals" / job_key / "heal.py"
         if heal_py.is_file() and errs_now <= max_retries:
             heal_env = {**run_env, "OCTO_LAST_ERROR": out_full[-1000:], "OCTO_LAST_RC": str(rc)}
             def _do_heal() -> str:
                 hr = subprocess.run([sys.executable, str(heal_py)], shell=False, env=heal_env, capture_output=True, text=True, timeout=120, check=False)
-                if hr.returncode != 0:
-                    raise RuntimeError(f"heal.py rc={hr.returncode}: {((hr.stdout or '') + ' ' + (hr.stderr or '')).strip()[:140]}")
-                return ((hr.stdout or "") + " " + (hr.stderr or "")).strip()[:140] or "healed"
+                out_h = ((hr.stdout or "") + " " + (hr.stderr or "")).strip()[:160]
+                if hr.returncode == 0:
+                    return out_h or "healed"
+                if hr.returncode == 4 and async_waits < max_async_waits:
+                    return f"ASYNC:{out_h or 'background_processor_active'}"
+                raise RuntimeError(f"heal.py rc={hr.returncode}: {out_h[:140]}")
             try:
                 hst, hout = octo_kernel.execute_effect(
-                    LEDGER, job_key, "self_heal", f"heal:{qid}:{prev_iter}:{errs_now}",
+                    LEDGER, job_key, "self_heal", f"heal:{qid}:{prev_iter}:{errs_now}:{async_waits}",
                     load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, _do_heal,
                     scope=arm.lower(), owner_approved=False, meta={"goal_id": qid},
                 )
                 prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal({hst}): {str(hout)[:110]}"}])[-19:]
                 log_feedback(f"GOAL SELF-HEAL [{qid}] {hst} -> {str(hout)[:140]}")
+                if hst == "EXECUTED" and str(hout).startswith("ASYNC:"):
+                    detail = str(hout).removeprefix("ASYNC:").strip()[:160]
+                    wait_min = min(25, every_min)
+                    wait_ts = (datetime.now(timezone.utc) + timedelta(minutes=wait_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    tafel("update", f"queue/{qid}", json.dumps(_with_trace("working", f"Auto-Repair läuft ({async_waits + 1}/{max_async_waits}): {detail}", {
+                        "status": "watching", "consecutive_errors": 0, "async_heal_waits": async_waits + 1,
+                        "last_checked_at": now, "next_check_at": wait_ts, "last_rc": 4,
+                        "last_summary": f"Auto-Repair läuft ({async_waits + 1}/{max_async_waits}): {detail}"[:240],
+                    }), ensure_ascii=False))
+                    log_feedback(f"GOAL SELF-HEAL ASYNC [{qid}] {async_waits + 1}/{max_async_waits} -> {detail}")
+                    return True
                 if hst == "EXECUTED":
                     rc, out_full = _run_verifier()
                     lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
@@ -1175,7 +1317,8 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
 
     if rc == 0:
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("done", summary, {
-            "status": "done", "done_at": now, "last_checked_at": now, "last_rc": 0, "last_summary": summary, "consecutive_errors": 0,
+            "status": "done", "done_at": now, "last_checked_at": now, "last_rc": 0, "last_summary": summary,
+            "consecutive_errors": 0, "async_heal_waits": 0,
         }), ensure_ascii=False))
         append_golden({"ts": now, "kind": "goal_done", "job_key": job_key, "goal_id": qid, "summary": summary, "ok": True})
         update_autonomy(job_key, approved=True, has_correction=False, verifier_only=True)
@@ -1218,20 +1361,25 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         rest_min = max(every_min, 60) if adaptive else every_min
         rest_ts = (datetime.now(timezone.utc) + timedelta(minutes=rest_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("idle_green", summary, {
-            "status": "watching", "clean_runs": clean_runs, "consecutive_errors": 0,
+            "status": "watching", "clean_runs": clean_runs, "consecutive_errors": 0, "async_heal_waits": 0,
             "last_checked_at": now, "next_check_at": rest_ts, "last_rc": 3, "last_summary": summary[:240],
             "last_outcome_sig": cur_sig[:240], "last_outcome_changed_at": sig_changed_at,
         }), ensure_ascii=False))
         log_feedback(f"GOAL TICK [{qid}] clean={clean_runs} -> {summary}")
         return True
 
-    def _post_goal_card_safe(esc_id: str, card_obj: dict) -> bool:
+    def _post_goal_card_safe(esc_id: str, card_obj: dict, *, allow_alarm: bool = False) -> bool:
         try:
-            p_rc, _ = post_board_card(esc_id, card_obj, allow_alarm=True)
+            p_rc, p_out = post_board_card(esc_id, card_obj, allow_alarm=allow_alarm)
             if p_rc == 0:
                 return True
+            if not allow_alarm and "BLOCK" in str(p_out or "").upper():
+                log_feedback(f"GOAL CARD BLOCKED BY GATE [{esc_id}]: {str(p_out)[:160]}")
+                return False
         except Exception as exc:
             log_feedback(f"GOAL CARD GATE ERR [{esc_id}]: {exc}")
+        if not allow_alarm:
+            return False
         t_rc, _, _ = tafel("set", f"meldungen/{esc_id}", json.dumps(card_obj, ensure_ascii=False))
         return t_rc == 0
 
@@ -1246,12 +1394,12 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 "knoepfe": ["ok", "skip"], "warum": "Einmalige Freigabe oder Hinweis für den nächsten Schritt nötig",
                 "haengt_daran": f"Setzt Ziel {qid} danach selbstständig fort",
             },
-        })
-        tafel("update", f"queue/{qid}", json.dumps(_with_trace("needs_owner", summary, {
+        }, allow_alarm=False)
+        tafel("update", f"queue/{qid}", json.dumps(_with_trace("needs_owner" if posted else "idle_green", summary, {
             "status": "waiting_for_owner" if posted else "watching",
             "escalation_card_id": esc_id if posted else "",
             "last_checked_at": now, "next_check_at": next_ts, "last_rc": 2,
-            "last_summary": (summary if posted else f"Karte nicht gepostet: {summary}")[:240],
+            "last_summary": (summary if posted else f"Sammel-Karte vom Gate geblockt — konkrete Einzelkarten nötig: {summary}")[:240],
         }), ensure_ascii=False))
         log_feedback(f"GOAL NEEDS OWNER [{qid}] -> {esc_id} (posted={posted})")
         return True
@@ -1268,20 +1416,21 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
 
     esc_id = f"goal-ask-{qid}"
     update_autonomy(job_key, approved=False, has_correction=True)
+    esc_recheck_ts = (datetime.now(timezone.utc) + timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
     posted = _post_goal_card_safe(esc_id, {
         "arm": arm, "job_key": job_key, "thema": f"Ziel klemmt nach {max_retries}× Prüfung: {goal_txt[:55]}",
         "status": "offen", "braucht": "klick", "erstellt": now, "quelle": "goal-loop",
         "karte": {
             "typ": "text",
-            "text": f"Ziel: {goal_txt}\n\nCheck scheiterte {errs}× (rc={rc}):\n{out_full[-1000:]}\n\nBitte kurze Direktion/Notiz, dann macht der Loop weiter.",
-            "knoepfe": ["ok", "skip"], "warum": "Wiederholter Fehler — Übergabe an Owner",
-            "haengt_daran": f"Ziel {qid} pausiert bis zu deiner Entscheidung",
+            "text": f"Ziel: {goal_txt}\n\nCheck & Auto-Repair scheiterten {errs}× (rc={rc}):\n{out_full[-1000:]}\n\nOK = sofort neu prüfen & Auto-Repair starten (Skip = 4h pausieren). Erholt sich der Wert im Hintergrund, schließt sich diese Karte alle 15 Min automatisch.",
+            "knoepfe": ["ok", "skip"], "warum": "Wiederholter Fehler nach Auto-Repair — Übergabe an Owner",
+            "haengt_daran": f"OK prüft Ziel {qid} beim nächsten 2-Min-Takt sofort neu; Auto-Resolve läuft weiter",
         },
-    })
+    }, allow_alarm=True)
     tafel("update", f"queue/{qid}", json.dumps(_with_trace("escalated", f"Eskaliert: {summary}", {
         "status": "waiting_for_owner" if posted else "watching",
         "escalation_card_id": esc_id if posted else "",
-        "consecutive_errors": errs, "last_checked_at": now, "next_check_at": next_ts,
+        "consecutive_errors": errs, "last_checked_at": now, "next_check_at": esc_recheck_ts,
         "last_rc": rc, "last_summary": f"Eskaliert: {summary}"[:240],
     }), ensure_ascii=False))
     log_feedback(f"GOAL ESCALATED [{qid}] after {errs} errors -> {esc_id} (posted={posted})")

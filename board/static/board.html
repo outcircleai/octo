@@ -1094,8 +1094,8 @@ async function loadAll(){
         const rejectCode = k[1] || "nein";
         const isNewSit = /unbekannt|neu|erstmalig|first time/i.test(warum + " " + (m.thema || ""));
         const streakBadge = isNewSit
-          ? `<span class="zone gelb">🚩 Neu — 1× Regel festlegen</span>`
-          : `<span class="zone gruen">🧭 Routine ${streak}/5</span>`;
+          ? `<span class="zone gelb">🚩 Neu — ab Klick #1 aktiv</span>`
+          : `<span class="zone gruen">📘 1-Klick-Regel (sofort aktiv)</span>`;
         return `
         <article class="card ctx-clickable" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="triage" data-new-situation="${isNewSit?'1':'0'}" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
           <div class="card-head">
@@ -1104,7 +1104,7 @@ async function loadAll(){
               ${streakBadge}
               <span class="role-meta">${esc(ts)}</span>
             </div>
-            <span class="zone">${isNewSit?'Neue Situation':'Routine'}</span>
+            <span class="zone">${isNewSit?'Neue Situation':'1-Klick-Regel'}</span>
           </div>
           <h2>${esc(m.thema || m.id)}</h2>
           ${senderLine ? `<div style="font-family:var(--mono);font-size:12px;color:var(--muted)">✉️ ${esc(senderLine)}</div>` : ""}
@@ -1113,7 +1113,7 @@ async function loadAll(){
             <div class="rule-row"><span class="rule-tag">WENN</span><span style="font-weight:700">${esc(defaultWhen)}</span></div>
             <div class="rule-row" style="align-items:flex-start">
               <span class="rule-tag then" style="margin-top:6px">DANN</span>
-              <textarea rows="2" class="rule-input" id="rule-${esc(m.id)}" data-orig="${esc(defaultThen)}" data-dirty="0" data-ok-btn="ok-${esc(m.id)}" placeholder="Was soll ab dem nächsten Mal passieren?">${esc(defaultThen)}</textarea>
+              <textarea rows="2" class="rule-input" id="rule-${esc(m.id)}" data-rule-when="${esc(defaultWhen)}" data-orig="${esc(defaultThen)}" data-dirty="0" data-ok-btn="ok-${esc(m.id)}" placeholder="Was soll ab dem nächsten Mal passieren?">${esc(defaultThen)}</textarea>
             </div>
           </div>
           <div class="actions">
@@ -1158,6 +1158,19 @@ async function loadAll(){
           ? (curLang==="en" ? "👤 MANUAL STEP" : "👤 DU HANDELST")
           : (curLang==="en" ? "🤖 AGENT EXECUTES" : "🤖 AGENT FÜHRT AUS");
       const badgeCls = isAlarm ? "rot" : (isManual ? "gelb" : "gruen");
+      const baRuleSpec = baObj ? Object.values(baObj).find(s => s && typeof s === "object" && s.learn_rule) : null;
+      const lrObj = (baRuleSpec && typeof baRuleSpec.learn_rule === "object") ? baRuleSpec.learn_rule : {};
+      const hasRuleBox = !isAlarm && Boolean(kObj.rule_when || kObj.rule_then || baRuleSpec);
+      const decRuleWhen = String(kObj.rule_when || lrObj.when || m.thema || "Ähnlicher Fall").trim();
+      const decRuleThen = String(kObj.rule_then || lrObj.then || vorschlag || "").trim();
+      const ruleBoxHtml = hasRuleBox ? `
+          <div class="rule-box">
+            <div class="rule-row"><span class="rule-tag">WENN</span><span style="font-weight:700">${esc(decRuleWhen)}</span></div>
+            <div class="rule-row" style="align-items:flex-start">
+              <span class="rule-tag then" style="margin-top:6px">DANN</span>
+              <textarea rows="2" class="rule-input" id="rule-${esc(m.id)}" data-rule-when="${esc(decRuleWhen)}" data-orig="${esc(decRuleThen)}" data-dirty="0" placeholder="Regel gilt sofort ab Klick #1…">${esc(decRuleThen)}</textarea>
+            </div>
+          </div>` : "";
       const actionBtns = needsPasskey
         ? `<a class="btn confirm" href="/classic">${esc(t.passkeyBtn)}</a><button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="skip">${esc(t.skip)}</button>${discussBtn}`
         : k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + discussBtn;
@@ -1167,6 +1180,7 @@ async function loadAll(){
             <div class="card-meta-left">
               <span class="badge-solid">${esc(m.arm || "OCTO")}</span>
               <span class="zone ${badgeCls}">${esc(whoBadge)}</span>
+              ${hasRuleBox ? `<span class="zone gruen">📘 Ab Klick #1</span>` : ""}
               <span class="role-meta">${esc(ts)}</span>
             </div>
             <span class="zone ${needsPasskey?'gelb':(isAlarm?'rot':'gruen')}">${needsPasskey?'🔒 Passkey':(isAlarm?'Alarm':'Entscheidung')}</span>
@@ -1175,8 +1189,9 @@ async function loadAll(){
           ${vorschlag ? `<div style="font-size:13.5px;font-weight:700;color:var(--fg)">${esc(vorschlag)}</div>` : ""}
           ${mediaPreviewHtml}
           ${txt ? `<div class="preview-box">${linkify(txt)}</div>` : ""}
+          ${ruleBoxHtml}
           <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--amber)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
-          ${hasButtonActions ? "" : `<input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: kurze Notiz…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">`}
+          ${(hasButtonActions || hasRuleBox) ? "" : `<input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: kurze Notiz…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">`}
           <div class="actions">${actionBtns}</div>
         </article>`;
     });
@@ -1846,12 +1861,18 @@ async function decideMeld(id, choice){
   const aKey = cardEl ? cardEl.dataset.autonomyKey : "";
   const aLabel = cardEl ? cardEl.dataset.autonomyLabel : "";
   const ruleChanged = Boolean(ruleEl && ruleEl.dataset.dirty === "1");
-  const notiz = ruleChanged ? ("REGEL: " + ruleEl.value.trim()) : (noteEl ? noteEl.value.trim() : "");
-  const edited = Boolean((draftEl && draftEl.dataset.dirty === "1") || ruleChanged || (noteEl && noteEl.value.trim()));
+  const ruleVal = ruleEl ? ruleEl.value.trim() : "";
+  const ruleWhenVal = ruleEl && ruleEl.dataset.ruleWhen ? ruleEl.dataset.ruleWhen.trim() : "";
   const isApprove = !["nein", "skip", "ignore", "ablehnen", "cancel", "no"].includes(String(choice || "").toLowerCase());
+  const notiz = (isApprove && ruleVal)
+    ? ("REGEL: " + ruleVal)
+    : (ruleChanged ? ("REGEL: " + ruleVal) : (noteEl ? noteEl.value.trim() : ""));
+  const edited = Boolean((draftEl && draftEl.dataset.dirty === "1") || ruleChanged || (noteEl && noteEl.value.trim()));
   const payload = {status:"erledigt", ergebnis:choice, entschieden:new Date().toISOString()};
   if(notiz) payload.notiz = notiz;
-  if(ruleEl && ruleEl.value.trim()) payload.rule_then = ruleEl.value.trim();
+  if(ruleVal) payload.rule_then = ruleVal;
+  if(ruleWhenVal) payload.rule_when = ruleWhenVal;
+  if(isApprove && ruleVal) payload.save_rule = true;
   if(draftEl) payload.text_neu = draftEl.value;
 
   // Instant optimistic UI: Karte sofort entfernen (<10ms) + Zähler & Autonomie-Feedback
@@ -1866,15 +1887,19 @@ async function decideMeld(id, choice){
     $("#cards-wrap").innerHTML = `<div class="empty"><div><b>${esc(t.inboxTitle)}</b><span>${esc(t.inboxSub(liveAreas().length))}</span></div><span class="zone gruen">${esc(t.zeroBadge)}</span></div>`;
   }
 
-  // Live Autonomy Feedback + Persistenz in system/autonomy (2-Class Model: 5/5 Routine, new situations don't reset!)
-  if(aKey){
+  // Live Autonomy Feedback + Persistenz in system/autonomy (explicit rules active from click #1; goal-ask never inflates streak)
+  if(aKey && !String(id).startsWith("goal-ask-")){
     lastAutonomy = lastAutonomy || {};
     const cur = Object.assign({streak: 0, learned_rules: 0, learned_edits: 0, golden_tests: 0, stage: 1, max_stage: 3}, lastAutonomy[aKey] || {});
     const tgt = 5;
     cur.golden_tests = Number(cur.golden_tests || 0) + 1;
     const prevStreak = Number(cur.streak || 0);
-    const isNewSit = Boolean((cardEl && cardEl.dataset.newSituation === "1") || ruleChanged);
-    if(isApprove && isNewSit){
+    const isRuleSave = Boolean(isApprove && ruleVal);
+    const isNewSit = Boolean((cardEl && cardEl.dataset.newSituation === "1") || ruleChanged || isRuleSave);
+    if(isRuleSave){
+      cur.learned_rules = Number(cur.learned_rules || 0) + 1;
+      showInstantToast(`📘 Regel gespeichert & sofort aktiv`, `${aLabel}: gilt ab Klick #1 (ohne 5×-Wartezeit)`, "ok");
+    } else if(isApprove && isNewSit){
       cur.learned_rules = Number(cur.learned_rules || 0) + 1;
       showInstantToast(`📘 Neue Regel gespeichert`, `${aLabel}: gemerkt · Routine-Zähler bleibt bei ${prevStreak}/${tgt}`, "ok");
     } else if(isApprove && !edited){

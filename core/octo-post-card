@@ -113,6 +113,12 @@ def hard_check(cid: str, card: dict) -> tuple[bool, str]:
         return False, "Fehlertext darf keine Ja/Freigeben-Entscheidungskarte sein"
     if haengt in GENERIC_IMPACT_PHRASES and "was ändert sich" not in text.lower():
         return False, f"Generischer Impact-Text ohne konkrete Wirkung ('{haengt}')"
+    is_goal_ask = cid.startswith("goal-ask-") or str(card.get("quelle") or "").strip().lower() == "goal-loop"
+    ba = karte.get("button_actions") or card.get("button_actions")
+    has_ba = isinstance(ba, dict) and bool(ba)
+    is_generic_ack_btns = bool(knoepfe) and set(knoepfe) <= {"ok", "skip", "ja", "nein"}
+    if is_goal_ask and not has_ba and is_generic_ack_btns:
+        return False, "Generische Sammel-Quittung (goal-ask ohne button_actions) geblockt — Multi-Item-Goals müssen konkrete Einzelkarten posten"
     return True, "ok"
 
 

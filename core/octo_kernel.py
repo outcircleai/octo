@@ -95,8 +95,14 @@ def decide(
     job_max_stage: dict[str, int],
     stops: set[str],
     scope: str | None = None,
+    *,
+    has_explicit_rule: bool = False,
 ) -> Decision:
-    """Canonical Policy Gate: returns AUTO, CARD, or DENY in strict priority order."""
+    """Canonical Policy Gate: returns AUTO, CARD, or DENY in strict priority order.
+
+    Explicit owner-confirmed reversible rules take effect immediately (click #1) without a
+    5x routine counter, while hard boundaries (`external`, `destructive`) ALWAYS require 1-click.
+    """
     if is_stopped(stops, scope or job_key):
         return Decision("DENY", f"emergency_stop:{scope or job_key}")
     ac = (action_class or "external").strip().lower()
@@ -106,6 +112,8 @@ def decide(
         return Decision("CARD", f"hard_class_limit:{ac}")
     if ac == "self_heal":
         return Decision("AUTO", "internal_self_heal")
+    if has_explicit_rule and ac == "reversible":
+        return Decision("AUTO", "explicit_owner_rule")
     entry = autonomy_state.get(job_key) or {}
     stage = int(entry.get("stage") or 1)
     max_stage = int(job_max_stage.get(job_key, entry.get("max_stage") or 2))
@@ -188,10 +196,14 @@ def execute_effect(
     *,
     scope: str | None = None,
     owner_approved: bool = False,
+    has_explicit_rule: bool = False,
     meta: dict[str, Any] | None = None,
 ) -> tuple[str, Any]:
     """Canonical Effect Execution Gate: Policy -> 2-Phase Idempotency -> Execute -> Commit/Rollback."""
-    dec = decide(job_key, action_class, autonomy_state, job_max_stage, stops, scope=scope)
+    dec = decide(
+        job_key, action_class, autonomy_state, job_max_stage, stops,
+        scope=scope, has_explicit_rule=has_explicit_rule,
+    )
     if dec.mode == "DENY":
         ledger.append_event("effect_denied", {"job_key": job_key, "key": idempotency_key, "reason": dec.reason})
         return "DENY", dec.reason

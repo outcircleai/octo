@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""octo-mail: Capability-safe Gmail CLI for Octo OSS (stdlib-only, zero external deps).
+
+Hard boundary by design:
+- ONLY supports: labels, list, read, label (including archive via --remove INBOX), draft.
+- NEVER supports send, reply-send, delete, or trash.
+- Automatically refreshes OAuth2 access tokens from ~/.config/octo/secrets/gmail_token.json
+  (or any authorized gmail *token*.json in ~/.config/octo/secrets/ or ~/.config/octo/).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import email.message
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
+CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser()
+
+
+def _find_token_path() -> pathlib.Path:
+    env_tok = os.environ.get("OCTO_GMAIL_TOKEN", "").strip()
+    if env_tok:
+        p = pathlib.Path(env_tok).expanduser()
+        if p.is_file():
+            return p
+    preferred = CFG_DIR / "secrets" / "gmail_token.json"
+    if preferred.is_file():
+        return preferred
+    for base in (CFG_DIR / "secrets", CFG_DIR):
+        if not base.is_dir():
+            continue
+        for cand in sorted(base.glob("*token*.json")):
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                if not (data.get("refresh_token") or data.get("token") or data.get("access_token")):
+                    continue
+                sc = data.get("scopes") or data.get("scope") or ""
+                sc_str = " ".join(str(x) for x in sc).lower() if isinstance(sc, list) else str(sc).lower()
+                if "gmail" in sc_str or cand.name.startswith("gmail"):
+                    return cand
+            except Exception:
+                continue
+    raise RuntimeError(
+        f"Kein autorisiertes Gmail-OAuth-Token gefunden (erwartet unter {preferred}). "
+        "Bitte erst 'octo-setup connect-google' ausführen."
+    )
+
+
+def _find_client_creds(tok: dict) -> tuple[str, str, str]:
+    cid = str(tok.get("client_id") or "").strip()
+    csec = str(tok.get("client_secret") or "").strip()
+    turi = str(tok.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+    if cid and csec:
+        return cid, csec, turi
+    env_cli = os.environ.get("OCTO_GOOGLE_CLIENT", "").strip()
+    cands = [pathlib.Path(env_cli).expanduser()] if env_cli else []
+    cands.extend([
+        CFG_DIR / "google-oauth-desktop.json",
+        CFG_DIR / "google-oauth.json",
+        CFG_DIR / "secrets" / "google-oauth-desktop.json",
+    ])
+    for p in cands:
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            sec = raw.get("installed") or raw.get("web") or raw
+            if sec.get("client_id") and sec.get("client_secret"):
+                return (
+                    str(sec["client_id"]),
+                    str(sec["client_secret"]),
+                    str(sec.get("token_uri") or turi),
+                )
+    raise RuntimeError("OAuth client_id/client_secret fehlen (weder im Token noch in google-oauth-desktop.json).")
+
+
+def _save_token_atomic(path: pathlib.Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+    os.replace(tmp, path)
+
+
+def _is_token_fresh(tok: dict) -> bool:
+    access = tok.get("access_token") or tok.get("token")
+    if not access:
+        return False
+    exp = tok.get("expires_at")
+    if exp is not None:
+        try:
+            return time.time() < float(exp) - 60
+        except Exception:
+            pass
+    expiry = str(tok.get("expiry") or "").strip()
+    if expiry:
+        try:
+            from datetime import datetime, timezone
+            dt = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return time.time() < dt.timestamp() - 60
+        except Exception:
+            pass
+    return False
+
+
+def get_access_token() -> str:
+    tok_path = _find_token_path()
+    tok = json.loads(tok_path.read_text(encoding="utf-8"))
+    if _is_token_fresh(tok):
+        return str(tok.get("access_token") or tok.get("token"))
+    refresh = str(tok.get("refresh_token") or "").strip()
+    if not refresh:
+        access = str(tok.get("access_token") or tok.get("token") or "").strip()
+        if access:
+            return access
+        raise RuntimeError(f"Missing refresh_token in {tok_path}")
+    client_id, client_secret, token_uri = _find_client_creds(tok)
+    body = urllib.parse.urlencode({
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh,
+        "grant_type": "refresh_token",
+    }).encode("utf-8")
+    req = urllib.request.Request(token_uri, data=body, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        new_tok = json.loads(resp.read().decode("utf-8"))
+    access = str(new_tok["access_token"])
+    exp_ts = time.time() + int(new_tok.get("expires_in", 3600))
+    tok["access_token"] = access
+    if "token" in tok:
+        tok["token"] = access
+    tok["expires_at"] = exp_ts
+    _save_token_atomic(tok_path, tok)
+    return access
+
+
+def api(path: str, method: str = "GET", payload: dict | None = None) -> dict:
+    tok = get_access_token()
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    last_err: Exception | None = None
+    for attempt in range(2):
+        req = urllib.request.Request(f"{BASE}{path}", data=data, method=method)
+        req.add_header("Authorization", f"Bearer {tok}")
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="replace").strip().replace("\n", " ")[:400]
+            except Exception:
+                pass
+            if e.code >= 500 and attempt == 0:
+                time.sleep(1.5)
+                last_err = e
+                continue
+            print(f"octo-mail HTTP {e.code} on {method} {path}: {body}", file=sys.stderr)
+            raise
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt == 0:
+                time.sleep(1.5)
+                last_err = e
+                continue
+            print(f"octo-mail network error on {method} {path}: {e}", file=sys.stderr)
+            raise
+    assert last_err is not None
+    raise last_err
+
+
+def cmd_list(args) -> int:
+    qs = urllib.parse.urlencode({"q": args.query, "maxResults": args.limit})
+    res = api(f"/messages?{qs}")
+    msgs = res.get("messages") or []
+    out = []
+    for m in msgs:
+        meta = api(f"/messages/{m['id']}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date")
+        hdrs = {h["name"]: h["value"] for h in (meta.get("payload") or {}).get("headers") or []}
+        out.append({
+            "id": m["id"],
+            "threadId": meta.get("threadId"),
+            "date": hdrs.get("Date", ""),
+            "from": hdrs.get("From", ""),
+            "subject": hdrs.get("Subject", ""),
+            "snippet": meta.get("snippet", "")[:140],
+        })
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _extract_body(payload: dict) -> str:
+    """Extract plain text body safely (max 4000 chars, no attachments)."""
+    texts: list[str] = []
+    htmls: list[str] = []
+
+    def walk(part: dict) -> None:
+        mime = (part.get("mimeType") or "").lower()
+        body = (part.get("body") or {}).get("data")
+        if body and not part.get("filename"):
+            try:
+                decoded = base64.urlsafe_b64decode(body + "==").decode("utf-8", errors="replace")
+            except Exception:
+                decoded = ""
+            if mime == "text/plain":
+                texts.append(decoded)
+            elif mime == "text/html":
+                htmls.append(decoded)
+        for sub in part.get("parts") or []:
+            walk(sub)
+
+    walk(payload or {})
+    if texts:
+        raw = "\n".join(texts)
+    elif htmls:
+        raw = re.sub(r"<[^>]+>", " ", "\n".join(htmls))
+        raw = re.sub(r"\s+", " ", raw)
+    else:
+        raw = ""
+    return raw.strip()[:4000]
+
+
+def cmd_read(args) -> int:
+    meta = api(f"/messages/{args.id}?format=full")
+    payload = meta.get("payload") or {}
+    hdrs = {h["name"]: h["value"] for h in payload.get("headers") or []}
+    print(json.dumps({
+        "id": meta["id"],
+        "threadId": meta.get("threadId"),
+        "labels": meta.get("labelIds", []),
+        "from": hdrs.get("From", ""),
+        "to": hdrs.get("To", ""),
+        "subject": hdrs.get("Subject", ""),
+        "date": hdrs.get("Date", ""),
+        "snippet": meta.get("snippet", ""),
+        "body": _extract_body(payload),
+    }, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _resolve_labels(names: list[str], *, auto_create: bool = False) -> list[str]:
+    if not names:
+        return []
+    lbls = api("/labels").get("labels") or []
+    by_name = {l["name"]: l["id"] for l in lbls if "name" in l and "id" in l}
+    by_id = {l["id"] for l in lbls if "id" in l}
+    out: list[str] = []
+    for n in names:
+        if n in by_id:
+            out.append(n)
+        elif n in by_name:
+            out.append(by_name[n])
+        elif auto_create and n.startswith("Agent/"):
+            created = api("/labels", method="POST", payload={
+                "name": n,
+                "labelListVisibility": "labelShow",
+                "messageListVisibility": "show",
+            })
+            cid = created.get("id")
+            if not cid:
+                raise SystemExit(f"FEHLER: Konnte Gmail-Label nicht anlegen: {n}")
+            by_name[n] = cid
+            out.append(cid)
+        else:
+            raise SystemExit(f"FEHLER: Unknown Gmail label: {n}")
+    return out
+
+
+def cmd_labels(_args) -> int:
+    lbls = api("/labels").get("labels") or []
+    print(json.dumps([{"id": l.get("id"), "name": l.get("name")} for l in lbls], indent=2))
+    return 0
+
+
+def cmd_label(args) -> int:
+    body = {
+        "addLabelIds": _resolve_labels(args.add or [], auto_create=True),
+        "removeLabelIds": _resolve_labels(args.remove or [], auto_create=False),
+    }
+    res = api(f"/messages/{args.id}/modify", method="POST", payload=body)
+    print(json.dumps({"id": res.get("id"), "labelIds": res.get("labelIds", [])}, indent=2))
+    return 0
+
+
+def cmd_draft(args) -> int:
+    msg = email.message.EmailMessage()
+    msg["To"] = args.to
+    msg["Subject"] = args.subject
+    msg.set_content(args.body)
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+    payload: dict = {"message": {"raw": raw}}
+    if args.thread_id:
+        payload["message"]["threadId"] = args.thread_id
+    res = api("/drafts", method="POST", payload=payload)
+    print(json.dumps({"draft_id": res.get("id"), "status": "draft_created_not_sent"}, indent=2))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Capability-safe Gmail CLI (list, read, label, draft — NEVER send/delete).")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_labels = sub.add_parser("labels", help="List Gmail labels")
+    p_labels.set_defaults(fn=cmd_labels)
+
+    p_list = sub.add_parser("list", help="List messages matching Gmail query")
+    p_list.add_argument("-q", "--query", default="in:inbox")
+    p_list.add_argument("-n", "--limit", type=int, default=10)
+    p_list.set_defaults(fn=cmd_list)
+
+    p_read = sub.add_parser("read", help="Read a message by ID")
+    p_read.add_argument("id")
+    p_read.set_defaults(fn=cmd_read)
+
+    p_lbl = sub.add_parser("label", help="Modify labels / archive a message (never deletes)")
+    p_lbl.add_argument("id")
+    p_lbl.add_argument("--add", action="append")
+    p_lbl.add_argument("--remove", action="append")
+    p_lbl.set_defaults(fn=cmd_label)
+
+    p_dr = sub.add_parser("draft", help="Create a Gmail draft (never sends)")
+    p_dr.add_argument("--to", required=True)
+    p_dr.add_argument("--subject", required=True)
+    p_dr.add_argument("--body", required=True)
+    p_dr.add_argument("--thread-id")
+    p_dr.set_defaults(fn=cmd_draft)
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -197,7 +197,21 @@ def list_goals() -> list:
         gid = q.get("id") or "goal"
         errs = int(q.get("consecutive_errors") or 0)
         clean = int(q.get("clean_runs") or 0)
-        dot = "🛠️" if is_setup else ("🟡" if is_waiting else ("🔴" if errs > 0 else "🎯"))
+        ph_raw = str(q.get("phase") or "")
+        # Strict no-error-without-card invariant:
+        # - status="fehler" (🔴) ONLY when actually escalated WITH an open 1-click card (waiting_for_owner + escalated).
+        # - During auto-repair / retries (working/healing/retrying, no card yet), show 🔵 in-progress (never red error without card).
+        is_escalated = is_waiting and (ph_raw == "escalated")
+        is_auto_working = (not is_waiting) and (ph_raw in ("working", "healing", "retrying") or errs > 0)
+        dot = (
+            "🛠️" if is_setup else (
+                "🔴" if is_escalated else (
+                    "🟡" if is_waiting else (
+                        "🔵" if is_auto_working else "🎯"
+                    )
+                )
+            )
+        )
         nxt_fmt = last_fmt = None
         for raw, attr in ((q.get("next_check_at"), "nxt"), (q.get("last_checked_at"), "last")):
             if raw:
@@ -210,7 +224,12 @@ def list_goals() -> list:
                 except Exception:
                     pass
         summary = str(q.get("last_summary") or ("Einrichtung offen (check.py implementieren & aktivieren)" if is_setup else "wartet auf ersten Check"))
-        zweck = summary if is_setup else (f"{summary} · {clean}× sauber" + (" · wartet auf Freigabe" if is_waiting else ""))
+        zweck = (
+            summary if is_setup else (
+                f"{summary} · {clean}× sauber"
+                + (" · Karte auf 1. AKTIONEN" if is_waiting else (" · Auto-Repair aktiv" if is_auto_working else ""))
+            )
+        )
         area = GOAL_AREA_MAP.get(gid, q.get("arm") or DEFAULT_AREA)
         out.append({
             "id": gid,
@@ -222,7 +241,7 @@ def list_goals() -> list:
             "next_ts": 1,
             "next": nxt_fmt,
             "last": last_fmt,
-            "status": "wartet" if (is_waiting or is_setup) else ("fehler" if errs > 0 else "ok"),
+            "status": "fehler" if is_escalated else ("wartet" if (is_waiting or is_setup) else "ok"),
             "phase": "setup_pending" if is_setup else str(q.get("phase") or ("needs_owner" if is_waiting else ("retrying" if errs > 0 else "idle_green"))),
             "iteration": int(q.get("iteration") or 0),
             "code_changed": bool(q.get("code_changed") or False),
