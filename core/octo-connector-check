@@ -397,32 +397,35 @@ def run_all_checks() -> dict[str, Any]:
     for c in catalog:
         cid = str(c.get("id") or "")
         mode = str(c.get("mode") or "api").lower()
-        if cid == "gcloud":
-            status, detail = _check_gcloud()
-        elif cid == "colab":
-            status, detail = _check_colab()
-        elif cid == "gdrive":
-            status, detail = _check_gdrive()
-        elif cid == "gsc":
-            status, detail = _check_gsc(c)
-        elif cid == "ga4":
-            status, detail = _check_ga4(c)
-        elif cid in ("gmail", "gcal"):
-            status, detail = _check_google_oauth(cid, sched_doc)
-        elif cid == "stripe":
-            status, detail = _check_stripe()
-        elif cid == "deepgram":
-            status, detail = _check_deepgram()
-        elif cid == "github":
-            status, detail = _check_github()
-        elif cid == "buffer":
-            status, detail = _check_buffer()
-        elif cid == "youtube":
-            status, detail = _check_youtube()
-        elif mode == "browser":
-            status, detail = _check_browser_portal(c)
-        else:
-            status, detail = "yellow", "Kein automatischer Probe-Check hinterlegt"
+        try:
+            if cid == "gcloud":
+                status, detail = _check_gcloud()
+            elif cid == "colab":
+                status, detail = _check_colab()
+            elif cid == "gdrive":
+                status, detail = _check_gdrive()
+            elif cid == "gsc":
+                status, detail = _check_gsc(c)
+            elif cid == "ga4":
+                status, detail = _check_ga4(c)
+            elif cid in ("gmail", "gcal"):
+                status, detail = _check_google_oauth(cid, sched_doc)
+            elif cid == "stripe":
+                status, detail = _check_stripe()
+            elif cid == "deepgram":
+                status, detail = _check_deepgram()
+            elif cid == "github":
+                status, detail = _check_github()
+            elif cid == "buffer":
+                status, detail = _check_buffer()
+            elif cid == "youtube":
+                status, detail = _check_youtube()
+            elif mode == "browser":
+                status, detail = _check_browser_portal(c)
+            else:
+                status, detail = "yellow", "Kein automatischer Probe-Check hinterlegt"
+        except Exception as exc:
+            status, detail = "red", f"Check-Fehler: {type(exc).__name__}"
 
         results.append({
             "id": cid,

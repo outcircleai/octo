@@ -1341,9 +1341,14 @@ async function loadAll(){
         .filter(k => cnt[k] != null)
         .map(k => `<span class="job-chip">${esc(k)}: <b>${esc(cnt[k])}</b></span>`).join("");
       const fmtD = s => s ? esc(String(s).slice(5,16).replace("T"," ")) : "—";
+      const safeUrl = u => {
+        const s = String(u || "").trim();
+        return (/^https?:\/\//i.test(s) || s.startsWith("/api/blob/")) ? s : "";
+      };
       const rows = crmDoc.active.slice(0, 20).map(r => {
         const cls = r.status==="Replied" ? "gruen" : (r.status==="Messaged"||r.status==="Accepted" ? "gelb" : "");
-        const lnk = r.share_url ? ` <a href="${esc(r.share_url)}" target="_blank" rel="noopener">🔗 /share</a>` : "";
+        const su = safeUrl(r.share_url);
+        const lnk = su ? ` <a href="${esc(su)}" target="_blank" rel="noopener">🔗 /share</a>` : "";
         return `<div class="ctx-clickable" data-ctx-id="crm-${esc(r.id)}" style="display:grid;grid-template-columns:1.3fr .8fr .85fr .85fr;gap:6px;align-items:center;padding:7px 4px;border-top:1px solid var(--line);font-size:12.5px">
           <div><b>${esc(r.name)}</b> <span style="color:var(--muted)">(${esc(r.company)})</span>${lnk}</div>
           <div><span class="zone ${cls}" style="font-size:10.5px">${esc(r.status)}</span></div>
@@ -1465,7 +1470,7 @@ async function loadAll(){
         const modeTag = String(c.mode || "api").toUpperCase();
         const browserDaemonAlive = Array.isArray(schedDoc?.jobs) && schedDoc.jobs.some(j => j.id === "octo-browser-daemon" && j.status === "ok");
         const openBtn = (modeTag === "BROWSER" && browserDaemonAlive)
-          ? `<button type="button" class="btn small primary" style="flex:none" onclick="event.stopPropagation();openLiveBrowser('${esc(c.id)}','${esc(c.name||c.id)}')">🔑 Im Board öffnen</button>`
+          ? `<button type="button" class="btn small primary" style="flex:none" data-live-browser-id="${esc(c.id)}" data-live-browser-name="${esc(c.name||c.id)}" onclick="event.stopPropagation();openLiveBrowser(this.dataset.liveBrowserId,this.dataset.liveBrowserName)">🔑 Im Board öffnen</button>`
           : "";
         rows.push(`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap">
           <div style="min-width:0;flex:1">

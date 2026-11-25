@@ -393,14 +393,23 @@
           const scopeIco = m.access_scope === "external" ? "🌍 " : "";
           const eur = Number(m.cost_eur || 0);
           const costTxt = eur > 0 ? ` · ${eur.toFixed(2).replace(".", ",")} €` : "";
-          return `<div class="m-item${active}" onclick="switchMeeting('${esc(m.token)}')">
+          return `<div class="m-item${active}" data-switch-tok="${esc(m.token)}">
             <div class="m-info">
               <div class="m-title">${scopeIco}${esc(title)}</div>
               <div class="m-meta">${esc(dt)} · v${esc(m.version || 0)}${costTxt}</div>
             </div>
-            <button type="button" class="m-del" title="Meeting löschen" onclick="event.stopPropagation();askDeleteMeeting('${esc(m.token)}','${esc(title).replace(/'/g,"\\'")}')">×</button>
+            <button type="button" class="m-del" title="Meeting löschen" data-del-tok="${esc(m.token)}" data-del-title="${esc(title)}">×</button>
           </div>`;
         }).join("") || `<div style="font-size:12px;color:var(--muted)">Noch keine Meetings.</div>`;
+        listEl.querySelectorAll("[data-switch-tok]").forEach(el => {
+          el.addEventListener("click", () => switchMeeting(el.dataset.switchTok));
+        });
+        listEl.querySelectorAll("[data-del-tok]").forEach(btn => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            askDeleteMeeting(btn.dataset.delTok, btn.dataset.delTitle || btn.dataset.delTok);
+          });
+        });
       } catch (_) {}
     }
 
@@ -1108,7 +1117,7 @@
     if (window.mermaid) {
       mermaid.initialize({
         startOnLoad: false,
-        securityLevel: "loose",
+        securityLevel: "strict",
         theme: "base",
         flowchart: { curve: "basis", nodeSpacing: 28, rankSpacing: 40, padding: 14, htmlLabels: true, useMaxWidth: true },
         themeVariables: {

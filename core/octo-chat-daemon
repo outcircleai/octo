@@ -483,14 +483,46 @@ class AgyAdapter(ChatRunnerAdapter):
         cwd = str(next((p for p in cwd_candidates if p and p.is_dir()), HOME))
         t0 = time.time()
         err_fh = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
+        if doc_id in CANCELLED_IDS:
+            with LOCK:
+                CANCELLED_IDS.discard(doc_id)
+            return {"text": "", "session_id": session_id, "usage": {}, "duration_s": 0.0, "cancelled": True, "rc": -1, "stderr": "", "steps": [], "trace": []}
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=err_fh,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
+            start_new_session=True,
         )
+        def _kill_proc_group(p: subprocess.Popen) -> None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except Exception:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                try:
+                    p.wait(timeout=5)
+                except Exception:
+                    pass
+        watchdog = threading.Timer(timeout_s + 60, _kill_proc_group, args=(proc,))
+        watchdog.daemon = True
+        watchdog.start()
         with LOCK:
             ACTIVE_PROCS[doc_id] = proc
 
@@ -517,6 +549,8 @@ class AgyAdapter(ChatRunnerAdapter):
                 try:
                     ev = json.loads(line)
                 except Exception:
+                    continue
+                if not isinstance(ev, dict):
                     continue
 
                 now = time.time()
@@ -583,8 +617,11 @@ class AgyAdapter(ChatRunnerAdapter):
 
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            _kill_proc_group(proc)
         finally:
+            watchdog.cancel()
+            if proc.poll() is None:
+                _kill_proc_group(proc)
             with LOCK:
                 ACTIVE_PROCS.pop(doc_id, None)
                 if doc_id in CANCELLED_IDS:
@@ -764,6 +801,14 @@ def build_prompt(
         "- Neue Board-Karte vorschlagen → am Ende in `<CARD>{\"thema\":\"...\",\"arm\":\"...\",\"text\":\"...\"}</CARD>`.\n"
     )
     persona = PERSONA_FILE.read_text(encoding="utf-8").strip() + "\n" if PERSONA_FILE.is_file() else default_persona
+    hard_bounds_hint = (
+        "\nHARTE GRENZEN (IMMER AKTIV): Keine sensiblen Keys/Passwörter ausgeben. "
+        "Niemals ungefragt E-Mails/DMs nach außen senden, bezahlen oder Daten löschen.\n"
+        "INTERAKTIVE BOARD-AKTIONEN: Verbesserter Karten-Entwurf → `<DRAFT>...</DRAFT>` · "
+        "Atomare 1-Klick-Freigabe-Karte → `<CARD>{\"thema\":\"...\",\"arm\":\"...\",\"text\":\"...\"}</CARD>`.\n"
+    )
+    if "HARTE GRENZEN" not in persona:
+        persona = persona + hard_bounds_hint
     formatting_hint = (
         "\nCHAT-FORMATIERUNG (gilt für alle Antworten im Octo Board-Chat — der Nutzer liest im Browser, NICHT im Terminal!):\n"
         "- Reviews, Analysen, Statusberichte und Architektur-Pläne IMMER direkt vollständig und grafisch sauber hier im Chat aufbereiten "

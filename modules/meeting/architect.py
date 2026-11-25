@@ -567,44 +567,8 @@ class MeetingArchitect:
             except Exception as e:
                 print(f"[vision] Gemini API error: {e}")
 
-        # Fallback: local agy CLI reading temporary PNG via read_file tool
-        with tempfile.NamedTemporaryFile(suffix=".png", prefix="teams_slide_", delete=False) as tmp:
-            tmp.write(image_bytes)
-            tmp_path = tmp.name
-        try:
-            agy_bin = os.environ.get("AGY_BIN") or shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
-            prompt = (
-                f"Lies das Bild unter {tmp_path} mit read_file.\n\n"
-                f"{SCREEN_EXTRACT_PROMPT}"
-            )
-            res = subprocess.run(
-                [
-                    agy_bin,
-                    "-p",
-                    prompt,
-                    "--model",
-                    os.environ.get("AGY_VISION_MODEL", "gemini-4-hydrogen-low"),
-                    "--dangerously-skip-permissions",
-                    "--disable-slash-commands",
-                    "--print-timeout",
-                    "45s",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=55,
-            )
-            txt = (res.stdout or "").strip()
-            if not txt or "NO_CONTENT" in txt.upper() or "AGY_ERROR" in txt:
-                return ""
-            return txt[:800]
-        except Exception as e:
-            print(f"[vision] agy fallback warn: {e}")
-            return ""
-        finally:
-            try:
-                Path(tmp_path).unlink(missing_ok=True)
-            except Exception:
-                pass
+        # Security: never fall back to an agentic CLI with --dangerously-skip-permissions on untrusted screen shares.
+        return ""
 
     def update_from_transcript(self, new_text: str) -> dict[str, Any]:
         cleaned = (new_text or "").strip()

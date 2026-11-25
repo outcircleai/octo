@@ -324,11 +324,11 @@ def _resolve_bin(name: str) -> str:
 
 
 def _is_emergency_stopped(store_bin: str) -> bool:
-    """Respect Octo NOT-AUS (stopps/*) before touching Gmail or invoking models."""
+    """Fail-closed: respect Octo NOT-AUS (stopps/*) before touching Gmail or invoking models."""
     try:
         r = subprocess.run([store_bin, "list", "stopps"], capture_output=True, text=True, timeout=15, check=False)
         if r.returncode != 0:
-            return False
+            return True
         for line in (r.stdout or "").splitlines():
             line = line.strip()
             if not line:
@@ -340,29 +340,26 @@ def _is_emergency_stopped(store_bin: str) -> bool:
             if not isinstance(doc, dict):
                 continue
             if doc.get("aktiv") or doc.get("active") or str(doc.get("status") or "").lower() == "aktiv":
-                target = str(doc.get("id") or doc.get("arm") or doc.get("scope") or "").lower()
-                if target in ("", "all", "alle", "global", "mail", "mail-triage", "inbox"):
+                arm = str(doc.get("arm") or "").strip().lower()
+                scope = str(doc.get("scope") or "").strip().lower()
+                doc_id = str(doc.get("id") or "").strip().lower()
+                targets = {t for t in (arm, scope, doc_id) if t}
+                if (not arm and not scope) or (targets & {"all", "alle", "global", "mail", "mail-triage", "inbox"}):
                     return True
     except Exception:
-        return False
+        return True
     return False
 
 
 def ensure_sandbox_settings(settings_path: pathlib.Path, octo_mail: str) -> pathlib.Path:
-    """Fail-closed: guarantee a capability-safe settings JSON exists before invoking headless AI."""
-    if settings_path.is_file():
-        return settings_path
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    """Fail-closed: always write a fresh capability-safe settings JSON (0600) from code constant."""
+    import tempfile
     default_cfg = {
         "allowNonWorkspaceAccess": False,
         "permissions": {
             "allow": [
                 f"command({octo_mail})",
                 "command(ls)",
-                "command(cat)",
-                "command(head)",
-                "command(grep)",
-                "command(echo)",
             ],
             "deny": [
                 "command(rm)",
@@ -372,11 +369,19 @@ def ensure_sandbox_settings(settings_path: pathlib.Path, octo_mail: str) -> path
                 "command(sudo)",
                 "command(systemctl)",
                 "command(git push)",
+                "command(python3)",
+                "command(python)",
+                "command(bash)",
+                "command(sh)",
+                "command(node)",
             ],
         },
     }
-    settings_path.write_text(json.dumps(default_cfg, indent=2) + "\n", encoding="utf-8")
-    return settings_path
+    fd, tmp_name = tempfile.mkstemp(prefix="octo-mail-triage-sandbox-", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(default_cfg, indent=2) + "\n")
+    os.chmod(tmp_name, 0o600)
+    return pathlib.Path(tmp_name)
 
 
 def write_status(status_path: pathlib.Path, ok: bool, note: str) -> None:

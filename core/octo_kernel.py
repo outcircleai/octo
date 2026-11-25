@@ -201,7 +201,9 @@ class StateFileLock:
                 return self
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    return self
+                    self._fh.close()
+                    self._fh = None
+                    raise TimeoutError(f"Could not acquire lock {self.lock_path} within {self.timeout_s}s")
                 time.sleep(0.05)
 
     def __exit__(self, exc_type, exc, tb) -> None:

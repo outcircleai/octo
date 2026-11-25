@@ -89,16 +89,18 @@ def call(method, url, body=None, _retried=False):
         sys.exit(f"Error {e.code}: {e.read().decode()[:400]}")
 
 
-CARD_PUSH = ("klick", "jan_tut")      # a new open card that asks the owner for something rings the bell
+CARD_PUSH = ("klick", "owner_tut")    # a new open card that asks the owner for something rings the bell
 
 
-def doc_exists(path):
+def doc_exists(path, _retried=False):
     """True if the document exists (a 404 is an answer here, not an error)."""
-    req = urllib.request.Request(BASE + "/" + path, method="GET", headers={"Authorization": "Bearer " + token(), "x-goog-user-project": PROJECT})
+    req = urllib.request.Request(BASE + "/" + path, method="GET", headers={"Authorization": "Bearer " + token(force_refresh=_retried), "x-goog-user-project": PROJECT})
     try:
         urllib.request.urlopen(req, timeout=30).read(); return True
     except urllib.error.HTTPError as e:
         if e.code == 404: return False
+        if e.code == 401 and not _retried:
+            return doc_exists(path, _retried=True)
         sys.exit(f"Error {e.code}: {e.read().decode()[:400]}")
 
 

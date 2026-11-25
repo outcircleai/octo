@@ -256,8 +256,29 @@ def _extract_body(payload: dict) -> str:
     return raw.strip()[:4000]
 
 
+_GMAIL_ID_RE = re.compile(r"^[A-Za-z0-9]{8,64}$")
+_ALLOWED_ADD_SYSTEM = {"STARRED", "IMPORTANT", "UNREAD"}
+_ALLOWED_REMOVE_SYSTEM = {"INBOX", "UNREAD"}
+
+
+def _validate_gmail_id(val: str, kind: str = "id") -> str:
+    s = str(val or "").strip()
+    if not _GMAIL_ID_RE.fullmatch(s):
+        raise SystemExit(f"FEHLER: Invalid Gmail {kind}: {s!r}")
+    return urllib.parse.quote(s, safe="")
+
+
+def _check_label_policy(names: list[str], *, action: str) -> None:
+    allowed_sys = _ALLOWED_ADD_SYSTEM if action == "add" else _ALLOWED_REMOVE_SYSTEM
+    for raw in names:
+        n = str(raw or "").strip()
+        if n in ("SPAM", "TRASH") or (not n.startswith("Agent/") and n not in allowed_sys):
+            raise SystemExit(f"FEHLER: Label '{n}' blocked by hard boundary ({action})")
+
+
 def cmd_read(args) -> int:
-    meta = api(f"/messages/{args.id}?format=full")
+    mid = _validate_gmail_id(args.id, "message id")
+    meta = api(f"/messages/{mid}?format=full")
     payload = meta.get("payload") or {}
     hdrs = {h["name"]: h["value"] for h in payload.get("headers") or []}
     print(json.dumps({
@@ -309,11 +330,16 @@ def cmd_labels(_args) -> int:
 
 
 def cmd_label(args) -> int:
+    mid = _validate_gmail_id(args.id, "message id")
+    add_names = args.add or []
+    rem_names = args.remove or []
+    _check_label_policy(add_names, action="add")
+    _check_label_policy(rem_names, action="remove")
     body = {
-        "addLabelIds": _resolve_labels(args.add or [], auto_create=True),
-        "removeLabelIds": _resolve_labels(args.remove or [], auto_create=False),
+        "addLabelIds": _resolve_labels(add_names, auto_create=True),
+        "removeLabelIds": _resolve_labels(rem_names, auto_create=False),
     }
-    res = api(f"/messages/{args.id}/modify", method="POST", payload=body)
+    res = api(f"/messages/{mid}/modify", method="POST", payload=body)
     print(json.dumps({"id": res.get("id"), "labelIds": res.get("labelIds", [])}, indent=2))
     return 0
 

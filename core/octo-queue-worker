@@ -115,10 +115,10 @@ def post_board_card(cid: str, card: dict, allow_alarm: bool = False) -> tuple[in
     return rc, (out or err).strip()
 
 
-def list_col(col: str) -> list[dict]:
+def list_col(col: str, *, fail_none: bool = False):
     rc, out, _ = tafel("list", col)
     if rc != 0:
-        return []
+        return None if fail_none else []
     docs = []
     for line in out.splitlines():
         line = line.strip()
@@ -415,8 +415,9 @@ def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, b
         try:
             parsed_act = json.loads(am.group(1).strip())
             if isinstance(parsed_act, dict) and str(parsed_act.get("type") or "").lower() in ("run_check", "execute_plan", "snooze", "archive", "dismiss"):
-                act_spec = dict(parsed_act)
-                act_label = str(act_spec.pop("label", "") or act_label).strip()[:60]
+                # Strict key allowlist: never allow LLM output to smuggle learn_rule/archive_mail/follow_action
+                act_spec = {k: parsed_act[k] for k in ("type", "arm", "task", "due") if k in parsed_act}
+                act_label = str(parsed_act.get("label") or act_label).strip()[:60]
         except Exception:
             act_spec = {}
         raw_out = re.sub(r"<ACTION>.*?</ACTION>", "", raw_out, flags=re.S).strip()
@@ -1032,7 +1033,11 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         return False
 
     arm = str(q.get("arm") or "Ops").strip()
-    job_key = str(q.get("job_key") or f"goal-{arm.lower()}").strip()
+    raw_job_key = str(q.get("job_key") or f"goal-{arm.lower()}").strip()
+    if not octo_kernel.VALID_SLUG_RE.fullmatch(raw_job_key):
+        log_feedback(f"GOAL REJECTED (invalid job_key) [{qid}]: {raw_job_key!r}")
+        return False
+    job_key = raw_job_key
     stops = active_stopps()
     pol_dec = octo_kernel.decide(job_key, "reversible", load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, scope=arm.lower())
     if pol_dec.mode == "DENY":
@@ -1169,16 +1174,21 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         run_env["OCTO_OWNER_DIRECTION"] = str(q["owner_direction"])[:500]
 
     def _find_goal_script(filename: str) -> pathlib.Path:
+        goals_root = (OCTO_HOME / "goals").resolve()
         slug = qid.removeprefix("goal-")
         for folder in (job_key, slug):
-            if folder:
-                cand = OCTO_HOME / "goals" / folder / filename
-                if cand.is_file():
+            if folder and octo_kernel.VALID_SLUG_RE.fullmatch(folder):
+                cand = (goals_root / folder / filename).resolve()
+                if cand.is_relative_to(goals_root) and cand.is_file():
                     return cand
-        return OCTO_HOME / "goals" / job_key / filename
+        return goals_root / "__missing__" / filename
 
     # One-Truth Queue Processor Loop: run goal's own work.py when scheduled (work_every_min)
     work_py = _find_goal_script("work.py")
+    if not work_py.is_file():
+        work_due = False
+        if not check_due:
+            return False
     work_updates: dict = {}
     work_failed_msg = ""
     if work_due and work_py.is_file():
@@ -1213,8 +1223,9 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
             raise RuntimeError(f"work.py rc={proc.returncode}: {out_w[:140]}")
 
         try:
+            idem_slot = next_work_at or now[:16]
             wst, wout = octo_kernel.execute_effect(
-                LEDGER, job_key, "reversible", f"work_tick:{qid}:{now[:15]}",
+                LEDGER, job_key, "reversible", f"work_tick:{qid}:{idem_slot}",
                 load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, _do_scheduled_work,
                 scope=arm.lower(), owner_approved=False, has_explicit_rule=True, meta={"goal_id": qid, "mode": "scheduled"},
             )
@@ -1539,10 +1550,10 @@ def _main_locked() -> int:
         print("octo-queue-worker: NOT-AUS active, skipped all steps")
         return 0
 
-    all_meldungen = list_col("meldungen")
+    all_meldungen = list_col("meldungen", fail_none=True)
 
     for step_name, fn in (
-        ("check_dead_mans_switch", lambda: check_dead_mans_switch(all_meldungen)),
+        ("check_dead_mans_switch", lambda: check_dead_mans_switch(all_meldungen) if all_meldungen is not None else 0),
     ):
         try:
             processed += fn()
@@ -1562,7 +1573,7 @@ def _main_locked() -> int:
     retries = load_json(RETRY_FILE, {})
     # Global history-replay guard: ignore un-applied legacy cards older than 7 days (or core.history_cutoff_iso)
     cutoff_iso = str(CORE_CFG.get("history_cutoff_iso") or (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    for m in all_meldungen:
+    for m in (all_meldungen or []):
         if m.get("status") != "erledigt" or m.get("applied"):
             continue
         card_ts = str(m.get("entschieden") or m.get("erstellt") or "")
@@ -1629,9 +1640,15 @@ def _main_locked() -> int:
             errors += 1
             log_feedback(f"ERROR chat/{c.get('id')}: {e}")
 
-    if not is_emergency_stopped():
+    if not is_emergency_stopped() and all_meldungen is None:
+        log_feedback("WARN: skipping goal loop because meldungen read failed (fail-closed)")
+    elif not is_emergency_stopped():
         meld_by_id = {str(m.get("id") or ""): m for m in all_meldungen if m.get("id")}
-        for q in list_col("queue"):
+        q_docs = list_col("queue", fail_none=True)
+        if q_docs is None:
+            log_feedback("WARN: skipping queue loop because queue read failed (fail-closed)")
+            q_docs = []
+        for q in q_docs:
             if q.get("mode") == "until_done":
                 try:
                     if process_until_done_goal(q, meld_by_id):

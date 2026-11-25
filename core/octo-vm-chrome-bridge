@@ -70,23 +70,23 @@ def _sync_runtime_extension(tok: str, allowlist: list[str]) -> None:
             if src.is_file() and src.name != "vm_config.json":
                 shutil.copy2(src, RUNTIME_EXT_DIR / src.name)
         cfg_rt = RUNTIME_EXT_DIR / "vm_config.json"
-        cfg_rt.write_text(cfg_payload, encoding="utf-8")
-        os.chmod(cfg_rt, 0o600)
-        # Backwards compatibility ONLY if a legacy deployment already placed vm_config.json inside the repo dir
-        legacy_cfg = REPO_EXT_DIR / "vm_config.json"
-        if legacy_cfg.is_file():
-            legacy_cfg.write_text(cfg_payload, encoding="utf-8")
-            os.chmod(legacy_cfg, 0o600)
+        fd = os.open(str(cfg_rt), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(cfg_payload)
+        # Never write live tokens back into the git repo folder.
 
 
 def _ensure_token_and_config() -> str:
     CFG_DIR.mkdir(parents=True, exist_ok=True)
     if TOKEN_FILE.is_file():
         tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if len(tok) < 32:
+            raise RuntimeError(f"Refusing weak/empty bridge token in {TOKEN_FILE}")
     else:
         tok = secrets.token_urlsafe(32)
-        TOKEN_FILE.write_text(tok + "\n", encoding="utf-8")
-        os.chmod(TOKEN_FILE, 0o600)
+        fd = os.open(str(TOKEN_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(tok + "\n")
 
     allowlist = _load_effective_allowlist()
     _sync_runtime_extension(tok, allowlist)
