@@ -1263,7 +1263,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         errs_now = int(q.get("consecutive_errors") or 0) + 1
         async_waits = int(q.get("async_heal_waits") or 0)
         max_async_waits = max(1, int(q.get("max_async_heal_waits") or 3))
-        heal_py = OCTO_HOME / "goals" / job_key / "heal.py"
+        heal_py = _find_goal_script("heal.py")
         if heal_py.is_file() and errs_now <= max_retries:
             heal_env = {**run_env, "OCTO_LAST_ERROR": out_full[-1000:], "OCTO_LAST_RC": str(rc)}
             def _do_heal() -> str:
@@ -1290,6 +1290,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                         "status": "watching", "consecutive_errors": 0, "async_heal_waits": async_waits + 1,
                         "last_checked_at": now, "next_check_at": wait_ts, "last_rc": 4,
                         "last_summary": f"Auto-Repair läuft ({async_waits + 1}/{max_async_waits}): {detail}"[:240],
+                        **work_updates,
                     }), ensure_ascii=False))
                     log_feedback(f"GOAL SELF-HEAL ASYNC [{qid}] {async_waits + 1}/{max_async_waits} -> {detail}")
                     return True
@@ -1301,8 +1302,8 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal.py error: {exc}"[:140]}])[-19:]
                 log_feedback(f"GOAL SELF-HEAL ERR [{qid}]: {exc}")
 
-    # Policy-gated autonomous work.py on rc == 2 (runs goal's reversible work.py & re-checks; posts card if gap remains)
-    if rc == 2:
+    # Policy-gated autonomous work.py on rc == 2 (skip if scheduled work.py already ran in this tick)
+    if rc == 2 and not work_updates:
         if work_py.is_file():
             work_env = {**run_env, "OCTO_LAST_OUTPUT": out_full[-1000:], "OCTO_GOAL_ID": qid, "OCTO_GOAL_JOB_KEY": job_key}
             def _do_work() -> str:
@@ -1464,6 +1465,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         "escalation_card_id": esc_id if posted else "",
         "consecutive_errors": errs, "last_checked_at": now, "next_check_at": esc_recheck_ts,
         "last_rc": rc, "last_summary": f"Eskaliert: {summary}"[:240],
+        **work_updates,
     }), ensure_ascii=False))
     log_feedback(f"GOAL ESCALATED [{qid}] after {errs} errors -> {esc_id} (posted={posted})")
     return True
