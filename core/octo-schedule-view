@@ -295,24 +295,9 @@ def main():
         "eintraege": entries,
     }
     env = dict(os.environ, OCTO_CONFIG=CONFIG)
-    pending_dir = INBOX_DIR / "timer/pending-cards"
-    sent_dir = INBOX_DIR / "timer/sent-cards"
-    flushed = 0
-    if pending_dir.exists():
-        sent_dir.mkdir(parents=True, exist_ok=True)
-        for cf in sorted(pending_dir.glob("mail-train-*.json")):
-            try:
-                card_json = json.loads(cf.read_text(encoding="utf-8"))
-                rc = subprocess.run(
-                    [str(TAFEL), "set", f"meldungen/{cf.stem}", json.dumps(card_json, ensure_ascii=False)],
-                    env=env, capture_output=True, text=True, check=False,
-                )
-                if rc.returncode == 0:
-                    cf.rename(sent_dir / cf.name)
-                    flushed += 1
-            except Exception:
-                pass
-
+    # Note: pending mail cards are flushed exclusively by core/octo-mail-triage
+    # through octo-post-card (with lock & quality gate) to prevent race conditions
+    # and gate bypasses.
     r = subprocess.run(
         [str(TAFEL), "set", "system/zeitplan", json.dumps(payload, ensure_ascii=False)],
         env=env, capture_output=True, text=True, check=False,
@@ -320,7 +305,7 @@ def main():
     if r.returncode != 0:
         print("FEHLER:", r.stderr, file=sys.stderr)
         sys.exit(1)
-    print(f"octo-schedule-view: {len(entries)} jobs + mail_status synced (flushed {flushed} mail cards)")
+    print(f"octo-schedule-view: {len(entries)} jobs + mail_status synced")
 
 
 if __name__ == "__main__":

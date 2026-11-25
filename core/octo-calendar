@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""octo-calendar: Read-only Google Calendar CLI for Octo Core."""
+from __future__ import annotations
+
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BASE = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+MAIL_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "octo-mail")
+CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", str(pathlib.Path.home() / ".config/octo"))).expanduser()
+_MAIL_MOD = None
+
+
+def _mail_mod():
+    global _MAIL_MOD
+    if _MAIL_MOD is None:
+        loader = importlib.machinery.SourceFileLoader("octo_mail_auth", MAIL_PATH)
+        spec = importlib.util.spec_from_loader("octo_mail_auth", loader)
+        m = importlib.util.module_from_spec(spec)
+        loader.exec_module(m)
+        _MAIL_MOD = m
+    return _MAIL_MOD
+
+
+def _find_calendar_token() -> pathlib.Path:
+    env_tok = os.environ.get("OCTO_CALENDAR_TOKEN", "").strip()
+    if env_tok and pathlib.Path(env_tok).expanduser().is_file():
+        return pathlib.Path(env_tok).expanduser()
+    for base in (CFG_DIR / "secrets", CFG_DIR):
+        if not base.is_dir():
+            continue
+        for cand in sorted(base.glob("*token*.json")):
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                if not (data.get("refresh_token") or data.get("token") or data.get("access_token")):
+                    continue
+                sc = data.get("scopes") or data.get("scope") or ""
+                sc_str = " ".join(str(x) for x in sc).lower() if isinstance(sc, list) else str(sc).lower()
+                if "calendar" in sc_str or cand.name.startswith("calendar"):
+                    return cand
+            except Exception:
+                continue
+    return _mail_mod()._find_token_path()
+
+
+def _auth(*, force_refresh: bool = False) -> str:
+    m = _mail_mod()
+    tok_path = _find_calendar_token()
+    tok = json.loads(tok_path.read_text(encoding="utf-8"))
+    if not force_refresh and m._is_token_fresh(tok):
+        return str(tok.get("access_token") or tok.get("token"))
+    refresh = str(tok.get("refresh_token") or "").strip()
+    if not refresh:
+        access = str(tok.get("access_token") or tok.get("token") or "").strip()
+        if access and not force_refresh:
+            return access
+        raise RuntimeError(f"Missing refresh_token in {tok_path}")
+    cid, csec, turi = m._find_client_creds(tok)
+    body = urllib.parse.urlencode({
+        "client_id": cid, "client_secret": csec,
+        "refresh_token": refresh, "grant_type": "refresh_token",
+    }).encode("utf-8")
+    req = urllib.request.Request(turi, data=body, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        new_tok = json.loads(resp.read().decode("utf-8"))
+    access = str(new_tok["access_token"])
+    tok["access_token"] = access
+    if "token" in tok:
+        tok["token"] = access
+    tok["expires_at"] = time.time() + int(new_tok.get("expires_in", 3600))
+    m._save_token_atomic(tok_path, tok)
+    return access
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Read-only Google Calendar CLI.")
+    ap.add_argument("--days", type=int, default=7, help="Number of days ahead (default: 7, must be >= 1)")
+    ap.add_argument("--limit", type=int, default=20, help="Max events (1..2500)")
+    args = ap.parse_args()
+
+    try:
+        if args.days < 1 or args.days > 365:
+            raise ValueError("--days must be between 1 and 365")
+        if args.limit < 1 or args.limit > 2500:
+            raise ValueError("--limit must be between 1 and 2500")
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        end = now + datetime.timedelta(days=args.days)
+        qs = urllib.parse.urlencode({
+            "timeMin": now.isoformat().replace("+00:00", "Z"),
+            "timeMax": end.isoformat().replace("+00:00", "Z"),
+            "singleEvents": "true",
+            "orderBy": "startTime",
+            "maxResults": args.limit,
+        })
+        tok = _auth()
+        data = {}
+        for attempt in range(2):
+            req = urllib.request.Request(f"{BASE}?{qs}")
+            req.add_header("Authorization", f"Bearer {tok}")
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0:
+                    tok = _auth(force_refresh=True)
+                    continue
+                body = ""
+                try:
+                    body = e.read().decode("utf-8", errors="replace").strip()[:400]
+                except Exception:
+                    pass
+                raise RuntimeError(f"Google Calendar API HTTP {e.code}: {body}") from e
+
+        events = [
+            {
+                "start": (e.get("start") or {}).get("dateTime") or (e.get("start") or {}).get("date"),
+                "end": (e.get("end") or {}).get("dateTime") or (e.get("end") or {}).get("date"),
+                "summary": e.get("summary", "(kein Titel)"),
+                "location": e.get("location", ""),
+            }
+            for e in (data.get("items") or [])
+        ]
+        print(json.dumps(events, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(f"octo-calendar: ERROR {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

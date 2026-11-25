@@ -1433,9 +1433,20 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
 
 
 def _route_queue_role(low_q: str) -> tuple[str, str]:
+    cleaned = re.sub(r"https?://\S+", " ", str(low_q or "").lower())
+    cleaned = re.sub(r"\S+@\S+", " ", cleaned)
     for r in ROLE_ROUTES:
-        if any(str(w) in low_q for w in (r.get("keywords") or [])):
-            return str(r.get("dir") or "octo"), str(r.get("name") or "Brain")
+        if not isinstance(r, dict):
+            continue
+        kws = r.get("keywords")
+        if not isinstance(kws, (list, tuple)):
+            continue
+        for raw_w in kws:
+            w = str(raw_w).strip().lower()
+            if not w:
+                continue
+            if re.search(rf"(?<![a-z0-9_äöüß]){re.escape(w)}(?![a-z0-9_äöüß])", cleaned):
+                return str(r.get("dir") or "octo"), str(r.get("name") or "Brain")
     return "octo", "Brain"
 
 

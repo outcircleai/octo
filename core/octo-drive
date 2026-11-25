@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""octo-drive: Read-only Google Drive CLI for Octo Core (no share, no delete, no write)."""
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BASE = "https://www.googleapis.com/drive/v3/files"
+MAIL_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "octo-mail")
+CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", str(pathlib.Path.home() / ".config/octo"))).expanduser()
+_MAIL_MOD = None
+
+
+def _mail_mod():
+    global _MAIL_MOD
+    if _MAIL_MOD is None:
+        loader = importlib.machinery.SourceFileLoader("octo_mail_auth", MAIL_PATH)
+        spec = importlib.util.spec_from_loader("octo_mail_auth", loader)
+        m = importlib.util.module_from_spec(spec)
+        loader.exec_module(m)
+        _MAIL_MOD = m
+    return _MAIL_MOD
+
+
+def _find_drive_token() -> pathlib.Path:
+    env_tok = os.environ.get("OCTO_DRIVE_TOKEN", "").strip()
+    if env_tok and pathlib.Path(env_tok).expanduser().is_file():
+        return pathlib.Path(env_tok).expanduser()
+    for base in (CFG_DIR / "secrets", CFG_DIR):
+        if not base.is_dir():
+            continue
+        for cand in sorted(base.glob("*token*.json")):
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                if not (data.get("refresh_token") or data.get("token") or data.get("access_token")):
+                    continue
+                sc = data.get("scopes") or data.get("scope") or ""
+                sc_str = " ".join(str(x) for x in sc).lower() if isinstance(sc, list) else str(sc).lower()
+                if "drive" in sc_str or cand.name.startswith("drive"):
+                    return cand
+            except Exception:
+                continue
+    return _mail_mod()._find_token_path()
+
+
+def _auth(*, force_refresh: bool = False) -> str:
+    m = _mail_mod()
+    tok_path = _find_drive_token()
+    tok = json.loads(tok_path.read_text(encoding="utf-8"))
+    if not force_refresh and m._is_token_fresh(tok):
+        return str(tok.get("access_token") or tok.get("token"))
+    refresh = str(tok.get("refresh_token") or "").strip()
+    if not refresh:
+        access = str(tok.get("access_token") or tok.get("token") or "").strip()
+        if access and not force_refresh:
+            return access
+        raise RuntimeError(f"Missing refresh_token in {tok_path}")
+    cid, csec, turi = m._find_client_creds(tok)
+    body = urllib.parse.urlencode({
+        "client_id": cid, "client_secret": csec,
+        "refresh_token": refresh, "grant_type": "refresh_token",
+    }).encode("utf-8")
+    req = urllib.request.Request(turi, data=body, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        new_tok = json.loads(resp.read().decode("utf-8"))
+    access = str(new_tok["access_token"])
+    tok["access_token"] = access
+    if "token" in tok:
+        tok["token"] = access
+    tok["expires_at"] = __import__("time").time() + int(new_tok.get("expires_in", 3600))
+    m._save_token_atomic(tok_path, tok)
+    return access
+
+
+def _escape_drive_q(val: str) -> str:
+    return val.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _open(url: str, timeout: int = 20):
+    tok = _auth()
+    for attempt in range(2):
+        req = urllib.request.Request(url)
+        req.add_header("Authorization", f"Bearer {tok}")
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                tok = _auth(force_refresh=True)
+                continue
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="replace").strip()[:400]
+            except Exception:
+                pass
+            raise RuntimeError(f"Google Drive API HTTP {e.code}: {body}") from e
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Read-only Google Drive CLI.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_s = sub.add_parser("search")
+    p_s.add_argument("query", nargs="?", default="")
+    p_s.add_argument("-n", "--limit", type=int, default=15)
+
+    p_l = sub.add_parser("list-folder", help="List files inside a Google Drive folder ID")
+    p_l.add_argument("folder_id")
+    p_l.add_argument("-n", "--limit", type=int, default=50)
+
+    p_d = sub.add_parser("download")
+    p_d.add_argument("file_id")
+    p_d.add_argument("dest")
+
+    args = ap.parse_args()
+
+    try:
+        if args.cmd == "search":
+            if args.limit < 1 or args.limit > 1000:
+                raise ValueError("--limit must be between 1 and 1000")
+            q = "trashed = false"
+            if args.query:
+                q += f" and name contains '{_escape_drive_q(args.query)}'"
+            qs = urllib.parse.urlencode({
+                "q": q, "pageSize": args.limit,
+                "fields": "files(id,name,mimeType,modifiedTime,size)",
+                "supportsAllDrives": "true", "includeItemsFromAllDrives": "true",
+            })
+            with _open(f"{BASE}?{qs}", timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            print(json.dumps(data.get("files") or [], indent=2, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "list-folder":
+            if args.limit < 1 or args.limit > 1000:
+                raise ValueError("--limit must be between 1 and 1000")
+            qs = urllib.parse.urlencode({
+                "q": f"'{_escape_drive_q(args.folder_id)}' in parents and trashed = false",
+                "pageSize": args.limit,
+                "fields": "files(id,name,mimeType,modifiedTime,size)",
+                "supportsAllDrives": "true", "includeItemsFromAllDrives": "true",
+            })
+            with _open(f"{BASE}?{qs}", timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            print(json.dumps(data.get("files") or [], indent=2, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "download":
+            fid = urllib.parse.quote(args.file_id, safe="")
+            dest = pathlib.Path(args.dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            url = f"{BASE}/{fid}?alt=media&supportsAllDrives=true"
+            fd, tmp_path = tempfile.mkstemp(prefix=".octo-drive-", dir=str(dest.parent))
+            try:
+                with _open(url, timeout=180) as resp, os.fdopen(fd, "wb") as out:
+                    shutil.copyfileobj(resp, out, length=1024 * 1024)
+                os.replace(tmp_path, dest)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            print(f"Downloaded to {dest}")
+            return 0
+    except Exception as exc:
+        print(f"octo-drive: ERROR {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
