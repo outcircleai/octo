@@ -223,7 +223,7 @@ def cmd_add_goal(args) -> int:
     green_def = args.green or ("0 open items" if ni else ask("2. Objective GREEN criterion (how do we know it's done/healthy?)", "0 open items"))
     auto_scope = args.auto or ("Reversible routine checks & filing" if ni else ask("3. What may run automatically (once earned)?", "Reversible routine checks & filing"))
     click_scope = args.click or ("External sends, payments, destructive actions" if ni else ask("   What ALWAYS stays 1-Click?", "External sends, payments, destructive actions"))
-    max_stage_raw = str(args.max_stage) if args.max_stage else ("2" if ni else ask("4. Max Autonomy stage (2 = always 1-Click, 3 = earn Autopilot after 5/5 clean)", "2"))
+    max_stage_raw = str(args.max_stage) if args.max_stage else ("2" if ni else ask("4. Autonomy mode (2 = always 1-Click, 3 = allow explicit reversible rules AUTO from click #1)", "2"))
     max_stage = 3 if str(max_stage_raw).strip() == "3" else 2
 
     # 1. Scaffold deterministic verifier check.py inside configured workspace_dir

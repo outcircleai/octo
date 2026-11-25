@@ -3,7 +3,7 @@
 **Octo** is a lightweight, harness-agnostic control board for solo founders and small teams running autonomous AI agents on a Linux VM.
 
 - **1-Click Action Board (`board/`):** Mobile-friendly web UI (`board/static/board.html`, Cloud Run + Firestore + Google OAuth) with **1. Actions**, **2. Business (Goals)**, **3. Live Brain Chat**, and **4. Radar**.
-- **Work-Driven Goals & Earned Autonomy:** Harmless, reversible routines earn On-the-Loop Autopilot after **5/5** clean approvals; new situations & external sends/payments stay **Human-in-the-Loop (1-Click)**.
+- **Work-Driven Goals & Rule-Based Autonomy:** Clear 4-step Policy Gate (`NOT-AUS` → `external`/`destructive` always **1-Click** → `self_heal` or explicit owner-confirmed reversible rules **AUTO from click #1** → everything else **1-Click**). No artificial 5/5 stage-counter theater.
 - **2-Stage Card Quality Gate (`core/octo-post-card`):** Deterministic hard-check + AI self-review (`PASS / REWRITE / BLOCK`) before any card reaches your screen.
 - **Agentic Goal Wizard:** Click `🎯 + Neues Goal starten` in the board chat (or run `octo-setup add-goal`) to create work-driven goals without manual cron setup.
 - **Opt-In App Modules (`modules/`):** Core stays minimal by default (`enabled_modules: []`). Optional apps like **`modules/meeting/`** (Live Meeting Companion with 3-slide animated Mermaid deck & voice co-pilot) are enabled only when listed in `enabled_modules`.

@@ -822,25 +822,20 @@ function renderRegister(){
     const aStat = (gKey && lastAutonomy && lastAutonomy[gKey]) || null;
     const gPol = (gKey && window.__jobRulesMap && window.__jobRulesMap[gKey]) || null;
     const autoBadgeHtml = (() => {
-      if(!aStat) return "";
-      const st = Number(aStat.stage ?? 1);
-      const maxSt = Number(aStat.max_stage ?? 3);
-      const strk = Math.min(5, Number(aStat.streak ?? 0));
-      if(st >= 3) return `<span class="zone gruen" style="font-size:10px;padding:1px 6px;margin-left:6px">🟢 ON-THE-LOOP (Autopilot)</span>`;
-      if(maxSt <= 2) return `<span class="job-chip" style="font-size:10px;padding:1px 6px;margin-left:6px">🛡️ HUMAN-IN-THE-LOOP (immer 1-Klick)</span>`;
-      return `<span class="zone gelb" style="font-size:10px;padding:1px 6px;margin-left:6px">🟡 HUMAN-IN-THE-LOOP (${strk}/5 → On-the-Loop)</span>`;
+      if(!aStat && !gPol) return "";
+      const lRules = (gPol && Array.isArray(gPol.learned_rules)) ? gPol.learned_rules : [];
+      if(lRules.length > 0) return `<span class="zone gruen" style="font-size:10px;padding:1px 6px;margin-left:6px">⚡ REGEL-AUTOPILOT (${lRules.length} aktiv)</span>`;
+      return `<span class="job-chip" style="font-size:10px;padding:1px 6px;margin-left:6px">🛡️ 1-KLICK (Human-in-the-Loop)</span>`;
     })();
     const goalPolicyHtml = (() => {
       if(!gPol && !aStat) return "";
-      const st = Number(aStat?.stage ?? 1);
-      const maxSt = Number(aStat?.max_stage ?? 3);
-      const golden = Number(aStat?.golden_tests ?? 0);
-      const modeTxt = st >= 3
-        ? "On-the-Loop (Autopilot aktiv — fällt bei Fehler sofort zurück auf 1-Klick)"
-        : (maxSt <= 2 ? "Human-in-the-Loop (Sicherheitsgrenze: bleibt dauerhaft 1-Klick)" : "Human-in-the-Loop (verdient nach 5/5 sauberen Routinen On-the-Loop)");
       const lRules = (gPol && Array.isArray(gPol.learned_rules)) ? gPol.learned_rules : [];
+      const humanClean = Number(aStat?.human_clean ?? 0);
+      const modeTxt = lRules.length > 0
+        ? `Regel-Autopilot (${lRules.length} explizite Regel${lRules.length===1?"":"n"} ab Klick #1 aktiv · Externe/Lösch-Aktionen bleiben immer 1-Klick)`
+        : "Human-in-the-Loop (alles per 1-Klick, bis du eine reversible Regel freigibst)";
       return `<div style="padding:8px 10px;background:var(--card);border:1px solid var(--line);font-size:12px;display:grid;gap:4px">
-        <div><b>AUTONOMIE:</b> ${esc(modeTxt)} · <span class="role-meta">${golden} geprüfte Fälle</span></div>
+        <div><b>AUTONOMIE:</b> ${esc(modeTxt)}${humanClean ? ` · <span class="role-meta">${humanClean} bestätigte Karten</span>` : ""}</div>
         ${gPol?.auto ? `<div><b>Läuft automatisch:</b> ${esc(gPol.auto)}</div>` : ""}
         ${gPol?.click ? `<div><b>Immer 1-Klick:</b> ${esc(gPol.click)}</div>` : ""}
         ${(gPol?.sources && gPol.sources.length) ? `<div><b>Quellen:</b> <code>${esc(gPol.sources.join(" · "))}</code></div>` : ""}
@@ -1142,7 +1137,7 @@ async function loadAll(){
           <div class="card-head">
             <div class="card-meta-left">
               <span class="badge-solid">${esc(m.arm || "OCTO")}</span>
-              <span class="zone gruen">✍️ ENTWURF · ${streak}/5</span>
+              <span class="zone gruen">✍️ ENTWURF</span>
               <span class="role-meta">${esc(ts)}</span>
             </div>
             <span class="zone ${needsPasskey?'gelb':'gruen'}">${needsPasskey?'🔒 Passkey':'Text prüfen'}</span>
@@ -1895,35 +1890,18 @@ async function decideMeld(id, choice){
     $("#cards-wrap").innerHTML = `<div class="empty"><div><b>${esc(t.inboxTitle)}</b><span>${esc(t.inboxSub(liveAreas().length))}</span></div><span class="zone gruen">${esc(t.zeroBadge)}</span></div>`;
   }
 
-  // Live Autonomy Feedback + Persistenz in system/autonomy (explicit rules active from click #1; goal-ask never inflates streak)
+  // Honest instant feedback (single writer: backend octo-queue-worker updates system/autonomy)
   if(aKey && !String(id).startsWith("goal-ask-")){
-    lastAutonomy = lastAutonomy || {};
-    const cur = Object.assign({streak: 0, learned_rules: 0, learned_edits: 0, golden_tests: 0, stage: 1, max_stage: 3}, lastAutonomy[aKey] || {});
-    const tgt = 5;
-    cur.golden_tests = Number(cur.golden_tests || 0) + 1;
-    const prevStreak = Number(cur.streak || 0);
     const isRuleSave = Boolean(isApprove && ruleVal);
-    const isNewSit = Boolean((cardEl && cardEl.dataset.newSituation === "1") || ruleChanged || isRuleSave);
     if(isRuleSave){
-      cur.learned_rules = Number(cur.learned_rules || 0) + 1;
-      showInstantToast(`📘 Regel gespeichert & sofort aktiv`, `${aLabel}: gilt ab Klick #1 (ohne 5×-Wartezeit)`, "ok");
-    } else if(isApprove && isNewSit){
-      cur.learned_rules = Number(cur.learned_rules || 0) + 1;
-      showInstantToast(`📘 Neue Regel gespeichert`, `${aLabel}: gemerkt · Routine-Zähler bleibt bei ${prevStreak}/${tgt}`, "ok");
+      showInstantToast(`📘 Regel gespeichert & sofort aktiv`, `${aLabel}: gilt ab Klick #1`, "ok");
     } else if(isApprove && !edited){
-      cur.streak = prevStreak + 1;
-      showInstantToast(`🟢 Routine ${prevStreak}/${tgt} → ${cur.streak}/${tgt}`, `${aLabel}: sauber bestätigt — näher am Autopilot`, "ok");
+      showInstantToast(`✓ Erledigt`, `${aLabel}: bestätigt — wird vom Worker ausgeführt`, "ok");
     } else if(isApprove && edited){
-      cur.learned_edits = Number(cur.learned_edits || 0) + 1;
-      cur.streak = 0;
-      showInstantToast(`🟡 Routine ${prevStreak}/${tgt} → 0/${tgt}`, `${aLabel}: Korrektur gespeichert — Serie neu gestartet`, "running");
+      showInstantToast(`✍️ Anpassung übernommen`, `${aLabel}: Stil-/Text-Änderung gespeichert`, "ok");
     } else {
-      cur.streak = 0;
-      showInstantToast(`🔴 Routine ${prevStreak}/${tgt} → 0/${tgt}`, `${aLabel}: abgelehnt — Autopilot pausiert`, "error");
+      showInstantToast(`✗ Abgelehnt / Später`, `${aLabel}: bleibt unverändert`, "running");
     }
-    cur.updated_at = new Date().toISOString();
-    lastAutonomy[aKey] = cur;
-    // Single writer: Backend octo-queue-worker persists system/autonomy (no browser PATCH race!)
   }
 
   try {

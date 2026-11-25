@@ -91,19 +91,21 @@ def is_stopped(stops: set[str], scope: str = "all") -> bool:
 def decide(
     job_key: str,
     action_class: str,
-    autonomy_state: dict[str, Any],
-    job_max_stage: dict[str, int],
-    stops: set[str],
+    autonomy_state: dict[str, Any] | None = None,
+    job_max_stage: dict[str, int] | None = None,
+    stops: set[str] | None = None,
     scope: str | None = None,
     *,
     has_explicit_rule: bool = False,
 ) -> Decision:
-    """Canonical Policy Gate: returns AUTO, CARD, or DENY in strict priority order.
+    """Canonical 4-step Policy Gate: returns AUTO, CARD, or DENY in strict priority order.
 
-    Explicit owner-confirmed reversible rules take effect immediately (click #1) without a
-    5x routine counter, while hard boundaries (`external`, `destructive`) ALWAYS require 1-click.
+    1. Emergency stop active -> DENY
+    2. Hard action class (`external`, `destructive`) -> ALWAYS 1-click CARD
+    3. `self_heal` OR (`reversible` with explicit owner-confirmed rule) -> AUTO from click #1
+    4. Everything else -> 1-click CARD
     """
-    if is_stopped(stops, scope or job_key):
+    if is_stopped(stops or set(), scope or job_key):
         return Decision("DENY", f"emergency_stop:{scope or job_key}")
     ac = (action_class or "external").strip().lower()
     if ac not in VALID_ACTION_CLASSES:
@@ -114,12 +116,7 @@ def decide(
         return Decision("AUTO", "internal_self_heal")
     if has_explicit_rule and ac == "reversible":
         return Decision("AUTO", "explicit_owner_rule")
-    entry = autonomy_state.get(job_key) or {}
-    stage = int(entry.get("stage") or 1)
-    max_stage = int(job_max_stage.get(job_key, entry.get("max_stage") or 2))
-    if stage >= 3 and max_stage >= 3 and ac == "reversible":
-        return Decision("AUTO", f"stage={stage}/max={max_stage}")
-    return Decision("CARD", f"human_in_loop:stage={stage}/max={max_stage}")
+    return Decision("CARD", "human_in_loop:no_explicit_rule")
 
 
 class EffectLedger:
@@ -361,51 +358,40 @@ def update_autonomy_state(
     state: dict[str, Any],
     job_key: str,
     event_type: str,
-    max_stage: int = 3,
+    max_stage: int = 2,
     routine_target: int = 5,
 ) -> tuple[dict[str, Any], bool, bool]:
-    """Pure Earned-Autonomy state machine.
+    """Pure audit-counter update for rule-based autonomy (no artificial 5/5 stage-promotion theater).
 
-    Separates `verifier_green` (automated health checks, NEVER grants promotion)
-    from `human_approved` (real owner approvals that earn Autopilot).
-    Returns `(updated_entry, promo_ready, demoted)`.
+    Separates `verifier_green` (automated health checks) from `human_approved` / `new_situation`
+    (owner decisions & explicit rules). Always returns `(updated_entry, False, False)`.
     """
     entry = dict(state.get(job_key) or {
-        "stage": 1,
-        "streak": 0,
-        "max_stage": max_stage,
+        "mode": "one_click",
         "human_clean": 0,
         "verifier_green": 0,
-        "golden_tests": 0,
         "learned_rules": 0,
     })
-    entry["max_stage"] = max_stage
     entry.setdefault("human_clean", int(entry.get("golden_tests") or 0))
     entry.setdefault("verifier_green", 0)
-    demoted = False
-    promo_ready = False
+    entry.setdefault("learned_rules", 0)
+    # Clean legacy stage/streak decoration if present
+    entry.pop("stage", None)
+    entry.pop("streak", None)
+    entry.pop("max_stage", None)
+    entry.pop("golden_tests", None)
 
     if event_type == "verifier_green":
         entry["verifier_green"] = int(entry.get("verifier_green") or 0) + 1
     elif event_type == "new_situation":
         entry["learned_rules"] = int(entry.get("learned_rules") or 0) + 1
-        entry["golden_tests"] = int(entry.get("golden_tests") or 0) + 1
     elif event_type == "human_approved":
         entry["human_clean"] = int(entry.get("human_clean") or 0) + 1
-        entry["golden_tests"] = int(entry.get("golden_tests") or 0) + 1
-        entry["streak"] = int(entry.get("streak") or 0) + 1
-        if int(entry.get("stage") or 1) < max_stage and entry["streak"] >= routine_target:
-            promo_ready = True
-    else:  # human_corrected | error
-        entry["golden_tests"] = int(entry.get("golden_tests") or 0) + 1
-        entry["streak"] = 0
-        if int(entry.get("stage") or 1) >= 3:
-            entry["stage"] = 2
-            demoted = True
 
+    entry["mode"] = "rule_autopilot" if int(entry.get("learned_rules") or 0) > 0 else "one_click"
     entry["updated_at"] = now_iso()
     state[job_key] = entry
-    return entry, promo_ready, demoted
+    return entry, False, False
 
 
 def build_promotion_card(

@@ -235,8 +235,7 @@ def autonomy_key_for_card(m: dict) -> str:
 
 
 def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_situation: bool = False, verifier_only: bool = False) -> dict:
-    """Earned Autonomy tracker powered by octo_kernel (separates verifier_green from human_clean)."""
-    max_st = JOB_MAX_STAGE.get(job_key, 3)
+    """Rule-based autonomy audit tracker powered by octo_kernel (no artificial 5/5 stage promotions)."""
     if verifier_only:
         ev = "verifier_green"
     elif is_new_situation and approved:
@@ -248,37 +247,10 @@ def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_s
 
     with octo_kernel.StateFileLock(OCTO_HOME / "state.lock"):
         state = load_json(AUTONOMY_FILE, {})
-        entry, promo_ready, demoted = octo_kernel.update_autonomy_state(
-            state, job_key, ev, max_stage=max_st, routine_target=ROUTINE_TARGET
-        )
+        entry, _, _ = octo_kernel.update_autonomy_state(state, job_key, ev)
         save_json(AUTONOMY_FILE, state)
     tafel("set", "system/autonomy", json.dumps(state, ensure_ascii=False))
-    LEDGER.append_event("autonomy_update", {"job_key": job_key, "event": ev, "stage": entry["stage"], "streak": entry["streak"]})
-
-    if demoted:
-        tafel("set", f"meldungen/alert-demote-{job_key}", json.dumps({
-            "arm": "Ops",
-            "thema": f"ALARM: Job '{job_key}' zurückgestuft auf Stufe 2 (1-Klick)",
-            "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "dead-mans-switch",
-            "karte": {
-                "typ": "text",
-                "text": f"Job '{job_key}' hatte eine Korrektur/Ablehnung auf Stufe 3 und wurde automatisch auf Stufe 2 (1-Klick) zurückgestuft.",
-                "knoepfe": ["ok"], "warum": "Automatischer Schutz (Demotion)", "haengt_daran": "Verhindert weitere autonome Fehler",
-            },
-        }, ensure_ascii=False))
-
-    if promo_ready:
-        next_stage = min(max_st, int(entry.get("stage") or 1) + 1)
-        if next_stage > int(entry.get("stage") or 1):
-            promo_id = f"promo-{job_key}-s{next_stage}"
-            promo_idem = f"promo_card:{promo_id}:{entry.get('human_clean', 0)}"
-            if LEDGER.claim_effect(promo_idem, {"job_key": job_key, "next_stage": next_stage}):
-                card = octo_kernel.build_promotion_card(job_key, entry, next_stage, JOB_POLICY.get(job_key), now_iso())
-                p_rc, p_msg = post_board_card(promo_id, card)
-                if p_rc == 0:
-                    LEDGER.commit_effect(promo_idem, f"posted:{promo_id}")
-                else:
-                    LEDGER.release_effect(promo_idem, f"post_failed:rc={p_rc}:{p_msg[:80]}")
+    LEDGER.append_event("autonomy_update", {"job_key": job_key, "event": ev, "mode": entry.get("mode", "one_click")})
     return entry
 
 
@@ -685,26 +657,22 @@ def process_mail_card(m: dict) -> str:
     if ba_res is not None:
         actions_taken.append(ba_res)
     elif ergebnis in ("ja", "approve", "done"):
-        # Honor owner's edited `rule_then` FIRST so changing "Archivieren" -> "In Inbox lassen" never archives!
-        effective = rule_then.lower() if rule_then else (thema + " " + text).lower()
+        # True Inbox-Zero default: clicking Done/Approve archives the mail out of INBOX
+        # unless the owner explicitly requested keeping it in INBOX.
+        effective = (rule_then + " " + notiz).lower().strip()
         low_t = (thema + " " + text).lower()
         keep_in_inbox = any(k in effective for k in (
             "in inbox", "inbox lassen", "behalten", "nicht archivieren", "kein archivieren", "nicht aus inbox",
         ))
-        wants_archive = (not keep_in_inbox) and ("archivieren" in effective or "aus inbox" in effective)
-
-        if wants_archive and "linkedin" in low_t:
+        if keep_in_inbox:
+            actions_taken.append("confirmed_in_inbox")
+        elif "linkedin" in low_t:
             actions_taken.append(archive_mail_thread(msg_id, label="Agent/Sales", thread_id=thread_id))
-        elif wants_archive:
+        else:
             extra_lbl = PRIVATE_HOOKS.extra_archive_label(low_t) if (PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "extra_archive_label")) else None
             if not extra_lbl:
                 extra_lbl = "Agent/Admin" if any(k in low_t for k in ("google", "security", "alert", "invoice")) else "Agent/FYI"
             actions_taken.append(archive_mail_thread(msg_id, label=extra_lbl, thread_id=thread_id))
-        elif not keep_in_inbox and PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "handle_private_mail_card"):
-            priv_res = PRIVATE_HOOKS.handle_private_mail_card(m, low_t, _helpers())
-            actions_taken.append(priv_res or "confirmed_in_inbox")
-        else:
-            actions_taken.append("confirmed_in_inbox")
 
     append_golden({
         "ts": now_iso(), "card_id": cid, "msg_id": msg_id, "thema": thema,
@@ -723,18 +691,22 @@ def process_mail_card(m: dict) -> str:
         job_key = "mail-triage"
     already_saved_rule = any("rule_saved(" in str(a) for a in actions_taken)
     rule_when = str(m.get("rule_when") or k_obj.get("rule_when") or thema).strip()
+    # Opt-in rule learning: save when owner edited rule_then, wrote REGEL:, or card proposed a recurring rule (unless save_rule=False)
+    explicit_rule_opt_in = (m.get("save_rule") is not False) and bool(
+        rule_then or notiz.startswith("REGEL:") or m.get("save_rule") or k_obj.get("rule_then")
+    )
     rule_then_eff = str(
         rule_then
         or (notiz.removeprefix("REGEL:").strip() if notiz.startswith("REGEL:") else "")
-        or k_obj.get("rule_then")
+        or (k_obj.get("rule_then") if explicit_rule_opt_in else "")
         or ""
     ).strip()
-    if ergebnis in ("ja", "approve", "done") and not already_saved_rule and rule_then_eff:
+    if ergebnis in ("ja", "approve", "done") and not already_saved_rule and explicit_rule_opt_in and rule_then_eff:
         rl = record_learned_rule(rule_when, rule_then_eff, job_key=job_key)
         if rl:
             actions_taken.append(rl)
             already_saved_rule = True
-    is_new_situation = bool(already_saved_rule or notiz.startswith("REGEL:") or re.search(r"\b(unbekannt|neu|neue|neuer|erstmalig|first time)\b", warum_txt))
+    is_new_situation = bool(already_saved_rule or notiz.startswith("REGEL:"))
     update_autonomy(job_key, approved=(ergebnis in ("ja", "approve", "done")), has_correction=bool(notiz or st), is_new_situation=is_new_situation)
     if notiz:
         log_feedback(f"MAIL NOTE [{cid}] ({ergebnis}): {notiz}")

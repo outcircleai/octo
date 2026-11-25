@@ -37,15 +37,15 @@ Battle-tested patterns extracted from real production agent loops. Every pattern
 
 ---
 
-## 4. Earned Autonomy — Real State, Never Theater
+## 4. Rule-Based Autonomy — Real Gates, Never Stage Theater
 
-- **Problem:** Autonomy stages and learned-rule lists quickly degrade into UI decoration when workers don't actually read them, byte-limits silently truncate rule files (e.g., `head -c 5000`), or both browser UI and backend overwrite the same counters.
-- **Anti-Pattern:** Display-only rule files, truncated prompts, or dual writers for streak/stage counters.
+- **Problem:** Multi-stage counters (`Stage 1/2/3`, `5/5` streaks per job bucket) quickly turn into UI theater: approving 5 trivial notifications does not prove safety for a sensitive lead reply, and one-off items never recur.
+- **Anti-Pattern:** Job-wide streak gamification, forced rule creation on one-off cards, truncated prompt files, or dual writers between browser UI and backend.
 - **Octo Pattern:**
-  - **Single counter owner:** Only the backend worker mutates stage/streak state; the UI is read-only.
-  - **Verified prompt injection:** Pass the full rules file (`cat`, never byte-truncated) and verify in tests/status that active rules actually reach the runner.
-  - **Hard boundary:** Harmless, reversible routines earn On-the-Loop autopilot after 5/5 clean approvals; external sends, payments, and deletions always stay **1-Click Human-in-the-Loop**.
-- **OSS Status:** Core loop in `core/octo-queue-worker`.
+  - **4-step Policy Gate (`core/octo_kernel.py`):** `Emergency Stop` → `external`/`destructive` always 1-Click → `self_heal` or explicit owner-confirmed reversible rule **AUTO from click #1** → everything else 1-Click.
+  - **Opt-in reusable rules:** Save rules only for recurring categories (never one-off names/incidents) and inject the full `learned_rules.md` without truncation.
+  - **Single counter owner:** Only the backend worker mutates state; the UI is strictly read-only.
+- **OSS Status:** Core gate in `core/octo_kernel.py` & `core/octo-queue-worker`.
 
 ---
 

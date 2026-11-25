@@ -22,55 +22,47 @@ class TestOctoKernel(unittest.TestCase):
         dec = octo_kernel.decide("my-goal", "reversible", state, max_st, {"my-goal"})
         self.assertEqual(dec.mode, "DENY")
 
-        # External & destructive are ALWAYS CARD even on Stage 3
-        self.assertEqual(octo_kernel.decide("my-goal", "external", state, max_st, set()).mode, "CARD")
-        self.assertEqual(octo_kernel.decide("my-goal", "destructive", state, max_st, set()).mode, "CARD")
+        # External & destructive are ALWAYS CARD even with an explicit rule
+        self.assertEqual(octo_kernel.decide("my-goal", "external", state, max_st, set(), has_explicit_rule=True).mode, "CARD")
+        self.assertEqual(octo_kernel.decide("my-goal", "destructive", state, max_st, set(), has_explicit_rule=True).mode, "CARD")
 
-        # Stage 3 reversible -> AUTO
-        self.assertEqual(octo_kernel.decide("my-goal", "reversible", state, max_st, set()).mode, "AUTO")
+        # Reversible without explicit rule -> CARD (no artificial Stage 3 bypass)
+        self.assertEqual(octo_kernel.decide("my-goal", "reversible", state, max_st, set(), has_explicit_rule=False).mode, "CARD")
 
-        # Stage 2 reversible -> CARD
-        state["my-goal"]["stage"] = 2
-        self.assertEqual(octo_kernel.decide("my-goal", "reversible", state, max_st, set()).mode, "CARD")
+        # Reversible WITH explicit owner rule -> AUTO from click #1
+        self.assertEqual(octo_kernel.decide("my-goal", "reversible", state, max_st, set(), has_explicit_rule=True).mode, "AUTO")
 
-        # Internal self_heal -> AUTO even at stage 1/max 2, but DENY on emergency stop
-        state["my-goal"]["stage"] = 1
-        max_st["my-goal"] = 2
+        # Internal self_heal -> AUTO, but DENY on emergency stop
         self.assertEqual(octo_kernel.decide("my-goal", "self_heal", state, max_st, set()).mode, "AUTO")
         self.assertEqual(octo_kernel.decide("my-goal", "self_heal", state, max_st, {"my-goal"}).mode, "DENY")
 
     def test_autonomy_separates_verifier_green_from_human_clean(self):
         state = {}
-        # 20 automated verifier_green runs must NEVER increase streak or trigger promotion
+        # 20 automated verifier_green runs NEVER emit fake promo/demote and keep mode one_click
         for _ in range(20):
-            entry, promo, demoted = octo_kernel.update_autonomy_state(state, "custom-goal", "verifier_green", max_stage=3)
+            entry, promo, demoted = octo_kernel.update_autonomy_state(state, "custom-goal", "verifier_green")
             self.assertFalse(promo)
             self.assertFalse(demoted)
         self.assertEqual(entry["verifier_green"], 20)
         self.assertEqual(entry["human_clean"], 0)
-        self.assertEqual(entry["streak"], 0)
+        self.assertEqual(entry["mode"], "one_click")
+        self.assertNotIn("streak", entry)
+        self.assertNotIn("stage", entry)
 
-        # 5 real human_approved runs earn promotion
-        promo_seen = False
+        # Human approvals increment human_clean without fake 5/5 stage promotion cards
         for _ in range(5):
-            entry, promo, demoted = octo_kernel.update_autonomy_state(state, "custom-goal", "human_approved", max_stage=3)
-            promo_seen = promo_seen or promo
-        self.assertTrue(promo_seen)
+            entry, promo, demoted = octo_kernel.update_autonomy_state(state, "custom-goal", "human_approved")
+            self.assertFalse(promo)
+            self.assertFalse(demoted)
         self.assertEqual(entry["human_clean"], 5)
-        self.assertEqual(entry["streak"], 5)
+        self.assertEqual(entry["mode"], "one_click")
 
-        # Generic promotion card works for ANY goal slug and is marked signiert
-        card = octo_kernel.build_promotion_card("custom-goal", entry, 3, {"auto": "Auto-archive", "click": "Never send"})
-        self.assertTrue(card["signiert"])
-        self.assertEqual(card["job_key"], "custom-goal")
-        self.assertIn("Auto-archive", card["karte"]["text"])
-
-        # Promotion to Stage 3, then 1 correction -> immediate demotion to Stage 2
-        state["custom-goal"]["stage"] = 3
-        entry, promo, demoted = octo_kernel.update_autonomy_state(state, "custom-goal", "human_corrected", max_stage=3)
-        self.assertTrue(demoted)
-        self.assertEqual(entry["stage"], 2)
-        self.assertEqual(entry["streak"], 0)
+        # Saving an explicit owner rule switches mode immediately to rule_autopilot (click #1)
+        entry, promo, demoted = octo_kernel.update_autonomy_state(state, "custom-goal", "new_situation")
+        self.assertFalse(promo)
+        self.assertFalse(demoted)
+        self.assertEqual(entry["learned_rules"], 1)
+        self.assertEqual(entry["mode"], "rule_autopilot")
 
     def test_worker_lock_prevents_concurrent_runs(self):
         with tempfile.TemporaryDirectory() as td:
@@ -118,8 +110,7 @@ class TestOctoKernel(unittest.TestCase):
             self.assertEqual(st, "CARD")
             self.assertEqual(ran, [])
 
-            # Stage 3 reversible -> transient failure releases lock so retry succeeds, then duplicate blocked
-            state["g1"]["stage"] = 3
+            # Reversible WITH explicit rule -> transient failure releases lock so retry succeeds, then duplicate blocked
             calls = {"n": 0}
             def flaky():
                 calls["n"] += 1
@@ -128,10 +119,10 @@ class TestOctoKernel(unittest.TestCase):
                 return "ok_on_retry"
 
             with self.assertRaises(RuntimeError):
-                octo_kernel.execute_effect(ledger, "g1", "reversible", "k2", state, max_st, set(), flaky)
-            st2, res2 = octo_kernel.execute_effect(ledger, "g1", "reversible", "k2", state, max_st, set(), flaky)
+                octo_kernel.execute_effect(ledger, "g1", "reversible", "k2", state, max_st, set(), flaky, has_explicit_rule=True)
+            st2, res2 = octo_kernel.execute_effect(ledger, "g1", "reversible", "k2", state, max_st, set(), flaky, has_explicit_rule=True)
             self.assertEqual((st2, res2), ("EXECUTED", "ok_on_retry"))
-            st3, _ = octo_kernel.execute_effect(ledger, "g1", "reversible", "k2", state, max_st, set(), flaky)
+            st3, _ = octo_kernel.execute_effect(ledger, "g1", "reversible", "k2", state, max_st, set(), flaky, has_explicit_rule=True)
             self.assertEqual(st3, "DUPLICATE")
 
     def test_octo_post_card_normalizes_missing_required_fields(self):
@@ -285,7 +276,8 @@ class TestOctoKernel(unittest.TestCase):
             golden = [json.loads(ln) for ln in mod.GOLDEN_FILE.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(golden[0]["kind"], "chat_rule_learned")
             aut = json.loads(mod.AUTONOMY_FILE.read_text(encoding="utf-8"))
-            self.assertEqual(aut["mail-triage"]["streak"], 0)
+            self.assertNotIn("streak", aut["mail-triage"])
+            self.assertEqual(aut["mail-triage"]["mode"], "one_click")
 
     def test_chat_daemon_turn_queue_and_thread_history(self):
         import importlib.machinery

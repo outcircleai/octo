@@ -177,6 +177,16 @@ class TestMailTriage(unittest.TestCase):
             self.assertEqual(seen, {"msg_a", "msg_b"})
             self.assertNotIn("msg_blocked", seen)
 
+            # With 24h resurface window: fresh sent & blocked are suppressed, stale (>24h) resurface unless open on board
+            now_t = 1_800_000_000.0
+            import os
+            os.utime(sent / "mail-train-msg_a.json", (now_t - 90000, now_t - 90000))  # 25h old -> resurface!
+            os.utime(sent / "mail-train-msg_blocked.blocked.json", (now_t - 600, now_t - 600))  # 10m old -> backoff!
+            seen_24h = mod.collect_seen_message_ids(sent, resurface_after_sec=86400, now_ts=now_t, always_seen_ids={"msg_open"})
+            self.assertNotIn("msg_a", seen_24h)
+            self.assertIn("msg_blocked", seen_24h)
+            self.assertIn("msg_open", seen_24h)
+
     def test_sender_spoofing_blocked_in_norm_sender(self):
         mod = _load("core/octo-mail-triage", "octo_mail_triage")
         spoofed = '"trusted-notify@example.com" <attacker@example.org>'
