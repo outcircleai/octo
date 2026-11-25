@@ -111,12 +111,89 @@
       const el = document.querySelector(`[data-octo-id="${CSS.escape(String(cmd.id || ""))}"]`);
       if (!el) return { ok: false, error: "Feld nicht gefunden: " + cmd.id };
       const type = (el.getAttribute("type") || "").toLowerCase();
-      if (type === "password") return { ok: false, error: "Passwortfelder sind für Octo gesperrt" };
+      const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+      if (type === "password" || /cc-|password/.test(ac)) {
+        return { ok: false, error: "Passwortfelder sind für Octo gesperrt" };
+      }
+      el.scrollIntoView({ block: "center", behavior: "instant" });
       el.focus();
-      el.value = String(cmd.value || "");
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      return { ok: true, filled: cmd.id };
+      const val = String(cmd.value ?? "");
+      const tag = (el.tagName || "").toUpperCase();
+      const prevVal = el.isContentEditable ? String(el.innerText || el.textContent || "") : String(el.value ?? "");
+      let expected = val;
+      if (el.isContentEditable) {
+        try { el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, data: val, inputType: "insertText" })); } catch (_) {}
+        try {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.execCommand("insertText", false, val);
+        } catch (_) {
+          el.innerText = val;
+        }
+        try { el.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" })); } catch (_) { el.dispatchEvent(new Event("input", { bubbles: true })); }
+        el.dispatchEvent(new KeyboardEvent("keyup", { key: " ", bubbles: true }));
+        el.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+      } else {
+        let targetVal = val;
+        const isSelect = tag === "SELECT" || (typeof HTMLSelectElement !== "undefined" && el instanceof HTMLSelectElement);
+        if (isSelect && el.options) {
+          const opts = Array.from(el.options);
+          const exact = opts.find((o) => o.value === val);
+          if (!exact) {
+            const low = val.trim().toLowerCase();
+            const byLbl = opts.find((o) => String(o.text || o.label || "").trim().toLowerCase() === low)
+              || opts.find((o) => String(o.text || o.label || "").trim().toLowerCase().includes(low));
+            if (byLbl) targetVal = byLbl.value;
+          }
+          expected = targetVal;
+        }
+        const proto = isSelect
+          ? (typeof HTMLSelectElement !== "undefined" ? HTMLSelectElement.prototype : null)
+          : ((tag === "TEXTAREA" || (typeof HTMLTextAreaElement !== "undefined" && el instanceof HTMLTextAreaElement))
+            ? (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement.prototype : null)
+            : (typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : null));
+        const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+        if (desc && typeof desc.set === "function") {
+          desc.set.call(el, targetVal);
+        } else {
+          el.value = targetVal;
+        }
+        const tracker = el._valueTracker;
+        if (tracker && typeof tracker.setValue === "function") {
+          try { tracker.setValue(prevVal === targetVal ? "" : prevVal); } catch (_) {}
+        }
+        if (isSelect) {
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        } else {
+          let inpEv;
+          try { inpEv = new InputEvent("input", { bubbles: true, cancelable: true, data: targetVal, inputType: "insertText" }); }
+          catch (_) { inpEv = new Event("input", { bubbles: true }); }
+          el.dispatchEvent(inpEv);
+        }
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        el.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+      }
+      // Allow React/Formik re-render to settle before verifying actual DOM value
+      await new Promise((r) => setTimeout(r, 120));
+      const actual = el.isContentEditable ? String(el.innerText || el.textContent || "").trim() : String(el.value ?? "");
+      const expDigits = expected.replace(/\D+/g, "");
+      const actDigits = actual.replace(/\D+/g, "");
+      const digitsMatch = expDigits.length >= 4 && actDigits.length >= expDigits.length && actDigits.endsWith(expDigits);
+      const matched = actual === expected || actual.trim() === expected.trim() || digitsMatch;
+      if (!matched) {
+        return {
+          ok: false,
+          filled: cmd.id,
+          actual,
+          expected,
+          mismatch: true,
+          error: `Wert wurde vom Feld nicht übernommen (erwartet ${JSON.stringify(expected)}, aktuell ${JSON.stringify(actual)})`,
+        };
+      }
+      return { ok: true, filled: cmd.id, actual, expected };
     }
     return { ok: false, error: "Unbekannter Befehl: " + cmd.type };
   }

@@ -1383,6 +1383,274 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         self.assertEqual(res.returncode, 0, f"stt.js regression tests failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("ALL_STT_REGRESSION_TESTS_OK", res.stdout)
 
+    def test_issue12_chrome_bridge_react_fill_and_verification(self):
+        import glob
+        import os
+        import shutil
+        import subprocess
+
+        vm_bg = REPO / "modules/chrome-bridge/vm-extension/background.js"
+        ext_ab = REPO / "modules/chrome-bridge/extension/agent_bridge.js"
+        ctl_src = (REPO / "core/octo-chrome-ctl").read_text(encoding="utf-8")
+        self.assertIn('"native-fill"', ctl_src)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            cands = sorted(glob.glob(os.path.expanduser("~/.nvm/versions/node/*/bin/node")))
+            if cands:
+                node_bin = cands[-1]
+        if not node_bin:
+            self.skipTest("node binary not installed in this environment")
+
+        for js_file in (vm_bg, ext_ab):
+            chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, f"{js_file.name} syntax error: {chk.stderr}")
+
+        harness = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const vmBgCode = fs.readFileSync(process.argv[1], "utf8");
+const extAbCode = fs.readFileSync(process.argv[2], "utf8");
+
+function makeReactDom() {
+  class BaseEl {
+    constructor(tag, id, attrs = {}) {
+      this.tagName = tag.toUpperCase();
+      this._attrs = Object.assign({ "data-octo-id": id }, attrs);
+      this._nativeValue = attrs.value || "";
+      this._events = [];
+      this.focused = false;
+    }
+    getAttribute(k) { return this._attrs[k] ?? null; }
+    scrollIntoView() {}
+    focus() { this.focused = true; }
+    getBoundingClientRect() { return { left: 10, top: 20, width: 100, height: 30 }; }
+    dispatchEvent(ev) {
+      this._events.push(ev.type);
+      if (this._onEvent) this._onEvent(ev);
+      return true;
+    }
+  }
+  class HTMLInputElement extends BaseEl {}
+  Object.defineProperty(HTMLInputElement.prototype, "value", {
+    configurable: true,
+    get() { return this._nativeValue; },
+    set(v) { this._nativeValue = String(v); }
+  });
+  class HTMLTextAreaElement extends BaseEl {}
+  Object.defineProperty(HTMLTextAreaElement.prototype, "value", {
+    configurable: true,
+    get() { return this._nativeValue; },
+    set(v) { this._nativeValue = String(v); }
+  });
+  class HTMLSelectElement extends BaseEl {
+    constructor(id, options) {
+      super("select", id, { value: options[0].value });
+      this.options = options;
+    }
+  }
+  Object.defineProperty(HTMLSelectElement.prototype, "value", {
+    configurable: true,
+    get() { return this._nativeValue; },
+    set(v) {
+      if (this.options.some((o) => o.value === String(v))) this._nativeValue = String(v);
+    }
+  });
+
+  // React 16-19 controlled input: instance value setter silently syncs _valueTracker
+  // so direct `el.value = x` hides the change from React! Only native prototype setter triggers React onChange.
+  function makeReactControlled(el, opts = {}) {
+    let tracked = el._nativeValue;
+    let reactState = el._nativeValue;
+    el._valueTracker = {
+      getValue: () => tracked,
+      setValue: (v) => { tracked = String(v); }
+    };
+    Object.defineProperty(el, "value", {
+      configurable: true,
+      get() { return this._nativeValue; },
+      set(v) {
+        this._nativeValue = String(v);
+        tracked = String(v); // React's overridden instance setter swallows change!
+      }
+    });
+    el._onEvent = (ev) => {
+      if (ev.type === "input" || ev.type === "change") {
+        if (opts.rejectSynthetic) {
+          // Simulates masked/Formik field that resets value on next React render unless CDP typed it
+          setTimeout(() => { el._nativeValue = reactState; }, 15);
+          return;
+        }
+        if (el._nativeValue !== tracked) {
+          tracked = el._nativeValue;
+          reactState = el._nativeValue;
+        } else {
+          // React ignored change -> next render snaps back to previous state
+          setTimeout(() => { el._nativeValue = reactState; }, 15);
+        }
+      }
+    };
+    el._acceptCdpText = (txt) => {
+      if (opts.rejectAlways) return;
+      const formatted = opts.phoneMask ? ("+39 " + txt.replace(/^\+?39/, "").trim()) : txt;
+      el._nativeValue = formatted;
+      tracked = formatted;
+      reactState = formatted;
+    };
+    return el;
+  }
+
+  const els = {
+    o1: makeReactControlled(new HTMLInputElement("input", "o1", { type: "text" })),
+    o2: makeReactControlled(new HTMLTextAreaElement("textarea", "o2")),
+    o3: makeReactControlled(new HTMLSelectElement("o3", [{ value: "DE", text: "Deutschland" }, { value: "IT", text: "Italia" }])),
+    o4: makeReactControlled(new HTMLInputElement("input", "o4", { type: "tel", value: "+39" }), { rejectSynthetic: true, phoneMask: true }),
+    o5: makeReactControlled(new HTMLInputElement("input", "o5", { type: "text", value: "" }), { rejectSynthetic: true, rejectAlways: true }),
+    o6: new HTMLInputElement("input", "o6", { type: "password" }),
+  };
+
+  const document = {
+    querySelector(sel) {
+      const m = sel.match(/data-octo-id="([^"]+)"/);
+      return m ? (els[m[1]] || null) : null;
+    },
+    querySelectorAll() { return []; }
+  };
+
+  class FakeEvent { constructor(type, init) { this.type = type; Object.assign(this, init || {}); } }
+  return {
+    els, document,
+    HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement,
+    Event: FakeEvent, InputEvent: FakeEvent, FocusEvent: FakeEvent, KeyboardEvent: FakeEvent,
+    CSS: { escape: (s) => String(s) }
+  };
+}
+
+(async () => {
+  // --- Part 1: Test VM Extension (background.js: domActionFn + handleCmd + CDP nativeFillTab fallback) ---
+  {
+    const dom = makeReactDom();
+    const cdpCalls = [];
+    let activeEl = null;
+    const origFocus = dom.els.o4.focus.bind(dom.els.o4);
+    Object.values(dom.els).forEach((el) => {
+      const f = el.focus.bind(el);
+      el.focus = () => { activeEl = el; f(); };
+    });
+
+    const sandbox = Object.assign({
+      URL, Set, Array, Object, String, Number, Boolean, JSON, Math, Date, RegExp, Error, Promise,
+      setTimeout, clearTimeout,
+      fetch: async () => ({ ok: false }),
+      chrome: {
+        alarms: { create() {}, onAlarm: { addListener() {} } },
+        runtime: { getURL: () => "", onStartup: { addListener() {} }, onInstalled: { addListener() {} } },
+        tabs: {
+          async query() { return [{ id: 1, active: true, url: "https://example.test/form", title: "Form" }]; },
+          async get() { return { id: 1, active: true, url: "https://example.test/form", title: "Form" }; }
+        },
+        scripting: {
+          async executeScript({ func, args = [] }) {
+            if (func.name === "domSnapshotFn") return [{ result: { url: "https://example.test/form", elements: [] } }];
+            return [{ result: func(...args) }];
+          }
+        },
+        debugger: {
+          async attach() { cdpCalls.push("attach"); },
+          async detach() { cdpCalls.push("detach"); },
+          async sendCommand(_dbg, method, params) {
+            cdpCalls.push(method);
+            if (method === "Input.insertText" && activeEl && activeEl._acceptCdpText) {
+              activeEl._acceptCdpText(params.text);
+            }
+          }
+        }
+      }
+    }, dom);
+    sandbox.window = sandbox;
+    // Strip trailing auto pollLoop() so it stays deterministic in VM
+    const cleanBg = vmBgCode.replace(/pollLoop\(\);\s*$/, "");
+    vm.runInNewContext(cleanBg + "\nCFG.allowlist=['example.test']; globalThis.__handleCmd = handleCmd;", sandbox);
+
+    // 1) React controlled <input> works via native prototype setter (no CDP needed)
+    const r1 = await sandbox.__handleCmd({ type: "fill", id: "o1", value: "Max Mustermann" });
+    assert.strictEqual(r1.ok, true, "React input fill must succeed: " + JSON.stringify(r1));
+    assert.strictEqual(r1.steps[0].actual, "Max Mustermann");
+    assert.strictEqual(dom.els.o1._nativeValue, "Max Mustermann");
+    assert.ok(dom.els.o1._events.includes("blur"), "Must dispatch blur for Formik validation");
+    assert.strictEqual(cdpCalls.length, 0, "Should not need CDP for standard React input");
+
+    // 2) React controlled <textarea>
+    const r2 = await sandbox.__handleCmd({ type: "fill", id: "o2", value: "Hallo Welt" });
+    assert.strictEqual(r2.ok, true);
+    assert.strictEqual(r2.steps[0].actual, "Hallo Welt");
+
+    // 3) React controlled <select> matched by visible option label ("Italia" -> "IT")
+    const r3 = await sandbox.__handleCmd({ type: "fill", id: "o3", value: "Italia" });
+    assert.strictEqual(r3.ok, true, "Select by label must succeed: " + JSON.stringify(r3));
+    assert.strictEqual(r3.steps[0].actual, "IT");
+
+    // 4) Masked phone input that reverts synthetic fill -> auto-fallback to CDP Input.insertText
+    const r4 = await sandbox.__handleCmd({ type: "fill", id: "o4", value: "3331234567" });
+    assert.strictEqual(r4.ok, true, "Masked phone input must succeed via CDP fallback: " + JSON.stringify(r4));
+    assert.strictEqual(r4.steps[0].native_filled, true);
+    assert.strictEqual(r4.steps[0].actual, "+39 3331234567");
+    assert.ok(cdpCalls.includes("Input.insertText"), "Must invoke CDP Input.insertText");
+
+    // 5) Stubborn rejecting input -> MUST return ok: false (NEVER blind ok: true!)
+    const r5 = await sandbox.__handleCmd({ type: "fill", id: "o5", value: "Rejected" });
+    assert.strictEqual(r5.ok, false, "Rejected field must NOT lie with ok:true");
+    assert.strictEqual(r5.steps[0].actual, "");
+    assert.strictEqual(r5.steps[0].mismatch, true);
+
+    // 6) Password field hard-blocked on both fill and native-fill
+    const r6 = await sandbox.__handleCmd({ type: "fill", id: "o6", value: "secret" });
+    assert.strictEqual(r6.ok, false);
+    assert.ok(r6.error.includes("Passwort"));
+    const r6n = await sandbox.__handleCmd({ type: "native-fill", id: "o6", value: "secret" });
+    assert.strictEqual(r6n.ok, false);
+    assert.ok(r6n.error.includes("Passwort"));
+  }
+
+  // --- Part 2: Test activeTab extension (agent_bridge.js) ---
+  {
+    const dom = makeReactDom();
+    let capturedCmd = null;
+    const sandbox = Object.assign({
+      Set, Array, Object, String, Number, Boolean, JSON, Math, Date, RegExp, Error, Promise,
+      setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
+      location: { href: "https://example.test/form", hostname: "example.test" },
+      chrome: { runtime: { sendMessage: (_m, cb) => cb({ ok: true, data: {} }) } }
+    }, dom);
+    sandbox.window = sandbox;
+    // Expose execSingle for direct behavioral verification
+    const instrumented = extAbCode.replace("window.__octoStartBridge =", "window.__execSingle = execSingle; window.__setCfg = (c) => { cfg = c; }; window.__octoStartBridge =");
+    vm.runInNewContext(instrumented, sandbox);
+    sandbox.__setCfg({ lockedHost: "example.test", mode: "auto" });
+
+    const a1 = await sandbox.__execSingle({ type: "fill", id: "o1", value: "Anna Test" });
+    assert.strictEqual(a1.ok, true, "agent_bridge React input must succeed");
+    assert.strictEqual(a1.actual, "Anna Test");
+
+    const a3 = await sandbox.__execSingle({ type: "fill", id: "o3", value: "Italia" });
+    assert.strictEqual(a3.ok, true, "agent_bridge select by label must succeed");
+    assert.strictEqual(a3.actual, "IT");
+
+    const a5 = await sandbox.__execSingle({ type: "fill", id: "o5", value: "Rejected" });
+    assert.strictEqual(a5.ok, false, "agent_bridge must fail loudly when React resets field");
+    assert.strictEqual(a5.mismatch, true);
+    assert.strictEqual(a5.actual, "");
+  }
+
+  console.log("ALL_ISSUE12_FILL_TESTS_OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = subprocess.run([node_bin, "-e", harness, str(vm_bg), str(ext_ab)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(res.returncode, 0, f"Issue #12 fill regression tests failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+        self.assertIn("ALL_ISSUE12_FILL_TESTS_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

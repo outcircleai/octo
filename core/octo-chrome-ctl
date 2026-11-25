@@ -92,7 +92,7 @@ def _send_and_wait(db: firestore.Client, sid: str, cmd: dict, timeout_s: float =
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Control Octo VM Chrome (24/7) or paired laptop Chrome tab")
-    ap.add_argument("cmd", choices=("status", "tabs", "open", "switch", "close", "snapshot", "click", "native-click", "native-click-text", "fill", "press", "scroll", "stop"))
+    ap.add_argument("cmd", choices=("status", "tabs", "open", "switch", "close", "snapshot", "click", "native-click", "native-click-text", "fill", "native-fill", "press", "scroll", "stop"))
     ap.add_argument("arg1", nargs="?", default="")
     ap.add_argument("arg2", nargs="?", default="")
     ap.add_argument("--tab", default="")
@@ -109,7 +109,7 @@ def main() -> int:
         payload["id"] = args.arg1
     elif args.cmd == "native-click-text":
         payload["text"] = args.arg1
-    elif args.cmd == "fill":
+    elif args.cmd in ("fill", "native-fill"):
         payload["id"] = args.arg1
         payload["value"] = args.arg2
     elif args.cmd == "press":

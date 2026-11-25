@@ -149,11 +149,18 @@ function domActionFn(actions, hardRxSource) {
       const el = findByOctoIdDeep(document, act.id);
       if (!el) return { ok: false, error: "Feld nicht gefunden: " + act.id, steps: results };
       const type = (el.getAttribute("type") || "").toLowerCase();
-      if (type === "password") return { ok: false, error: "Passwortfelder sind gesperrt", steps: results };
+      const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+      if (type === "password" || /cc-|password/.test(ac)) {
+        return { ok: false, error: "Passwortfelder sind gesperrt", password_blocked: true, steps: results };
+      }
+      el.scrollIntoView({ block: "center", behavior: "instant" });
       el.focus();
-      const val = String(act.value || "");
+      const val = String(act.value ?? "");
+      const tag = (el.tagName || "").toUpperCase();
+      const prevVal = el.isContentEditable ? String(el.innerText || el.textContent || "") : String(el.value ?? "");
+      let expected = val;
       if (el.isContentEditable) {
-        el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, data: val, inputType: "insertText" }));
+        try { el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, data: val, inputType: "insertText" })); } catch (_) {}
         try {
           const sel = window.getSelection();
           const range = document.createRange();
@@ -164,14 +171,67 @@ function domActionFn(actions, hardRxSource) {
         } catch (_) {
           el.innerText = val;
         }
-        el.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" }));
+        try { el.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" })); } catch (_) { el.dispatchEvent(new Event("input", { bubbles: true })); }
         el.dispatchEvent(new KeyboardEvent("keyup", { key: " ", bubbles: true }));
+        el.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
       } else {
-        el.value = val;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
+        let targetVal = val;
+        const isSelect = tag === "SELECT" || (typeof HTMLSelectElement !== "undefined" && el instanceof HTMLSelectElement);
+        if (isSelect && el.options) {
+          const opts = Array.from(el.options);
+          const exact = opts.find((o) => o.value === val);
+          if (!exact) {
+            const low = val.trim().toLowerCase();
+            const byLbl = opts.find((o) => String(o.text || o.label || "").trim().toLowerCase() === low)
+              || opts.find((o) => String(o.text || o.label || "").trim().toLowerCase().includes(low));
+            if (byLbl) targetVal = byLbl.value;
+          }
+          expected = targetVal;
+        }
+        const proto = isSelect
+          ? (typeof HTMLSelectElement !== "undefined" ? HTMLSelectElement.prototype : null)
+          : ((tag === "TEXTAREA" || (typeof HTMLTextAreaElement !== "undefined" && el instanceof HTMLTextAreaElement))
+            ? (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement.prototype : null)
+            : (typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : null));
+        const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+        if (desc && typeof desc.set === "function") {
+          desc.set.call(el, targetVal);
+        } else {
+          el.value = targetVal;
+        }
+        // Reset React 16-19 internal value tracker so onChange is guaranteed to fire
+        const tracker = el._valueTracker;
+        if (tracker && typeof tracker.setValue === "function") {
+          try { tracker.setValue(prevVal === targetVal ? "" : prevVal); } catch (_) {}
+        }
+        if (isSelect) {
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        } else {
+          let inpEv;
+          try { inpEv = new InputEvent("input", { bubbles: true, cancelable: true, data: targetVal, inputType: "insertText" }); }
+          catch (_) { inpEv = new Event("input", { bubbles: true }); }
+          el.dispatchEvent(inpEv);
+        }
         el.dispatchEvent(new Event("change", { bubbles: true }));
+        el.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
       }
-      results.push({ ok: true, filled: act.id });
+      const actual = el.isContentEditable ? String(el.innerText || el.textContent || "").trim() : String(el.value ?? "");
+      const normActual = actual.trim();
+      const normExpected = expected.trim();
+      const expDigits = normExpected.replace(/\D+/g, "");
+      const actDigits = normActual.replace(/\D+/g, "");
+      const digitsMatch = expDigits.length >= 4 && actDigits.length >= expDigits.length && actDigits.endsWith(expDigits);
+      const matched = actual === expected || normActual === normExpected || digitsMatch;
+      results.push({
+        ok: matched,
+        filled: act.id,
+        tag: tag.toLowerCase(),
+        actual,
+        expected,
+        prev: prevVal,
+        mismatch: !matched,
+        ...(matched ? {} : { warning: `Wert nicht übernommen (erwartet ${JSON.stringify(expected)}, aktuell ${JSON.stringify(actual)})` }),
+      });
     } else {
       return { ok: false, error: "Unbekannte DOM-Aktion: " + String(act.type), steps: results };
     }
@@ -250,6 +310,127 @@ async function nativeClickTab(tabId, target, byText) {
   return { ok: true, tab_id: tabId, steps: [{ native_clicked: info.label, x: info.x, y: info.y, ok: true }], snapshot: snap };
 }
 
+function domReadFieldFn(id, doBlur) {
+  function findDeep(root) {
+    const hit = root.querySelector(`[data-octo-id="${CSS.escape(String(id || ""))}"]`);
+    if (hit) return hit;
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot) {
+        const h = findDeep(el.shadowRoot);
+        if (h) return h;
+      }
+    }
+    return null;
+  }
+  const el = findDeep(document);
+  if (!el) return { ok: false, error: "Feld nicht gefunden: " + id };
+  const type = (el.getAttribute("type") || "").toLowerCase();
+  const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+  if (type === "password" || /cc-|password/.test(ac)) {
+    return { ok: false, error: "Passwortfelder sind gesperrt", password_blocked: true };
+  }
+  if (doBlur) {
+    try {
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      el.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+    } catch (_) {}
+  } else {
+    el.scrollIntoView({ block: "center", behavior: "instant" });
+    el.focus();
+  }
+  const r = el.getBoundingClientRect();
+  const tag = (el.tagName || "").toLowerCase();
+  const actual = el.isContentEditable ? String(el.innerText || el.textContent || "").trim() : String(el.value ?? "");
+  return {
+    ok: true,
+    tag,
+    isContentEditable: Boolean(el.isContentEditable),
+    actual,
+    x: Math.round(r.left + r.width / 2),
+    y: Math.round(r.top + r.height / 2),
+    visible: Boolean(r.width && r.height),
+  };
+}
+
+function fillValuesMatch(actual, expected, prevVal) {
+  const a = String(actual ?? "");
+  const e = String(expected ?? "");
+  if (a === e || a.trim() === e.trim()) return true;
+  const expDigits = e.replace(/\D+/g, "");
+  const actDigits = a.replace(/\D+/g, "");
+  if (expDigits.length >= 4 && actDigits.length >= expDigits.length && actDigits.endsWith(expDigits)) {
+    return true;
+  }
+  return false;
+}
+
+async function nativeFillTab(tabId, id, rawVal, prevVal) {
+  const val = String(rawVal ?? "");
+  const [{ result: info }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: domReadFieldFn,
+    args: [id, false],
+  });
+  if (!info || !info.ok) return info || { ok: false, error: "Feld-Suche fehlgeschlagen" };
+  if (info.tag === "select") {
+    return { ok: false, error: "native-fill unterstützt keine <select>-Felder", actual: info.actual, expected: val };
+  }
+  const dbg = { tabId };
+  let attached = false;
+  try {
+    await chrome.debugger.attach(dbg, "1.3");
+    attached = true;
+    if (info.visible) {
+      await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mouseMoved", x: info.x, y: info.y });
+      await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mousePressed", x: info.x, y: info.y, button: "left", clickCount: 1 });
+      await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mouseReleased", x: info.x, y: info.y, button: "left", clickCount: 1 });
+    }
+    // Select all (Ctrl+A) and clear existing content, then insert via native CDP Input.insertText
+    await chrome.debugger.sendCommand(dbg, "Input.dispatchKeyEvent", { type: "keyDown", modifiers: 2, key: "a", code: "KeyA", windowsVirtualKeyCode: 65 });
+    await chrome.debugger.sendCommand(dbg, "Input.dispatchKeyEvent", { type: "keyUp", modifiers: 2, key: "a", code: "KeyA", windowsVirtualKeyCode: 65 });
+    await chrome.debugger.sendCommand(dbg, "Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+    await chrome.debugger.sendCommand(dbg, "Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+    if (val) {
+      await chrome.debugger.sendCommand(dbg, "Input.insertText", { text: val });
+    }
+  } finally {
+    if (attached) {
+      try { await chrome.debugger.detach(dbg); } catch (_) {}
+    }
+  }
+  await new Promise((r) => setTimeout(r, 120));
+  const [{ result: afterBlur }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: domReadFieldFn,
+    args: [id, true],
+  });
+  await new Promise((r) => setTimeout(r, 150));
+  const [{ result: check }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: domReadFieldFn,
+    args: [id, false],
+  });
+  const actual = check && check.ok ? check.actual : (afterBlur && afterBlur.actual) || "";
+  const matched = fillValuesMatch(actual, val, prevVal !== undefined ? prevVal : info.actual);
+  const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId }, func: domSnapshotFn });
+  const step = {
+    ok: matched,
+    filled: id,
+    native_filled: true,
+    actual,
+    expected: val,
+    mismatch: !matched,
+    ...(matched ? {} : { warning: `Wert nach CDP-Eingabe nicht übernommen (erwartet ${JSON.stringify(val)}, aktuell ${JSON.stringify(actual)})` }),
+  };
+  return {
+    ok: matched,
+    ...(matched ? {} : { error: step.warning }),
+    tab_id: tabId,
+    steps: [step],
+    snapshot: snap,
+  };
+}
+
 async function resolveTab(tabId) {
   if (tabId) {
     try { return await chrome.tabs.get(Number(tabId)); } catch (_) {}
@@ -308,6 +489,9 @@ async function handleCmd(cmd) {
   if (t === "native-click-text") {
     return await nativeClickTab(tab.id, cmd.text || cmd.id, true);
   }
+  if (t === "native-fill") {
+    return await nativeFillTab(tab.id, cmd.id, cmd.value);
+  }
 
   const knownDom = new Set(["batch", "click", "fill", "press", "scroll"]);
   if (!knownDom.has(t)) {
@@ -320,6 +504,40 @@ async function handleCmd(cmd) {
     args: [actions, HARD_BOUNDARY_RX.source],
   });
   await new Promise((r) => setTimeout(r, 250));
+
+  // Post-render verification for fill steps (catches React/Formik async re-render resets)
+  if (result && result.ok && Array.isArray(result.steps)) {
+    for (let i = 0; i < result.steps.length; i++) {
+      const st = result.steps[i];
+      if (!st || !st.filled) continue;
+      const [{ result: post }] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: domReadFieldFn,
+        args: [st.filled, false],
+      });
+      if (post && post.ok) {
+        st.actual = post.actual;
+        const okNow = fillValuesMatch(post.actual, st.expected, st.prev);
+        st.ok = okNow;
+        st.mismatch = !okNow;
+        if (!okNow) {
+          st.warning = `Wert nach Render zurückgesetzt (erwartet ${JSON.stringify(st.expected)}, aktuell ${JSON.stringify(post.actual)})`;
+        }
+      }
+    }
+    // For single fill: automatically retry stubborn/masked React fields via native CDP Input.insertText
+    if (t === "fill" && result.steps.length === 1 && result.steps[0].mismatch && result.steps[0].tag !== "select") {
+      try {
+        return await nativeFillTab(tab.id, cmd.id, cmd.value, result.steps[0].prev);
+      } catch (_) {}
+    }
+    const badFill = result.steps.find((s) => s && s.filled && s.mismatch);
+    if (badFill) {
+      result.ok = false;
+      result.error = badFill.warning || `Feld ${badFill.filled} hat den Wert nicht übernommen`;
+    }
+  }
+
   const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: domSnapshotFn });
   return { ...result, tab_id: tab.id, snapshot: snap };
 }
