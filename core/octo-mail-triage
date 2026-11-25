@@ -171,36 +171,38 @@ def collect_seen_message_ids(
 
 
 def collect_active_board_mail_ids(store_bin: str) -> set[str]:
-    """Return Gmail message IDs that currently have an OPEN board card or an active SNOOZE."""
+    """Return Gmail message IDs that currently have an OPEN board card or an active SNOOZE.
+
+    Fail-closed on `meldungen` store errors so a transient Firestore outage never spawns duplicate cards.
+    """
     active: set[str] = set()
     for col, status_ok in (("meldungen", "offen"), ("queue", "scheduled")):
-        try:
-            r = subprocess.run([store_bin, "list", col], capture_output=True, text=True, timeout=15, check=False)
-            if r.returncode != 0:
-                continue
-            for line in (r.stdout or "").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    doc = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(doc, dict) or str(doc.get("status") or "").lower() != status_ok:
-                    continue
-                cid = str(doc.get("id") or "")
-                if col == "meldungen" and cid.startswith("mail-train-"):
-                    active.add(cid.removeprefix("mail-train-"))
-                    for extra in (doc.get("covered_message_ids") or []):
-                        if isinstance(extra, str) and extra.strip():
-                            active.add(extra.strip())
-                elif col == "queue" and doc.get("type") == "snooze_reminder":
-                    pl = doc.get("payload") if isinstance(doc.get("payload"), dict) else {}
-                    scid = str(pl.get("card_id") or "")
-                    if scid.startswith("mail-train-"):
-                        active.add(scid.removeprefix("mail-train-"))
-        except Exception:
+        r = subprocess.run([store_bin, "list", col], capture_output=True, text=True, timeout=15, check=False)
+        if r.returncode != 0:
+            if col == "meldungen":
+                raise RuntimeError(f"octo-store list {col} failed rc={r.returncode}: {(r.stderr or '').strip()[:120]}")
             continue
+        for line in (r.stdout or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                doc = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(doc, dict) or str(doc.get("status") or "").lower() != status_ok:
+                continue
+            cid = str(doc.get("id") or "")
+            if col == "meldungen" and cid.startswith("mail-train-"):
+                active.add(cid.removeprefix("mail-train-"))
+                for extra in (doc.get("covered_message_ids") or []):
+                    if isinstance(extra, str) and extra.strip():
+                        active.add(extra.strip())
+            elif col == "queue" and doc.get("type") == "snooze_reminder":
+                pl = doc.get("payload") if isinstance(doc.get("payload"), dict) else {}
+                scid = str(pl.get("card_id") or "")
+                if scid.startswith("mail-train-"):
+                    active.add(scid.removeprefix("mail-train-"))
     return active
 
 
@@ -815,7 +817,12 @@ def main() -> int:
             write_status(paths["status_path"], False, f"Ungültiges JSON von octo-mail: {exc}")
         return 1
 
-    active_board_ids = collect_active_board_mail_ids(store_bin)
+    try:
+        active_board_ids = collect_active_board_mail_ids(store_bin)
+    except Exception as exc:
+        if not args.dry_run:
+            write_status(paths["status_path"], False, f"Board-Store nicht lesbar (fail-closed): {exc}")
+        return 1
     seen_ids = collect_seen_message_ids(
         paths["pending_dir"], paths["sent_dir"],
         resurface_after_sec=RESURFACE_AFTER_SEC,

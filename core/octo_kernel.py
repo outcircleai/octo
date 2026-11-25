@@ -105,7 +105,7 @@ def decide(
     3. `self_heal` OR (`reversible` with explicit owner-confirmed rule) -> AUTO from click #1
     4. Everything else -> 1-click CARD
     """
-    if is_stopped(stops or set(), scope or job_key):
+    if is_stopped(stops or set(), scope or job_key) or is_stopped(stops or set(), job_key):
         return Decision("DENY", f"emergency_stop:{scope or job_key}")
     ac = (action_class or "external").strip().lower()
     if ac not in VALID_ACTION_CLASSES:

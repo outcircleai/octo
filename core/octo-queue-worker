@@ -1065,13 +1065,45 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 is_clean_ok = decision not in REJECT_CHOICES
                 update_autonomy(job_key, approved=is_clean_ok, has_correction=bool(owner_note))
             upd = _with_trace("checking", f"Resumed ({decision})" + (f": {owner_note[:60]}" if owner_note else ""), {
-                "status": "watching", "consecutive_errors": 0, "async_heal_waits": 0, "last_owner_decision": decision,
-                "owner_direction": owner_note, "next_check_at": resume_at, "resumed_at": now,
+                "status": "watching", "consecutive_errors": 0, "consecutive_work_errors": 0, "async_heal_waits": 0,
+                "last_owner_decision": decision, "owner_direction": owner_note, "next_check_at": resume_at,
+                "resumed_at": now, "last_outcome_changed_at": now,
             })
             tafel("update", f"queue/{qid}", json.dumps(upd, ensure_ascii=False))
             LEDGER.append_event("goal_resumed", {"goal_id": qid, "decision": decision, "has_note": bool(owner_note)})
             log_feedback(f"GOAL RESUMED [{qid}] ({decision}, next={resume_at})")
             return True
+
+        # Keep scheduled work.py running even while waiting_for_owner so an open card never starves the goal.
+        work_every_w = int(q.get("work_every_min") or 0)
+        next_work_w = str(q.get("next_work_at") or "")
+        work_due_w = (work_every_w > 0) and ((not next_work_w) or (now >= next_work_w))
+        if work_due_w:
+            slug_w = qid.removeprefix("goal-")
+            work_py_w = OCTO_HOME / "goals" / job_key / "work.py"
+            if not work_py_w.is_file() and slug_w:
+                cand_w = OCTO_HOME / "goals" / slug_w / "work.py"
+                if cand_w.is_file():
+                    work_py_w = cand_w
+            if work_py_w.is_file():
+                next_w_ts = (datetime.now(timezone.utc) + timedelta(minutes=max(5, work_every_w))).strftime("%Y-%m-%dT%H:%M:%SZ")
+                work_env_w = {**ENV, "OCTO_GOAL_ID": qid, "OCTO_GOAL_JOB_KEY": job_key}
+                if q.get("owner_direction"):
+                    work_env_w["OCTO_OWNER_DIRECTION"] = str(q["owner_direction"])[:500]
+                w_rc_w, w_msg_w = 0, ""
+                try:
+                    wr_w = subprocess.run([sys.executable, str(work_py_w)], shell=False, env=work_env_w, capture_output=True, text=True, timeout=300, check=False)
+                    w_rc_w = wr_w.returncode
+                    w_msg_w = ((wr_w.stdout or "") + " " + (wr_w.stderr or "")).strip()[:160]
+                except Exception as exc_w:
+                    w_rc_w, w_msg_w = 1, f"work.py error: {exc_w}"[:160]
+                w_errs_w = 0 if w_rc_w in (0, 4) else (int(q.get("consecutive_work_errors") or 0) + 1)
+                tafel("update", f"queue/{qid}", json.dumps({
+                    "last_work_at": now, "next_work_at": next_w_ts,
+                    "last_work_rc": w_rc_w, "consecutive_work_errors": w_errs_w,
+                    "last_work_summary": w_msg_w or f"rc={w_rc_w}",
+                }, ensure_ascii=False))
+                log_feedback(f"GOAL WORK (while waiting) [{qid}] rc={w_rc_w} -> {w_msg_w[:120]}")
 
         # Auto-resolve error escalations: never stay frozen forever if the underlying condition healed.
         is_err_esc = (str(q.get("phase") or "") == "escalated" or int(q.get("last_rc") or 0) == 1)
@@ -1148,19 +1180,37 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
     # One-Truth Queue Processor Loop: run goal's own work.py when scheduled (work_every_min)
     work_py = _find_goal_script("work.py")
     work_updates: dict = {}
+    work_failed_msg = ""
     if work_due and work_py.is_file():
         next_w_ts = (datetime.now(timezone.utc) + timedelta(minutes=max(5, work_every_min))).strftime("%Y-%m-%dT%H:%M:%SZ")
         work_updates = {"last_work_at": now, "next_work_at": next_w_ts}
         work_env = {**run_env, "OCTO_GOAL_ID": qid, "OCTO_GOAL_JOB_KEY": job_key}
+        work_rc_holder = [0]
 
         def _do_scheduled_work() -> str:
-            wr = subprocess.run([sys.executable, str(work_py)], shell=False, env=work_env, capture_output=True, text=True, timeout=180, check=False)
-            out_w = ((wr.stdout or "") + " " + (wr.stderr or "")).strip()[:180]
-            if wr.returncode == 0:
+            import signal as _sig
+            proc = subprocess.Popen(
+                [sys.executable, str(work_py)],
+                shell=False, env=work_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, start_new_session=True,
+            )
+            try:
+                out_s, err_s = proc.communicate(timeout=300)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, _sig.SIGTERM)
+                except OSError:
+                    proc.kill()
+                out_s, err_s = proc.communicate(timeout=10)
+                work_rc_holder[0] = 124
+                raise RuntimeError("work.py timed out after 300s")
+            work_rc_holder[0] = proc.returncode
+            out_w = ((out_s or "") + " " + (err_s or "")).strip()[:180]
+            if proc.returncode == 0:
                 return out_w or "work_ok"
-            if wr.returncode == 4:
+            if proc.returncode == 4:
                 return f"ASYNC:{out_w or 'async_work_running'}"
-            raise RuntimeError(f"work.py rc={wr.returncode}: {out_w[:140]}")
+            raise RuntimeError(f"work.py rc={proc.returncode}: {out_w[:140]}")
 
         try:
             wst, wout = octo_kernel.execute_effect(
@@ -1168,6 +1218,9 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, _do_scheduled_work,
                 scope=arm.lower(), owner_approved=False, has_explicit_rule=True, meta={"goal_id": qid, "mode": "scheduled"},
             )
+            work_updates["last_work_rc"] = work_rc_holder[0]
+            work_updates["consecutive_work_errors"] = 0
+            work_updates["last_work_summary"] = str(wout)[:180]
             prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work({wst}): {str(wout)[:110]}"}])[-19:]
             log_feedback(f"GOAL WORK [{qid}] {wst} -> {str(wout)[:140]}")
             if wst == "EXECUTED" and str(wout).startswith("ASYNC:"):
@@ -1179,8 +1232,14 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 }), ensure_ascii=False))
                 return True
         except Exception as exc:
+            w_errs = int(q.get("consecutive_work_errors") or 0) + 1
+            work_updates["last_work_rc"] = work_rc_holder[0] or 1
+            work_updates["consecutive_work_errors"] = w_errs
+            work_updates["last_work_summary"] = str(exc)[:180]
+            if w_errs >= max_retries:
+                work_failed_msg = f"work.py fehlgeschlagen ({w_errs}x in Folge): {str(exc)[:140]}"
             prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work.py error: {exc}"[:140]}])[-19:]
-            log_feedback(f"GOAL WORK ERR [{qid}]: {exc}")
+            log_feedback(f"GOAL WORK ERR [{qid}] ({w_errs}x): {exc}")
 
     def _run_verifier() -> tuple[int, str]:
         try:
@@ -1275,6 +1334,12 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                     summary = (lines[0] if lines else f"rc={rc}")[:220]
             except Exception as exc:
                 prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work.py error: {exc}"[:140]}])[-19:]
+                log_feedback(f"GOAL WORK ERR [{qid}] (rc=2): {exc}")
+
+    if work_failed_msg and rc == 3:
+        rc = 1
+        summary = work_failed_msg[:220]
+        out_full = work_failed_msg
 
     if rc == 0:
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("done", summary, {
@@ -1355,7 +1420,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 "knoepfe": ["ok", "skip"], "warum": "Einmalige Freigabe oder Hinweis für den nächsten Schritt nötig",
                 "haengt_daran": f"Setzt Ziel {qid} danach selbstständig fort",
                 "button_actions": {
-                    "ok": {"type": "run_check", "arm": arm, "task": f"Goal {qid} ({goal_txt[:60]}) prüfen & Lücke beheben: {summary[:140]}"},
+                    "ok": {"type": "resume_goal", "goal_id": qid},
                     "skip": {"type": "dismiss"},
                 },
             },
