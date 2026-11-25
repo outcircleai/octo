@@ -34,23 +34,19 @@ def _load_local_rules() -> list[tuple[str, re.Pattern]]:
 
 class TestOssClean(unittest.TestCase):
     def test_zero_private_leaks_in_core(self):
+        import subprocess
         rules = _load_local_rules()
+        tracked = subprocess.check_output(
+            ["git", "-C", str(REPO), "ls-files", "board/", "core/", "modules/", "config/"],
+            text=True,
+        ).splitlines()
         targets = [
-            REPO / "board/app.py",
-            REPO / "board/mod_meeting.py",
-            REPO / "board/static/stt.js",
-            REPO / "config/octo.example.json",
-            *sorted(
-                p for p in (REPO / "board/static").glob("*.html")
-                if p.name != "index.html"
-            ),
-            *sorted(
-                p for p in (REPO / "core").glob("octo-*")
-                if p.name != "octo-guard"
-            ),
-            *sorted((REPO / "modules/meeting").glob("*.py")),
+            REPO / f for f in tracked
+            if f not in ("core/octo-guard",)
+            and not f.endswith((".png", ".ico", ".zip", ".webmanifest"))
+            and (REPO / f).is_file()
         ]
-        self.assertGreaterEqual(len(targets), 7, "Expected core scripts to be present in repo")
+        self.assertGreaterEqual(len(targets), 15, "Expected core scripts to be present in repo")
         leaks = []
         for path in targets:
             txt = path.read_text(encoding="utf-8")

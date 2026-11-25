@@ -18,14 +18,11 @@ from datetime import datetime, timezone
 from flask import Flask, abort, jsonify, make_response, redirect, request, send_from_directory
 from google.cloud import firestore, storage
 
-import actions
 import canonical
-import exec_grant
 import readcache
 
 app = Flask(__name__)
 CACHE = readcache.ReadCache()   # short-lived answers for the page's polling reads; any write through this API clears it
-CARDS = readcache.OpenFirst()   # the cards list: open cards read often, the whole collection seldom (see readcache.OpenFirst)
 CARDS_MAX = 5000                # cards sent to the page at most (was 500 without an order: older cards would have gone missing unseen); an archive view is the next step
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 SECRET = os.environ["SESSION_SECRET"].encode()
@@ -172,6 +169,13 @@ def logout():
 
 
 @app.before_request
+def _same_origin(origin, fwd_proto, scheme, host):
+    if not origin or not host:
+        return False
+    proto = (fwd_proto or scheme or "https").split(",")[0].strip().lower()
+    return origin.rstrip("/").lower() == f"{proto}://{host.strip().lower()}"
+
+
 def _csrf_same_origin():
     """Uniform same-origin CSRF protection for ALL mutating /api/* routes (simple, zero missed endpoints)."""
     # Token-authenticated Chrome Bridge poll route uses X-Octo-Ext-Token (no cookies!)
@@ -180,11 +184,12 @@ def _csrf_same_origin():
     if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.path.startswith("/api/"):
         origin = request.headers.get("Origin")
         if origin:
-            if not exec_grant.same_origin(origin, request.headers.get("X-Forwarded-Proto"), request.scheme, request.host):
+            if not _same_origin(origin, request.headers.get("X-Forwarded-Proto"), request.scheme, request.host):
                 return jsonify(error="wrong origin"), 403
         elif request.cookies.get(COOKIE) and request.path != "/api/login":
             ref = request.headers.get("Referer", "")
-            if not ref or not exec_grant.same_origin(ref.split("/", 3)[:3] and "/".join(ref.split("/", 3)[:3]), request.headers.get("X-Forwarded-Proto"), request.scheme, request.host):
+            ref_origin = "/".join(ref.split("/", 3)[:3]) if ref.startswith(("http://", "https://")) else ""
+            if not ref_origin or not _same_origin(ref_origin, request.headers.get("X-Forwarded-Proto"), request.scheme, request.host):
                 return jsonify(error="missing origin"), 403
 
 
@@ -204,47 +209,6 @@ def clean(path):
     if parts[0] in PROTECTED:
         abort(403)
     return parts
-
-
-@app.route("/api/exec/grant", methods=["POST"])
-def api_exec_grant():
-    """Relays the owner's passkey approval (made on the owner's device) to the execution service; signs nothing itself."""
-    need_auth()
-    if not request.is_json: return jsonify(error="application/json required"), 415
-    origin = request.headers.get("Origin")
-    if not exec_grant.same_origin(origin, request.headers.get("X-Forwarded-Proto"), request.scheme, request.host): return jsonify(error="wrong origin"), 403
-    body = request.get_json(force=True, silent=True) or {}
-    rid = str(body.get("id") or "")
-    snap = db.document("meldungen/" + rid).get() if exec_grant.ID_RE.match(rid) else None
-    try:
-        grant, nonce = exec_grant.create_grant(rid=rid, doc=snap.to_dict() if snap is not None and snap.exists else None, body=body,
-                                               email=authed(), allowed=ALLOWED)
-    except exec_grant.GrantError as e:
-        return jsonify(error=e.msg), e.code
-    db.document(f"exec_grants/{rid}-{nonce[:12]}").set(grant)
-    db.document("meldungen/" + rid).update({"ausfuehren.status": "angefordert"})
-    return jsonify(ok=True)
-
-
-RATE = actions.Rate()
-
-
-@app.route("/api/aktion", methods=["POST"])
-def api_aktion():
-    """The owner's actions from board views (board/actions.py)."""
-    body = request.get_json(force=True, silent=True) if request.is_json and (request.content_length or 0) <= actions.MAX_BODY else None
-    card = None
-    if isinstance(body, dict) and body.get("aktion") == "fall" and authed() and isinstance(body.get("karte"), str) and actions.KARTE.match(body["karte"]):
-        snap = db.document("meldungen/" + body["karte"]).get(); card = snap.to_dict() if snap.exists else None
-    now = datetime.now(timezone.utc)
-    code, answer, doc, upd = actions.handle(authed(), ALLOWED, request.headers.get("Origin"), request.headers.get("X-Forwarded-Proto"), request.scheme, request.host,
-                                            request.content_length, request.is_json, body, now.timestamp(), now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z", RATE, card)
-    if code != 200: return jsonify(answer), code
-    if upd is not None:
-        try: db.document("meldungen/" + body["karte"]).update(upd, option=db.write_option(last_update_time=snap.update_time))
-        except Exception: return jsonify(error="this card changed meanwhile"), 409
-    db.document("owner_aktionen/" + doc[0]).create(doc[1])
-    return jsonify(answer)
 
 
 def owner_note(body):
@@ -312,10 +276,6 @@ def api_doc(doc):
             hit = pack({"exists": s.exists, "data": s.to_dict() if s.exists else None})
             CACHE.put(key, hit, readcache.ttl_for("d/" + "/".join(parts)))
         return polled(*hit)
-    if request.method in ("PUT", "PATCH", "DELETE"):
-        origin = request.headers.get("Origin")
-        if origin and not exec_grant.same_origin(origin, request.headers.get("X-Forwarded-Proto"), request.scheme, request.host):
-            abort(403)
     if parts[0] in ("karten", "freigaben") or (parts[0] == "system" and len(parts) >= 2 and parts[1] in ("chat_sessions", "autonomy", "ledger")):          # not from the browser: signed core Karten, Freigaben, autonomy state and agent session IDs come from the VM CLI only.
         abort(403)
     if request.method == "DELETE":
@@ -354,9 +314,6 @@ def api_chat_ask():
     """Write owner's chat message (with optional card context, model/effort, thread_id & image attachments)
     straight to Firestore `chat/`. Answered in real time by the runner-agnostic `octo-chat-daemon`."""
     need_auth()
-    origin = request.headers.get("Origin")
-    if origin and not exec_grant.same_origin(origin, request.headers.get("X-Forwarded-Proto"), request.scheme, request.host):
-        return jsonify(error="wrong origin"), 403
     body = request.get_json(force=True, silent=True) or {}
     frage = str(body.get("frage") or "").strip()
     if not frage:
@@ -870,24 +827,6 @@ def stt_diag():
     return jsonify(ok=True)
 
 
-@app.route("/api/tts", methods=["POST"])
-def tts():
-    """Text to speech (Deepgram Aura); the key stays on the server, text is limited to 700 characters."""
-    need_auth()
-    key = os.environ.get("DEEPGRAM_API_KEY", "")
-    text = str((request.get_json(force=True, silent=True) or {}).get("text", ""))[:700].strip()
-    if not key or not text:
-        abort(400)
-    import requests
-    r = requests.post("https://api.deepgram.com/v1/speak?model=" + os.environ.get("TTS_VOICE", "aura-2-julius-de") + "&encoding=mp3&mip_opt_out=true",
-                      headers={"Authorization": "Token " + key, "Content-Type": "application/json"}, json={"text": text}, timeout=30)
-    if r.status_code != 200:
-        abort(502)
-    resp = make_response(r.content)
-    resp.headers["Content-Type"] = "audio/mpeg"
-    return resp
-
-
 @app.route("/api/blob/<path:name>")
 def api_blob(name):
     need_auth()
@@ -1006,20 +945,6 @@ def index():
         return LOGIN % (GBTN % CLIENT_ID if CLIENT_ID else "<p>Google login is not set up yet.</p>")
     r = send_from_directory(ROOT, "board.html")
     r.headers["X-Octo-Page"] = "1"
-    return r
-
-
-@app.route("/review/<slug>")
-def review_page(slug):
-    if not authed():
-        return LOGIN % (GBTN % CLIENT_ID if CLIENT_ID else "<p>Google login is not set up yet.</p>")
-    if not slug or not all(c.isalnum() or c in "-_" for c in slug):
-        abort(404)
-    rev_dir = os.path.join(os.path.dirname(ROOT), "private_reviews")
-    if not os.path.isfile(os.path.join(rev_dir, f"{slug}.html")):
-        abort(404)
-    r = send_from_directory(rev_dir, f"{slug}.html")
-    r.headers["X-Robots-Tag"] = "noindex, nofollow"
     return r
 
 
