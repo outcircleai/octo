@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
   <title>Octo Live-Companion</title>
   <script src="/mermaid.min.js"></script>
+  <script src="/stt.js"></script>
   <style>
     :root {
       --bg: #f8f9fa; --card: #ffffff; --ink: #111827; --muted: #6b7280;
@@ -358,7 +359,7 @@
     let isPaused = false, accessScope = "private", scopeLocked = false, sketchEnabled = true;
     let currentLiveMode = "idle"; // idle | listen | sketch | talk
     let micActive = false, screenActive = false, copilotActive = false;
-    let dgWs = null, mediaRecorder = null, kaTimer = null, mediaStream = null, screenStream = null, wakeLock = null;
+    let sttSession = null, mediaStream = null, screenStream = null, wakeLock = null;
     let copilotWs = null, copilotInCtx = null, copilotOutCtx = null, copilotKa = null, copilotNextPlay = 0, copilotSources = [];
     let screenTimer = null, lastThumb = null;
     let usageTimer = null, usageLastTs = 0, usageKind = "";
@@ -567,46 +568,53 @@
     });
 
     async function startDeepgramFromStream(stream) {
-      const tr = await fetch("/api/dg-token", {method: "POST", credentials: "same-origin"});
-      if (!tr.ok) throw new Error("Deepgram Token fehlgeschlagen (" + tr.status + ")");
-      const { token: dgTok } = await tr.json();
-
-      const keyterms = ["Octo", "ROI", "API", "Agent", "Prompt"]
-        .map(k => "&keyterm=" + encodeURIComponent(k)).join("");
-      const wsUrl = "wss://api.eu.deepgram.com/v1/listen?model=nova-3&language=multi&diarize=true&smart_format=true&interim_results=true&endpointing=1200&mip_opt_out=true" + keyterms;
-      dgWs = new WebSocket(wsUrl, ["bearer", dgTok]);
-
-      dgWs.onopen = () => {
-        setStatus("🎙️ Live-Stream aktiv (Sprecher-Trennung an)");
-        kaTimer = setInterval(() => {
-          try { if (dgWs && dgWs.readyState === 1) dgWs.send(JSON.stringify({type: "KeepAlive"})); } catch (_) {}
-        }, 5000);
-        mediaRecorder = new MediaRecorder(stream);
-        mediaRecorder.ondataavailable = (e) => {
-          if (!isPaused && e.data && e.data.size > 0 && dgWs && dgWs.readyState === 1) {
-            dgWs.send(e.data);
-          }
-        };
-        mediaRecorder.start(250);
-      };
-
-      dgWs.onmessage = async (ev) => {
-        try {
-          const msg = JSON.parse(ev.data);
-          const alt = ((msg.channel || {}).alternatives || [{}])[0] || {};
-          const txt = (alt.transcript || "").trim();
+      if (!window.OctoSTT) throw new Error("OctoSTT (/stt.js) nicht geladen");
+      if (sttSession) { try { sttSession.stop(); } catch (_) {} sttSession = null; }
+      const cur = window.OctoSTT.createSession({
+        tokenUrl: "/api/dg-token",
+        stream,
+        isPaused: () => isPaused,
+        maxReconnects: 3,
+        params: {
+          model: "nova-3",
+          language: "multi",
+          diarize: "true",
+          smart_format: "true",
+          interim_results: "true",
+          endpointing: "1200",
+          mip_opt_out: "true",
+          keyterm: ["Octo", "ROI", "API", "Agent", "Prompt"]
+        },
+        onTranscript: async ({ text, isFinal, raw }) => {
+          if (cur !== sttSession) return;
+          const alt = ((raw && raw.channel && raw.channel.alternatives) || [{}])[0] || {};
+          const txt = String(text || "").trim();
           const spk = (Array.isArray(alt.words) && alt.words.length && alt.words[0].speaker !== undefined)
             ? `[S${alt.words[0].speaker}] ` : "";
-          if (msg.type === "Results" && txt) {
-            document.getElementById("live-heard").textContent = (msg.is_final ? "✓ " : "… ") + spk + txt;
-            if (msg.is_final) await postInbox({type: "transcript", text: spk + txt});
+          if (txt) {
+            document.getElementById("live-heard").textContent = (isFinal ? "✓ " : "… ") + spk + txt;
+            if (isFinal) await postInbox({type: "transcript", text: spk + txt});
           }
-        } catch (_) {}
-      };
-      dgWs.onerror = () => setStatus("Deepgram WebSocket-Fehler — prüfe Verbindung.");
-      dgWs.onclose = (ev) => {
-        if (micActive || screenActive) setStatus(`Stream getrennt (Code ${ev.code}) — bitte neu starten.`);
-      };
+        },
+        onState: (st, d) => {
+          if (cur !== sttSession) return;
+          const info = d || {};
+          if (st === "listening") {
+            setStatus("🎙️ Live-Stream aktiv (Sprecher-Trennung an)");
+          } else if (st === "warn") {
+            setStatus(`⚠️ Audio-Hinweis: ${info.reason || info.code || "prüfe Mikrofon"}`);
+          } else if (st === "reconnecting") {
+            setStatus(`⚠️ Stream unterbrochen (${info.reason || info.code}) — verbinde neu (${info.attempt}/${info.max})…`);
+          } else if (st === "error") {
+            if (micActive || screenActive) {
+              setStatus(`🔴 Stream abgebrochen (${info.reason || info.code}) — bitte neu starten.`);
+              window.OctoSTT.beepAlert();
+            }
+          }
+        }
+      });
+      sttSession = cur;
+      cur.start();
     }
 
     function buildCopilotPrompt() {
@@ -946,8 +954,8 @@
         const chk = document.getElementById("chk-sketch");
         if (chk) chk.checked = wantSketch;
         sendControl("set_sketch", wantSketch ? "1" : "0");
-        // Seamless switch between listen <-> sketch without dropping Deepgram EU STT!
-        if (micActive && dgWs && dgWs.readyState === 1) {
+        // Seamless switch between listen <-> sketch without dropping Deepgram STT!
+        if (micActive && sttSession && sttSession.isActive()) {
           currentLiveMode = mode;
           updateModeButtons();
           setStatus(wantSketch ? "📐 Live: Zuhören + Sketch & Fragen (Neon Medium)" : "👂 Live: Zuhören + Analyse, Fragen & Board (Neon Medium)");
@@ -971,14 +979,12 @@
       micActive = false; screenActive = false; copilotActive = false;
       currentLiveMode = "idle";
       if (screenTimer) { clearInterval(screenTimer); screenTimer = null; }
-      if (kaTimer) { clearInterval(kaTimer); kaTimer = null; }
       if (copilotKa) { clearInterval(copilotKa); copilotKa = null; }
       clearCopilotPlayback();
       if (copilotWs) { try { copilotWs.close(); } catch (_) {} copilotWs = null; }
       if (copilotInCtx) { try { copilotInCtx.close(); } catch (_) {} copilotInCtx = null; }
       if (copilotOutCtx) { try { copilotOutCtx.close(); } catch (_) {} copilotOutCtx = null; }
-      if (mediaRecorder) { try { mediaRecorder.stop(); } catch (_) {} mediaRecorder = null; }
-      if (dgWs) { try { dgWs.close(); } catch (_) {} dgWs = null; }
+      if (sttSession) { try { sttSession.stop(); } catch (_) {} sttSession = null; }
       if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
       if (screenStream) { screenStream.getTracks().forEach(t => t.stop()); screenStream = null; }
       if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }

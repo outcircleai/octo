@@ -689,10 +689,12 @@ body.tippt .wrap[data-tab="heute"] .stats, body.tippt .wrap[data-tab="heute"] #b
         async function stop() {
           aktiv = false;
           b.setAttribute("aria-pressed", "false"); b.textContent = "🎤";
+          const w = ws;
+          if (w && w.ka) { clearInterval(w.ka); w.ka = null; }
           try { if (rec && rec.state !== "inactive") rec.stop(); } catch (e) {}
           if (strom) strom.getTracks().forEach((t) => t.stop());
-          try { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "CloseStream" })); } catch (e) {}
-          const w = ws; setTimeout(() => { try { w && w.close(); } catch (e) {} }, 1200); ws = rec = strom = null;
+          try { if (w && w.readyState === 1) w.send(JSON.stringify({ type: "CloseStream" })); } catch (e) {}
+          setTimeout(() => { try { w && w.close(); } catch (e) {} }, 1200); ws = rec = strom = null;
         }
         const ende = () => { if (ws) stop(); fest = ""; basis = ""; };
         sendBtn.addEventListener("click", ende, true);
@@ -732,7 +734,7 @@ body.tippt .wrap[data-tab="heute"] .stats, body.tippt .wrap[data-tab="heute"] #b
               if (modeFrei && d.speech_final && fest.trim()) sendeFrei();
             };
             ws.onerror = () => { info.textContent = "Dictation interrupted."; };
-            ws.onclose = () => { clearInterval(ws && ws.ka); if (ws && aktiv) { const hatText = !!fest.trim(); if (modeFrei && hatText) { sendeFrei(); } else { stop(); if (modeFrei) setTimeout(startMic, 800); else info.textContent = hatText ? "Dictation done – check and send." : info.textContent; } } };
+            ws.onclose = (ev) => { const w = ws; if (w && w.ka) { clearInterval(w.ka); w.ka = null; } if (w && aktiv) { const hatText = !!fest.trim(); const code = ev && ev.code ? ev.code : 1006; if (modeFrei && hatText) { sendeFrei(); } else { stop(); if (modeFrei) setTimeout(startMic, 800); else info.textContent = code !== 1000 ? ("Dictation interrupted (Code " + code + ").") : (hatText ? "Dictation done – check and send." : info.textContent); } } };
           } catch (err) { info.textContent = "Microphone not available: " + (err && err.message || err); stop(); }
         }
         b.addEventListener("click", () => { if (ws) { stop(); return; } startMic(); });

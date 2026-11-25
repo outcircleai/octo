@@ -6,6 +6,7 @@
 <meta name="theme-color" content="#f5f4f0">
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Octo. BOARD</title>
+<script src="/stt.js"></script>
 <style>
 :root, html[data-theme="swiss"]{
   --bg:#f5f4f0;--bg-grad:none;
@@ -281,6 +282,11 @@ details.box summary{cursor:pointer;font-family:var(--mono);font-weight:700;color
 .composer{display:flex;gap:6px;margin-top:2px;align-items:center}
 .composer input[type="text"]{flex:1;min-width:0;background:var(--card);border:1.5px solid var(--ink);color:var(--fg);padding:8px 10px;font-size:14px}
 #chat-mic-info:empty{display:none}
+#chat-mic[aria-pressed="true"]{border-color:var(--red);color:var(--red);background:rgba(227,6,19,.10);font-weight:700}
+#chat-mic-info{padding:3px 6px;border-radius:3px;margin-top:3px;line-height:1.35}
+#chat-mic-info.mic-live{color:var(--green)}
+#chat-mic-info.mic-warn{color:var(--yellow);background:rgba(180,83,9,.10);border:1px solid var(--yellow);font-weight:600}
+#chat-mic-info.mic-err{color:var(--red);background:rgba(227,6,19,.10);border:1.5px solid var(--red);font-weight:700}
 
 footer{flex:none;padding:4px 14px;border-top:1px solid var(--line);background:var(--card);display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font-family:var(--mono);font-size:10.5px;color:var(--muted)}
 footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
@@ -2814,65 +2820,165 @@ setInterval(() => {
 }, 30000);
 setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toast")); }, 5000);
 
-// Live-Diktieren (Deepgram Nova-3 DE via /api/dg-token) — nur Mikrofon-Button
+// Live dictation via shared Octo-OSS STT engine (/stt.js -> Deepgram Nova-3)
 (function(){
   const btn = document.getElementById("chat-mic");
   const inp = document.getElementById("chat-input");
   const info = document.getElementById("chat-mic-info");
   const form = document.getElementById("chat-form");
   if(!btn || !inp) return;
-  if(!(navigator.mediaDevices && window.MediaRecorder)){ btn.hidden = true; return; }
-  let ws = null, rec = null, stream = null, fest = "", basis = "", aktiv = false;
-  const zeige = (t) => { inp.value = (basis + fest + t).slice(0, 1500); };
-  function stop(){
-    aktiv = false;
+  if(!(navigator.mediaDevices && window.MediaRecorder && window.OctoSTT)){ btn.hidden = true; return; }
+
+  const MAX_CHARS = 4000;
+  let session = null, fest = "", interim = "", basis = "", startedAt = 0, clockTimer = null;
+
+  const isEn = () => (typeof curLang !== "undefined" && curLang === "en");
+  const fmtElapsed = (ms) => {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+  };
+  const setInfo = (txt, cls) => {
+    if(!info) return;
+    info.textContent = txt || "";
+    info.className = cls || "";
+  };
+  const stopClock = () => {
+    if(clockTimer){ clearInterval(clockTimer); clockTimer = null; }
+  };
+  const commitInterim = () => {
+    if(interim.trim()){
+      fest += interim.trim() + " ";
+      interim = "";
+    }
+  };
+  const renderInput = () => {
+    const full = basis + fest + interim;
+    inp.value = full.slice(0, MAX_CHARS);
+    try { inp.scrollLeft = inp.scrollWidth; } catch(_){}
+    if(full.length >= MAX_CHARS - 200){
+      const left = Math.max(0, MAX_CHARS - full.length);
+      setInfo(isEn()
+        ? `⚠️ Dictation limit almost reached (${left} chars left)`
+        : `⚠️ Zeichenlimit fast erreicht (noch ${left} Zeichen)`, "mic-warn");
+    }
+  };
+  const resetButton = () => {
+    stopClock();
     btn.setAttribute("aria-pressed", "false");
     btn.textContent = "🎤";
-    try { if(rec && rec.state !== "inactive") rec.stop(); } catch(e){}
-    if(stream) stream.getTracks().forEach(t => t.stop());
-    try { if(ws && ws.readyState === 1) ws.send(JSON.stringify({type: "CloseStream"})); } catch(e){}
-    const w = ws;
-    setTimeout(() => { try { w && w.close(); } catch(e){} }, 1000);
-    ws = rec = stream = null;
-  }
-  if(form) form.addEventListener("submit", () => { if(ws) stop(); fest = ""; basis = ""; if(info) info.textContent = ""; }, true);
-  async function startMic(){
-    if(ws) return;
-    if(info) info.textContent = "Mikrofon wird geöffnet …";
-    try {
-      const [tk, m] = await Promise.all([
-        fetch("/api/dg-token", {method: "POST", credentials: "same-origin"}).then(r => r.json()),
-        navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}})
-      ]);
-      stream = m;
-      if(!tk.token){ if(info) info.textContent = "Diktat nicht möglich: " + (tk.error || "kein Token"); stop(); return; }
-      basis = inp.value && !/\s$/.test(inp.value) ? inp.value + " " : inp.value;
-      fest = "";
-      ws = new WebSocket("wss://api.deepgram.com/v1/listen?model=nova-3&language=de&smart_format=true&interim_results=true&endpointing=1600&mip_opt_out=true", ["bearer", tk.token]);
-      ws.onopen = () => {
-        aktiv = true;
-        ws.ka = setInterval(() => { try { if(ws && ws.readyState === 1) ws.send(JSON.stringify({type: "KeepAlive"})); } catch(_){} }, 5000);
-        rec = new MediaRecorder(stream);
-        rec.ondataavailable = e => { if(e.data.size && ws && ws.readyState === 1) ws.send(e.data); };
-        rec.start(250);
-        btn.setAttribute("aria-pressed", "true");
-        btn.textContent = "⏹";
-        if(info) info.textContent = "Hört zu …";
-      };
-      ws.onmessage = e => {
-        let d; try { d = JSON.parse(e.data); } catch(_){ return; }
-        const t = d.channel && d.channel.alternatives && d.channel.alternatives[0] && d.channel.alternatives[0].transcript;
-        if(!aktiv || d.type !== "Results" || t == null) return;
-        if(d.is_final){ fest += t ? t + " " : ""; zeige(""); } else zeige(t);
-      };
-      ws.onerror = () => { if(info) info.textContent = "Diktat unterbrochen."; };
-      ws.onclose = () => { clearInterval(ws && ws.ka); if(ws && aktiv){ const hat = !!fest.trim(); stop(); if(info) info.textContent = hat ? "Diktat fertig — prüfen & senden." : ""; } };
-    } catch(err){
-      if(info) info.textContent = "Mikrofon nicht verfügbar: " + (err && err.message || err);
-      stop();
+  };
+  const stopManual = (clearText) => {
+    commitInterim();
+    if(session){
+      const s = session;
+      session = null;
+      s.stop();
     }
+    resetButton();
+    if(clearText){
+      fest = ""; interim = ""; basis = "";
+    }
+    setInfo("", "");
+  };
+
+  if(form){
+    form.addEventListener("submit", () => {
+      if(session) stopManual(true);
+      else { fest = ""; interim = ""; basis = ""; setInfo("", ""); }
+    }, true);
   }
-  btn.addEventListener("click", () => { if(ws){ stop(); if(info) info.textContent = ""; return; } startMic(); });
+
+  function startMic(){
+    if(session && session.isActive()) return;
+    basis = inp.value && !/\s$/.test(inp.value) ? inp.value + " " : inp.value;
+    fest = "";
+    interim = "";
+    startedAt = Date.now();
+    btn.setAttribute("aria-pressed", "true");
+    btn.textContent = "⏹";
+    setInfo(isEn() ? "Opening microphone …" : "Mikrofon wird geöffnet …", "mic-live");
+
+    const cur = window.OctoSTT.createSession({
+      tokenUrl: "/api/dg-token",
+      params: {
+        model: "nova-3",
+        language: "multi",
+        smart_format: "true",
+        interim_results: "true",
+        endpointing: "1600",
+        mip_opt_out: "true"
+      },
+      maxReconnects: 2,
+      onTranscript({ text, isFinal }){
+        if(cur !== session) return;
+        if(isFinal){
+          if(text) fest += text + " ";
+          interim = "";
+        } else {
+          interim = text || "";
+        }
+        renderInput();
+      },
+      onState(st, detail){
+        if(cur !== session) return;
+        const d = detail || {};
+        if(st === "connecting"){
+          setInfo(isEn() ? "Connecting to dictation …" : "Verbinde Diktat …", "mic-live");
+        } else if(st === "listening"){
+          if(!startedAt) startedAt = Date.now();
+          stopClock();
+          const tick = () => {
+            if(cur !== session) return;
+            const hostTag = d.host === "eu" ? " · EU" : "";
+            setInfo((isEn() ? "🎙️ Listening" : "🎙️ Hört zu") + ` · ${fmtElapsed(Date.now() - startedAt)}${hostTag}`, "mic-live");
+          };
+          tick();
+          clockTimer = setInterval(tick, 1000);
+        } else if(st === "warn"){
+          stopClock();
+          const msg = d.code === "mic_muted"
+            ? (isEn() ? "⚠️ Microphone muted / interrupted…" : "⚠️ Mikrofon stummgeschaltet / unterbrochen…")
+            : (isEn() ? "⚠️ Checking microphone signal…" : "⚠️ Prüfe Mikrofon-Signal…");
+          setInfo(msg, "mic-warn");
+        } else if(st === "reconnecting"){
+          stopClock();
+          commitInterim();
+          renderInput();
+          const why = d.reason || d.code || "drop";
+          setInfo(isEn()
+            ? `⚠️ Dictation interrupted (${why}) — reconnecting (${d.attempt || 1}/${d.max || 2})…`
+            : `⚠️ Diktat unterbrochen (${why}) — verbinde neu (${d.attempt || 1}/${d.max || 2})…`, "mic-warn");
+        } else if(st === "error"){
+          commitInterim();
+          renderInput();
+          session = null;
+          resetButton();
+          const reason = d.reason || d.code || "unknown";
+          const hasText = Boolean((basis + fest).trim());
+          const errText = isEn()
+            ? `⚠️ Dictation stopped (${reason})${hasText ? " — text kept. Tap 🎤 to continue." : "."}`
+            : `⚠️ Diktat abgebrochen (${reason})${hasText ? " — Text erhalten. Tippe 🎤 zum Weiterdiktieren." : "."}`;
+          setInfo(errText, "mic-err");
+          if(typeof showInstantToast === "function"){
+            showInstantToast(isEn() ? "⚠️ Dictation stopped" : "⚠️ Diktat gestoppt", String(reason), "error");
+          }
+          window.OctoSTT.beepAlert();
+        } else if(st === "stopped"){
+          resetButton();
+        }
+      }
+    });
+    session = cur;
+    cur.start();
+  }
+
+  btn.addEventListener("click", () => {
+    if(session && session.isActive()){
+      stopManual(false);
+      return;
+    }
+    startMic();
+  });
 })();
 // Octo Chrome Bridge pairing code generator (15-min ephemeral token)
 let lastExtPairCode = "";

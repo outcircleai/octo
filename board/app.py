@@ -67,6 +67,14 @@ ENABLED_MODULES = [
 ]
 TTL = 30 * 24 * 3600
 COOKIE = "tafel"
+_ALLOWED_DG_HOSTS = {"api.deepgram.com", "api.eu.deepgram.com"}
+_dg_env_host = os.environ.get("DEEPGRAM_HOST", "").strip().lower()
+if _dg_env_host in _ALLOWED_DG_HOSTS:
+    DG_HOST = _dg_env_host
+elif os.environ.get("DEPLOY_REGION", "").strip().lower().startswith("europe-"):
+    DG_HOST = "api.eu.deepgram.com"
+else:
+    DG_HOST = "api.deepgram.com"
 db = firestore.Client()
 _bucket = None
 
@@ -944,7 +952,7 @@ def dg_token():
                       json={"time_to_live_in_seconds": 30}, timeout=10)
     if r.status_code != 200:
         return jsonify(error="Deepgram " + str(r.status_code)), 502
-    return jsonify(token=r.json()["access_token"])
+    return jsonify(token=r.json()["access_token"], ws_url=f"wss://{DG_HOST}/v1/listen", host=DG_HOST)
 
 
 @app.route("/api/tts", methods=["POST"])
@@ -1122,6 +1130,13 @@ def architecture():
 @app.route("/shim.js")
 def shim():
     return send_from_directory(ROOT, "shim.js")
+
+
+@app.route("/stt.js")
+def stt_js():
+    r = send_from_directory(ROOT, "stt.js")
+    r.headers["Content-Type"] = "application/javascript"
+    return r
 
 
 if __name__ == "__main__":

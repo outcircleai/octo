@@ -38,6 +38,7 @@ class TestOssClean(unittest.TestCase):
         targets = [
             REPO / "board/app.py",
             REPO / "board/mod_meeting.py",
+            REPO / "board/static/stt.js",
             REPO / "config/octo.example.json",
             *sorted(
                 p for p in (REPO / "board/static").glob("*.html")
