@@ -2910,13 +2910,20 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
     if(!keepInfo) setInfo("", "", "idle");
   };
 
-  // Preserve manual edits / programmatic updates in #chat-input while dictating
+  // Preserve manual edits / programmatic updates in #chat-input while dictating (without duplicating open interim)
   inp.addEventListener("input", () => {
     if(updatingInput) return;
     if(session || drainingSession){
-      basis = inp.value && !/\s$/.test(inp.value) ? inp.value + " " : inp.value;
-      fest = "";
-      interim = "";
+      const raw = inp.value;
+      if(interim && raw.endsWith(interim)){
+        const head = raw.slice(0, raw.length - interim.length);
+        basis = head && !/\s$/.test(head) ? head + " " : head;
+        fest = "";
+      } else {
+        basis = raw && !/\s$/.test(raw) ? raw + " " : raw;
+        fest = "";
+        interim = "";
+      }
     }
   });
 

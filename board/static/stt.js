@@ -365,11 +365,12 @@
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
         });
       }
-      // Guard against stop() / supersede while getUserMedia was pending (prevents live mic leak)
+      // Guard against stop() / supersede while getUserMedia / getStream was pending (prevents live mic leak)
       if (userStopped || myAttempt !== attemptId) {
-        if (ownsStream) stopTracksOn(acquired);
+        stopTracksOn(acquired);
         return null;
       }
+      if (!acquired) return null;
       stream = acquired;
       return stream;
     }

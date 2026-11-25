@@ -693,7 +693,11 @@ body.tippt .wrap[data-tab="heute"] .stats, body.tippt .wrap[data-tab="heute"] #b
             if (hard) { s.destroy(); } else { drainingStt = s; s.stop(); setTimeout(() => { if (drainingStt === s) drainingStt = null; }, 1500); }
           }
         }
-        const ende = () => { if (stt) stop(true); fest = ""; interim = ""; basis = ""; };
+        const ende = () => {
+          if (drainingStt) { drainingStt.destroy(); drainingStt = null; }
+          if (stt) stop(true);
+          fest = ""; interim = ""; basis = "";
+        };
         sendBtn.addEventListener("click", ende, true);
         ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) ende(); }, true);
 
@@ -737,10 +741,21 @@ body.tippt .wrap[data-tab="heute"] .stats, body.tippt .wrap[data-tab="heute"] #b
                 if (interim.trim()) { fest += interim.trim() + " "; interim = ""; zeige(); }
                 stt = null; b.setAttribute("aria-pressed", "false"); b.textContent = "🎤";
                 const hatText = !!fest.trim();
-                if (modeFrei && hatText) { sendeFrei(); return; }
-                info.textContent = "⚠️ Dictation interrupted (" + (dd.reason || dd.code || "unknown") + ").";
+                const code = String(dd.code || "");
+                const reason = String(dd.reason || code || "unknown");
+                const isFatal = ["401", "403", "503", "1008", "NotAllowedError", "NotFoundError"].includes(code) || /drops in/i.test(reason);
+                if (modeFrei && hatText && !isFatal) { sendeFrei(); return; }
+                info.textContent = "⚠️ Dictation interrupted (" + reason + ").";
                 window.OctoSTT.beepAlert();
-                if (modeFrei) setTimeout(startMic, 1200);
+                if (modeFrei) {
+                  if (isFatal) {
+                    modeFrei = false; clearTimeout(warteTimer);
+                    try { wakeLock && wakeLock.release(); } catch (_) {} wakeLock = null;
+                    pille();
+                  } else {
+                    setTimeout(startMic, 1200);
+                  }
+                }
               }
             }
           });

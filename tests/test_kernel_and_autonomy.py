@@ -1043,6 +1043,12 @@ class TestOctoKernel(unittest.TestCase):
         for rel in ("board/static/board.html", "board/static/meeting.html", "board/page.html"):
             txt = (REPO / rel).read_text(encoding="utf-8")
             self.assertIn("window.OctoSTT.createSession", txt, f"{rel} must use shared OctoSTT")
+        page_src = (REPO / "board/page.html").read_text(encoding="utf-8")
+        self.assertIn("if (drainingStt) { drainingStt.destroy(); drainingStt = null; }", page_src)
+        self.assertIn('"NotAllowedError"', page_src)
+        self.assertIn("if (isFatal)", page_src)
+        meeting_src = (REPO / "board/static/meeting.html").read_text(encoding="utf-8")
+        self.assertIn("if (!micActive) {", meeting_src)
 
         # 2) Behavioral JS regression tests against board/static/stt.js (R1-R5 + all P0/P1s)
         node_bin = shutil.which("node")
@@ -1227,6 +1233,26 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.strictEqual(env.streams.length, 1);
     assert.strictEqual(env.streams[0].track.stopped, true, "R2: track resolved after stop() must be stopped");
     assert.strictEqual(env.sockets.length, 0, "R2: no socket opened after stop()");
+  }
+
+  // R2b (P1): stop() while custom getStream() callback is pending -> newly acquired track MUST also be stopped
+  {
+    const env = makeEnv({ tokenDelayMs: 10 });
+    let acquiredTrack = null;
+    const s = env.OctoSTT.createSession({
+      getStream: async () => {
+        await wait(60);
+        acquiredTrack = { readyState: "live", muted: false, stopped: false, stop() { this.stopped = true; this.readyState = "ended"; } };
+        return { getAudioTracks: () => [acquiredTrack], getTracks: () => [acquiredTrack] };
+      }
+    });
+    s.start();
+    await wait(15);
+    s.stop();
+    await wait(80);
+    assert.ok(acquiredTrack, "R2b: custom getStream resolved");
+    assert.strictEqual(acquiredTrack.stopped, true, "R2b: track from custom getStream after stop() must be stopped");
+    assert.strictEqual(env.sockets.length, 0);
   }
 
   // R3 (P1): Graceful stop flushes final MediaRecorder chunk AND delivers final CloseStream transcript
