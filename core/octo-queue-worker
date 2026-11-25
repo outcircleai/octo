@@ -511,14 +511,25 @@ def archive_mail_thread(msg_id: str, label: str = "Agent/FYI", thread_id: str = 
                 pass
     target_ids: list[str] = []
     if tid:
-        lr = subprocess.run([OCTO_MAIL, "list", "-q", "in:inbox", "-n", "50"], capture_output=True, text=True, timeout=25, check=False)
-        if lr.returncode == 0:
+        tr = subprocess.run([OCTO_MAIL, "thread", tid], capture_output=True, text=True, timeout=25, check=False)
+        if tr.returncode == 0:
             try:
-                for item in json.loads(lr.stdout or "[]"):
-                    if str(item.get("threadId") or "").strip() == tid and item.get("id"):
+                for item in json.loads(tr.stdout or "[]"):
+                    lbls = item.get("labelIds") or []
+                    if item.get("id") and (not lbls or "INBOX" in lbls):
                         target_ids.append(str(item["id"]))
             except Exception:
                 pass
+        if not target_ids and tr.returncode != 0:
+            # Legacy fallback only if an older external octo-mail lacks the `thread` subcommand
+            lr = subprocess.run([OCTO_MAIL, "list", "-q", "in:inbox", "-n", "50"], capture_output=True, text=True, timeout=25, check=False)
+            if lr.returncode == 0:
+                try:
+                    for item in json.loads(lr.stdout or "[]"):
+                        if str(item.get("threadId") or "").strip() == tid and item.get("id"):
+                            target_ids.append(str(item["id"]))
+                except Exception:
+                    pass
     if msg_id and msg_id not in target_ids:
         target_ids.append(msg_id)
     if not target_ids:

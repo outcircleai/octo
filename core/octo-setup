@@ -184,6 +184,7 @@ def cmd_init(args) -> int:
     CFG_DIR.mkdir(parents=True, exist_ok=True)
     out_cfg = CFG_DIR / f"{inst}.json"
     out_cfg.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(out_cfg, 0o600)
     default_cfg = CFG_DIR / "config.json"
     if default_cfg.is_symlink() or not default_cfg.exists():
         if default_cfg.is_symlink():
@@ -195,24 +196,21 @@ def cmd_init(args) -> int:
     _ensure_persona(ws_dir / "persona.md", org=org, owner=owner)
     venv_py = _ensure_venv()
     unit_dir = _write_systemd_units(venv_py, out_cfg)
-    print(f"\n✓ Saved config: {out_cfg} (default symlink: {default_cfg})")
+    print(f"\n✓ Saved config (0600): {out_cfg} (default symlink: {default_cfg})")
     print(f"✓ Linked core scripts in {BIN_DIR}: {', '.join(linked) or '(already present)'}")
     print(f"✓ Created venv, agy settings & starter persona.md in {ws_dir}")
     print(f"✓ Wrote systemd user units in {unit_dir}")
     print("\nNext steps:")
-    print(f"  1. Deploy board:   {REPO}/board/deploy.sh {inst}")
-    print(f"  2. Enable daemons: systemctl --user daemon-reload && systemctl --user enable --now octo-chat-daemon.service octo-queue-worker.timer")
-    print(f"  3. Add 1st goal:   Open board URL -> 2. BUSINESS -> '🎯 + Neues Goal starten' (or run: octo-setup add-goal)")
+    print(f"  1. Grant GCP IAM:  {REPO}/board/grant-roles.sh {inst} --apply")
+    print(f"  2. Deploy board:   {REPO}/board/deploy.sh {inst}")
+    print(f"  3. Enable daemons: systemctl --user daemon-reload && systemctl --user enable --now octo-chat-daemon.service octo-queue-worker.timer")
+    print(f"  4. Add 1st goal:   Open board URL -> 2. BUSINESS -> '🎯 + Neues Goal starten' (or run: octo-setup add-goal)")
     return 0
 
 
 def cmd_add_goal(args) -> int:
     print("\n=== Octo — Add Work-Driven Goal (Earned Autonomy) ===\n")
-    cfg_path = pathlib.Path(os.environ.get("OCTO_CONFIG", str(CFG_DIR / "config.json"))).expanduser()
-    if not cfg_path.exists():
-        cands = sorted(CFG_DIR.glob("*.json"))
-        if cands:
-            cfg_path = cands[0]
+    cfg_path = _resolve_cfg_path()
     print(f"Using config: {cfg_path}\n")
 
     ni = bool(args.non_interactive)
@@ -446,7 +444,8 @@ def cmd_connect_google(args) -> int:
 
 def cmd_doctor(args) -> int:
     """0-Token Onboarding Readiness Gate: verifies settings, daemons, sync docs, queue & orphan browsers."""
-    cfg_path = _resolve_cfg_path()
+    explicit_inst = getattr(args, "instance", "")
+    _, cfg_path = _resolve_instance_name(explicit_inst) if explicit_inst else ("", _resolve_cfg_path())
     print(f"\n=== Octo Doctor — Readiness Gate ({cfg_path}) ===\n")
     ok_all = True
 
@@ -459,6 +458,13 @@ def cmd_doctor(args) -> int:
     if not cfg_path.is_file():
         _chk("Config", False, f"missing {cfg_path}")
         return 1
+    real_cfg = cfg_path.resolve()
+    cfg_mode = real_cfg.stat().st_mode & 0o777
+    if getattr(args, "fix", False) and (cfg_mode & 0o077):
+        os.chmod(real_cfg, 0o600)
+        cfg_mode = 0o600
+        print(f"  [FIXED] chmod 0600 {real_cfg}")
+    _chk("Config permissions", (cfg_mode & 0o077) == 0, f"{oct(cfg_mode)} ({real_cfg.name})" + ("" if (cfg_mode & 0o077) == 0 else " — run: octo-setup doctor --fix"))
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     core = cfg.get("core") or {}
     ws = pathlib.Path(os.path.expanduser(str(core.get("workspace_dir") or "~/.local/share/octo/workspace")))
@@ -482,11 +488,21 @@ def cmd_doctor(args) -> int:
         st = r.stdout.strip() or "inactive"
         _chk(unit, st == "active", st)
 
+    r_qw = subprocess.run(
+        ["systemctl", "--user", "show", "octo-queue-worker.service", "-p", "Result,ExecMainStatus"],
+        capture_output=True, text=True, check=False,
+    )
+    qw_props = dict(ln.split("=", 1) for ln in (r_qw.stdout or "").splitlines() if "=" in ln)
+    qw_res = qw_props.get("Result", "").strip()
+    qw_status = qw_props.get("ExecMainStatus", "").strip()
+    qw_ok = (qw_res in ("", "success")) and (qw_status in ("", "0"))
+    _chk("octo-queue-worker.service last run", qw_ok, f"Result={qw_res or 'not-yet-run'} ExecMainStatus={qw_status or '0'}")
+
     env = dict(os.environ, OCTO_CONFIG=str(cfg_path))
-    for doc in ("system/zeitplan", "system/job_rules", "system/queue_status"):
+    for doc in ("system/zeitplan", "system/job_rules", "system/queue_status", "system/connectors"):
         r = subprocess.run([str(TAFEL), "get", doc], env=env, capture_output=True, text=True, timeout=15, check=False)
         has = r.returncode == 0 and r.stdout.strip().startswith("{")
-        _chk(f"Firestore {doc}", has, "present" if has else "missing (run octo-queue-worker)")
+        _chk(f"Firestore {doc}", has, "present" if has else "missing (run octo-queue-worker / octo-connector-check)")
 
     r_q = subprocess.run([str(TAFEL), "list", "queue"], env=env, capture_output=True, text=True, timeout=15, check=False)
     failed_q = 0
@@ -544,10 +560,10 @@ def cmd_update(args) -> int:
     linked = link_core_scripts()
     print(f"✓ Refreshed CLI symlinks in {BIN_DIR}: {len(linked)} script(s)")
 
+    inst, resolved_cfg_path = _resolve_instance_name(getattr(args, "instance", ""))
     if not getattr(args, "no_deploy", False):
-        inst, cfg_path = _resolve_instance_name(getattr(args, "instance", ""))
-        if not cfg_path.is_file():
-            print(f"ERROR: Instance config not found: {cfg_path} (pass --instance <name> or --no-deploy)", file=sys.stderr)
+        if not resolved_cfg_path.is_file():
+            print(f"ERROR: Instance config not found: {resolved_cfg_path} (pass --instance <name> or --no-deploy)", file=sys.stderr)
             return 1
         deploy_sh = REPO / "board/deploy.sh"
         if not deploy_sh.is_file():
@@ -577,14 +593,14 @@ def cmd_update(args) -> int:
 
     conn_bin = REPO / "core/octo-connector-check"
     if conn_bin.is_file():
-        env = dict(os.environ, OCTO_CONFIG=str(_resolve_cfg_path()))
+        env = dict(os.environ, OCTO_CONFIG=str(resolved_cfg_path))
         cr = subprocess.run([str(conn_bin)], env=env, capture_output=True, text=True, timeout=45, check=False)
         if cr.returncode == 0:
             print("✓ Updated connector traffic-light (system/connectors)")
         else:
             print(f"! octo-connector-check warning (non-fatal): {(cr.stderr or cr.stdout).strip()[:120]}")
 
-    return cmd_doctor(argparse.Namespace(fix=False))
+    return cmd_doctor(argparse.Namespace(fix=False, instance=getattr(args, "instance", "")))
 
 
 def cmd_setup_vm_chrome(args) -> int:
@@ -667,7 +683,8 @@ def main() -> int:
     p_vmc.add_argument("--display", default="", help="X11 DISPLAY for VM Chromium (default: $DISPLAY or :1)")
     p_vmc.add_argument("--dry-run", action="store_true", help="Write unit files without starting systemd services")
     p_doc = sub.add_parser("doctor", help="0-token Onboarding Readiness Gate (verify settings, daemons, sync docs, queue)")
-    p_doc.add_argument("--fix", action="store_true", help="Auto-scaffold missing starter files (persona.md, agy settings)")
+    p_doc.add_argument("--fix", action="store_true", help="Auto-scaffold missing starter files (persona.md, agy settings, 0600)")
+    p_doc.add_argument("--instance", default="", help="Instance name in ~/.config/octo/<name>.json (auto-detected if omitted)")
     args = ap.parse_args()
     if args.cmd == "init":
         return cmd_init(args)

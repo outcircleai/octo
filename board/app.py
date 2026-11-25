@@ -33,7 +33,7 @@ CARDS_MAX = 5000                # cards sent to the page at most (was 500 withou
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 SECRET = os.environ["SESSION_SECRET"].encode()
 CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
-ALLOWED = {e.strip().lower() for e in os.environ.get("ALLOWED_EMAILS", "").split(",") if e.strip()}
+ALLOWED = {e.strip().lower() for e in re.split(r"[\s,]+", os.environ.get("ALLOWED_EMAILS", "")) if e.strip()}
 BUCKET = os.environ["BUCKET"]
 CANON = canonical.parse(os.environ.get("CANONICAL_URL", ""))   # official address; other hosts (the old *.run.app) are redirected there
 CSP_EXTRA_IMG = " ".join(
@@ -135,6 +135,8 @@ document.body.appendChild(f);f.submit();}</script>"""
 
 
 @app.route("/healthz")
+@app.route("/readyz")
+@app.route("/api/health")
 def healthz():
     return "ok", 200
 

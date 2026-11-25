@@ -115,15 +115,15 @@ def _is_token_fresh(tok: dict) -> bool:
     return False
 
 
-def get_access_token() -> str:
+def get_access_token(*, force_refresh: bool = False) -> str:
     tok_path = _find_token_path()
     tok = json.loads(tok_path.read_text(encoding="utf-8"))
-    if _is_token_fresh(tok):
+    if not force_refresh and _is_token_fresh(tok):
         return str(tok.get("access_token") or tok.get("token"))
     refresh = str(tok.get("refresh_token") or "").strip()
     if not refresh:
         access = str(tok.get("access_token") or tok.get("token") or "").strip()
-        if access:
+        if access and not force_refresh:
             return access
         raise RuntimeError(f"Missing refresh_token in {tok_path}")
     client_id, client_secret, token_uri = _find_client_creds(tok)
@@ -150,7 +150,8 @@ def api(path: str, method: str = "GET", payload: dict | None = None) -> dict:
     tok = get_access_token()
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     last_err: Exception | None = None
-    for attempt in range(2):
+    refreshed_on_401 = False
+    for attempt in range(3):
         req = urllib.request.Request(f"{BASE}{path}", data=data, method=method)
         req.add_header("Authorization", f"Bearer {tok}")
         if data is not None:
@@ -164,6 +165,11 @@ def api(path: str, method: str = "GET", payload: dict | None = None) -> dict:
                 body = e.read().decode("utf-8", errors="replace").strip().replace("\n", " ")[:400]
             except Exception:
                 pass
+            if e.code == 401 and not refreshed_on_401:
+                refreshed_on_401 = True
+                tok = get_access_token(force_refresh=True)
+                last_err = e
+                continue
             if e.code >= 500 and attempt == 0:
                 time.sleep(1.5)
                 last_err = e
@@ -179,6 +185,22 @@ def api(path: str, method: str = "GET", payload: dict | None = None) -> dict:
             raise
     assert last_err is not None
     raise last_err
+
+
+def cmd_thread(args) -> int:
+    res = api(f"/threads/{urllib.parse.quote(args.thread_id)}?format=minimal")
+    msgs = res.get("messages") or []
+    out = [
+        {
+            "id": m.get("id", ""),
+            "threadId": m.get("threadId", args.thread_id),
+            "labelIds": m.get("labelIds") or [],
+        }
+        for m in msgs
+        if m.get("id")
+    ]
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
 
 
 def cmd_list(args) -> int:
@@ -225,7 +247,9 @@ def _extract_body(payload: dict) -> str:
     if texts:
         raw = "\n".join(texts)
     elif htmls:
-        raw = re.sub(r"<[^>]+>", " ", "\n".join(htmls))
+        joined = "\n".join(htmls)
+        joined = re.sub(r"<(style|script)\b[^>]*>.*?</\1>", " ", joined, flags=re.I | re.S)
+        raw = re.sub(r"<[^>]+>", " ", joined)
         raw = re.sub(r"\s+", " ", raw)
     else:
         raw = ""
@@ -323,6 +347,10 @@ def main() -> int:
     p_read = sub.add_parser("read", help="Read a message by ID")
     p_read.add_argument("id")
     p_read.set_defaults(fn=cmd_read)
+
+    p_thr = sub.add_parser("thread", help="List all message IDs in a thread (1 API call)")
+    p_thr.add_argument("thread_id")
+    p_thr.set_defaults(fn=cmd_thread)
 
     p_lbl = sub.add_parser("label", help="Modify labels / archive a message (never deletes)")
     p_lbl.add_argument("id")

@@ -5,7 +5,16 @@
 # a guard edited in the clone cannot wave its own push through. Without an installed guard the push is refused (fail closed).
 # Enable once per clone:  git config core.hooksPath .githooks      Never push with --no-verify or another hooksPath.
 T="$HOME/.local/share/octo/target"          # a fixed path, never an override from the environment (Security S2 of 18i)
-want="$(grep -E '  \./bin/octo-guard$' "$T/SHA256SUMS" 2>/dev/null | cut -c1-64)"
-have="$(sha256sum < "$T/bin/octo-guard" 2>/dev/null | cut -c1-64)"
-if [ -z "$want" ] || [ "$want" != "$have" ]; then echo "pre-push: the installed guard $T/bin/octo-guard is missing or not the pinned one: push refused" >&2; exit 1; fi
-exec python3 -I "$T/bin/octo-guard" --pre-push "$@"
+if [ -f "$T/SHA256SUMS" ]; then
+  want="$(grep -E '  \./bin/octo-guard$' "$T/SHA256SUMS" 2>/dev/null | cut -c1-64)"
+  have="$(sha256sum < "$T/bin/octo-guard" 2>/dev/null | cut -c1-64)"
+  if [ -z "$want" ] || [ "$want" != "$have" ]; then echo "pre-push: the installed guard $T/bin/octo-guard is missing or not the pinned one: push refused" >&2; exit 1; fi
+  exec python3 -I "$T/bin/octo-guard" --pre-push "$@"
+fi
+# Fresh OSS clone without a pinned target tree: run repo's core/octo-guard if present
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+if [ -f "$REPO_ROOT/core/octo-guard" ]; then
+  exec python3 -I "$REPO_ROOT/core/octo-guard" --pre-push "$@"
+fi
+echo "pre-push: no octo-guard found (install pinned guard in $T or ensure core/octo-guard exists): push refused" >&2
+exit 1

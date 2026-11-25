@@ -63,7 +63,6 @@ def _find_env_value(key: str) -> str:
         return val
     candidates = [
         CFG_DIR / "meeting-bot.env",
-        *sorted(pathlib.Path.home().glob(".config/octo-*/meeting-bot.env")),
     ]
     for p in candidates:
         if p.is_file():
@@ -336,7 +335,17 @@ def _check_youtube() -> tuple[str, str]:
     if not tok.is_file():
         return "yellow", "OAuth noch nicht verbunden (youtube_upload.py auth)"
     yt_py = pathlib.Path.home() / ".local" / "venvs" / "octo-youtube" / "bin" / "python"
-    script = pathlib.Path.home() / "projects" / "octo" / "goals" / "content" / "tools" / "youtube_upload.py"
+    ws_dir = pathlib.Path(os.environ.get("OCTO_HOME", "~/.local/share/octo/workspace")).expanduser()
+    cfg_p = pathlib.Path(os.environ.get("OCTO_CONFIG", str(CFG_DIR / "config.json"))).expanduser()
+    if cfg_p.is_file():
+        try:
+            _ws = (json.loads(cfg_p.read_text(encoding="utf-8")).get("core") or {}).get("workspace_dir")
+            if _ws:
+                ws_dir = pathlib.Path(os.path.expanduser(str(_ws)))
+        except Exception:
+            pass
+    env_script = os.environ.get("OCTO_YOUTUBE_SCRIPT", "").strip()
+    script = pathlib.Path(env_script).expanduser() if env_script else (ws_dir / "goals" / "content" / "tools" / "youtube_upload.py")
     if yt_py.is_file() and script.is_file():
         r = subprocess.run([str(yt_py), str(script), "status"], capture_output=True, text=True, timeout=12, check=False)
         if r.returncode == 0 and r.stdout.strip().startswith("{"):

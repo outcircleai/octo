@@ -893,15 +893,29 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                         subprocess.run(["systemctl", "--user", "start", "--no-block", "octo-queue-worker.service"], check=False)
                     else:
                         tid = f"task-{int(time.time() * 1000)}"
-                        db.collection("meldungen").document(tid).set({
+                        task_card = {
                             "id": tid, "arm": "Ops", "thema": f"Auftrag freigeben: {task_txt[:70]}",
                             "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "chat-task-proposal",
                             "karte": {
                                 "typ": "text", "text": f"Vorgeschlagener Auftrag aus Chat:\n\n{task_txt}",
                                 "knoepfe": ["ja", "nein"], "warum": "Sicherheitsschranke: Chat-Tasks erst nach 1-Klick ausführen",
                                 "haengt_daran": "Startet den Auftrag nach deiner Freigabe",
+                                "button_actions": {
+                                    "ja": {"type": "execute_plan", "arm": "Ops", "task": task_txt},
+                                    "nein": {"type": "dismiss"},
+                                },
                             },
-                        })
+                        }
+                        post_card_bin = pathlib.Path(__file__).resolve().parent / "octo-post-card"
+                        if post_card_bin.is_file():
+                            subprocess.run(
+                                [str(post_card_bin), tid, "-"],
+                                input=json.dumps(task_card, ensure_ascii=False),
+                                env=dict(os.environ, OCTO_CONFIG=str(CONFIG_PATH)),
+                                capture_output=True, text=True, timeout=60, check=False,
+                            )
+                        else:
+                            db.collection("meldungen").document(tid).set(task_card)
 
             learned_notes: list[str] = []
             for lm in re.finditer(r"<LEARN>(.*?)</LEARN>", raw_ans, re.S):
@@ -952,6 +966,13 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 upd["card_suggestion"] = card_sug
             db.collection("chat").document(doc_id).update(upd)
             u = res.get("usage") or {}
+            max_sess_tok = int(CORE_CFG.get("max_session_tokens") or 1_500_000)
+            if max_sess_tok > 0 and int(u.get("total_tokens") or 0) >= max_sess_tok and thread_id:
+                try:
+                    db.document("system/chat_sessions").update({thread_id: firestore.DELETE_FIELD, "updated_at": now_iso()})
+                    print(f"[octo-chat-daemon] auto-reset bloated session for thread '{thread_id}' ({u.get('total_tokens')} >= {max_sess_tok} tok)", flush=True)
+                except Exception:
+                    pass
             print(f"[octo-chat-daemon] answered chat/{doc_id} ({u.get('model')}/{u.get('effort')}, {u.get('duration_s')}s, {u.get('total_tokens')} tok)", flush=True)
     except Exception as e:
         print(f"[octo-chat-daemon] ERROR chat/{doc_id}: {e}", file=sys.stderr, flush=True)

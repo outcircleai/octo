@@ -934,6 +934,93 @@ class TestOctoKernel(unittest.TestCase):
         self.assertEqual(cr.NO_TOOLS_SETTINGS["permissions"]["allow"], [])
         self.assertIn("command(*)", cr.NO_TOOLS_SETTINGS["permissions"]["deny"])
 
+    def test_issue11_multi_user_deploy_setup_thread_and_clean_connector_check(self):
+        import importlib.machinery
+        import importlib.util
+        import io
+        import json
+        import urllib.error
+        from unittest import mock
+
+        # 1) board/deploy.sh space-separates allowed_emails & board/app.py splits on whitespace/comma + exposes /api/health
+        dep_src = (REPO / "board/deploy.sh").read_text(encoding="utf-8")
+        self.assertIn("' '.join", dep_src)
+        app_src = (REPO / "board/app.py").read_text(encoding="utf-8")
+        self.assertIn('re.split(r"[\\s,]+", os.environ.get("ALLOWED_EMAILS"', app_src)
+        self.assertIn('@app.route("/api/health")', app_src)
+        self.assertIn('@app.route("/readyz")', app_src)
+
+        # 2) core/octo-connector-check has zero hardcoded owner-workspace path or cross-instance glob
+        cc_src = (REPO / "core/octo-connector-check").read_text(encoding="utf-8")
+        self.assertNotIn('.glob(".config/octo-*/meeting-bot.env")', cc_src)
+        self.assertNotIn('/ "proj' + 'ects" / "octo"', cc_src)
+
+        # 3) octo-mail thread (1 API call), <style>/<script> HTML strip & 401 auto-refresh retry
+        ml_loader = importlib.machinery.SourceFileLoader("octo_mail_i11", str(REPO / "core/octo-mail"))
+        ml_spec = importlib.util.spec_from_loader(ml_loader.name, ml_loader)
+        ml = importlib.util.module_from_spec(ml_spec)
+        ml_loader.exec_module(ml)
+
+        import base64
+        html_raw = "<style>body{color:red}</style><script>alert(1)</script><p>Hallo Welt</p>"
+        b64_html = base64.urlsafe_b64encode(html_raw.encode("utf-8")).decode("ascii")
+        cleaned = ml._extract_body({"mimeType": "text/html", "body": {"data": b64_html}})
+        self.assertEqual(cleaned, "Hallo Welt")
+
+        # Test 401 triggers exactly one force_refresh=True retry
+        tok_calls = []
+        def fake_get_tok(*, force_refresh=False):
+            tok_calls.append(force_refresh)
+            return "fresh-tok" if force_refresh else "stale-tok"
+
+        req_attempts = {"n": 0}
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps({"messages": [{"id": "m1", "threadId": "t1", "labelIds": ["INBOX"]}]}).encode("utf-8")
+
+        def fake_urlopen(req, timeout=20):
+            req_attempts["n"] += 1
+            if req_attempts["n"] == 1:
+                raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"expired"))
+            return FakeResp()
+
+        with mock.patch.object(ml, "get_access_token", side_effect=fake_get_tok), \
+             mock.patch.object(ml.urllib.request, "urlopen", side_effect=fake_urlopen):
+            res_thr = ml.api("/threads/t1?format=minimal")
+        self.assertEqual(tok_calls, [False, True])
+        self.assertEqual(res_thr["messages"][0]["id"], "m1")
+
+        # 4) octo-queue-worker archive_mail_thread uses 1-call `octo-mail thread <tid>` instead of N+1 `list`
+        qw_loader = importlib.machinery.SourceFileLoader("octo_qw_i11", str(REPO / "core/octo-queue-worker"))
+        qw_spec = importlib.util.spec_from_loader(qw_loader.name, qw_loader)
+        qw = importlib.util.module_from_spec(qw_spec)
+        qw_loader.exec_module(qw)
+
+        sub_cmds = []
+        def fake_mail_sub(cmd, **kw):
+            sub_cmds.append(cmd)
+            if len(cmd) >= 2 and cmd[1] == "thread":
+                return mock.Mock(returncode=0, stdout=json.dumps([
+                    {"id": "m1", "threadId": "t1", "labelIds": ["INBOX"]},
+                    {"id": "m2", "threadId": "t1", "labelIds": ["SENT"]},
+                ]), stderr="")
+            return mock.Mock(returncode=0, stdout="{}", stderr="")
+
+        with mock.patch.object(qw.subprocess, "run", side_effect=fake_mail_sub):
+            res_arch = qw.archive_mail_thread("m1", label="Agent/FYI", thread_id="t1")
+        self.assertEqual(res_arch, "archived_thread(1)+Agent/FYI")
+        self.assertEqual(sub_cmds[0][1:3], ["thread", "t1"])
+        self.assertFalse(any(len(c) > 1 and c[1] == "list" for c in sub_cmds))
+
+        # 5) octo-setup: doctor checks octo-queue-worker.service Result & init sets 0600 + grant-roles.sh
+        setup_src = (REPO / "core/octo-setup").read_text(encoding="utf-8")
+        self.assertIn("os.chmod(out_cfg, 0o600)", setup_src)
+        self.assertIn("grant-roles.sh", setup_src)
+        self.assertIn("octo-queue-worker.service", setup_src)
+        self.assertIn("Result,ExecMainStatus", setup_src)
+        self.assertIn("cmd_doctor(argparse.Namespace(fix=False, instance=", setup_src)
+
 
 if __name__ == "__main__":
     unittest.main()
