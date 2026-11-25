@@ -676,68 +676,78 @@ body.tippt .wrap[data-tab="heute"] .stats, body.tippt .wrap[data-tab="heute"] #b
         const $i = (x) => document.getElementById(x);
         const b = $i("diktat"), ta = $i("auftrag-text"), info = $i("auftrag-info"), sendBtn = $i("auftrag-senden"), frei = $i("frei"), vor = $i("vorlesen");
         if (!b || !ta) return;
-        const ok = window.__tafelGcp && navigator.mediaDevices && window.MediaRecorder;
+        const ok = window.__tafelGcp && navigator.mediaDevices && window.MediaRecorder && window.OctoSTT;
         if (!ok) { b.hidden = true; if (frei) frei.hidden = true; if (vor) vor.hidden = true; }
-        let ws = null, rec = null, strom = null, fest = "", basis = "", aktiv = false;
+        let stt = null, drainingStt = null, fest = "", interim = "", basis = "";
         let modeFrei = false, lesen = false, audio = new Audio(), wakeLock = null, warteTimer = null, inited = false;
         const gesprochen = new Set(), warteschlange = [];
         try { lesen = localStorage.getItem("octo-vorlesen") === "1"; } catch (_) {}
-        const zeige = (t) => { ta.value = (basis + fest + t).slice(0, 1500); ta.dispatchEvent(new Event("input")); };
+        const zeige = () => { ta.value = (basis + fest + interim).slice(0, 1500); ta.dispatchEvent(new Event("input")); };
         const pille = () => { if (vor) { vor.setAttribute("aria-pressed", String(lesen)); } if (frei) frei.setAttribute("aria-pressed", String(modeFrei)); };
         window.__sprache = () => modeFrei || lesen;
 
-        async function stop() {
-          aktiv = false;
+        async function stop(hard) {
           b.setAttribute("aria-pressed", "false"); b.textContent = "🎤";
-          const w = ws;
-          if (w && w.ka) { clearInterval(w.ka); w.ka = null; }
-          try { if (rec && rec.state !== "inactive") rec.stop(); } catch (e) {}
-          if (strom) strom.getTracks().forEach((t) => t.stop());
-          try { if (w && w.readyState === 1) w.send(JSON.stringify({ type: "CloseStream" })); } catch (e) {}
-          setTimeout(() => { try { w && w.close(); } catch (e) {} }, 1200); ws = rec = strom = null;
+          if (stt) {
+            const s = stt; stt = null;
+            if (hard) { s.destroy(); } else { drainingStt = s; s.stop(); setTimeout(() => { if (drainingStt === s) drainingStt = null; }, 1500); }
+          }
         }
-        const ende = () => { if (ws) stop(); fest = ""; basis = ""; };
+        const ende = () => { if (stt) stop(true); fest = ""; interim = ""; basis = ""; };
         sendBtn.addEventListener("click", ende, true);
         ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) ende(); }, true);
 
         function sendeFrei() {
-          const text = fest.trim(); if (!text) return;
-          stop(); ta.value = text; ta.dispatchEvent(new Event("input"));
+          const text = (fest + interim).trim(); if (!text) return;
+          stop(true); ta.value = text; ta.dispatchEvent(new Event("input"));
           sendBtn.click();
           info.textContent = "Brain is thinking …";
           clearTimeout(warteTimer);
-          warteTimer = setTimeout(() => { if (modeFrei && !ws) { info.textContent = "No answer, listening again."; startMic(); } }, 120000);
+          warteTimer = setTimeout(() => { if (modeFrei && !stt) { info.textContent = "No answer, listening again."; startMic(); } }, 120000);
         }
         async function startMic() {
-          if (ws) return;
+          if (stt) return;
+          if (drainingStt) { drainingStt.destroy(); drainingStt = null; }
           info.textContent = "Opening microphone …";
-          try {
-            const [tk, m] = await Promise.all([
-              fetch("/api/dg-token", { method: "POST", credentials: "same-origin" }).then((r) => r.json()),
-              navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })]);
-            strom = m;
-            if (!tk.token) { info.textContent = "Dictation not possible: " + (tk.error || "no token"); stop(); return; }
-            basis = ta.value && !/\s$/.test(ta.value) ? ta.value + " " : ta.value; fest = "";
-            ws = new WebSocket("wss://api.deepgram.com/v1/listen?model=nova-3&language=de&smart_format=true&interim_results=true&endpointing=1600&mip_opt_out=true", ["bearer", tk.token]);
-            ws.onopen = () => {
-              aktiv = true; ws.ka = setInterval(() => { try { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "KeepAlive" })); } catch (_) {} }, 5000);
-              rec = new MediaRecorder(strom);
-              rec.ondataavailable = (e) => { if (e.data.size && ws && ws.readyState === 1) ws.send(e.data); };
-              rec.start(250);
-              b.setAttribute("aria-pressed", "true"); b.textContent = "⏹"; info.textContent = modeFrei ? "Listening – speak, I send at a pause." : "Listening …";
-            };
-            ws.onmessage = (e) => {
-              let d; try { d = JSON.parse(e.data); } catch (x) { return; }
-              const t = d.channel && d.channel.alternatives && d.channel.alternatives[0] && d.channel.alternatives[0].transcript;
-              if (!aktiv || d.type !== "Results" || t == null) return;
-              if (d.is_final) { fest += t ? t + " " : ""; zeige(""); } else zeige(t);
-              if (modeFrei && d.speech_final && fest.trim()) sendeFrei();
-            };
-            ws.onerror = () => { info.textContent = "Dictation interrupted."; };
-            ws.onclose = (ev) => { const w = ws; if (w && w.ka) { clearInterval(w.ka); w.ka = null; } if (w && aktiv) { const hatText = !!fest.trim(); const code = ev && ev.code ? ev.code : 1006; if (modeFrei && hatText) { sendeFrei(); } else { stop(); if (modeFrei) setTimeout(startMic, 800); else info.textContent = code !== 1000 ? ("Dictation interrupted (Code " + code + ").") : (hatText ? "Dictation done – check and send." : info.textContent); } } };
-          } catch (err) { info.textContent = "Microphone not available: " + (err && err.message || err); stop(); }
+          basis = ta.value && !/\s$/.test(ta.value) ? ta.value + " " : ta.value; fest = ""; interim = "";
+          b.setAttribute("aria-pressed", "true"); b.textContent = "⏹";
+          const cur = window.OctoSTT.createSession({
+            tokenUrl: "/api/dg-token",
+            diagUrl: "/api/stt-diag",
+            page: "classic",
+            params: { model: "nova-3", language: "multi", smart_format: "true", interim_results: "true", endpointing: "1600", mip_opt_out: "true" },
+            maxReconnects: 2,
+            onTranscript({ text, isFinal, speechFinal }) {
+              if (cur !== stt && cur !== drainingStt) return;
+              if (isFinal) { fest += text ? text + " " : ""; interim = ""; } else if (cur === stt) { interim = text || ""; }
+              zeige();
+              if (modeFrei && cur === stt && speechFinal && (fest + interim).trim()) sendeFrei();
+            },
+            onState(st, d) {
+              if (cur !== stt) return;
+              const dd = d || {};
+              if (st === "listening") {
+                info.textContent = modeFrei ? "Listening – speak, I send at a pause." : "Listening …";
+              } else if (st === "warn") {
+                info.textContent = "⚠️ " + (dd.reason || dd.code || "Checking microphone …");
+              } else if (st === "reconnecting") {
+                if (interim.trim()) { fest += interim.trim() + " "; interim = ""; zeige(); }
+                info.textContent = "⚠️ Dictation interrupted (" + (dd.reason || dd.code) + ") – reconnecting …";
+              } else if (st === "error") {
+                if (interim.trim()) { fest += interim.trim() + " "; interim = ""; zeige(); }
+                stt = null; b.setAttribute("aria-pressed", "false"); b.textContent = "🎤";
+                const hatText = !!fest.trim();
+                if (modeFrei && hatText) { sendeFrei(); return; }
+                info.textContent = "⚠️ Dictation interrupted (" + (dd.reason || dd.code || "unknown") + ").";
+                window.OctoSTT.beepAlert();
+                if (modeFrei) setTimeout(startMic, 1200);
+              }
+            }
+          });
+          stt = cur;
+          cur.start();
         }
-        b.addEventListener("click", () => { if (ws) { stop(); return; } startMic(); });
+        b.addEventListener("click", () => { if (stt) { stop(false); return; } startMic(); });
 
         // ---- Sprachausgabe ----
         const SILENT = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
@@ -765,7 +775,7 @@ body.tippt .wrap[data-tab="heute"] .stats, body.tippt .wrap[data-tab="heute"] #b
               try { await sprich(c.antwort); } catch (e) { info.textContent = "Reading aloud failed (" + (e && e.message || e) + ")."; }
             }
           } finally { spricht = false; }
-          if (modeFrei && !ws) { info.textContent = ""; setTimeout(() => { if (modeFrei && !ws && !spricht) startMic(); }, 500); }
+          if (modeFrei && !stt) { info.textContent = ""; setTimeout(() => { if (modeFrei && !stt && !spricht) startMic(); }, 500); }
         }
         window.__octoAntwort = (alle) => {
           window.__chatAlle = alle;

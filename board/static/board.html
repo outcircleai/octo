@@ -6,7 +6,6 @@
 <meta name="theme-color" content="#f5f4f0">
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Octo. BOARD</title>
-<script src="/stt.js"></script>
 <style>
 :root, html[data-theme="swiss"]{
   --bg:#f5f4f0;--bg-grad:none;
@@ -515,6 +514,7 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
 </div>
 </div>
 
+<script src="/stt.js"></script>
 <script>
 const $ = s => document.querySelector(s);
 const I18N = {
@@ -1740,6 +1740,7 @@ function startOnboardingTalk(){
       : "Starten wir den Onboarding-Talk! Frag mich kurz, wofür ich diese Octo-Instanz nutze (Privat, Firma/GmbH, Projekte, Ordner/Konten) und schlage mir daraufhin ein passendes Start-System aus Goals & Connectors vor.";
     inp.focus();
     inp.setSelectionRange(inp.value.length, inp.value.length);
+    inp.dispatchEvent(new Event("input"));
   }
   showInstantToast("🚀 Onboarding-Talk bereit", "Absenden oder direkt mit 🎤 starten", "ok");
 }
@@ -1761,6 +1762,7 @@ function startNewJobChat(){
       : "Ich möchte ein neues Goal anlegen — führe mich bitte kurz durch die 4 Fragen (Ziel, GRÜN-Kriterium, Auto vs. 1-Klick, Max-Stufe).";
     inp.focus();
     inp.setSelectionRange(inp.value.length, inp.value.length);
+    inp.dispatchEvent(new Event("input"));
   }
   showInstantToast("🎯 Geführter Goal-Wizard im Chat", "Absenden oder direkt mit 🎤 starten", "ok");
 }
@@ -2829,15 +2831,19 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
   if(!btn || !inp) return;
   if(!(navigator.mediaDevices && window.MediaRecorder && window.OctoSTT)){ btn.hidden = true; return; }
 
-  const MAX_CHARS = 4000;
-  let session = null, fest = "", interim = "", basis = "", startedAt = 0, clockTimer = null;
+  const MAX_CHARS = 8000;
+  let session = null, drainingSession = null;
+  let fest = "", interim = "", basis = "", startedAt = 0, clockTimer = null;
+  let uiMode = "idle"; // idle | live | warn | err
+  let updatingInput = false;
 
   const isEn = () => (typeof curLang !== "undefined" && curLang === "en");
   const fmtElapsed = (ms) => {
     const s = Math.max(0, Math.floor(ms / 1000));
     return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
   };
-  const setInfo = (txt, cls) => {
+  const setInfo = (txt, cls, mode) => {
+    uiMode = mode || (cls === "mic-err" ? "err" : (cls === "mic-warn" ? "warn" : (cls === "mic-live" ? "live" : "idle")));
     if(!info) return;
     info.textContent = txt || "";
     info.className = cls || "";
@@ -2853,13 +2859,30 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
   };
   const renderInput = () => {
     const full = basis + fest + interim;
-    inp.value = full.slice(0, MAX_CHARS);
-    try { inp.scrollLeft = inp.scrollWidth; } catch(_){}
-    if(full.length >= MAX_CHARS - 200){
+    const hitLimit = full.length >= MAX_CHARS;
+    updatingInput = true;
+    try {
+      inp.value = hitLimit ? full.slice(0, MAX_CHARS) : full;
+      try { inp.scrollLeft = inp.scrollWidth; } catch(_){}
+    } finally {
+      updatingInput = false;
+    }
+    if(hitLimit && session){
+      stopManual(false, true);
+      const msg = isEn()
+        ? `⚠️ Dictation limit reached (${MAX_CHARS} chars) — dictation stopped, text kept.`
+        : `⚠️ Zeichenlimit erreicht (${MAX_CHARS} Zeichen) — Diktat gestoppt, Text erhalten.`;
+      setInfo(msg, "mic-err", "err");
+      if(typeof showInstantToast === "function"){
+        showInstantToast(isEn() ? "⚠️ Dictation limit reached" : "⚠️ Zeichenlimit erreicht", `${MAX_CHARS} Zeichen`, "error");
+      }
+      window.OctoSTT.beepAlert();
+    } else if(full.length >= MAX_CHARS - 300 && session){
       const left = Math.max(0, MAX_CHARS - full.length);
+      stopClock();
       setInfo(isEn()
         ? `⚠️ Dictation limit almost reached (${left} chars left)`
-        : `⚠️ Zeichenlimit fast erreicht (noch ${left} Zeichen)`, "mic-warn");
+        : `⚠️ Zeichenlimit fast erreicht (noch ${left} Zeichen)`, "mic-warn", "warn");
     }
   };
   const resetButton = () => {
@@ -2867,39 +2890,58 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
     btn.setAttribute("aria-pressed", "false");
     btn.textContent = "🎤";
   };
-  const stopManual = (clearText) => {
-    commitInterim();
+  const stopManual = (clearText, keepInfo) => {
+    if(clearText){
+      if(drainingSession){ drainingSession.destroy(); drainingSession = null; }
+      if(session){ const s = session; session = null; s.destroy(); }
+      resetButton();
+      fest = ""; interim = ""; basis = "";
+      if(!keepInfo) setInfo("", "", "idle");
+      return;
+    }
     if(session){
       const s = session;
       session = null;
-      s.stop();
+      drainingSession = s;
+      s.stop(); // Graceful stop: allows final CloseStream transcript (~30-150ms) to land in inp
+      setTimeout(() => { if(drainingSession === s) drainingSession = null; }, 1500);
     }
     resetButton();
-    if(clearText){
-      fest = ""; interim = ""; basis = "";
-    }
-    setInfo("", "");
+    if(!keepInfo) setInfo("", "", "idle");
   };
+
+  // Preserve manual edits / programmatic updates in #chat-input while dictating
+  inp.addEventListener("input", () => {
+    if(updatingInput) return;
+    if(session || drainingSession){
+      basis = inp.value && !/\s$/.test(inp.value) ? inp.value + " " : inp.value;
+      fest = "";
+      interim = "";
+    }
+  });
 
   if(form){
     form.addEventListener("submit", () => {
-      if(session) stopManual(true);
-      else { fest = ""; interim = ""; basis = ""; setInfo("", ""); }
+      if(session || drainingSession) stopManual(true);
+      else { fest = ""; interim = ""; basis = ""; setInfo("", "", "idle"); }
     }, true);
   }
 
   function startMic(){
-    if(session && session.isActive()) return;
+    if(session){ stopManual(false); return; }
+    if(drainingSession){ drainingSession.destroy(); drainingSession = null; }
     basis = inp.value && !/\s$/.test(inp.value) ? inp.value + " " : inp.value;
     fest = "";
     interim = "";
     startedAt = Date.now();
     btn.setAttribute("aria-pressed", "true");
     btn.textContent = "⏹";
-    setInfo(isEn() ? "Opening microphone …" : "Mikrofon wird geöffnet …", "mic-live");
+    setInfo(isEn() ? "Opening microphone …" : "Mikrofon wird geöffnet …", "mic-live", "live");
 
     const cur = window.OctoSTT.createSession({
       tokenUrl: "/api/dg-token",
+      diagUrl: "/api/stt-diag",
+      page: "board",
       params: {
         model: "nova-3",
         language: "multi",
@@ -2909,12 +2951,14 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
         mip_opt_out: "true"
       },
       maxReconnects: 2,
+      maxDropsInWindow: 3,
+      dropWindowMs: 120000,
       onTranscript({ text, isFinal }){
-        if(cur !== session) return;
+        if(cur !== session && cur !== drainingSession) return;
         if(isFinal){
           if(text) fest += text + " ";
           interim = "";
-        } else {
+        } else if(cur === session) {
           interim = text || "";
         }
         renderInput();
@@ -2923,14 +2967,15 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
         if(cur !== session) return;
         const d = detail || {};
         if(st === "connecting"){
-          setInfo(isEn() ? "Connecting to dictation …" : "Verbinde Diktat …", "mic-live");
+          setInfo(isEn() ? "Connecting to dictation …" : "Verbinde Diktat …", "mic-live", "live");
         } else if(st === "listening"){
           if(!startedAt) startedAt = Date.now();
+          uiMode = "live";
           stopClock();
           const tick = () => {
-            if(cur !== session) return;
+            if(cur !== session || uiMode !== "live") return;
             const hostTag = d.host === "eu" ? " · EU" : "";
-            setInfo((isEn() ? "🎙️ Listening" : "🎙️ Hört zu") + ` · ${fmtElapsed(Date.now() - startedAt)}${hostTag}`, "mic-live");
+            setInfo((isEn() ? "🎙️ Listening" : "🎙️ Hört zu") + ` · ${fmtElapsed(Date.now() - startedAt)}${hostTag}`, "mic-live", "live");
           };
           tick();
           clockTimer = setInterval(tick, 1000);
@@ -2938,8 +2983,10 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
           stopClock();
           const msg = d.code === "mic_muted"
             ? (isEn() ? "⚠️ Microphone muted / interrupted…" : "⚠️ Mikrofon stummgeschaltet / unterbrochen…")
-            : (isEn() ? "⚠️ Checking microphone signal…" : "⚠️ Prüfe Mikrofon-Signal…");
-          setInfo(msg, "mic-warn");
+            : (d.code === "region_downgrade"
+              ? (isEn() ? "⚠️ EU endpoint unreachable — switched to global." : "⚠️ EU-Endpunkt nicht erreichbar — Wechsel auf Global.")
+              : (isEn() ? "⚠️ Checking microphone signal…" : "⚠️ Prüfe Mikrofon-Signal…"));
+          setInfo(msg, "mic-warn", "warn");
         } else if(st === "reconnecting"){
           stopClock();
           commitInterim();
@@ -2947,7 +2994,7 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
           const why = d.reason || d.code || "drop";
           setInfo(isEn()
             ? `⚠️ Dictation interrupted (${why}) — reconnecting (${d.attempt || 1}/${d.max || 2})…`
-            : `⚠️ Diktat unterbrochen (${why}) — verbinde neu (${d.attempt || 1}/${d.max || 2})…`, "mic-warn");
+            : `⚠️ Diktat unterbrochen (${why}) — verbinde neu (${d.attempt || 1}/${d.max || 2})…`, "mic-warn", "warn");
         } else if(st === "error"){
           commitInterim();
           renderInput();
@@ -2958,7 +3005,7 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
           const errText = isEn()
             ? `⚠️ Dictation stopped (${reason})${hasText ? " — text kept. Tap 🎤 to continue." : "."}`
             : `⚠️ Diktat abgebrochen (${reason})${hasText ? " — Text erhalten. Tippe 🎤 zum Weiterdiktieren." : "."}`;
-          setInfo(errText, "mic-err");
+          setInfo(errText, "mic-err", "err");
           if(typeof showInstantToast === "function"){
             showInstantToast(isEn() ? "⚠️ Dictation stopped" : "⚠️ Diktat gestoppt", String(reason), "error");
           }
@@ -2973,7 +3020,7 @@ setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toas
   }
 
   btn.addEventListener("click", () => {
-    if(session && session.isActive()){
+    if(session){
       stopManual(false);
       return;
     }

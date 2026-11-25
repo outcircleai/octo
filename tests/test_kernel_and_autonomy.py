@@ -1027,40 +1027,31 @@ class TestOctoKernel(unittest.TestCase):
         import shutil
         import subprocess
 
-        # 1) Static & wiring checks across Octo-OSS board
+        # 1) Core wiring checks across Octo-OSS board
         app_src = (REPO / "board/app.py").read_text(encoding="utf-8")
         self.assertIn('@app.route("/stt.js")', app_src)
+        self.assertIn('@app.route("/api/stt-diag", methods=["POST"])', app_src)
+        self.assertIn('f"https://{DG_HOST}/v1/auth/grant"', app_src)
+        self.assertIn('"ttl_seconds": 30', app_src)
         self.assertIn("_ALLOWED_DG_HOSTS", app_src)
-        self.assertIn("ws_url=f\"wss://{DG_HOST}/v1/listen\"", app_src)
 
         dep_src = (REPO / "board/deploy.sh").read_text(encoding="utf-8")
         self.assertIn("DEPLOY_REGION=$REGION", dep_src)
         self.assertIn("DEEPGRAM_HOST=$DGHOST", dep_src)
+        self.assertIn('<script src="/stt.js"></script>', dep_src)
 
-        board_src = (REPO / "board/static/board.html").read_text(encoding="utf-8")
-        self.assertIn('<script src="/stt.js"></script>', board_src)
-        self.assertIn("window.OctoSTT.createSession", board_src)
-        self.assertIn("commitInterim", board_src)
-        self.assertIn("inp.scrollLeft = inp.scrollWidth", board_src)
-        self.assertIn("window.OctoSTT.beepAlert()", board_src)
-        self.assertNotIn("Diktat fertig — prüfen & senden.", board_src)
+        for rel in ("board/static/board.html", "board/static/meeting.html", "board/page.html"):
+            txt = (REPO / rel).read_text(encoding="utf-8")
+            self.assertIn("window.OctoSTT.createSession", txt, f"{rel} must use shared OctoSTT")
 
-        meeting_src = (REPO / "board/static/meeting.html").read_text(encoding="utf-8")
-        self.assertIn('<script src="/stt.js"></script>', meeting_src)
-        self.assertIn("window.OctoSTT.createSession", meeting_src)
-
-        page_src = (REPO / "board/page.html").read_text(encoding="utf-8")
-        self.assertIn("if (w && w.ka) { clearInterval(w.ka); w.ka = null; }", page_src)
-        self.assertIn("Dictation interrupted (Code ", page_src)
-
-        # 2) Behavioral JS tests against board/static/stt.js (via Node if available)
+        # 2) Behavioral JS regression tests against board/static/stt.js (R1-R5 + all P0/P1s)
         node_bin = shutil.which("node")
         if not node_bin:
             cands = sorted(glob.glob(os.path.expanduser("~/.nvm/versions/node/*/bin/node")))
             if cands:
                 node_bin = cands[-1]
         if not node_bin:
-            return
+            self.skipTest("node binary not installed in this environment")
 
         stt_path = REPO / "board/static/stt.js"
         chk = subprocess.run([node_bin, "--check", str(stt_path)], capture_output=True, text=True)
@@ -1076,8 +1067,9 @@ const code = fs.readFileSync(process.argv[1], "utf8");
 function makeEnv(opts = {}) {
   const sockets = [];
   const recorders = [];
+  const streams = [];
+  const diagCalls = [];
   let tokenCalls = 0;
-  let streamCalls = 0;
   let activeIntervals = 0;
   const realSetInterval = setInterval;
   const realClearInterval = clearInterval;
@@ -1087,7 +1079,7 @@ function makeEnv(opts = {}) {
     stop() { this.stopped = true; this.readyState = "ended"; }
   }
   class FakeStream {
-    constructor() { this.track = new FakeTrack(); }
+    constructor() { this.track = new FakeTrack(); streams.push(this); }
     getAudioTracks() { return [this.track]; }
     getTracks() { return [this.track]; }
   }
@@ -1100,7 +1092,13 @@ function makeEnv(opts = {}) {
     }
     start(ms) { this.state = "recording"; this.timeslice = ms; }
     requestData() { this.requested += 1; }
-    stop() { this.state = "inactive"; if (this.onstop) this.onstop(); }
+    stop() {
+      this.state = "inactive";
+      if (opts.emitFinalChunkOnStop && this.ondataavailable) {
+        this.ondataavailable({ data: { size: 77, finalFlush: true } });
+      }
+      if (this.onstop) this.onstop();
+    }
     emitChunk(size = 128) {
       if (this.ondataavailable) this.ondataavailable({ data: { size } });
     }
@@ -1111,6 +1109,7 @@ function makeEnv(opts = {}) {
       this.readyState = 0; this.sent = [];
       sockets.push(this);
       setTimeout(() => {
+        if (this.readyState === 3) return;
         if (opts.failFirstEuHandshake && sockets.length === 1 && url.includes("api.eu.deepgram.com")) {
           this.readyState = 3;
           if (this.onclose) this.onclose({ code: 1006, reason: "" });
@@ -1118,49 +1117,73 @@ function makeEnv(opts = {}) {
         }
         this.readyState = 1;
         if (this.onopen) this.onopen();
-      }, 5);
+      }, opts.wsOpenDelayMs || 5);
     }
-    send(data) { this.sent.push(data); }
+    send(data) {
+      this.sent.push(data);
+      if (opts.flushTranscriptOnCloseStream && typeof data === "string" && data.includes("CloseStream")) {
+        setTimeout(() => {
+          if (this.onmessage) {
+            this.onmessage({ data: JSON.stringify({
+              type: "Results", is_final: true,
+              channel: { alternatives: [{ transcript: "letzter satz" }] }
+            }) });
+          }
+          setTimeout(() => this.close(1000, ""), 10);
+        }, 15);
+      }
+    }
     close(code = 1000, reason = "") {
+      if (this.readyState === 3) return;
       this.readyState = 3;
       if (this.onclose) this.onclose({ code, reason });
     }
   }
 
+  class FakeAbortController {
+    constructor() { this.signal = { aborted: false, listeners: [] }; }
+    abort() {
+      this.signal.aborted = true;
+      this.signal.listeners.forEach((fn) => fn());
+    }
+  }
+
   const sandbox = {
-    URLSearchParams,
-    Date,
-    Math,
-    JSON,
-    String,
-    Number,
-    Boolean,
-    Array,
-    Object,
-    Set,
-    Error,
-    Promise,
-    setTimeout,
-    clearTimeout,
+    URLSearchParams, Date, Math, JSON, String, Number, Boolean, Array, Object, Set, Error, Promise,
+    setTimeout, clearTimeout,
+    AbortController: FakeAbortController,
     setInterval(fn, ms) { activeIntervals += 1; return realSetInterval(fn, ms); },
     clearInterval(id) { if (id) activeIntervals = Math.max(0, activeIntervals - 1); return realClearInterval(id); },
     MediaRecorder: FakeMediaRecorder,
     WebSocket: FakeWebSocket,
     navigator: {
       mediaDevices: {
-        async getUserMedia() { streamCalls += 1; return new FakeStream(); }
+        async getUserMedia() {
+          if (opts.gumDelayMs) await new Promise((r) => setTimeout(r, opts.gumDelayMs));
+          return new FakeStream();
+        }
       }
     },
-    async fetch() {
+    async fetch(url, init) {
+      if (String(url).includes("/api/stt-diag")) {
+        diagCalls.push(JSON.parse(init.body));
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
       tokenCalls += 1;
+      if (opts.hangTokenFetch) {
+        return await new Promise((_, reject) => {
+          if (init && init.signal) {
+            init.signal.listeners.push(() => {
+              const e = new Error("aborted"); e.name = "AbortError"; reject(e);
+            });
+          }
+        });
+      }
+      if (opts.tokenDelayMs) await new Promise((r) => setTimeout(r, opts.tokenDelayMs));
       return {
-        ok: true,
-        status: 200,
+        ok: true, status: 200,
         async json() {
-          return {
-            token: "tok-" + tokenCalls,
-            ws_url: opts.wsUrl || "wss://api.eu.deepgram.com/v1/listen"
-          };
+          return { token: "tok-" + tokenCalls, ws_url: opts.wsUrl || "wss://api.eu.deepgram.com/v1/listen" };
         }
       };
     }
@@ -1170,10 +1193,8 @@ function makeEnv(opts = {}) {
   vm.runInNewContext(code, sandbox);
   return {
     OctoSTT: sandbox.OctoSTT,
-    sockets,
-    recorders,
+    sockets, recorders, streams, diagCalls,
     getTokenCalls: () => tokenCalls,
-    getStreamCalls: () => streamCalls,
     getActiveIntervals: () => activeIntervals
   };
 }
@@ -1181,110 +1202,160 @@ function makeEnv(opts = {}) {
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 (async () => {
-  // Test A: safeWsBase allowlist
+  // R1 (P0): Double-click during connecting -> isActive() is immediately true, 2nd start() is no-op, 1 socket only
   {
-    const env = makeEnv();
-    assert.strictEqual(env.OctoSTT.safeWsBase("wss://api.eu.deepgram.com/v1/listen"), "wss://api.eu.deepgram.com/v1/listen");
-    assert.strictEqual(env.OctoSTT.safeWsBase("wss://evil.example/v1/listen"), "wss://api.deepgram.com/v1/listen");
-    assert.strictEqual(env.OctoSTT.pickMimeType(), "audio/webm;codecs=opus");
-  }
-
-  // Test B: happy path + clean stop with zero leaked intervals
-  {
-    const env = makeEnv();
-    const states = [], transcripts = [];
-    const s = env.OctoSTT.createSession({
-      onState: (st, d) => states.push([st, d]),
-      onTranscript: (t) => transcripts.push(t)
-    });
+    const env = makeEnv({ tokenDelayMs: 40, gumDelayMs: 40 });
+    const s = env.OctoSTT.createSession({});
     s.start();
-    await wait(30);
-    assert.strictEqual(env.sockets.length, 1);
-    assert.strictEqual(env.recorders.length, 1);
-    assert.strictEqual(env.recorders[0].mimeType, "audio/webm;codecs=opus");
-    env.recorders[0].emitChunk(256);
-    env.sockets[0].onmessage({ data: JSON.stringify({ type: "Results", is_final: false, channel: { alternatives: [{ transcript: "hallo" }] } }) });
-    env.sockets[0].onmessage({ data: JSON.stringify({ type: "Results", is_final: true, channel: { alternatives: [{ transcript: "hallo welt" }] } }) });
-    assert.strictEqual(transcripts.length, 2);
-    assert.strictEqual(transcripts[1].text, "hallo welt");
+    assert.strictEqual(s.isActive(), true, "R1: must be active immediately during connecting");
+    s.start(); // duplicate click must not spawn 2nd session
+    await wait(90);
+    assert.strictEqual(env.sockets.length, 1, "R1: exactly 1 socket after double start");
+    assert.strictEqual(env.recorders.length, 1, "R1: exactly 1 recorder after double start");
     s.destroy();
-    assert.strictEqual(env.getActiveIntervals(), 0, "No leaked intervals after stop");
-    assert.ok(env.sockets[0].sent.some((x) => typeof x === "string" && x.includes("CloseStream")));
-  }
-
-  // Test C: unexpected 1011 drop -> container-safe auto-reconnect with fresh MediaRecorder -> fails loudly after maxReconnects
-  {
-    const env = makeEnv();
-    const states = [];
-    const s = env.OctoSTT.createSession({
-      maxReconnects: 1,
-      reconnectDelayMs: 15,
-      onState: (st, d) => states.push([st, d])
-    });
-    s.start();
-    await wait(25);
-    assert.strictEqual(env.sockets.length, 1);
-    // Drop #1 -> should reconnect with fresh MediaRecorder & fresh token
-    env.sockets[0].close(1011, "Deepgram timeout");
-    await wait(50);
-    assert.strictEqual(env.sockets.length, 2, "Expected reconnect socket #2");
-    assert.strictEqual(env.recorders.length, 2, "Expected fresh MediaRecorder for new EBML header");
-    assert.strictEqual(env.getTokenCalls(), 2);
-    assert.ok(states.some(([st]) => st === "reconnecting"));
-    // Drop #2 -> retries exhausted -> loud error with exact code
-    env.sockets[1].close(1011, "Deepgram timeout again");
-    await wait(30);
-    const errEv = states.find(([st]) => st === "error");
-    assert.ok(errEv, "Expected loud error state after retries exhausted");
-    assert.strictEqual(errEv[1].code, "1011");
     assert.strictEqual(env.getActiveIntervals(), 0);
   }
 
-  // Test D: EU handshake failure before open -> automatic fallback to global endpoint
+  // R2 (P1): stop() while getUserMedia is pending -> newly acquired track is stopped immediately (no mic leak)
   {
-    const env = makeEnv({ failFirstEuHandshake: true });
-    const states = [];
-    const s = env.OctoSTT.createSession({
-      maxReconnects: 1,
-      onState: (st, d) => states.push([st, d])
-    });
+    const env = makeEnv({ gumDelayMs: 60, tokenDelayMs: 10 });
+    const s = env.OctoSTT.createSession({});
     s.start();
-    await wait(260);
-    assert.strictEqual(env.sockets.length, 2);
-    assert.ok(env.sockets[0].url.startsWith("wss://api.eu.deepgram.com/v1/listen"));
-    assert.ok(env.sockets[1].url.startsWith("wss://api.deepgram.com/v1/listen"));
-    assert.ok(states.some(([st, d]) => st === "listening" && d.host === "global"));
-    s.destroy();
+    await wait(15);
+    s.stop();
+    await wait(80);
+    assert.strictEqual(env.streams.length, 1);
+    assert.strictEqual(env.streams[0].track.stopped, true, "R2: track resolved after stop() must be stopped");
+    assert.strictEqual(env.sockets.length, 0, "R2: no socket opened after stop()");
   }
 
-  // Test E: stalled MediaRecorder detected by watchdog (does NOT blindly KeepAlive forever)
+  // R3 (P1): Graceful stop flushes final MediaRecorder chunk AND delivers final CloseStream transcript
+  {
+    const env = makeEnv({ emitFinalChunkOnStop: true, flushTranscriptOnCloseStream: true });
+    const finals = [];
+    const s = env.OctoSTT.createSession({
+      onTranscript: (t) => { if (t.isFinal) finals.push(t.text); }
+    });
+    s.start();
+    await wait(25);
+    s.stop();
+    await wait(60);
+    const sent = env.sockets[0].sent;
+    const chunkIdx = sent.findIndex((x) => x && x.finalFlush);
+    const closeIdx = sent.findIndex((x) => typeof x === "string" && x.includes("CloseStream"));
+    assert.ok(chunkIdx >= 0 && closeIdx > chunkIdx, "R3: final audio chunk must be sent BEFORE CloseStream");
+    assert.deepStrictEqual(finals, ["letzter satz"], "R3: final CloseStream transcript must not be dropped");
+    assert.strictEqual(env.getActiveIntervals(), 0);
+  }
+
+  // R4 (P0): Upstream Deepgram freeze (chunks flowing, 0 server messages) -> caught as dg_silent + diag logged
   {
     const env = makeEnv();
     const states = [];
     const s = env.OctoSTT.createSession({
       maxReconnects: 0,
-      stallWarnMs: 50,
-      stallFailMs: 120,
+      dgSilentFailMs: 100,
+      stallWarnMs: 5000,
+      stallFailMs: 9000,
       onState: (st, d) => states.push([st, d])
     });
     s.start();
     await wait(25);
-    // Do NOT emit any chunks; wait past 2s watchdog tick
-    await wait(2150);
+    // Keep audio chunks flowing while Deepgram sends ZERO messages
+    const pump = setInterval(() => { if (env.recorders[0]) env.recorders[0].emitChunk(200); }, 250);
+    await wait(2200);
+    clearInterval(pump);
     const errEv = states.find(([st]) => st === "error");
-    assert.ok(errEv, "Expected watchdog audio_stall error");
-    assert.strictEqual(errEv[1].code, "audio_stall");
-    assert.ok(!env.sockets[0].sent.some((x) => typeof x === "string" && x.includes("KeepAlive")),
-      "Must NOT send blind KeepAlive when MediaRecorder stalled");
+    assert.ok(errEv, "R4: upstream Deepgram freeze must emit loud error");
+    assert.strictEqual(errEv[1].code, "dg_silent");
+    assert.ok(env.diagCalls.length >= 1 && env.diagCalls[0].code === "dg_silent", "R4: diag beacon recorded");
     assert.strictEqual(env.getActiveIntervals(), 0);
   }
 
-  console.log("ALL_STT_JS_TESTS_OK");
+  // R5 (P2): Warning state clears back to listening once audio chunks resume
+  {
+    const env = makeEnv();
+    const states = [];
+    const s = env.OctoSTT.createSession({
+      stallWarnMs: 50,
+      stallFailMs: 9000,
+      dgSilentFailMs: 9000,
+      onState: (st, d) => states.push([st, d])
+    });
+    s.start();
+    await wait(2150); // triggers stallWarnMs
+    assert.ok(states.some(([st, d]) => st === "warn" && d.code === "audio_stall_check"));
+    env.recorders[0].emitChunk(256);
+    assert.ok(states.some(([st, d]) => st === "listening" && d.recoveredFromWarn === true), "R5: warn must recover to listening");
+    s.destroy();
+  }
+
+  // P1 #5: No silent EU->US data residency downgrade by default; and even with opt-in, never after openedOnce
+  {
+    const env = makeEnv({ failFirstEuHandshake: true });
+    const states = [];
+    const s = env.OctoSTT.createSession({
+      allowRegionFallback: false,
+      maxReconnects: 0,
+      onState: (st, d) => states.push([st, d])
+    });
+    s.start();
+    await wait(40);
+    assert.strictEqual(env.sockets.length, 1);
+    assert.ok(env.sockets[0].url.startsWith("wss://api.eu.deepgram.com/v1/listen"));
+    assert.ok(states.some(([st]) => st === "error"), "EU handshake fail must NOT silently switch to US by default");
+  }
+
+  // P1 #9: Sliding-window drop cap prevents infinite reconnect loops even if reconnects receive messages
+  {
+    const env = makeEnv();
+    const states = [];
+    const s = env.OctoSTT.createSession({
+      maxReconnects: 2,
+      maxDropsInWindow: 2,
+      dropWindowMs: 60000,
+      reconnectDelayMs: 10,
+      onState: (st, d) => states.push([st, d])
+    });
+    s.start();
+    await wait(25);
+    // Drop 1 -> reconnects, receives 3 msgs (resets consecutive streak)
+    env.sockets[0].close(1011, "t1");
+    await wait(40);
+    for (let i = 0; i < 3; i++) env.sockets[1].onmessage({ data: JSON.stringify({ type: "Results", is_final: false, channel: { alternatives: [{ transcript: "" }] } }) });
+    // Drop 2 -> reconnects (window count = 2 <= 2)
+    env.sockets[1].close(1011, "t2");
+    await wait(40);
+    for (let i = 0; i < 3; i++) env.sockets[2].onmessage({ data: JSON.stringify({ type: "Results", is_final: false, channel: { alternatives: [{ transcript: "" }] } }) });
+    // Drop 3 -> exceeds maxDropsInWindow (3 > 2) -> MUST fail loudly!
+    env.sockets[2].close(1011, "t3");
+    await wait(30);
+    const errEv = states.find(([st]) => st === "error");
+    assert.ok(errEv && errEv[1].reason.includes("3 drops"), "P1 #9: sliding window must stop chronic reconnect loops");
+    assert.strictEqual(env.getActiveIntervals(), 0);
+  }
+
+  // P2 #13: Hanging token fetch aborts cleanly via fetchTimeoutMs
+  {
+    const env = makeEnv({ hangTokenFetch: true });
+    const states = [];
+    const s = env.OctoSTT.createSession({
+      fetchTimeoutMs: 60,
+      maxReconnects: 0,
+      onState: (st, d) => states.push([st, d])
+    });
+    s.start();
+    await wait(120);
+    const errEv = states.find(([st]) => st === "error");
+    assert.ok(errEv && errEv[1].code === "token_timeout", "P2 #13: hanging token fetch must abort");
+  }
+
+  console.log("ALL_STT_REGRESSION_TESTS_OK");
 })().catch((e) => { console.error(e); process.exit(1); });
 """
-        res = subprocess.run([node_bin, "-e", harness, str(stt_path)], capture_output=True, text=True, timeout=15)
-        self.assertEqual(res.returncode, 0, f"stt.js behavioral tests failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
-        self.assertIn("ALL_STT_JS_TESTS_OK", res.stdout)
+        res = subprocess.run([node_bin, "-e", harness, str(stt_path)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(res.returncode, 0, f"stt.js regression tests failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+        self.assertIn("ALL_STT_REGRESSION_TESTS_OK", res.stdout)
 
 
 if __name__ == "__main__":

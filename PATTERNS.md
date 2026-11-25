@@ -110,3 +110,16 @@ Battle-tested patterns extracted from real production agent loops. Every pattern
   - Separate read-only/queue agent permissions cleanly from interactive admin permissions, and test that required read tools actually work.
   - Define one shared schema for kill-switches (`stopps/*`), verify `res.ok` in the UI, and test the stop-check end-to-end.
 - **OSS Status:** Core guardrails in `core/octo-setup` and `board/`.
+
+---
+
+## 11. Resilient Real-Time Streaming (Bidirectional Watchdog, Graceful Flush & Zero Silent Swallowing)
+
+- **Problem:** Browser `MediaRecorder` + WebSocket STT pipelines fail silently in multiple ways: blind `KeepAlive` timers mask dead microphones/OS audio stalls; upstream servers can freeze while sockets stay `OPEN`; double-clicks during async `getUserMedia()` leak live mic tracks; abrupt `stop()` drops the final 250 ms audio chunk and the server's `CloseStream` final flush; and naive reconnect counters loop infinitely on chronic stalls.
+- **Anti-Pattern:** Copy-pasted WebSocket handlers per page, blind 5 s `KeepAlive`, overwriting `onerror` with `"Done"`, or silent cross-region data-residency downgrades.
+- **Octo Pattern:**
+  - **Single Shared Engine (`board/static/stt.js`):** All pages (`board.html`, `meeting.html`, `page.html`) use one `OctoSTT` session controller.
+  - **Bidirectional Watchdog:** Monitor BOTH local `MediaRecorder` chunk freshness (`lastAudioAt`) AND upstream server heartbeats (`lastDgMsgAt`), sending `KeepAlive` only when paused or healthy.
+  - **Graceful Stop & Container-Safe Reconnect:** Flush the final `MediaRecorder` chunk on `rec.stop()` and keep `onmessage` alive briefly for `CloseStream` finals; on reconnect, always instantiate a brand-new `MediaRecorder` (fresh EBML header) within a sliding-window drop budget.
+  - **Region Integrity & Privacy-Safe Diagnostics:** Mint tokens and open streams on the same regional host (`api.eu.deepgram.com` for `europe-*`), never silently downgrade data residency, and log technical-only drop metadata via `POST /api/stt-diag` (zero speech text).
+- **OSS Status:** Implemented in `board/static/stt.js`, `board/app.py`, `board/static/board.html`, `board/static/meeting.html`, and `board/page.html`.

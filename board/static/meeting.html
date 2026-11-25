@@ -359,7 +359,7 @@
     let isPaused = false, accessScope = "private", scopeLocked = false, sketchEnabled = true;
     let currentLiveMode = "idle"; // idle | listen | sketch | talk
     let micActive = false, screenActive = false, copilotActive = false;
-    let sttSession = null, mediaStream = null, screenStream = null, wakeLock = null;
+    let sttSession = null, drainingStt = null, mediaStream = null, screenStream = null, wakeLock = null;
     let copilotWs = null, copilotInCtx = null, copilotOutCtx = null, copilotKa = null, copilotNextPlay = 0, copilotSources = [];
     let screenTimer = null, lastThumb = null;
     let usageTimer = null, usageLastTs = 0, usageKind = "";
@@ -567,14 +567,21 @@
       }
     });
 
-    async function startDeepgramFromStream(stream) {
+    async function startDeepgramFromStream(stream, extraOpts) {
       if (!window.OctoSTT) throw new Error("OctoSTT (/stt.js) nicht geladen");
-      if (sttSession) { try { sttSession.stop(); } catch (_) {} sttSession = null; }
+      if (drainingStt) { try { drainingStt.destroy(); } catch (_) {} drainingStt = null; }
+      if (sttSession) { try { sttSession.destroy(); } catch (_) {} sttSession = null; }
+      const ex = extraOpts || {};
       const cur = window.OctoSTT.createSession({
         tokenUrl: "/api/dg-token",
+        diagUrl: "/api/stt-diag",
+        page: "meeting",
         stream,
+        getStream: ex.getStream || null,
         isPaused: () => isPaused,
         maxReconnects: 3,
+        maxDropsInWindow: 4,
+        dropWindowMs: 120000,
         params: {
           model: "nova-3",
           language: "multi",
@@ -586,7 +593,7 @@
           keyterm: ["Octo", "ROI", "API", "Agent", "Prompt"]
         },
         onTranscript: async ({ text, isFinal, raw }) => {
-          if (cur !== sttSession) return;
+          if (cur !== sttSession && cur !== drainingStt) return;
           const alt = ((raw && raw.channel && raw.channel.alternatives) || [{}])[0] || {};
           const txt = String(text || "").trim();
           const spk = (Array.isArray(alt.words) && alt.words.length && alt.words[0].speaker !== undefined)
@@ -606,7 +613,10 @@
           } else if (st === "reconnecting") {
             setStatus(`⚠️ Stream unterbrochen (${info.reason || info.code}) — verbinde neu (${info.attempt}/${info.max})…`);
           } else if (st === "error") {
-            if (micActive || screenActive) {
+            const wasRunning = micActive || screenActive;
+            sttSession = null;
+            if (wasRunning) {
+              stopAllCapture(false);
               setStatus(`🔴 Stream abgebrochen (${info.reason || info.code}) — bitte neu starten.`);
               window.OctoSTT.beepAlert();
             }
@@ -984,7 +994,17 @@
       if (copilotWs) { try { copilotWs.close(); } catch (_) {} copilotWs = null; }
       if (copilotInCtx) { try { copilotInCtx.close(); } catch (_) {} copilotInCtx = null; }
       if (copilotOutCtx) { try { copilotOutCtx.close(); } catch (_) {} copilotOutCtx = null; }
-      if (sttSession) { try { sttSession.stop(); } catch (_) {} sttSession = null; }
+      if (sttSession) {
+        const s = sttSession;
+        sttSession = null;
+        if (doFlush) {
+          drainingStt = s;
+          try { s.stop(); } catch (_) {}
+          setTimeout(() => { if (drainingStt === s) drainingStt = null; }, 1500);
+        } else {
+          try { s.destroy(); } catch (_) {}
+        }
+      }
       if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
       if (screenStream) { screenStream.getTracks().forEach(t => t.stop()); screenStream = null; }
       if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
@@ -1012,7 +1032,13 @@
         currentLiveMode = sketchEnabled ? "sketch" : "listen";
         updateModeButtons();
         startUsageTracker("stt");
-        await startDeepgramFromStream(mediaStream);
+        await startDeepgramFromStream(mediaStream, {
+          getStream: async () => {
+            if (mediaStream) { try { mediaStream.getTracks().forEach(t => t.stop()); } catch (_) {} }
+            mediaStream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}});
+            return mediaStream;
+          }
+        });
       } catch (e) {
         stopAllCapture(false);
         setStatus("Mikro-Fehler: " + e.message);

@@ -12,7 +12,15 @@ CONF="$HOME/.config/octo/$INSTANCE.json"
 cfg() { python3 -I -c "import json,sys;c=json.load(open('$CONF'));v=c.get('$1','');print(','.join(v) if isinstance(v,list) else v)"; }
 PROJECT=$(cfg project); REGION=$(cfg region); SERVICE=$(cfg service); BUCKET=$(cfg bucket)
 EMAILS=$(python3 -I -c "import json;c=json.load(open('$CONF'));v=c.get('allowed_emails',[]);print(' '.join(str(x).strip() for x in (v if isinstance(v,list) else [v]) if str(x).strip()))")
-CLIENT_ID=$(cfg google_client_id); DGSECRET=$(cfg deepgram_secret); DGHOST=$(cfg deepgram_host); VOICE=$(cfg voice); VOICE=${VOICE:-aura-2-julius-de}
+CLIENT_ID=$(cfg google_client_id); DGSECRET=$(cfg deepgram_secret); VOICE=$(cfg voice); VOICE=${VOICE:-aura-2-julius-de}
+DGHOST=$(python3 -I -c "import json;v=str(json.load(open('$CONF')).get('deepgram_host') or '').strip().lower();print(v if v in ('api.deepgram.com','api.eu.deepgram.com') else '')")
+if [[ -z "$DGHOST" ]]; then
+  RAW_DG=$(python3 -I -c "import json;v=json.load(open('$CONF')).get('deepgram_host');print('' if v in (None,'') else str(v))")
+  [[ -z "$RAW_DG" ]] || echo "WARNING: ignoring invalid deepgram_host='$RAW_DG' (allowed: api.deepgram.com, api.eu.deepgram.com)" >&2
+  if [[ "$REGION" == europe-* ]]; then DG_EFFECTIVE="api.eu.deepgram.com"; else DG_EFFECTIVE="api.deepgram.com"; fi
+else
+  DG_EFFECTIVE="$DGHOST"
+fi
 CSP_IMG_HOSTS=$(python3 -I -c "import json;c=json.load(open('$CONF'));h=(c.get('core') or {}).get('csp_img_hosts') or [];print(' '.join(x for x in h if isinstance(x,str)))")
 STOPPS_B64=$(python3 -I -c "import base64,json;c=json.load(open('$CONF'));print(base64.b64encode(json.dumps(c.get('stopps') or []).encode()).decode())")
 ENABLED_MODULES=$(python3 -I -c "import json;c=json.load(open('$CONF'));m=c.get('enabled_modules') or (c.get('core') or {}).get('enabled_modules') or [];print(' '.join(str(x).strip().lower() for x in m if isinstance(x,str) and x.strip()))")
@@ -27,7 +35,7 @@ if [[ ! -f "$SDIR/session_secret" ]]; then
 fi
 SEC=$(cat "$SDIR/session_secret")
 
-echo "==> Building page ($INSTANCE)"; echo "    official address (CANONICAL_URL): ${CANON:-none: no redirect}"
+echo "==> Building page ($INSTANCE)"; echo "    official address (CANONICAL_URL): ${CANON:-none: no redirect}"; echo "    Deepgram host: $DG_EFFECTIVE (region: $REGION)"
 if [[ -d "../modules/chrome-bridge/extension" ]]; then
   CANON="$CANON" python3 -I - <<'PY'
 import json, os, zipfile
@@ -114,7 +122,7 @@ head = ('<!doctype html><html lang="' + sp + '"' + ('' if theme == "auto" else f
         '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">'
         '<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="' + ("#f5f4f0" if theme == "light" else "#0d0d0d") + '">'
         '<script>window.OCTO_CONFIG=' + json.dumps(pub).replace("</", "<\\/") + ';window.OCTO_TEXT=' + json.dumps(texte, ensure_ascii=False).replace("</", "<\\/") + ';</script>'
-        '<script src="/shim.js"></script></head><body>')
+        '<script src="/shim.js"></script><script src="/stt.js"></script></head><body>')
 open("static/index.html", "w", encoding="utf-8").write(head + src + "</body></html>")
 PY
 

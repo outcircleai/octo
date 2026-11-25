@@ -948,11 +948,35 @@ def dg_token():
     if not key:
         return jsonify(error="Dictation not set up"), 503
     import requests
-    r = requests.post("https://api.deepgram.com/v1/auth/grant", headers={"Authorization": "Token " + key},
-                      json={"time_to_live_in_seconds": 30}, timeout=10)
+    r = requests.post(f"https://{DG_HOST}/v1/auth/grant", headers={"Authorization": "Token " + key},
+                      json={"ttl_seconds": 30}, timeout=10)
     if r.status_code != 200:
         return jsonify(error="Deepgram " + str(r.status_code)), 502
     return jsonify(token=r.json()["access_token"], ws_url=f"wss://{DG_HOST}/v1/listen", host=DG_HOST)
+
+
+@app.route("/api/stt-diag", methods=["POST"])
+def stt_diag():
+    """Privacy-safe dictation drop diagnostics (logs technical metadata only — never speech text)."""
+    if not authed():
+        return jsonify(error="login"), 401
+    body = request.get_json(force=True, silent=True) or {}
+    rec = {
+        "code": str(body.get("code") or "")[:40],
+        "reason": str(body.get("reason") or "")[:180],
+        "host": str(body.get("host") or "")[:24],
+        "mime": str(body.get("mime") or "")[:48],
+        "dur_s": body.get("dur_s") if isinstance(body.get("dur_s"), (int, float)) else 0,
+        "chunks": int(body.get("chunks") or 0) if isinstance(body.get("chunks"), (int, float)) else 0,
+        "msgs": int(body.get("msgs") or 0) if isinstance(body.get("msgs"), (int, float)) else 0,
+        "attempt": int(body.get("attempt") or 0) if isinstance(body.get("attempt"), (int, float)) else 0,
+        "recoverable": bool(body.get("recoverable")),
+        "page": str(body.get("page") or "")[:24],
+        "ua": (request.headers.get("User-Agent") or "")[:160],
+    }
+    import sys
+    print("[octo-stt-diag] " + json.dumps(rec, ensure_ascii=False), file=sys.stderr, flush=True)
+    return jsonify(ok=True)
 
 
 @app.route("/api/tts", methods=["POST"])

@@ -9,6 +9,7 @@
   "allowed_emails": ["you@example.com"],
   "google_client_id": "",
   "deepgram_secret": "deepgram-api-key",
+  "deepgram_host": "",
   "secret_dir": "~/.config/octo/secrets",
   "sprache": "en",
   "enabled_modules": [],
