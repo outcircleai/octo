@@ -5,7 +5,7 @@
 let CFG = { bridgeUrl: "http://127.0.0.1:8792", token: "", allowlist: [] };
 let polling = false;
 
-const HARD_BOUNDARY_RX = /\b(delete|löschen|entfernen|remove|pay|bezahlen|kaufen|purchase|überweisen|transfer|send money|geld senden)\b/i;
+const HARD_BOUNDARY_RX = /(?<![\p{L}\p{N}])(delete|löschen|entfernen|remove|pay|bezahlen|kaufen|purchase|überweisen|transfer|send money|geld senden|senden|abschicken|absenden|bestellen|order|veröffentlichen|publish|kündigen|submit)(?![\p{L}\p{N}])/iu;
 
 async function loadConfig() {
   try {
@@ -78,7 +78,26 @@ function domSnapshotFn() {
 }
 
 function domActionFn(actions, hardRxSource) {
-  const hardRx = new RegExp(hardRxSource, "i");
+  const hardRx = new RegExp(hardRxSource, "iu");
+  function findByOctoIdDeep(root, octoId) {
+    const sel = `[data-octo-id="${CSS.escape(String(octoId || ""))}"]`;
+    const direct = root.querySelector(sel);
+    if (direct) return direct;
+    for (const node of root.querySelectorAll("*")) {
+      if (node.shadowRoot) {
+        const hit = findByOctoIdDeep(node.shadowRoot, octoId);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+  function getActiveDeep(root) {
+    let cur = root.activeElement;
+    while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) {
+      cur = cur.shadowRoot.activeElement;
+    }
+    return cur;
+  }
   const results = [];
   for (const act of actions) {
     if (!act || !act.type) continue;
@@ -86,9 +105,9 @@ function domActionFn(actions, hardRxSource) {
       window.scrollBy({ top: Number(act.dy || 400), behavior: "instant" });
       results.push({ ok: true, scrollY: Math.round(window.scrollY) });
     } else if (act.type === "click") {
-      const el = document.querySelector(`[data-octo-id="${CSS.escape(String(act.id || ""))}"]`);
+      const el = findByOctoIdDeep(document, act.id);
       if (!el) return { ok: false, error: "Element nicht gefunden: " + act.id, steps: results };
-      const lbl = (el.innerText || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 60);
+      const lbl = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("value") || "").replace(/\s+/g, " ").trim().slice(0, 80);
       if (hardRx.test(lbl)) {
         return { ok: false, error: `Sicherheits-Stopp: Klick auf „${lbl}“ erfordert menschliche Freigabe`, steps: results };
       }
@@ -105,11 +124,20 @@ function domActionFn(actions, hardRxSource) {
       results.push({ ok: true, clicked: lbl || act.id });
     } else if (act.type === "press") {
       const el = act.id
-        ? document.querySelector(`[data-octo-id="${CSS.escape(String(act.id))}"]`)
-        : (document.activeElement || document.body);
+        ? findByOctoIdDeep(document, act.id)
+        : (getActiveDeep(document) || document.body);
       if (!el) return { ok: false, error: "Element nicht gefunden: " + act.id, steps: results };
-      el.focus();
       const key = String(act.key || "Enter");
+      if (key.toLowerCase() === "enter") {
+        const ownLbl = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("value") || "").replace(/\s+/g, " ").trim().slice(0, 80);
+        const submitBtn = el.form ? el.form.querySelector('button[type="submit"], input[type="submit"], button:not([type])') : null;
+        const submitLbl = submitBtn ? (submitBtn.innerText || submitBtn.getAttribute("aria-label") || submitBtn.getAttribute("value") || "").replace(/\s+/g, " ").trim().slice(0, 80) : "";
+        const checkLbl = hardRx.test(ownLbl) ? ownLbl : (hardRx.test(submitLbl) ? submitLbl : "");
+        if (checkLbl) {
+          return { ok: false, error: `Sicherheits-Stopp: Enter auf „${checkLbl}“ erfordert menschliche Freigabe`, steps: results };
+        }
+      }
+      el.focus();
       const code = key === "Enter" ? "Enter" : (key === "Escape" ? "Escape" : key);
       const keyCode = key === "Enter" ? 13 : (key === "Escape" ? 27 : 0);
       const evInit = { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true };
@@ -118,7 +146,7 @@ function domActionFn(actions, hardRxSource) {
       el.dispatchEvent(new KeyboardEvent("keyup", evInit));
       results.push({ ok: true, pressed: key, id: act.id || "active" });
     } else if (act.type === "fill") {
-      const el = document.querySelector(`[data-octo-id="${CSS.escape(String(act.id || ""))}"]`);
+      const el = findByOctoIdDeep(document, act.id);
       if (!el) return { ok: false, error: "Feld nicht gefunden: " + act.id, steps: results };
       const type = (el.getAttribute("type") || "").toLowerCase();
       if (type === "password") return { ok: false, error: "Passwortfelder sind gesperrt", steps: results };
@@ -152,7 +180,7 @@ function domActionFn(actions, hardRxSource) {
 }
 
 function domFindCenterFn(target, byText, hardRxSource) {
-  const hardRx = new RegExp(hardRxSource, "i");
+  const hardRx = new RegExp(hardRxSource, "iu");
   function findDeep(root) {
     if (!byText) {
       const hit = root.querySelector(`[data-octo-id="${CSS.escape(String(target || ""))}"]`);

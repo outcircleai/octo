@@ -587,6 +587,54 @@ def cmd_update(args) -> int:
     return cmd_doctor(argparse.Namespace(fix=False))
 
 
+def cmd_setup_vm_chrome(args) -> int:
+    """Install systemd user units & runtime extension dir for the optional 24/7 VM Chrome Manager."""
+    print("\n=== Octo — 24/7 VM Chrome Manager Setup ===\n")
+    browser_bin = (
+        getattr(args, "browser", "")
+        or shutil.which("chromium")
+        or shutil.which("chromium-browser")
+        or shutil.which("google-chrome")
+        or "/usr/bin/chromium"
+    )
+    display = getattr(args, "display", "") or os.environ.get("DISPLAY") or ":1"
+    rt_ext = HOME / ".local/share/octo/vm-extension"
+    prof_dir = HOME / ".local/share/octo/vm-chrome-profile"
+    unit_dir = HOME / ".config/systemd/user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    rt_ext.mkdir(parents=True, exist_ok=True)
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(prof_dir, 0o700)
+
+    path_env = "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin"
+    bridge_bin = BIN_DIR / "octo-vm-chrome-bridge"
+    (unit_dir / "octo-vm-chrome-bridge.service").write_text(
+        "[Unit]\nDescription=Octo 24/7 VM Chrome Localhost Bridge (127.0.0.1:8792)\nAfter=network-online.target\n\n"
+        f"[Service]\nType=simple\n{path_env}\nEnvironment=OCTO_VM_EXT_DIR={rt_ext}\n"
+        f"ExecStart=/usr/bin/python3 {bridge_bin}\nRestart=always\nRestartSec=3\n\n"
+        "[Install]\nWantedBy=default.target\n",
+        encoding="utf-8",
+    )
+    (unit_dir / "octo-vm-chrome.service").write_text(
+        "[Unit]\nDescription=Octo 24/7 Persistent VM Chromium\nAfter=octo-vm-chrome-bridge.service\n\n"
+        f"[Service]\nType=simple\nEnvironment=DISPLAY={display}\n"
+        f"ExecStart={browser_bin} --user-data-dir={prof_dir} --load-extension={rt_ext} "
+        "--no-first-run --no-default-browser-check --disable-background-timer-throttling\n"
+        "Restart=on-failure\nRestartSec=5\n\n"
+        "[Install]\nWantedBy=default.target\n",
+        encoding="utf-8",
+    )
+    link_core_scripts()
+    print(f"✓ Wrote {unit_dir / 'octo-vm-chrome-bridge.service'}")
+    print(f"✓ Wrote {unit_dir / 'octo-vm-chrome.service'} (DISPLAY={display}, ext={rt_ext})")
+    if not getattr(args, "dry_run", False) and shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
+        subprocess.run(["systemctl", "--user", "enable", "--now", "octo-vm-chrome-bridge.service", "octo-vm-chrome.service"], check=False)
+        print("✓ Enabled & started octo-vm-chrome-bridge.service + octo-vm-chrome.service")
+    print(f"Next: edit {CFG_DIR / 'vm-chrome-allowlist.json'} and test with: octo-chrome-ctl status")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Octo Core v3 Setup & Goal-to-Autonomy Wizard")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -614,6 +662,10 @@ def main() -> int:
     p_goog.add_argument("--oauth-json", default="")
     p_goog.add_argument("--rclone-remote", default="")
     p_goog.add_argument("--non-interactive", action="store_true")
+    p_vmc = sub.add_parser("setup-vm-chrome", help="Install optional 24/7 VM Chrome Bridge + persistent Chromium units")
+    p_vmc.add_argument("--browser", default="", help="Path to chromium/google-chrome binary")
+    p_vmc.add_argument("--display", default="", help="X11 DISPLAY for VM Chromium (default: $DISPLAY or :1)")
+    p_vmc.add_argument("--dry-run", action="store_true", help="Write unit files without starting systemd services")
     p_doc = sub.add_parser("doctor", help="0-token Onboarding Readiness Gate (verify settings, daemons, sync docs, queue)")
     p_doc.add_argument("--fix", action="store_true", help="Auto-scaffold missing starter files (persona.md, agy settings)")
     args = ap.parse_args()
@@ -625,6 +677,8 @@ def main() -> int:
         return cmd_add_goal(args)
     if args.cmd == "activate-goal":
         return cmd_activate_goal(args)
+    if args.cmd == "setup-vm-chrome":
+        return cmd_setup_vm_chrome(args)
     if args.cmd == "doctor":
         return cmd_doctor(args)
     return cmd_connect_google(args)

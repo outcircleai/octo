@@ -858,6 +858,82 @@ class TestOctoKernel(unittest.TestCase):
             r_bad = subprocess.run([sys.executable, str(mail_bin), forbidden], capture_output=True, text=True, check=False)
             self.assertNotEqual(r_bad.returncode, 0, f"octo-mail must NEVER support '{forbidden}'")
 
+    def test_issue10_vm_chrome_hard_boundaries_shadow_dom_allowlist_and_stop(self):
+        import importlib.machinery
+        import importlib.util
+        import json
+        import re
+        from unittest import mock
+
+        # 1) background.js: Unicode word boundaries, umlaut "überweisen", press Enter guard & Shadow-DOM deep lookup
+        bg_src = (REPO / "modules/chrome-bridge/vm-extension/background.js").read_text(encoding="utf-8")
+        m_rx = re.search(r"const HARD_BOUNDARY_RX = /(.*)/([a-z]+);", bg_src)
+        self.assertIsNotNone(m_rx, "HARD_BOUNDARY_RX must exist in background.js")
+        js_pat, js_flags = m_rx.group(1), m_rx.group(2)
+        self.assertIn("u", js_flags, "HARD_BOUNDARY_RX must use Unicode flag 'u'")
+        self.assertIn('new RegExp(hardRxSource, "iu")', bg_src)
+        self.assertIn("findByOctoIdDeep", bg_src)
+        self.assertIn('key.toLowerCase() === "enter"', bg_src)
+        # Verify the exact word group matches German umlauts & external send/order verbs via Python Unicode \w
+        py_pat = js_pat.replace(r"[\p{L}\p{N}]", r"[^\W_]")
+        rx = re.compile(py_pat, re.I)
+        for blocked_lbl in (
+            "Jetzt überweisen",
+            "Konto löschen",
+            "Nachricht senden",
+            "Formular abschicken",
+            "Jetzt bestellen",
+            "Beitrag veröffentlichen",
+            "Vertrag kündigen",
+        ):
+            self.assertIsNotNone(rx.search(blocked_lbl), f"Hard boundary MUST match {blocked_lbl!r}")
+        for safe_lbl in ("Weiter", "Details anzeigen", "Tab wechseln"):
+            self.assertIsNone(rx.search(safe_lbl), f"Safe label must not trigger hard boundary: {safe_lbl!r}")
+
+        # 2) octo-vm-chrome-bridge: _load_effective_allowlist merges connectors.json (used in BOTH startup & /poll)
+        br_loader = importlib.machinery.SourceFileLoader("octo_vm_br_i10", str(REPO / "core/octo-vm-chrome-bridge"))
+        br_spec = importlib.util.spec_from_loader(br_loader.name, br_loader)
+        br = importlib.util.module_from_spec(br_spec)
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            cfg_d = tdp / "cfg"
+            cfg_d.mkdir()
+            (cfg_d / "vm-chrome-allowlist.json").write_text(json.dumps({"allowlist": ["example.com"]}), encoding="utf-8")
+            (cfg_d / "connectors.json").write_text(json.dumps({
+                "connectors": [{"id": "portal1", "login_url": "https://portal.custom.example/login"}]
+            }), encoding="utf-8")
+            rt_ext = tdp / "rt-ext"
+            with mock.patch.dict("os.environ", {"OCTO_CONFIG_DIR": str(cfg_d), "OCTO_VM_EXT_DIR": str(rt_ext)}):
+                br_loader.exec_module(br)
+                al = br._load_effective_allowlist()
+            self.assertIn("example.com", al)
+            self.assertIn("portal.custom.example", al)
+            self.assertTrue((rt_ext / "vm_config.json").is_file(), "Runtime vm_config.json must be written outside git repo")
+            self.assertIn("hmac.compare_digest", (REPO / "core/octo-vm-chrome-bridge").read_text(encoding="utf-8"))
+
+        # 3) octo-chrome-run: fail-closed NOT-AUS + strict no-tools settings
+        cr_loader = importlib.machinery.SourceFileLoader("octo_cr_i10", str(REPO / "core/octo-chrome-run"))
+        cr_spec = importlib.util.spec_from_loader(cr_loader.name, cr_loader)
+        cr = importlib.util.module_from_spec(cr_spec)
+        cr_loader.exec_module(cr)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = pathlib.Path(td) / "cfg.json"
+            cfg_p.write_text("{}", encoding="utf-8")
+            with mock.patch.dict("os.environ", {"OCTO_CONFIG": str(cfg_p)}), \
+                 mock.patch.object(cr.subprocess, "run", return_value=mock.Mock(returncode=0, stdout='{"name":"all","aktiv":true}\n', stderr="")):
+                stopped, reason = cr._check_emergency_stop()
+            self.assertTrue(stopped)
+            self.assertIn("NOT-AUS", reason)
+
+            with mock.patch.dict("os.environ", {"OCTO_CONFIG": str(cfg_p)}), \
+                 mock.patch.object(cr.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="err")):
+                stopped_fc, _ = cr._check_emergency_stop()
+            self.assertTrue(stopped_fc, "Must fail closed when stopps/* cannot be read")
+
+        self.assertEqual(cr.NO_TOOLS_SETTINGS["permissions"]["allow"], [])
+        self.assertIn("command(*)", cr.NO_TOOLS_SETTINGS["permissions"]["deny"])
+
 
 if __name__ == "__main__":
     unittest.main()
