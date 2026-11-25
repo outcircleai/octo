@@ -144,6 +144,8 @@ function domActionFn(actions, hardRxSource) {
         el.dispatchEvent(new Event("change", { bubbles: true }));
       }
       results.push({ ok: true, filled: act.id });
+    } else {
+      return { ok: false, error: "Unbekannte DOM-Aktion: " + String(act.type), steps: results };
     }
   }
   return { ok: true, steps: results };
@@ -279,6 +281,10 @@ async function handleCmd(cmd) {
     return await nativeClickTab(tab.id, cmd.text || cmd.id, true);
   }
 
+  const knownDom = new Set(["batch", "click", "fill", "press", "scroll"]);
+  if (!knownDom.has(t)) {
+    return { ok: false, error: `Unbekannter Befehl: ${t || "(leer)"}` };
+  }
   const actions = t === "batch" ? (cmd.actions || []) : [cmd];
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },

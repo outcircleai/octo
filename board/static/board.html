@@ -446,7 +446,7 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
 
       <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
         <span id="t-sec-conn">Angeschlossene Systeme &amp; Rechte</span>
-        <button type="button" class="btn small" onclick="toggleAddConnForm()">+ Verbindung</button>
+        <button type="button" id="add-conn-btn" class="btn small" hidden onclick="toggleAddConnForm()">+ Verbindung</button>
       </div>
       <div class="role-card" id="radar-connectors">
         <form id="add-conn-form" hidden onsubmit="submitAddConn(event)" onclick="event.stopPropagation()" style="display:flex;gap:6px;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--line);align-items:center">
@@ -1468,7 +1468,8 @@ async function loadAll(){
         const cls = st === "green" ? "gruen" : (st === "red" ? "rot" : "gelb");
         const dot = st === "green" ? "🟢" : (st === "red" ? "🔴" : "🟡");
         const modeTag = String(c.mode || "api").toUpperCase();
-        const openBtn = (modeTag === "BROWSER")
+        const browserDaemonAlive = Array.isArray(schedDoc?.jobs) && schedDoc.jobs.some(j => j.id === "octo-browser-daemon" && j.status === "ok");
+        const openBtn = (modeTag === "BROWSER" && browserDaemonAlive)
           ? `<button type="button" class="btn small primary" style="flex:none" onclick="event.stopPropagation();openLiveBrowser('${esc(c.id)}','${esc(c.name||c.id)}')">🔑 Im Board öffnen</button>`
           : "";
         rows.push(`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap">
@@ -1483,10 +1484,16 @@ async function loadAll(){
           </span>
         </div>`);
       });
-    } else if(schedDoc?.mail_status?.updated_at){
-      rows.push(`<div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap"><span><b>Mail-Sync</b> <span class="role-meta">(Sync: ${esc(fmtCardTime(schedDoc.mail_status.updated_at))})</span></span><span class="zone gruen">Aktiv (Lesen · Labels · Entwürfe)</span></div>`);
+    } else if(schedDoc?.mail_status?.updated_at || schedDoc?.mail_status?.at){
+      const mailTs = schedDoc.mail_status.updated_at || schedDoc.mail_status.at;
+      rows.push(`<div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:6px;flex-wrap:wrap"><span><b>Mail-Sync</b> <span class="role-meta">(Sync: ${esc(fmtCardTime(mailTs))})</span></span><span class="zone gruen">Aktiv (Lesen · Labels · Entwürfe)</span></div>`);
     } else {
       rows.push(`<div style="font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:6px">Noch keine externen Connector-Checks in <code>system/connectors</code> (starte <code>octo-connector-check</code>).</div>`);
+    }
+    const addBtn = $("#add-conn-btn");
+    if(addBtn){
+      const bdAlive = Array.isArray(schedDoc?.jobs) && schedDoc.jobs.some(j => j.id === "octo-browser-daemon" && j.status === "ok");
+      addBtn.hidden = !bdAlive;
     }
     connRows.innerHTML = rows.join("");
   }

@@ -420,6 +420,11 @@ def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, b
     cand = pathlib.Path(os.path.expanduser(role_dir)) if role_dir.startswith(("~", "/")) else (base_root / role_dir)
     run_cwd = cand if cand.is_dir() else OCTO_HOME
     run_cwd.mkdir(parents=True, exist_ok=True)
+    vm_chrome_hint = ""
+    vm_tok = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser() / "vm-chrome.token"
+    vm_skill = pathlib.Path(__file__).resolve().parents[1] / "modules/chrome-bridge/SKILL.md"
+    if vm_tok.is_file() and vm_skill.is_file():
+        vm_chrome_hint = "\n" + vm_skill.read_text(encoding="utf-8").strip() + "\n\n"
     prompt = (
         f"Du bist der E2E-Agent für {role_name} ({ORG_NAME}, Arbeitsordner: {run_cwd}).\n"
         "WICHTIG: Niemals Mails senden, niemals löschen, nichts bezahlen. Arbeite die folgende Aufgabe E2E aus und liefere ein konkretes, entscheidungsreifes Ergebnis auf Deutsch (max. 12 Zeilen):\n"
@@ -430,6 +435,7 @@ def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, b
         '- Umsetzen/Prüfen: <ACTION>{"label":"✓ Plan ausführen","type":"execute_plan","arm":"Ops","task":"Konkreter Umsetzungsauftrag..."}</ACTION>\n'
         '- Wiedervorlage: <ACTION>{"label":"⏰ Wiedervorlage YYYY-MM-DD","type":"snooze","due":"YYYY-MM-DD","arm":"Ops","task":"Was am Termin geprüft wird..."}</ACTION>\n'
         '- Erledigt/Archiv: <ACTION>{"label":"📁 Erledigt / archivieren","type":"archive"}</ACTION>\n\n'
+        f"{vm_chrome_hint}"
         f"Aufgabe:\n{brief}\n"
     )
     cmd = [AGY, "-p", prompt, "--model", "gemini-4-neon-low", "--mode", "accept-edits",
@@ -1565,6 +1571,14 @@ def _main_locked() -> int:
         except Exception as e:
             log_feedback(f"ERROR evals_status sync: {e}")
         r_state["last_schedule_view_ts"] = int(time.time())
+        conn_bin = pathlib.Path(__file__).resolve().parent / "octo-connector-check"
+        last_conn = float(r_state.get("last_connector_check_ts") or 0)
+        if conn_bin.exists() and (time.time() - last_conn) >= 1800:
+            try:
+                subprocess.run([str(conn_bin)], env=ENV, capture_output=True, text=True, timeout=45, check=False)
+                r_state["last_connector_check_ts"] = int(time.time())
+            except Exception as e:
+                log_feedback(f"ERROR octo-connector-check: {e}")
         save_json(RETRY_FILE, r_state)
 
     golden_n = sum(1 for _ in open(GOLDEN_FILE)) if GOLDEN_FILE.exists() else 0

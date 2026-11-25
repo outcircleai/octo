@@ -562,13 +562,27 @@ def cmd_update(args) -> int:
     if shutil.which("systemctl"):
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
         restarted = []
-        for unit in ("octo-chat-daemon.service", "octo-browser-daemon.service", "octo-vm-chrome-bridge.service"):
+        for unit in (
+            "octo-chat-daemon.service",
+            "octo-browser-daemon.service",
+            "octo-vm-chrome.service",
+            "octo-vm-chrome-bridge.service",
+        ):
             chk = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True, check=False)
             if chk.returncode == 0:
                 rr = subprocess.run(["systemctl", "--user", "restart", unit], capture_output=True, text=True, check=False)
                 if rr.returncode == 0:
                     restarted.append(unit)
         print(f"✓ Restarted active daemons: {', '.join(restarted) or '(none active)'}")
+
+    conn_bin = REPO / "core/octo-connector-check"
+    if conn_bin.is_file():
+        env = dict(os.environ, OCTO_CONFIG=str(_resolve_cfg_path()))
+        cr = subprocess.run([str(conn_bin)], env=env, capture_output=True, text=True, timeout=45, check=False)
+        if cr.returncode == 0:
+            print("✓ Updated connector traffic-light (system/connectors)")
+        else:
+            print(f"! octo-connector-check warning (non-fatal): {(cr.stderr or cr.stdout).strip()[:120]}")
 
     return cmd_doctor(argparse.Namespace(fix=False))
 

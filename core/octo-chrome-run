@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Octo Fast Browser Navigation Runner (uses lightweight gemini-4-hydrogen-low + batch actions).
 
-Drives a user-approved Octo Chrome Bridge tab at high speed (~1s per step, multi-action
-batches) instead of invoking heavy reasoning models for routine DOM clicking/filling.
+Drives either the 24/7 local VM Chrome Bridge (127.0.0.1:8792, ~20ms, multi-tab) or a
+user-approved paired laptop Chrome tab (Firestore ext_sessions fallback) at high speed
+instead of invoking heavy reasoning models for routine DOM clicking/filling.
 
 Usage:
   octo-chrome-run "Lege eine neue GA4 Property namens example.com an" --max-steps 8
+  octo-chrome-run "Öffne Posteingang und lies neue Nachrichten" --url https://www.linkedin.com/messaging/
+  octo-chrome-run "Klicke auf Weiter" --tab 123456
 """
 from __future__ import annotations
 
@@ -18,12 +21,34 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 
-from google.cloud import firestore
-
 CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser()
+VM_BRIDGE_URL = f"http://127.0.0.1:{os.environ.get('OCTO_VM_CHROME_PORT', '8792')}"
+VM_TOKEN_FILE = CFG_DIR / "vm-chrome.token"
 FAST_MODEL = os.environ.get("OCTO_CHROME_NAV_MODEL", "gemini-4-hydrogen-low")
+
+
+def _vm_exec(payload: dict) -> dict | None:
+    if not VM_TOKEN_FILE.is_file():
+        return None
+    tok = VM_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    try:
+        h = json.loads(urllib.request.urlopen(f"{VM_BRIDGE_URL}/health", timeout=1.5).read().decode())
+        if not h.get("extension_connected"):
+            return None
+        req = urllib.request.Request(
+            f"{VM_BRIDGE_URL}/exec",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Octo-VM-Token": tok},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=22) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
 
 
 def _load_project() -> str:
@@ -38,7 +63,7 @@ def _load_project() -> str:
     return os.environ.get("OCTO_PROJECT", "").strip()
 
 
-def _send_and_wait(db: firestore.Client, sid: str, cmd: dict, timeout_s: float = 20.0) -> dict:
+def _send_and_wait(db, sid: str, cmd: dict, timeout_s: float = 20.0) -> dict:
     cid = "cmd-" + uuid.uuid4().hex[:10]
     cmd["cmd_id"] = cid
     cmd["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S.%fZ", time.gmtime())
@@ -92,22 +117,52 @@ def _plan_next(goal: str, snap: dict, history: list[str]) -> dict:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Fast DOM navigation runner on Octo Chrome Bridge")
+    ap = argparse.ArgumentParser(description="Fast DOM navigation runner on Octo VM Chrome (24/7) or paired laptop tab")
     ap.add_argument("goal", help="Natural-language task to perform in the connected tab")
     ap.add_argument("--max-steps", type=int, default=8)
+    ap.add_argument("--url", default="", help="Open this https:// URL first in 24/7 VM Chrome")
+    ap.add_argument("--tab", default="", help="Target tab_id in 24/7 VM Chrome")
     args = ap.parse_args()
 
-    proj = _load_project()
-    db = firestore.Client(project=proj) if proj else firestore.Client()
-    docs = [s for s in db.collection("ext_sessions").limit(10).stream() if (s.to_dict() or {}).get("status") == "active"]
-    if not docs:
-        print("Kein aktiver Chrome-Bridge-Tab verbunden.", file=sys.stderr)
-        return 1
-    docs.sort(key=lambda s: str((s.to_dict() or {}).get("updated_at") or ""), reverse=True)
-    sid = docs[0].id
+    # 1) Prefer 24/7 local VM Chrome Bridge (localhost:8792, zero Firestore dependency)
+    tab_id = str(args.tab or "").strip()
+    vm_probe = _vm_exec({"type": "tabs"})
+    use_vm = vm_probe is not None
+
+    db = None
+    sid = ""
+    if use_vm:
+        if args.url:
+            opened = _vm_exec({"type": "open", "url": args.url})
+            if not opened or not opened.get("ok"):
+                print(f"Konnte URL nicht in VM-Chrome öffnen: {(opened or {}).get('error', 'unbekannter Fehler')}", file=sys.stderr)
+                return 1
+            tab_id = str(((opened.get("tab") or {}).get("id")) or tab_id)
+    else:
+        # 2) Lazy Firestore fallback for paired laptop Chrome extension
+        from google.cloud import firestore
+        proj = _load_project()
+        db = firestore.Client(project=proj) if proj else firestore.Client()
+        docs = [s for s in db.collection("ext_sessions").limit(10).stream() if (s.to_dict() or {}).get("status") == "active"]
+        if not docs:
+            print("Weder VM-Chrome noch Laptop-Chrome-Bridge verbunden.", file=sys.stderr)
+            return 1
+        docs.sort(key=lambda s: str((s.to_dict() or {}).get("updated_at") or ""), reverse=True)
+        sid = docs[0].id
+
+    def _exec(cmd: dict) -> dict:
+        if use_vm:
+            payload = dict(cmd)
+            if tab_id:
+                payload["tab_id"] = tab_id
+            return _vm_exec(payload) or {"ok": False, "error": "VM-Chrome Bridge nicht erreichbar"}
+        return _send_and_wait(db, sid, cmd)
 
     history: list[str] = []
-    cur = _send_and_wait(db, sid, {"type": "snapshot"})
+    cur = _exec({"type": "snapshot"})
+    if not cur.get("ok"):
+        print(f"Snapshot fehlgeschlagen: {cur.get('error', 'unbekannter Fehler')}", file=sys.stderr)
+        return 1
     snap = cur.get("snapshot") or {}
 
     for step in range(1, args.max_steps + 1):
@@ -116,12 +171,12 @@ def main() -> int:
         if plan.get("done") or not plan.get("actions"):
             print("DONE:", plan.get("summary", ""))
             return 0
-        res = _send_and_wait(db, sid, {"type": "batch", "actions": plan["actions"]})
+        res = _exec({"type": "batch", "actions": plan["actions"]})
         history.append(f"{plan.get('summary','')} -> ok={res.get('ok')}")
         if not res.get("ok"):
             print("STOPPED:", res.get("error", "Fehler"), file=sys.stderr)
             return 1
-        snap = res.get("snapshot") or (_send_and_wait(db, sid, {"type": "snapshot"}).get("snapshot") or {})
+        snap = res.get("snapshot") or (_exec({"type": "snapshot"}).get("snapshot") or {})
     print("Max steps reached.")
     return 0
 

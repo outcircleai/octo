@@ -665,8 +665,13 @@ def build_prompt(frage: str, c: dict, has_session: bool, att_paths: list[str], s
         "`<LEARN>{\"job\":\"<job_key oder general>\",\"when\":\"<Auslöser/Situation>\",\"then\":\"<Gewünschte Behandlung>\",\"correction\":true}</LEARN>`.\n"
         "- Der Daemon speichert die Regel automatisch dauerhaft in `learned_rules`, `golden_tests` & `autonomy` (und bestätigt es im Chat).\n"
     )
+    vm_chrome_hint = ""
+    vm_tok = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser() / "vm-chrome.token"
+    vm_skill = pathlib.Path(__file__).resolve().parents[1] / "modules/chrome-bridge/SKILL.md"
+    if vm_tok.is_file() and vm_skill.is_file():
+        vm_chrome_hint = "\n" + vm_skill.read_text(encoding="utf-8").strip() + "\n"
     return (
-        f"{persona}{formatting_hint}{goal_wizard_hint}{learning_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}\n"
+        f"{persona}{formatting_hint}{goal_wizard_hint}{learning_hint}{vm_chrome_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}\n"
         f"Aktuelle Nachricht im Octo Board-Chat:\n{frage}\n"
     )
 

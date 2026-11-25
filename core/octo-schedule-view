@@ -68,9 +68,11 @@ def load_mail_status(goals: list | None = None):
     for g in (goals or []):
         gid = str(g.get("id") or "").lower()
         if "inbox" in gid or "mail" in gid:
+            ts = g.get("last") or ""
             return {
                 "ok": g.get("status") != "fehler",
-                "at": g.get("last") or "",
+                "at": ts,
+                "updated_at": ts,
                 "note": g.get("zweck") or "",
                 "source": gid,
             }

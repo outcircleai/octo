@@ -134,7 +134,10 @@ def _check_colab() -> tuple[str, str]:
 
 
 def _check_gdrive() -> tuple[str, str]:
-    rclone = shutil.which("rclone")
+    rclone = shutil.which("rclone") or next(
+        (str(p) for p in (pathlib.Path.home() / ".local" / "bin" / "rclone", pathlib.Path.home() / "bin" / "rclone") if p.is_file()),
+        None,
+    )
     if not rclone:
         return "yellow", "rclone nicht installiert (optional)"
     rem = subprocess.run([rclone, "listremotes"], capture_output=True, text=True, timeout=8, check=False)
@@ -151,9 +154,37 @@ def _check_gdrive() -> tuple[str, str]:
     return "red", f"Drive-Check fehlgeschlagen ({tail})"
 
 
+def _find_google_oauth_token(scope_needle: str) -> pathlib.Path | None:
+    """Search ~/.config/octo/secrets/* and ~/.config/octo/* for an authorized Google OAuth token matching scope_needle."""
+    candidates: list[pathlib.Path] = []
+    for base in (CFG_DIR / "secrets", CFG_DIR):
+        if base.is_dir():
+            candidates.extend(sorted(base.glob("*token*.json")))
+    for p in candidates:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if not (data.get("refresh_token") or data.get("token") or data.get("access_token")):
+            continue
+        scopes_raw = data.get("scopes") or data.get("scope") or []
+        if isinstance(scopes_raw, str):
+            scopes_str = scopes_raw.lower()
+        elif isinstance(scopes_raw, list):
+            scopes_str = " ".join(str(s) for s in scopes_raw).lower()
+        else:
+            scopes_str = ""
+        if scope_needle in scopes_str:
+            return p
+    return None
+
+
 def _check_google_oauth(kind: str, sched_doc: dict[str, Any]) -> tuple[str, str]:
     oauth_file = next((p for p in (CFG_DIR / "google-oauth-desktop.json", CFG_DIR / "google-oauth.json") if p.is_file()), None)
-    mail_ts = str(((sched_doc.get("mail_status") or {}).get("updated_at")) or "")
+    mail_status = sched_doc.get("mail_status") or {}
+    mail_ts = str(mail_status.get("updated_at") or mail_status.get("at") or "")
     if kind == "gmail" and mail_ts:
         try:
             dt = datetime.datetime.fromisoformat(mail_ts.replace("Z", "+00:00"))
@@ -163,8 +194,12 @@ def _check_google_oauth(kind: str, sched_doc: dict[str, Any]) -> tuple[str, str]
             return "yellow", f"Letzter Sync vor {int(age_h)}h — prüfen"
         except Exception:
             return "green", "Live-Sync aktiv"
+    scope_needle = "gmail" if kind == "gmail" else "calendar"
+    tok_file = _find_google_oauth_token(scope_needle)
+    if tok_file:
+        return "green", f"OAuth-Token aktiv ({tok_file.name})"
     if oauth_file:
-        return "green", f"OAuth-Client konfiguriert ({oauth_file.name})"
+        return "yellow", f"OAuth-Client vorhanden ({oauth_file.name}), noch kein autorisiertes {scope_needle}-Token"
     return "yellow", "Noch nicht verbunden (octo-setup connect-google)"
 
 
