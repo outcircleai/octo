@@ -287,6 +287,95 @@ class TestOctoKernel(unittest.TestCase):
             aut = json.loads(mod.AUTONOMY_FILE.read_text(encoding="utf-8"))
             self.assertEqual(aut["mail-triage"]["streak"], 0)
 
+    def test_chat_daemon_turn_queue_and_thread_history(self):
+        import importlib.machinery
+        import importlib.util
+        import threading
+        import time
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("octo_cd_q_mod", str(REPO / "core/octo-chat-daemon"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        # 1) TurnQueue enforces strict FIFO single-turn serialization + instant cancel while waiting
+        tq = mod.TurnQueue()
+        events: list[str] = []
+        waits: list[tuple[str, int]] = []
+        t1_acquired = threading.Event()
+        t1_release = threading.Event()
+        t2_waiting = threading.Event()
+        t3_waiting = threading.Event()
+
+        def worker(doc_id: str, hold: bool = False, wait_ev: threading.Event | None = None):
+            def _on_w(pos: int):
+                waits.append((doc_id, pos))
+                if wait_ev is not None:
+                    wait_ev.set()
+
+            ok = tq.enter(doc_id, on_wait=_on_w)
+            if not ok:
+                events.append(f"cancelled:{doc_id}")
+                return
+            try:
+                events.append(f"start:{doc_id}")
+                if hold:
+                    t1_acquired.set()
+                    t1_release.wait(timeout=5.0)
+                events.append(f"end:{doc_id}")
+            finally:
+                tq.leave(doc_id)
+
+        th1 = threading.Thread(target=worker, args=("c-1", True))
+        th1.start()
+        self.assertTrue(t1_acquired.wait(timeout=3.0))
+
+        th2 = threading.Thread(target=worker, args=("c-2", False, t2_waiting))
+        th2.start()
+        self.assertTrue(t2_waiting.wait(timeout=3.0))
+
+        th3 = threading.Thread(target=worker, args=("c-3", False, t3_waiting))
+        th3.start()
+        self.assertTrue(t3_waiting.wait(timeout=3.0))
+
+        # Cancel c-3 while queued -> wakes immediately without waiting for c-1
+        tq.cancel("c-3")
+        th3.join(timeout=3.0)
+        self.assertFalse(th3.is_alive())
+        self.assertIn("cancelled:c-3", events)
+
+        # Release c-1 -> c-2 runs strictly AFTER c-1 ends
+        t1_release.set()
+        th1.join(timeout=3.0)
+        th2.join(timeout=3.0)
+        self.assertEqual(events, ["start:c-1", "cancelled:c-3", "end:c-1", "start:c-2", "end:c-2"])
+        self.assertIn(("c-2", 1), waits)
+        self.assertIn(("c-3", 2), waits)
+
+        # 2) load_recent_thread_history preserves chronological completed turns & respects budget
+        def _mk_doc(doc_id: str, payload: dict):
+            m = mock.MagicMock()
+            m.id = doc_id
+            m.to_dict.return_value = payload
+            return m
+
+        fake_snaps = [
+            _mk_doc("c-103", {"status": "streaming", "zeit": "2026-11-25T16:03:00Z", "frage": "current", "antwort": ""}),
+            _mk_doc("c-102", {"status": "erledigt", "zeit": "2026-11-25T16:02:00Z", "frage": "Zweite Frage", "antwort": "Zweite Antwort"}),
+            _mk_doc("c-101", {"status": "erledigt", "zeit": "2026-11-25T16:01:00Z", "frage": "Erste Frage", "antwort": "Erste Antwort"}),
+            _mk_doc("c-104", {"status": "offen", "zeit": "2026-11-25T16:04:00Z", "frage": "ignore pending", "antwort": ""}),
+        ]
+        fake_db = mock.MagicMock()
+        fake_db.collection.return_value.where.return_value.stream.return_value = fake_snaps
+        hist = mod.load_recent_thread_history(fake_db, "task-demo", exclude_doc_id="c-103", limit=6)
+        self.assertEqual([h["id"] for h in hist], ["c-101", "c-102"])
+
+        prompt = mod.build_prompt("Dritte Frage", {}, has_session=False, att_paths=[], thread_history=hist)
+        self.assertIn("BISHERIGER VERLAUF DIESES THREADS", prompt)
+        self.assertLess(prompt.index("Erste Frage"), prompt.index("Zweite Frage"))
+        self.assertLess(prompt.index("Zweite Antwort"), prompt.index("Dritte Frage"))
+
     def test_octo_setup_update_flow(self):
         import argparse
         import importlib.machinery

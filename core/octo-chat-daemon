@@ -10,6 +10,7 @@ Architecture:
   `system/chat_config` so the Board UI stays 100% agnostic.
 """
 import abc
+import collections
 import importlib.util
 import json
 import mimetypes
@@ -95,6 +96,73 @@ CANCELLED_IDS: set[str] = set()
 THREAD_LOCKS: dict[str, threading.Lock] = {}
 LOCK = threading.Lock()
 _STORAGE_BUCKET = None
+
+
+class TurnQueue:
+    """Strict FIFO single-turn serializer across all chat threads (prevents concurrent repo/file collisions)."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._queue: collections.deque[str] = collections.deque()
+        self._cancelled: set[str] = set()
+
+    def enter(self, doc_id: str, on_wait: Optional[Callable[[int], None]] = None) -> bool:
+        """Acquire the exclusive turn slot in FIFO order. Returns False if cancelled while waiting."""
+        notify_pos: Optional[int] = None
+        with self._cond:
+            if doc_id in self._cancelled:
+                self._cancelled.discard(doc_id)
+                return False
+            if doc_id not in self._queue:
+                self._queue.append(doc_id)
+            pos = list(self._queue).index(doc_id)
+            if pos > 0:
+                notify_pos = pos
+        if notify_pos is not None and on_wait is not None:
+            try:
+                on_wait(notify_pos)
+            except Exception:
+                pass
+        with self._cond:
+            while True:
+                if doc_id in self._cancelled:
+                    self._cancelled.discard(doc_id)
+                    try:
+                        self._queue.remove(doc_id)
+                    except ValueError:
+                        pass
+                    self._cond.notify_all()
+                    return False
+                if self._queue and self._queue[0] == doc_id:
+                    return True
+                self._cond.wait(timeout=1.0)
+
+    def cancel(self, doc_id: str) -> None:
+        """Cancel a queued or active turn immediately."""
+        with self._cond:
+            self._cancelled.add(doc_id)
+            if self._queue and doc_id in self._queue and self._queue[0] != doc_id:
+                try:
+                    self._queue.remove(doc_id)
+                except ValueError:
+                    pass
+            self._cond.notify_all()
+
+    def leave(self, doc_id: str) -> None:
+        """Release the active turn slot and wake the next waiting thread."""
+        with self._cond:
+            self._cancelled.discard(doc_id)
+            if self._queue and self._queue[0] == doc_id:
+                self._queue.popleft()
+            else:
+                try:
+                    self._queue.remove(doc_id)
+                except ValueError:
+                    pass
+            self._cond.notify_all()
+
+
+TURN_QUEUE = TurnQueue()
 
 
 def now_iso() -> str:
@@ -596,7 +664,62 @@ def save_session_id(db: firestore.Client, thread_id: str, session_id: str) -> No
         pass
 
 
-def build_prompt(frage: str, c: dict, has_session: bool, att_paths: list[str], silent_errors: Optional[list[dict]] = None) -> str:
+def load_recent_thread_history(
+    db: Optional[firestore.Client],
+    thread_id: str,
+    exclude_doc_id: str = "",
+    limit: int = 6,
+    max_chars: int = 6000,
+) -> list[dict]:
+    """Load the last N completed turns of the same thread so fresh/auto-reset sessions keep full context."""
+    if db is None or not thread_id:
+        return []
+    try:
+        snaps = list(
+            db.collection("chat")
+            .where(filter=firestore.FieldFilter("thread_id", "==", thread_id))
+            .stream()
+        )
+    except Exception as e:
+        print(f"[octo-chat-daemon] thread history load warn ({thread_id}): {e}", file=sys.stderr, flush=True)
+        return []
+    rows: list[tuple[str, dict]] = []
+    for d in snaps:
+        if d.id == exclude_doc_id:
+            continue
+        data = d.to_dict() or {}
+        if data.get("status") not in ("erledigt", "abgebrochen"):
+            continue
+        q = str(data.get("frage") or "").strip()
+        a = str(data.get("antwort") or "").strip()
+        if not q and not a:
+            continue
+        sort_key = str(data.get("zeit") or data.get("antwort_zeit") or d.id)
+        rows.append((sort_key, {"id": d.id, "frage": q, "antwort": a}))
+    rows.sort(key=lambda pair: (pair[0], pair[1]["id"]))
+    recent = [r for _, r in rows[-max(1, limit):]]
+    trimmed: list[dict] = []
+    budget = max(500, int(max_chars))
+    for item in reversed(recent):
+        q_s = item["frage"][:600]
+        a_s = item["antwort"][:900]
+        cost = len(q_s) + len(a_s) + 32
+        if trimmed and cost > budget:
+            break
+        trimmed.append({"id": item["id"], "frage": q_s, "antwort": a_s})
+        budget -= cost
+    trimmed.reverse()
+    return trimmed
+
+
+def build_prompt(
+    frage: str,
+    c: dict,
+    has_session: bool,
+    att_paths: list[str],
+    silent_errors: Optional[list[dict]] = None,
+    thread_history: Optional[list[dict]] = None,
+) -> str:
     card_id = (c.get("card_id") or "").strip()
     card_thema = (c.get("card_thema") or "").strip()
     card_draft = (c.get("card_draft") or "").strip()
@@ -670,8 +793,22 @@ def build_prompt(frage: str, c: dict, has_session: bool, att_paths: list[str], s
     vm_skill = pathlib.Path(__file__).resolve().parents[1] / "modules/chrome-bridge/SKILL.md"
     if vm_tok.is_file() and vm_skill.is_file():
         vm_chrome_hint = "\n" + vm_skill.read_text(encoding="utf-8").strip() + "\n"
+    hist_block = ""
+    if thread_history:
+        h_lines = []
+        for h in thread_history:
+            if h.get("frage"):
+                h_lines.append(f"Nutzer: {h['frage']}")
+            if h.get("antwort"):
+                h_lines.append(f"Brain: {h['antwort']}")
+        if h_lines:
+            hist_block = (
+                "\n--- BISHERIGER VERLAUF DIESES THREADS (automatisch nach Session-Reset mitgegeben) ---\n"
+                + "\n\n".join(h_lines)
+                + "\n--- ENDE VERLAUF ---\n"
+            )
     return (
-        f"{persona}{formatting_hint}{goal_wizard_hint}{learning_hint}{vm_chrome_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}\n"
+        f"{persona}{formatting_hint}{goal_wizard_hint}{learning_hint}{vm_chrome_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}{hist_block}\n"
         f"Aktuelle Nachricht im Octo Board-Chat:\n{frage}\n"
     )
 
@@ -769,9 +906,40 @@ def record_chat_learning(db: firestore.Client, learn_obj: dict, card_id: str, ca
     return f"🧠 **Regel gelernt (`{jk}`):** WENN *{w}* → DANN *{t}*"
 
 
+def _check_not_aus(db: firestore.Client, doc_id: str) -> bool:
+    """Enforce global Not-Aus (stopps/*) fail-closed. Returns True if blocked (response already written)."""
+    try:
+        stop_docs = [d.to_dict() or {} for d in db.collection("stopps").stream()]
+        _core_dir = str(pathlib.Path(__file__).resolve().parent)
+        if _core_dir not in sys.path:
+            sys.path.insert(0, _core_dir)
+        import octo_kernel
+        if octo_kernel.is_stopped(octo_kernel.active_stopps_from_docs(stop_docs), "all"):
+            db.collection("chat").document(doc_id).update({
+                "status": "erledigt", "arm": "Brain",
+                "antwort": "⛔ **NOT-AUS aktiv (`stopps/all`).** Alle Agenten-Läufe sind pausiert, bis du den Not-Aus im Header wieder aufhebst.",
+                "stream_trace": firestore.DELETE_FIELD,
+                "antwort_zeit": now_iso(),
+            })
+            print(f"[octo-chat-daemon] blocked chat/{doc_id} by NOT-AUS", flush=True)
+            return True
+        return False
+    except Exception as stop_err:
+        print(f"[octo-chat-daemon] FAIL-CLOSED stopps check error on chat/{doc_id}: {stop_err}", file=sys.stderr, flush=True)
+        db.collection("chat").document(doc_id).update({
+            "status": "erledigt", "arm": "Brain",
+            "antwort": f"⚠️ **Sicherheits-Pause (Fail-Closed):** Not-Aus-Status konnte nicht geprüft werden ({stop_err}). Bitte kurz wiederholen.",
+            "stream_trace": firestore.DELETE_FIELD,
+            "antwort_zeit": now_iso(),
+        })
+        return True
+
+
 def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
     thread_id = str(c.get("thread_id") or "default").strip() or "default"
     tlock = get_thread_lock(thread_id)
+    allow_parallel = bool(CORE_CFG.get("chat_allow_parallel_turns"))
+    queue_entered = False
     try:
         frage = (c.get("frage") or "").strip()
         if not frage:
@@ -783,29 +951,33 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
         if frage.startswith("[TRAINING"):
             return
 
-        # Enforce global Not-Aus (stopps/*) fail-closed before running any agent turn
-        try:
-            stop_docs = [d.to_dict() or {} for d in db.collection("stopps").stream()]
-            _core_dir = str(pathlib.Path(__file__).resolve().parent)
-            if _core_dir not in sys.path:
-                sys.path.insert(0, _core_dir)
-            import octo_kernel
-            if octo_kernel.is_stopped(octo_kernel.active_stopps_from_docs(stop_docs), "all"):
+        if _check_not_aus(db, doc_id):
+            return
+
+        if not allow_parallel:
+            def _on_wait(pos: int):
+                print(f"[octo-chat-daemon] queued chat/{doc_id} (thread={thread_id}, pos={pos}) waiting for active turn", flush=True)
                 db.collection("chat").document(doc_id).update({
-                    "status": "erledigt", "arm": "Brain",
-                    "antwort": "⛔ **NOT-AUS aktiv (`stopps/all`).** Alle Agenten-Läufe sind pausiert, bis du den Not-Aus im Header wieder aufhebst.",
+                    "status": "streaming",
+                    "stream_steps": [f"⏳ Wartet auf laufenden Chat-Turn (Platz {pos}, Code-Schutz)…"],
+                    "stream_trace": [{"idx": -1, "k": "thinking", "lbl": f"Wartet in Schlange (#{pos})…", "st": "active", "dur": 0.5}],
+                    "stream_text": "",
+                })
+
+            if not TURN_QUEUE.enter(doc_id, on_wait=_on_wait):
+                db.collection("chat").document(doc_id).update({
+                    "status": "abgebrochen",
+                    "arm": "Brain",
+                    "antwort": "*(⏹ In der Warteschlange abgebrochen)*",
+                    "stream_trace": firestore.DELETE_FIELD,
                     "antwort_zeit": now_iso(),
                 })
-                print(f"[octo-chat-daemon] blocked chat/{doc_id} by NOT-AUS", flush=True)
+                print(f"[octo-chat-daemon] cancelled queued chat/{doc_id}", flush=True)
                 return
-        except Exception as stop_err:
-            print(f"[octo-chat-daemon] FAIL-CLOSED stopps check error on chat/{doc_id}: {stop_err}", file=sys.stderr, flush=True)
-            db.collection("chat").document(doc_id).update({
-                "status": "erledigt", "arm": "Brain",
-                "antwort": f"⚠️ **Sicherheits-Pause (Fail-Closed):** Not-Aus-Status konnte nicht geprüft werden ({stop_err}). Bitte kurz wiederholen.",
-                "antwort_zeit": now_iso(),
-            })
-            return
+            queue_entered = True
+            # Re-check NOT-AUS in case it was activated while waiting in queue
+            if _check_not_aus(db, doc_id):
+                return
 
         with tlock:
             model = str(c.get("model") or "gemini-4-neon").strip()
@@ -813,7 +985,11 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
             session_id = load_session_id(db, thread_id)
             att_paths = download_attachments(c.get("attachments") or [])
             silent_errors = load_recent_silent_errors(db, limit=5) if not session_id else []
-            prompt = build_prompt(frage, c, has_session=bool(session_id), att_paths=att_paths, silent_errors=silent_errors)
+            thread_history = load_recent_thread_history(db, thread_id, exclude_doc_id=doc_id, limit=6) if not session_id else []
+            prompt = build_prompt(
+                frage, c, has_session=bool(session_id), att_paths=att_paths,
+                silent_errors=silent_errors, thread_history=thread_history,
+            )
 
             db.collection("chat").document(doc_id).update({
                 "status": "streaming",
@@ -858,7 +1034,11 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
             if not raw_ans and session_id:
                 print(f"[octo-chat-daemon] empty output on resumed session {session_id}, retrying fresh...", flush=True)
                 silent_errors = load_recent_silent_errors(db, limit=5)
-                prompt_fresh = build_prompt(frage, c, has_session=False, att_paths=att_paths, silent_errors=silent_errors)
+                thread_history = load_recent_thread_history(db, thread_id, exclude_doc_id=doc_id, limit=6)
+                prompt_fresh = build_prompt(
+                    frage, c, has_session=False, att_paths=att_paths,
+                    silent_errors=silent_errors, thread_history=thread_history,
+                )
                 res = ADAPTER.run_turn(doc_id, prompt_fresh, None, model, effort, on_progress)
                 if res.get("session_id"):
                     save_session_id(db, thread_id, res["session_id"])
@@ -985,8 +1165,11 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
         except Exception:
             pass
     finally:
+        if queue_entered:
+            TURN_QUEUE.leave(doc_id)
         with LOCK:
             IN_FLIGHT.discard(doc_id)
+            CANCELLED_IDS.discard(doc_id)
 
 
 def main() -> int:
@@ -1036,14 +1219,18 @@ def main() -> int:
                 continue
             d = ch.document
             with LOCK:
+                in_flight = d.id in IN_FLIGHT
                 proc = ACTIVE_PROCS.get(d.id)
-                if proc is not None:
+                if in_flight or proc is not None:
                     CANCELLED_IDS.add(d.id)
+                if proc is not None:
                     try:
                         proc.terminate()
                         print(f"[octo-chat-daemon] terminated active proc for chat/{d.id}", flush=True)
                     except Exception:
                         pass
+            if in_flight:
+                TURN_QUEUE.cancel(d.id)
 
     w1 = db.collection("chat").where(filter=firestore.FieldFilter("status", "==", "offen")).on_snapshot(on_snap_open)
     w2 = db.collection("chat").where(filter=firestore.FieldFilter("cancel_requested", "==", True)).on_snapshot(on_snap_cancel)
