@@ -168,26 +168,61 @@ LOCK = threading.Lock()
 _STORAGE_BUCKET = None
 
 
-class TurnQueue:
-    """Strict FIFO single-turn serializer across all chat threads (prevents concurrent repo/file collisions)."""
+def kill_proc_group(p: subprocess.Popen, grace_s: float = 3.0) -> None:
+    """Terminate an entire process group cleanly (SIGTERM -> SIGKILL) and close stdout to unblock readers."""
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except Exception:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+    try:
+        p.wait(timeout=grace_s)
+    except Exception:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        try:
+            p.wait(timeout=3.0)
+        except Exception:
+            pass
+    try:
+        if p.stdout is not None and not p.stdout.closed:
+            p.stdout.close()
+    except Exception:
+        pass
 
-    def __init__(self) -> None:
+
+class TurnQueue:
+    """FIFO concurrency gate across chat threads (default 3 parallel threads; per-thread lock keeps each thread serial)."""
+
+    def __init__(self, max_concurrent: int = 3) -> None:
         self._cond = threading.Condition()
+        self._max_concurrent = max(1, int(max_concurrent))
+        self._active: set[str] = set()
         self._queue: collections.deque[str] = collections.deque()
         self._cancelled: set[str] = set()
 
     def enter(self, doc_id: str, on_wait: Optional[Callable[[int], None]] = None) -> bool:
-        """Acquire the exclusive turn slot in FIFO order. Returns False if cancelled while waiting."""
+        """Acquire a turn slot in FIFO order. Returns False if cancelled while waiting."""
         notify_pos: Optional[int] = None
         with self._cond:
             if doc_id in self._cancelled:
                 self._cancelled.discard(doc_id)
                 return False
+            if doc_id in self._active:
+                return True
+            if len(self._active) < self._max_concurrent and not self._queue:
+                self._active.add(doc_id)
+                return True
             if doc_id not in self._queue:
                 self._queue.append(doc_id)
-            pos = list(self._queue).index(doc_id)
-            if pos > 0:
-                notify_pos = pos
+            notify_pos = list(self._queue).index(doc_id) + 1
         if notify_pos is not None and on_wait is not None:
             try:
                 on_wait(notify_pos)
@@ -203,7 +238,10 @@ class TurnQueue:
                         pass
                     self._cond.notify_all()
                     return False
-                if self._queue and self._queue[0] == doc_id:
+                if len(self._active) < self._max_concurrent and self._queue and self._queue[0] == doc_id:
+                    self._queue.popleft()
+                    self._active.add(doc_id)
+                    self._cond.notify_all()
                     return True
                 self._cond.wait(timeout=1.0)
 
@@ -211,7 +249,7 @@ class TurnQueue:
         """Cancel a queued or active turn immediately."""
         with self._cond:
             self._cancelled.add(doc_id)
-            if self._queue and doc_id in self._queue and self._queue[0] != doc_id:
+            if doc_id in self._queue:
                 try:
                     self._queue.remove(doc_id)
                 except ValueError:
@@ -219,12 +257,11 @@ class TurnQueue:
             self._cond.notify_all()
 
     def leave(self, doc_id: str) -> None:
-        """Release the active turn slot and wake the next waiting thread."""
+        """Release an active turn slot and wake the next waiting thread."""
         with self._cond:
             self._cancelled.discard(doc_id)
-            if self._queue and self._queue[0] == doc_id:
-                self._queue.popleft()
-            else:
+            self._active.discard(doc_id)
+            if doc_id in self._queue:
                 try:
                     self._queue.remove(doc_id)
                 except ValueError:
@@ -232,7 +269,8 @@ class TurnQueue:
             self._cond.notify_all()
 
 
-TURN_QUEUE = TurnQueue()
+_DEFAULT_MAX_PARALLEL = int(CORE_CFG.get("chat_max_parallel_turns") or os.environ.get("OCTO_CHAT_MAX_PARALLEL") or 3)
+TURN_QUEUE = TurnQueue(max_concurrent=_DEFAULT_MAX_PARALLEL)
 
 
 def now_iso() -> str:
@@ -568,31 +606,26 @@ class AgyAdapter(ChatRunnerAdapter):
             bufsize=1,
             start_new_session=True,
         )
-        def _kill_proc_group(p: subprocess.Popen) -> None:
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-            except Exception:
-                try:
-                    p.terminate()
-                except Exception:
-                    pass
-            try:
-                p.wait(timeout=5)
-            except Exception:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        p.kill()
-                    except Exception:
-                        pass
-                try:
-                    p.wait(timeout=5)
-                except Exception:
-                    pass
-        watchdog = threading.Timer(timeout_s + 60, _kill_proc_group, args=(proc,))
+        idle_timeout_s = 90 if is_fast else int(os.environ.get("OCTO_CHAT_IDLE_TIMEOUT_S", "300"))
+        last_activity = [time.monotonic()]
+        idle_timed_out = [False]
+        stop_watch = threading.Event()
+
+        def _idle_watchdog() -> None:
+            while not stop_watch.wait(5.0):
+                if proc.poll() is not None:
+                    return
+                if (time.monotonic() - last_activity[0]) >= idle_timeout_s:
+                    idle_timed_out[0] = True
+                    print(f"[octo-chat-daemon] idle timeout ({idle_timeout_s}s no output) for chat/{doc_id} — killing process group", file=sys.stderr, flush=True)
+                    kill_proc_group(proc)
+                    return
+
+        watchdog = threading.Timer(timeout_s + 60, kill_proc_group, args=(proc,))
         watchdog.daemon = True
         watchdog.start()
+        idle_thread = threading.Thread(target=_idle_watchdog, daemon=True)
+        idle_thread.start()
         with LOCK:
             ACTIVE_PROCS[doc_id] = proc
 
@@ -610,6 +643,7 @@ class AgyAdapter(ChatRunnerAdapter):
         try:
             assert proc.stdout is not None
             for raw_line in proc.stdout:
+                last_activity[0] = time.monotonic()
                 if doc_id in CANCELLED_IDS:
                     cancelled = True
                     break
@@ -686,12 +720,13 @@ class AgyAdapter(ChatRunnerAdapter):
                     on_progress("".join(text_chunks)[-12000:], steps[-6:], trace[-24:])
 
             proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            _kill_proc_group(proc)
+        except (subprocess.TimeoutExpired, ValueError, OSError):
+            kill_proc_group(proc)
         finally:
+            stop_watch.set()
             watchdog.cancel()
             if proc.poll() is None:
-                _kill_proc_group(proc)
+                kill_proc_group(proc)
             with LOCK:
                 ACTIVE_PROCS.pop(doc_id, None)
                 if doc_id in CANCELLED_IDS:
@@ -728,13 +763,19 @@ class AgyAdapter(ChatRunnerAdapter):
                 err_fh.close()
             except Exception:
                 pass
+        err_msg = ""
+        if not (out_text or cancelled):
+            if idle_timed_out[0]:
+                err_msg = f"Idle-Timeout ({idle_timeout_s}s ohne Ausgabe — Subprozess hing)"
+            else:
+                err_msg = err_tail or "empty"
         return {
             "text": out_text,
             "session_id": new_session_id,
             "usage": usage_out,
             "trace": trace[-32:],
             "cancelled": cancelled,
-            "error": "" if (out_text or cancelled) else (err_tail or "empty"),
+            "error": err_msg,
         }
 
 
@@ -1080,10 +1121,10 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
 
         if not allow_parallel:
             def _on_wait(pos: int):
-                print(f"[octo-chat-daemon] queued chat/{doc_id} (thread={thread_id}, pos={pos}) waiting for active turn", flush=True)
+                print(f"[octo-chat-daemon] queued chat/{doc_id} (thread={thread_id}, pos={pos}, max_parallel={TURN_QUEUE._max_concurrent}) waiting for slot", flush=True)
                 db.collection("chat").document(doc_id).update({
                     "status": "streaming",
-                    "stream_steps": [f"⏳ Wartet auf laufenden Chat-Turn (Platz {pos}, Code-Schutz)…"],
+                    "stream_steps": [f"⏳ Wartet auf freien Chat-Slot (Platz {pos}, max. {TURN_QUEUE._max_concurrent} parallel)…"],
                     "stream_trace": [{"idx": -1, "k": "thinking", "lbl": f"Wartet in Schlange (#{pos})…", "st": "active", "dur": 0.5}],
                     "stream_text": "",
                 })
@@ -1363,11 +1404,8 @@ def main() -> int:
                 if in_flight or proc is not None:
                     CANCELLED_IDS.add(d.id)
                 if proc is not None:
-                    try:
-                        proc.terminate()
-                        print(f"[octo-chat-daemon] terminated active proc for chat/{d.id}", flush=True)
-                    except Exception:
-                        pass
+                    threading.Thread(target=kill_proc_group, args=(proc,), daemon=True).start()
+                    print(f"[octo-chat-daemon] killing process group for chat/{d.id}", flush=True)
             if in_flight:
                 TURN_QUEUE.cancel(d.id)
 

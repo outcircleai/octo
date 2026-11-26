@@ -133,6 +133,27 @@ class TestBoardAppSmoke(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.get_json(), {"docs": []})
 
+    def test_archive_thread_sets_cancel_requested_on_active_turns(self):
+        """Issue #17: archiving a tab must cancel any offen/streaming docs to prevent ghost locks."""
+        tok = self.mod.sign("owner@example.com")
+        self.client.set_cookie(self.mod.COOKIE, tok)
+        s_streaming = mock.MagicMock()
+        s_streaming.to_dict.return_value = {"thread_id": "t-1", "status": "streaming"}
+        s_done = mock.MagicMock()
+        s_done.to_dict.return_value = {"thread_id": "t-1", "status": "erledigt"}
+        self.mod.db.collection.return_value.where.return_value.stream.return_value = [s_streaming, s_done]
+        r = self.client.post("/api/chat/thread/t-1/archive")
+        self.assertEqual(r.status_code, 200)
+        body = r.get_json()
+        self.assertEqual(body["archived"], 2)
+        self.assertEqual(body["cancelled"], 1)
+        call_streaming = s_streaming.reference.set.call_args[0][0]
+        self.assertTrue(call_streaming.get("archived"))
+        self.assertTrue(call_streaming.get("cancel_requested"))
+        call_done = s_done.reference.set.call_args[0][0]
+        self.assertTrue(call_done.get("archived"))
+        self.assertNotIn("cancel_requested", call_done)
+
 
 if __name__ == "__main__":
     unittest.main()

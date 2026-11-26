@@ -521,10 +521,16 @@ def api_chat_thread_archive(tid):
             s for s in db.collection("chat").where(filter=firestore.FieldFilter("thread_id", "==", tid)).stream()
             if not (s.to_dict() or {}).get("archived")
         ]
+    cancelled = 0
     for s in snaps:
-        s.reference.set({"archived": True, "archived_at": ts}, merge=True)
+        d = s.to_dict() or {}
+        upd = {"archived": True, "archived_at": ts}
+        if d.get("status") in ("offen", "streaming"):
+            upd["cancel_requested"] = True
+            cancelled += 1
+        s.reference.set(upd, merge=True)
         count += 1
-    return jsonify(ok=True, thread_id=tid, archived=count)
+    return jsonify(ok=True, thread_id=tid, archived=count, cancelled=cancelled)
 
 
 @app.route("/api/chat/thread/<tid>/rename", methods=["POST"])
