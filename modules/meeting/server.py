@@ -81,6 +81,9 @@ def _publish_state_to_firestore(state: dict[str, Any], token: str | None = None)
             "token": tok,
             "title": state.get("title", ""),
             "summary": state.get("summary", ""),
+            "briefing": state.get("briefing", ""),
+            "next_move": state.get("next_move", ""),
+            "hook": state.get("hook", ""),
             "style": state.get("style", "swiss"),
             "view_type": state.get("view_type", "flow"),
             "view_data": state.get("view_data", {}),
@@ -146,10 +149,12 @@ async def _flush_buffer_now(min_chars: int = BUFFER_MIN_CHARS, force: bool = Fal
 
 
 async def _buffer_flush_loop() -> None:
-    """Every BUFFER_INTERVAL_S (default 35s), flush buffered live transcript delta to LLM."""
+    """Flush buffered live transcript delta to LLM (faster interval in lightweight coach mode)."""
+    coach_interval = int(os.environ.get("MEETING_COACH_FLUSH_S", "12"))
     while True:
-        await asyncio.sleep(BUFFER_INTERVAL_S)
-        await _flush_buffer_now(BUFFER_MIN_CHARS)
+        is_coach = not architect.state.sketch_enabled
+        await asyncio.sleep(coach_interval if is_coach else BUFFER_INTERVAL_S)
+        await _flush_buffer_now(min(25, BUFFER_MIN_CHARS) if is_coach else BUFFER_MIN_CHARS)
 
 
 async def _switch_active_meeting(new_token: str) -> None:
@@ -483,6 +488,18 @@ class NeonToolIn(BaseModel):
 class NewSessionIn(BaseModel):
     access_scope: str = "private"
     scope_locked: bool = False
+    title: str = ""
+    summary: str = ""
+    briefing: Any = ""
+    missing_topics: list[Any] = []
+    decisions: list[str] = []
+    next_move: str = ""
+    hook: str = ""
+    sketch_enabled: bool | None = None
+    mermaid: str = ""
+    slides: list[dict[str, Any]] = []
+    view_type: str = ""
+    view_data: dict[str, Any] = {}
 
 
 class UsageIn(BaseModel):
@@ -534,16 +551,21 @@ async def get_visual():
 
 @app.post("/api/new")
 async def new_meeting_session(item: NewSessionIn | None = None) -> JSONResponse:
-    """Start a brand-new empty meeting token without touching/overwriting previous meetings in Firestore."""
+    """Start a brand-new (optionally preloaded) meeting token without overwriting previous meetings."""
     global LIVE_TOKEN
     async with _buf_lock:
         _transcript_buffer.clear()
     async with _lock:
         LIVE_TOKEN = "m-" + uuid.uuid4().hex[:12]
         TOKEN_FILE.write_text(LIVE_TOKEN + "\n", encoding="utf-8")
-        state = architect.reset()
-        if item and item.access_scope == "external":
-            state = architect.set_access_scope("external", force_lock=bool(item.scope_locked))
+        if item is not None:
+            payload = item.model_dump() if hasattr(item, "model_dump") else item.dict()
+            has_preload = any(payload.get(k) for k in ("title", "summary", "briefing", "missing_topics", "mermaid", "slides", "next_move", "hook")) or payload.get("sketch_enabled") is not None
+            state = architect.preload(payload) if has_preload else architect.reset()
+            if item.access_scope == "external":
+                state = architect.set_access_scope("external", force_lock=bool(item.scope_locked))
+        else:
+            state = architect.reset()
     await asyncio.to_thread(_publish_state_to_firestore, state)
     await broadcast({"type": "state", "data": state})
     data = dict(state)

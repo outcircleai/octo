@@ -62,11 +62,16 @@ Deine Aufgabe:
    - Behalte bestehende `recommendation`-Felder unverändert bei, falls sie schon existieren.
 
 4. Pflege `decisions` (max. 6 kurze, konkrete Erkenntnisse, Hinweise oder Entscheidungen, die als Anker im Gespräch taugen).
+5. Pflege immer:
+   - `next_move`: 1 direkt sprechbarer Satz („👉 Nächster sinnvoller Gesprächspunkt / nächste Frage“), basierend auf BRIEFING (falls vorhanden) + aktuellem Gesprächsstand.
+   - `hook`: 1 ultrakurzer Hinweis („⚡ Einhak-Chance“), falls das Gegenüber gerade einen wichtigen Anknüpfungspunkt, Widerspruch oder eine relevante Zahl genannt hat (sonst `""`).
 
 Antworte AUSSCHLIESSLICH mit gültigem JSON (kein Markdown-Codeblock, kein Text davor/danach):
 {
   "title": "Kurzer prägnanter Titel zum Gesprächsthema",
   "summary": "1 prägnanter Satz zum aktuellen Stand",
+  "next_move": "Konkrete nächste Frage oder nächster Punkt (1 sprechbarer Satz)",
+  "hook": "Optional: konkrete Einhak-Chance aus dem letzten Beitrag (sonst leer)",
   "view_type": "flow|matrix|compare|cards|timeline|metrics|onepager",
   "view_data": {},
   "mermaid": "flowchart LR\\n  ...",
@@ -85,6 +90,120 @@ Antworte AUSSCHLIESSLICH mit gültigem JSON (kein Markdown-Codeblock, kein Text 
 }
 """
 
+COACH_SYSTEM_PROMPT = """Du bist der Live-Spickzettel-Coach im laufenden Gespräch (Visualisierung ist aktuell AUS — liefere KEIN Mermaid/Slides-Deck).
+Deine Aufgabe: extrem schnell, präzise und ruhig den nächsten besten Zug liefern.
+
+Regeln:
+1. Halte das dauerhafte BRIEFING (falls vorhanden) immer im Blick — es hat höchste Priorität.
+2. `next_move`: Formuliere 1 direkt sprechbare, konkrete nächste Frage oder Überleitung passend zum aktuellen Moment.
+3. `hook`: Falls das Gegenüber gerade eine wichtige Zahl, einen Widerspruch, einen Schmerzpunkt oder eine Chance genannt hat → 1 prägnanter Hinweis zum Einhaken (sonst `""`).
+4. `missing_topics` (max. 8):
+   - Übernimm offene Briefing-Fragen und neue relevante Punkte.
+   - Sobald ein Punkt im Gespräch geklärt oder beantwortet wurde, setze zwingend `status: "resolved"` und trage die kurze Antwort in `answer` ein!
+   - Bestehende `recommendation`- und `source`-Felder erhalten.
+5. `decisions` (max. 6): Konkrete Fakten, Zusagen, Zahlen oder Entscheidungen.
+
+Antworte AUSSCHLIESSLICH mit gültigem JSON (kein Markdown-Codeblock, kein Text davor/danach):
+{
+  "title": "Kurzer prägnanter Titel",
+  "summary": "1 prägnanter Satz zum aktuellen Stand",
+  "next_move": "Konkrete nächste Frage / nächster Gesprächspunkt (1 sprechbarer Satz)",
+  "hook": "Optional: konkrete Einhak-Chance (sonst leer)",
+  "missing_topics": [
+    {"id": "t1", "category": "Thema", "question": "Konkrete Frage?", "priority": "high", "status": "open", "answer": "", "source": "briefing"}
+  ],
+  "decisions": ["Festgehaltenes Faktum / Entscheidung 1"]
+}
+"""
+
+
+def normalize_briefing(raw: Any, max_chars: int = 6000) -> str:
+    """Normalize a string or structured briefing dict into a compact, persistent text block."""
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()[:max_chars]
+    if isinstance(raw, dict):
+        labels = [
+            ("goal", "Ziel"),
+            ("counterpart", "Gegenüber"),
+            ("context", "Kontext"),
+            ("key_points", "Kernpunkte"),
+            ("guardrails", "Leitplanken"),
+            ("cheat_sheet", "Spickzettel / Zahlen"),
+            ("notes", "Notizen"),
+        ]
+        parts: list[str] = []
+        seen: set[str] = set()
+        for key, lbl in labels:
+            val = raw.get(key)
+            if not val:
+                continue
+            seen.add(key)
+            if isinstance(val, list):
+                bullets = "\n".join(f"- {str(x).strip()}" for x in val if str(x).strip())
+                if bullets:
+                    parts.append(f"**{lbl}:**\n{bullets}")
+            else:
+                txt = str(val).strip()
+                if txt:
+                    parts.append(f"**{lbl}:** {txt}")
+        for k, v in raw.items():
+            if k in seen or not v:
+                continue
+            if isinstance(v, list):
+                bullets = "\n".join(f"- {str(x).strip()}" for x in v if str(x).strip())
+                if bullets:
+                    parts.append(f"**{k}:**\n{bullets}")
+            else:
+                txt = str(v).strip()
+                if txt:
+                    parts.append(f"**{k}:** {txt}")
+        return "\n\n".join(parts)[:max_chars]
+    return str(raw).strip()[:max_chars]
+
+
+def normalize_missing_topics(raw: Any, default_source: str = "briefing") -> list[dict[str, Any]]:
+    """Normalize preloaded missing_topics (list of strings or dicts) into board schema."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw[:8], start=1):
+        if isinstance(item, str):
+            q = item.strip()
+            if not q:
+                continue
+            out.append({
+                "id": f"b-{idx}",
+                "category": "Briefing",
+                "question": q[:280],
+                "priority": "high" if idx <= 3 else "medium",
+                "status": "open",
+                "answer": "",
+                "source": default_source,
+            })
+        elif isinstance(item, dict):
+            q = str(item.get("question") or item.get("text") or "").strip()
+            if not q:
+                continue
+            prio = str(item.get("priority") or ("high" if idx <= 3 else "medium")).lower()
+            if prio not in ("high", "medium", "low"):
+                prio = "medium"
+            status = "resolved" if str(item.get("status") or "").lower() == "resolved" else "open"
+            entry = {
+                "id": str(item.get("id") or f"b-{idx}")[:32],
+                "category": str(item.get("category") or "Briefing")[:40],
+                "question": q[:280],
+                "priority": prio,
+                "status": status,
+                "answer": str(item.get("answer") or "")[:300],
+                "source": str(item.get("source") or default_source)[:24],
+            }
+            if item.get("recommendation"):
+                entry["recommendation"] = str(item["recommendation"])[:700]
+            out.append(entry)
+    return out
+
 SCREEN_EXTRACT_PROMPT = """Du siehst einen Screenshot aus einem Microsoft-Teams-Meeting.
 Prüfe, ob dort eine geteilte Präsentation, Folie, Excel-Tabelle, Website, Architektur oder ein Dokument mit lesbarem Inhalt gezeigt wird.
 - Wenn NUR Teams-Videokacheln, Avatare, Lobby oder das eigene "Octo Live-Board" zu sehen sind: antworte exakt mit `NO_CONTENT`.
@@ -96,6 +215,9 @@ Prüfe, ob dort eine geteilte Präsentation, Folie, Excel-Tabelle, Website, Arch
 class MeetingState:
     title: str = "Octo Live-Board — Bereit"
     summary: str = "Hört live zu und strukturiert Thema, Zahlen, Entscheidungen & offene Fragen."
+    briefing: str = ""
+    next_move: str = ""
+    hook: str = ""
     style: str = "swiss"
     view_type: str = "flow"
     view_data: dict[str, Any] = field(default_factory=dict)
@@ -149,6 +271,9 @@ class MeetingState:
         return {
             "title": self.title,
             "summary": self.summary,
+            "briefing": self.briefing,
+            "next_move": self.next_move,
+            "hook": self.hook,
             "style": self.style,
             "view_type": self.view_type,
             "view_data": self.view_data,
@@ -177,6 +302,9 @@ class MeetingState:
             return st
         st.title = str(d.get("title") or st.title)
         st.summary = str(d.get("summary") or st.summary)
+        st.briefing = normalize_briefing(d.get("briefing"))
+        st.next_move = str(d.get("next_move") or "").strip()[:400]
+        st.hook = str(d.get("hook") or "").strip()[:300]
         st.style = str(d.get("style") or st.style)
         vt = str(d.get("view_type") or "flow").lower()
         st.view_type = vt if vt in VALID_VIEWS else "flow"
@@ -215,6 +343,59 @@ class MeetingArchitect:
     def reset(self) -> dict[str, Any]:
         self.state = MeetingState()
         return self.state.to_dict()
+
+    def preload(self, payload: dict[str, Any] | None) -> dict[str, Any]:
+        """Initialize a fresh meeting state from an optional preload payload (100% backward compatible)."""
+        st = MeetingState()
+        if not isinstance(payload, dict):
+            self.state = st
+            return st.to_dict()
+        briefing = normalize_briefing(payload.get("briefing"))
+        topics = normalize_missing_topics(payload.get("missing_topics"), default_source="briefing")
+        mermaid_raw = str(payload.get("mermaid") or "").strip()
+        slides_raw = [
+            s for s in (payload.get("slides") or [])
+            if isinstance(s, dict) and str(s.get("type") or "").lower() in VALID_VIEWS
+        ][:3] if isinstance(payload.get("slides"), list) else []
+        has_preload = bool(briefing or topics or payload.get("title") or mermaid_raw or slides_raw)
+        if payload.get("title"):
+            st.title = str(payload["title"]).strip()[:140]
+        elif has_preload:
+            st.title = "Vorgeladenes Meeting — Bereit"
+        if payload.get("summary"):
+            st.summary = str(payload["summary"]).strip()[:400]
+        elif has_preload:
+            st.summary = "Briefing geladen — bereit für Live-Spickzettel oder Notizen."
+        st.briefing = briefing
+        if topics:
+            st.missing_topics = topics
+        elif has_preload:
+            st.missing_topics = []
+        st.next_move = str(payload.get("next_move") or "").strip()[:400]
+        if not st.next_move and st.missing_topics:
+            st.next_move = str(st.missing_topics[0].get("question") or "")[:400]
+        st.hook = str(payload.get("hook") or "").strip()[:300]
+        if isinstance(payload.get("decisions"), list):
+            st.decisions = [str(x).strip()[:240] for x in payload["decisions"][:6] if str(x).strip()]
+        if mermaid_raw.startswith(("flowchart", "graph", "sequenceDiagram")):
+            st.mermaid = mermaid_raw
+        if slides_raw:
+            st.slides = slides_raw
+        vt = str(payload.get("view_type") or "").strip().lower()
+        if vt in VALID_VIEWS:
+            st.view_type = vt
+        if isinstance(payload.get("view_data"), dict):
+            st.view_data = payload["view_data"]
+        if "sketch_enabled" in payload and payload["sketch_enabled"] is not None:
+            st.sketch_enabled = bool(payload["sketch_enabled"])
+        elif has_preload and not mermaid_raw and not slides_raw:
+            st.sketch_enabled = False
+        sc = "external" if str(payload.get("access_scope") or "").lower() == "external" else "private"
+        st.access_scope = sc
+        st.scope_locked = bool(payload.get("scope_locked", False))
+        st.version = 1 if has_preload else 0
+        self.state = st
+        return st.to_dict()
 
     def set_paused(self, paused: bool) -> dict[str, Any]:
         self.state.paused = bool(paused)
@@ -576,47 +757,84 @@ class MeetingArchitect:
             return self.state.to_dict()
 
         self.state.transcript.append(cleaned)
-        prompt = self._build_prompt(cleaned)
-        raw = self._call_llm(prompt)
+        coach_only = not self.state.sketch_enabled
+        prompt = self._build_coach_prompt(cleaned) if coach_only else self._build_prompt(cleaned)
+        raw = self._call_llm(prompt, fast=coach_only)
         parsed = self._extract_json(raw)
         if parsed:
             self.state.title = str(parsed.get("title") or self.state.title)
             self.state.summary = str(parsed.get("summary") or self.state.summary)
+            if "next_move" in parsed:
+                self.state.next_move = str(parsed.get("next_move") or "").strip()[:400]
+            if "hook" in parsed:
+                self.state.hook = str(parsed.get("hook") or "").strip()[:300]
 
-            vt = str(parsed.get("view_type") or "").strip().lower()
-            if self.state.forced_view in VALID_VIEWS:
-                self.state.view_type = self.state.forced_view
-            elif vt in VALID_VIEWS:
-                self.state.view_type = vt
+            if not coach_only:
+                vt = str(parsed.get("view_type") or "").strip().lower()
+                if self.state.forced_view in VALID_VIEWS:
+                    self.state.view_type = self.state.forced_view
+                elif vt in VALID_VIEWS:
+                    self.state.view_type = vt
 
-            if isinstance(parsed.get("view_data"), dict):
-                self.state.view_data = parsed["view_data"]
+                if isinstance(parsed.get("view_data"), dict):
+                    self.state.view_data = parsed["view_data"]
 
-            if isinstance(parsed.get("slides"), list):
-                clean_slides = [s for s in parsed["slides"] if isinstance(s, dict) and str(s.get("type") or "").lower() in VALID_VIEWS][:3]
-                if clean_slides:
-                    self.state.slides = clean_slides
+                if isinstance(parsed.get("slides"), list):
+                    clean_slides = [s for s in parsed["slides"] if isinstance(s, dict) and str(s.get("type") or "").lower() in VALID_VIEWS][:3]
+                    if clean_slides:
+                        self.state.slides = clean_slides
 
-            if isinstance(parsed.get("node_details"), dict):
-                nd = {str(k): v for k, v in parsed["node_details"].items() if isinstance(v, dict)}
-                if nd:
-                    self.state.node_details = nd
+                if isinstance(parsed.get("node_details"), dict):
+                    nd = {str(k): v for k, v in parsed["node_details"].items() if isinstance(v, dict)}
+                    if nd:
+                        self.state.node_details = nd
 
-            mermaid = str(parsed.get("mermaid") or "").strip()
-            if mermaid.startswith(("flowchart", "graph", "sequenceDiagram")):
-                self.state.mermaid = mermaid
+                mermaid = str(parsed.get("mermaid") or "").strip()
+                if mermaid.startswith(("flowchart", "graph", "sequenceDiagram")):
+                    self.state.mermaid = mermaid
 
             if isinstance(parsed.get("missing_topics"), list):
-                self.state.missing_topics = parsed["missing_topics"][:6]
+                self.state.missing_topics = parsed["missing_topics"][:8]
             if isinstance(parsed.get("decisions"), list):
                 self.state.decisions = [str(d) for d in parsed["decisions"][:6]]
             self.state.version += 1
         return self.state.to_dict()
 
+    def _briefing_block(self) -> str:
+        if not self.state.briefing:
+            return ""
+        return f"BRIEFING (DAUERHAFTER ANKER — NIEMALS VERDRÄNGEN ODER IGNORIEREN):\n{self.state.briefing}\n\n"
+
+    def _recent_block(self, new_text: str) -> str:
+        recent_chunks = [t for t in self.state.transcript[-9:] if t != new_text][-8:]
+        if not recent_chunks:
+            return ""
+        joined = "\n- ".join(recent_chunks)[-4000:]
+        return f"LETZTER GESPRÄCHSVERLAUF (Kurzzeit-Kontext):\n- {joined}\n\n"
+
+    def _build_coach_prompt(self, new_text: str) -> str:
+        current = {
+            "title": self.state.title,
+            "summary": self.state.summary,
+            "next_move": self.state.next_move,
+            "hook": self.state.hook,
+            "missing_topics": self.state.missing_topics,
+            "decisions": self.state.decisions,
+        }
+        return (
+            f"{COACH_SYSTEM_PROMPT}\n\n"
+            f"{self._briefing_block()}"
+            f"AKTUELLER SPICKZETTEL-STAND:\n{json.dumps(current, ensure_ascii=False, indent=2)}\n\n"
+            f"{self._recent_block(new_text)}"
+            f"NEUER GESPRÄCHSABSCHNITT / NOTIZ:\n{new_text}\n"
+        )
+
     def _build_prompt(self, new_text: str) -> str:
         current = {
             "title": self.state.title,
             "summary": self.state.summary,
+            "next_move": self.state.next_move,
+            "hook": self.state.hook,
             "view_type": self.state.view_type,
             "forced_view": self.state.forced_view,
             "view_data": self.state.view_data,
@@ -626,35 +844,41 @@ class MeetingArchitect:
             "missing_topics": self.state.missing_topics,
             "decisions": self.state.decisions,
         }
-        recent_chunks = [t for t in self.state.transcript[-9:] if t != new_text][-8:]
-        recent_block = ""
-        if recent_chunks:
-            joined = "\n- ".join(recent_chunks)[-4000:]
-            recent_block = f"LETZTER GESPRÄCHSVERLAUF (Kurzzeit-Kontext):\n- {joined}\n\n"
         return (
             f"{SYSTEM_PROMPT}\n\n"
+            f"{self._briefing_block()}"
             f"AKTUELLER STAND:\n{json.dumps(current, ensure_ascii=False, indent=2)}\n\n"
-            f"{recent_block}"
+            f"{self._recent_block(new_text)}"
             f"NEUER GESPRÄCHSABSCHNITT:\n{new_text}\n"
         )
 
-    def _call_llm(self, prompt: str) -> str:
+    def _call_llm(self, prompt: str, fast: bool = False) -> str:
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
         if api_key:
             from google import genai
 
             client = genai.Client(api_key=api_key)
+            model = (
+                os.environ.get("GEMINI_COACH_MODEL", "gemini-4-neon-low")
+                if fast
+                else os.environ.get("GEMINI_MODEL", "gemini-4-neon-medium")
+            )
             resp = client.models.generate_content(
-                model=os.environ.get("GEMINI_MODEL", "gemini-4-neon-medium"),
+                model=model,
                 contents=prompt,
             )
             return (resp.text or "").strip()
 
         # Default: local `agy` CLI (0 EUR API cost, tracks exact tokens via --output-format json)
+        model = (
+            os.environ.get("AGY_COACH_MODEL", "gemini-4-neon-low")
+            if fast
+            else os.environ.get("AGY_MODEL", "gemini-4-neon-medium")
+        )
         return self._run_agy_json(
             prompt,
-            model=os.environ.get("AGY_MODEL", "gemini-4-neon-medium"),
-            timeout_s=100,
+            model=model,
+            timeout_s=45 if fast else 100,
         )
 
     @staticmethod

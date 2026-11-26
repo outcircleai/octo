@@ -46,6 +46,71 @@ INSTANCE_CFG = _load_instance_cfg()
 CORE_CFG = INSTANCE_CFG.get("core") or {}
 
 
+def create_preloaded_meeting_session(db, m_obj: dict) -> str:
+    """Create a preloaded /meeting/<token> session in Firestore from a chat <MEETING> tag."""
+    if not isinstance(m_obj, dict) or "meeting" not in ENABLED_MODULES:
+        return ""
+    import uuid
+    mod_path = pathlib.Path(__file__).resolve().parents[1] / "board/mod_meeting.py"
+    tok = "m-" + uuid.uuid4().hex[:12]
+    now = now_iso()
+    init_doc = None
+    if mod_path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location("octo_mod_meeting_helper", str(mod_path))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if hasattr(mod, "build_preloaded_meeting_doc"):
+                    init_doc = mod.build_preloaded_meeting_doc(tok, m_obj, now=now)
+        except Exception:
+            init_doc = None
+    if init_doc is None:
+        raw_topics = m_obj.get("missing_topics") if isinstance(m_obj.get("missing_topics"), list) else []
+        topics = [
+            {
+                "id": f"b-{i}",
+                "category": "Briefing",
+                "question": (t.get("question") if isinstance(t, dict) else str(t)).strip()[:280],
+                "priority": "high" if i <= 3 else "medium",
+                "status": "open",
+                "answer": "",
+                "source": "briefing",
+            }
+            for i, t in enumerate(raw_topics[:8], start=1)
+            if (t.get("question") if isinstance(t, dict) else str(t)).strip()
+        ]
+        briefing = str(m_obj.get("briefing") or "").strip()[:6000]
+        init_doc = {
+            "token": tok,
+            "title": str(m_obj.get("title") or "Vorgeladenes Meeting — Bereit")[:140],
+            "summary": str(m_obj.get("summary") or "Briefing geladen — bereit für Live-Spickzettel oder Notizen.")[:400],
+            "briefing": briefing,
+            "next_move": str(m_obj.get("next_move") or (topics[0]["question"] if topics else ""))[:400],
+            "hook": "",
+            "style": "swiss",
+            "view_type": "flow",
+            "view_data": {},
+            "slides": [],
+            "mermaid": 'flowchart LR\n  A["Meeting startet"] --> B["Thema & Ziele"]\n  B --> C["Live-Struktur"]\n  B --> D["Offene Fragen"]',
+            "missing_topics": topics,
+            "decisions": [],
+            "paused": False,
+            "forced_view": "",
+            "last_screen_note": "",
+            "busy": False,
+            "busy_text": "",
+            "access_scope": "external" if str(m_obj.get("access_scope") or "").lower() == "external" else "private",
+            "scope_locked": False,
+            "sketch_enabled": bool(m_obj.get("sketch_enabled", False)),
+            "version": 1,
+            "updated_at": now,
+        }
+    db.collection("meeting_live").document(tok).set(init_doc)
+    db.collection("meeting_live_control").add({"action": "load", "token": tok, "processed": False, "ts": now})
+    return tok
+
+
 def _load_private_hooks():
     mod_path = CORE_CFG.get("private_hooks_module")
     if not mod_path:
@@ -80,6 +145,11 @@ LEARNED_RULES_FILE = OCTO_HOME / "learned_rules.md"
 GOLDEN_FILE = OCTO_HOME / "golden_tests.jsonl"
 AUTONOMY_FILE = OCTO_HOME / "autonomy.json"
 ORG_NAME = str(CORE_CFG.get("org_name") or INSTANCE_CFG.get("title") or "Octo")
+ENABLED_MODULES = [
+    str(m).strip().lower()
+    for m in (INSTANCE_CFG.get("enabled_modules") or CORE_CFG.get("enabled_modules") or [])
+    if str(m).strip()
+]
 JOB_POLICY = dict(CORE_CFG.get("job_policy") or {})
 JOB_MAX_STAGE = dict(CORE_CFG.get("job_max_stage") or {})
 AUTONOMY_KEY_MAP = dict(CORE_CFG.get("autonomy_key_map") or {})
@@ -833,6 +903,15 @@ def build_prompt(
         "`<LEARN>{\"job\":\"<job_key oder general>\",\"when\":\"<Auslöser/Situation>\",\"then\":\"<Gewünschte Behandlung>\",\"correction\":true}</LEARN>`.\n"
         "- Der Daemon speichert die Regel automatisch dauerhaft in `learned_rules`, `golden_tests` & `autonomy` (und bestätigt es im Chat).\n"
     )
+    meeting_hint = ""
+    if "meeting" in ENABLED_MODULES:
+        meeting_hint = (
+            "\nMEETING-MODUL VORLADEN (opt-in aktiv):\n"
+            "- Wenn der Nutzer eine Gesprächsvorbereitung ins Meeting-Modul übergeben/vorladen will (z. B. 'ins Meeting vorladen', 'Meeting-Session anlegen'), "
+            "hänge ganz am Ende deiner Antwort genau einen Tag an:\n"
+            '`<MEETING>{"title":"Kurzer Titel","briefing":"Kompaktes Briefing (Ziel, Gegenüber, Kernpunkte, Leitplanken, Zahlen)","missing_topics":["Kernfrage 1?","Kernfrage 2?"],"sketch_enabled":false}</MEETING>`\n'
+            "- Der Daemon legt sofort eine vorbefüllte Session unter `/meeting/<token>` an und fügt den klickbaren Link an.\n"
+        )
     vm_chrome_hint = ""
     vm_tok = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser() / "vm-chrome.token"
     vm_skill = pathlib.Path(__file__).resolve().parents[1] / "modules/chrome-bridge/SKILL.md"
@@ -853,7 +932,7 @@ def build_prompt(
                 + "\n--- ENDE VERLAUF ---\n"
             )
     return (
-        f"{persona}{formatting_hint}{goal_wizard_hint}{learning_hint}{vm_chrome_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}{hist_block}\n"
+        f"{persona}{formatting_hint}{goal_wizard_hint}{learning_hint}{meeting_hint}{vm_chrome_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}{hist_block}\n"
         f"Aktuelle Nachricht im Octo Board-Chat:\n{frage}\n"
     )
 
@@ -1103,6 +1182,21 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 except Exception:
                     card_sug = None
                 raw_ans = re.sub(r"<CARD>.*?</CARD>", "", raw_ans, flags=re.S).strip()
+
+            mm = re.search(r"<MEETING>(.*?)</MEETING>", raw_ans, re.S)
+            if mm:
+                raw_ans = re.sub(r"<MEETING>.*?</MEETING>", "", raw_ans, flags=re.S).strip()
+                if "meeting" not in ENABLED_MODULES:
+                    raw_ans += '\n\nℹ️ Meeting-Modul ist nicht aktiviert (`enabled_modules: ["meeting"]`).'
+                else:
+                    try:
+                        m_obj = json.loads(mm.group(1).strip())
+                        if isinstance(m_obj, dict):
+                            tok = create_preloaded_meeting_session(db, m_obj)
+                            if tok:
+                                raw_ans += f"\n\n🎯 **Meeting-Session vorgeladen:** [Live-Spickzettel öffnen (`/meeting/{tok}`)](/meeting/{tok})"
+                    except Exception as me:
+                        print(f"[octo-chat-daemon] MEETING preload warn: {me}", file=sys.stderr, flush=True)
 
             tm = re.search(r"<TASK>(.*?)</TASK>", raw_ans, re.S)
             if tm:

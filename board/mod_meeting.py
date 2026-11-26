@@ -7,10 +7,144 @@ import re
 import time
 import uuid
 
-from flask import Blueprint, abort, jsonify, redirect, request, send_from_directory
+
+def _normalize_briefing(raw, max_chars=6000):
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()[:max_chars]
+    if isinstance(raw, dict):
+        labels = [
+            ("goal", "Ziel"),
+            ("counterpart", "Gegenüber"),
+            ("context", "Kontext"),
+            ("key_points", "Kernpunkte"),
+            ("guardrails", "Leitplanken"),
+            ("cheat_sheet", "Spickzettel / Zahlen"),
+            ("notes", "Notizen"),
+        ]
+        parts, seen = [], set()
+        for key, lbl in labels:
+            val = raw.get(key)
+            if not val:
+                continue
+            seen.add(key)
+            if isinstance(val, list):
+                bullets = "\n".join(f"- {str(x).strip()}" for x in val if str(x).strip())
+                if bullets:
+                    parts.append(f"**{lbl}:**\n{bullets}")
+            else:
+                txt = str(val).strip()
+                if txt:
+                    parts.append(f"**{lbl}:** {txt}")
+        for k, v in raw.items():
+            if k in seen or not v:
+                continue
+            if isinstance(v, list):
+                bullets = "\n".join(f"- {str(x).strip()}" for x in v if str(x).strip())
+                if bullets:
+                    parts.append(f"**{k}:**\n{bullets}")
+            else:
+                txt = str(v).strip()
+                if txt:
+                    parts.append(f"**{k}:** {txt}")
+        return "\n\n".join(parts)[:max_chars]
+    return str(raw).strip()[:max_chars]
+
+
+def _normalize_missing_topics(raw):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for idx, item in enumerate(raw[:8], start=1):
+        if isinstance(item, str):
+            q = item.strip()
+            if not q:
+                continue
+            out.append({
+                "id": f"b-{idx}",
+                "category": "Briefing",
+                "question": q[:280],
+                "priority": "high" if idx <= 3 else "medium",
+                "status": "open",
+                "answer": "",
+                "source": "briefing",
+            })
+        elif isinstance(item, dict):
+            q = str(item.get("question") or item.get("text") or "").strip()
+            if not q:
+                continue
+            prio = str(item.get("priority") or ("high" if idx <= 3 else "medium")).lower()
+            if prio not in ("high", "medium", "low"):
+                prio = "medium"
+            status = "resolved" if str(item.get("status") or "").lower() == "resolved" else "open"
+            out.append({
+                "id": str(item.get("id") or f"b-{idx}")[:32],
+                "category": str(item.get("category") or "Briefing")[:40],
+                "question": q[:280],
+                "priority": prio,
+                "status": status,
+                "answer": str(item.get("answer") or "")[:300],
+                "source": str(item.get("source") or "briefing")[:24],
+            })
+    return out
+
+
+def build_preloaded_meeting_doc(tok, body=None, now=None):
+    """Build a Firestore meeting_live document, backward-compatible when body is empty."""
+    body = body if isinstance(body, dict) else {}
+    now = now or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    briefing = _normalize_briefing(body.get("briefing"))
+    topics = _normalize_missing_topics(body.get("missing_topics"))
+    has_preload = bool(briefing or topics or body.get("title") or body.get("mermaid") or body.get("slides"))
+    default_mermaid = 'flowchart LR\n  A["Meeting startet"] --> B["Thema & Ziele"]\n  B --> C["Live-Struktur"]\n  B --> D["Offene Fragen"]'
+    mermaid_raw = str(body.get("mermaid") or "").strip()
+    mermaid = mermaid_raw if mermaid_raw.startswith(("flowchart", "graph", "sequenceDiagram")) else default_mermaid
+    valid_views = {"flow", "matrix", "compare", "cards", "timeline", "metrics", "onepager"}
+    vt = str(body.get("view_type") or "flow").strip().lower()
+    if vt not in valid_views:
+        vt = "flow"
+    slides = [s for s in (body.get("slides") or []) if isinstance(s, dict)][:3] if isinstance(body.get("slides"), list) else []
+    view_data = body.get("view_data") if isinstance(body.get("view_data"), dict) else {}
+    next_move = str(body.get("next_move") or "").strip()[:400]
+    if not next_move and topics:
+        next_move = topics[0]["question"]
+    hook = str(body.get("hook") or "").strip()[:300]
+    if "sketch_enabled" in body:
+        sketch_enabled = bool(body.get("sketch_enabled"))
+    else:
+        # Backward compatible: empty sessions keep sketch_enabled=True; preloaded without visual default to fast coach mode
+        sketch_enabled = False if (has_preload and not mermaid_raw and not slides) else True
+    scope = "external" if str(body.get("access_scope") or "").lower() == "external" else "private"
+    return {
+        "token": tok,
+        "title": str(body.get("title") or ("Vorgeladenes Meeting — Bereit" if has_preload else "Neues Meeting — Bereit"))[:140],
+        "summary": str(body.get("summary") or ("Briefing geladen — bereit für Live-Spickzettel oder Notizen." if has_preload else "Hört live zu und strukturiert Thema, Zahlen, Entscheidungen & offene Fragen."))[:400],
+        "briefing": briefing,
+        "next_move": next_move,
+        "hook": hook,
+        "style": "swiss",
+        "view_type": vt,
+        "view_data": view_data,
+        "slides": slides,
+        "mermaid": mermaid,
+        "missing_topics": topics,
+        "decisions": [str(x)[:240] for x in (body.get("decisions") or [])[:6]] if isinstance(body.get("decisions"), list) else [],
+        "paused": False,
+        "forced_view": "",
+        "last_screen_note": "",
+        "busy": False,
+        "busy_text": "",
+        "access_scope": scope,
+        "scope_locked": bool(body.get("scope_locked", False)),
+        "sketch_enabled": sketch_enabled,
+        "version": 1 if has_preload else 0,
+        "updated_at": now,
+    }
 
 
 def create_meeting_blueprint(db, root_dir, authed_fn, need_auth_fn):
+    from flask import Blueprint, abort, jsonify, redirect, request, send_from_directory
     bp = Blueprint("mod_meeting", __name__)
 
     @bp.route("/meeting")
@@ -57,29 +191,13 @@ def create_meeting_blueprint(db, root_dir, authed_fn, need_auth_fn):
     @bp.route("/api/meeting/new", methods=["POST"])
     def api_meeting_new():
         need_auth_fn()
+        body = request.get_json(force=True, silent=True) or {}
         tok = "m-" + uuid.uuid4().hex[:12]
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        init_doc = {
-            "token": tok,
-            "title": "Neues Meeting — Bereit",
-            "summary": "Hört live zu und strukturiert Thema, Zahlen, Entscheidungen & offene Fragen.",
-            "style": "swiss",
-            "view_type": "flow",
-            "view_data": {},
-            "mermaid": 'flowchart LR\n  A["Meeting startet"] --> B["Thema & Ziele"]\n  B --> C["Live-Struktur"]\n  B --> D["Offene Fragen"]',
-            "missing_topics": [],
-            "decisions": [],
-            "paused": False,
-            "forced_view": "",
-            "last_screen_note": "",
-            "busy": False,
-            "busy_text": "",
-            "version": 0,
-            "updated_at": now,
-        }
+        init_doc = build_preloaded_meeting_doc(tok, body, now=now)
         db.document("meeting_live/" + tok).set(init_doc)
         db.collection("meeting_live_control").add({"action": "load", "token": tok, "processed": False, "ts": now})
-        return jsonify(ok=True, token=tok)
+        return jsonify(ok=True, token=tok, url=f"/meeting/{tok}")
 
     @bp.route("/api/meeting/<token>/activate", methods=["POST"])
     def api_meeting_activate(token):
