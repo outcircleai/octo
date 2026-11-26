@@ -32,6 +32,7 @@
     "job_policy": {},
     "job_max_stage": {},
     "board_out_arm_map": {},
-    "role_routes": []
+    "role_routes": [],
+    "drive_allow_upload": false
   }
 }

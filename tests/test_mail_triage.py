@@ -279,6 +279,155 @@ class TestMailTriage(unittest.TestCase):
         drv = _load("core/octo-drive", "octo_drive_t")
         self.assertEqual(drv._escape_drive_q("a'b\\c"), "a\\'b\\\\c")
 
+    def test_drive_upload_opt_in_gate_multipart_and_oauth_helpers(self):
+        import io
+        import os
+        import urllib.parse
+        from unittest import mock
+
+        drv = _load("core/octo-drive", "octo_drive_issue16")
+
+        # 1. Opt-in gate: blocked by default (missing or false), enabled only when true or env=1
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OCTO_DRIVE_ALLOW_UPLOAD", None)
+            self.assertFalse(drv.is_upload_allowed({}))
+            self.assertFalse(drv.is_upload_allowed({"core": {"drive_allow_upload": False}}))
+            self.assertTrue(drv.is_upload_allowed({"core": {"drive_allow_upload": True}}))
+        with mock.patch.dict(os.environ, {"OCTO_DRIVE_ALLOW_UPLOAD": "1"}, clear=False):
+            self.assertTrue(drv.is_upload_allowed({"core": {"drive_allow_upload": False}}))
+
+        # 2. Multipart upload body: --as-slides MIME conversion + parents + upload blocked by default
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            src = td_p / "pitch.pptx"
+            src.write_bytes(b"PK\x03\x04fake-pptx-bytes")
+            body, ctype = drv.build_multipart_upload(
+                src, name="Pitch Deck", folder_id="fld_abc123", convert_to="slides", boundary="TESTBND"
+            )
+            self.assertEqual(ctype, "multipart/related; boundary=TESTBND")
+            text_head = body.split(b"PK\x03\x04")[0].decode("utf-8")
+            self.assertIn("application/json; charset=UTF-8", text_head)
+            self.assertIn('"name": "Pitch Deck"', text_head)
+            self.assertIn('"parents": ["fld_abc123"]', text_head)
+            self.assertIn('"mimeType": "application/vnd.google-apps.presentation"', text_head)
+            self.assertIn("application/vnd.openxmlformats-officedocument.presentationml.presentation", text_head)
+            self.assertIn(b"PK\x03\x04fake-pptx-bytes", body)
+
+            # Default config -> PermissionError before any network call
+            with mock.patch.object(drv, "is_upload_allowed", return_value=False):
+                with self.assertRaises(PermissionError):
+                    drv.upload_file(src, convert_to="slides")
+
+            # Enabled -> POST multipart to UPLOAD_BASE and returns webViewLink
+            fake_resp = io.BytesIO(json.dumps({
+                "id": "file_99",
+                "name": "Pitch Deck",
+                "mimeType": "application/vnd.google-apps.presentation",
+                "webViewLink": "https://docs.google.com/presentation/d/file_99/edit",
+            }).encode("utf-8"))
+            seen_req = {}
+
+            def fake_open(url, *, data=None, headers=None, method=None, timeout=20):
+                seen_req["url"] = url
+                seen_req["method"] = method
+                seen_req["headers"] = headers
+                return fake_resp
+
+            with mock.patch.object(drv, "is_upload_allowed", return_value=True), \
+                 mock.patch.object(drv, "_open", side_effect=fake_open):
+                res = drv.upload_file(src, name="Pitch Deck", folder_id="fld_abc123", convert_to="slides")
+            self.assertEqual(seen_req["method"], "POST")
+            self.assertIn("uploadType=multipart", seen_req["url"])
+            self.assertIn("webViewLink", seen_req["url"])
+            self.assertEqual(res["webViewLink"], "https://docs.google.com/presentation/d/file_99/edit")
+
+        # 3. auth-url: least-privilege scopes (never full 'drive' scope)
+        url_ro = drv.build_auth_url(write=False, client_id="demo-client-id")
+        qs_ro = urllib.parse.parse_qs(urllib.parse.urlparse(url_ro).query)
+        self.assertEqual(qs_ro["scope"][0].split(), ["https://www.googleapis.com/auth/drive.readonly"])
+        self.assertEqual(qs_ro["redirect_uri"][0], "http://localhost")
+        self.assertEqual(qs_ro["access_type"][0], "offline")
+        self.assertEqual(qs_ro["prompt"][0], "consent")
+
+        url_rw = drv.build_auth_url(write=True, client_id="demo-client-id")
+        qs_rw = urllib.parse.parse_qs(urllib.parse.urlparse(url_rw).query)
+        scopes_rw = qs_rw["scope"][0].split()
+        self.assertEqual(scopes_rw, [
+            "https://www.googleapis.com/auth/drive.readonly",
+            "https://www.googleapis.com/auth/drive.file",
+        ])
+        self.assertNotIn("https://www.googleapis.com/auth/drive", scopes_rw)
+
+        # 4. auth-exchange code extraction: redirect URL & raw code
+        self.assertEqual(
+            drv.extract_oauth_code("http://localhost/?code=4/0AbCdEf123&scope=https://www.googleapis.com/auth/drive.file"),
+            "4/0AbCdEf123",
+        )
+        self.assertEqual(drv.extract_oauth_code("4/0RawCodeOnly"), "4/0RawCodeOnly")
+        with self.assertRaises(ValueError):
+            drv.extract_oauth_code("http://localhost/?error=access_denied")
+
+    def test_zero_tool_sandbox_and_deterministic_decision_executor(self):
+        mod = _load("core/octo-mail-triage", "octo_mail_triage_zt")
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            # 1. Zero-tool sandbox settings
+            sf = mod.ensure_sandbox_settings(p / "unused.json", "/usr/bin/octo-mail")
+            try:
+                cfg = json.loads(sf.read_text(encoding="utf-8"))
+                self.assertFalse(cfg["allowNonWorkspaceAccess"])
+                self.assertEqual(cfg["permissions"]["allow"], [])
+                self.assertIn("command(*)", cfg["permissions"]["deny"])
+                self.assertIn("read_file(*)", cfg["permissions"]["deny"])
+            finally:
+                sf.unlink(missing_ok=True)
+
+            # 2. parse_triage_decisions supports agy --output-format json wrapper & fences
+            wrapped = json.dumps({
+                "response": '```json\n{"decisions":[{"id":"m1","action":"archive","labels":["Agent/FYI"]}],"summary":"1 archiviert"}\n```'
+            })
+            parsed = mod.parse_triage_decisions(wrapped)
+            self.assertEqual(len(parsed["decisions"]), 1)
+            self.assertEqual(parsed["summary"], "1 archiviert")
+            with self.assertRaises(ValueError):
+                mod.parse_triage_decisions("no json here")
+
+            # 3. apply_triage_decisions: sanitizes labels, handles dupes, ignores injected IDs, writes cards
+            log_file = p / "mail_calls.txt"
+            fake_mail = p / "fake-mail"
+            fake_mail.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                f"lf = pathlib.Path({str(log_file)!r})\n"
+                "lf.write_text((lf.read_text() if lf.exists() else '') + ' '.join(sys.argv[1:]) + '\\n')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            fake_mail.chmod(0o755)
+            pending = [
+                {"id": "m_arch", "threadId": "t1", "duplicate_copy_ids": ["m_arch_dup"]},
+                {"id": "m_card", "threadId": "t2", "duplicate_copy_ids": ["m_card_dup"]},
+            ]
+            decisions = [
+                {"id": "m_injected_not_pending", "action": "archive", "labels": ["Agent/FYI"]},
+                {"id": "m_arch", "action": "archive", "labels": ["--delete", "TRASH", "Agent/Admin"]},
+                {
+                    "id": "m_card",
+                    "action": "card",
+                    "card": {"thema": "Budget Alert", "karte": {"typ": "text", "text": "100% Budget", "knoepfe": ["ja", "nein"]}},
+                },
+            ]
+            pend_dir = p / "pending"
+            archived, cards_w, errs, _ = mod.apply_triage_decisions(decisions, pending, pend_dir, str(fake_mail))
+            self.assertEqual((archived, cards_w, errs), (1, 1, 0))
+            calls = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(calls), 2)
+            self.assertIn("label m_arch --add Agent/Admin --add Agent/Seen --remove INBOX", calls[0])
+            self.assertIn("label m_arch_dup --add Agent/Admin --add Agent/Seen --remove INBOX", calls[1])
+            card_doc = json.loads((pend_dir / "mail-train-m_card.json").read_text(encoding="utf-8"))
+            self.assertEqual(card_doc["thread_id"], "t2")
+            self.assertEqual(card_doc["covered_message_ids"], ["m_card", "m_card_dup"])
+
     def test_queue_worker_route_ignores_urls_emails_and_snake_case(self):
         worker = _load("core/octo-queue-worker", "octo_queue_worker_r")
         orig_routes = worker.ROLE_ROUTES
