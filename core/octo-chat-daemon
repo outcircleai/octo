@@ -459,7 +459,7 @@ class AgyAdapter(ChatRunnerAdapter):
         is_fast = self._is_fast(model)
         settings_path = FAST_SETTINGS if is_fast else (DEEP_SETTINGS if pathlib.Path(DEEP_SETTINGS).exists() else FAST_SETTINGS)
         exec_mode = "accept-edits"
-        timeout_s = 120 if is_fast else 600
+        timeout_s = 120 if is_fast else int(os.environ.get("OCTO_CHAT_TIMEOUT_S", "1800"))
 
         cmd = [
             AGY, "-p", prompt,
