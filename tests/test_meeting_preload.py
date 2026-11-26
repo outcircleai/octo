@@ -167,6 +167,41 @@ class TestMeetingPreloadAndCoach(unittest.TestCase):
             self.assertEqual(control_events[0]["action"], "load")
             self.assertEqual(control_events[0]["token"], tok)
 
+    def test_octo_setup_enable_and_disable_app_dry_run(self):
+        import argparse
+        import tempfile
+        setup_mod = _load("core/octo-setup", "octo_setup_app_toggle_test")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            cfg_dir = td_path / ".config/octo"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            cfg_file = cfg_dir / "privat.json"
+            cfg_file.write_text(json.dumps({
+                "project": "demo-proj",
+                "url": "https://octo.example.com",
+                "core": {"owner_name": "Alex", "org_name": "DemoOrg"},
+            }), encoding="utf-8")
+            with mock.patch.object(setup_mod, "HOME", td_path), \
+                 mock.patch.object(setup_mod, "CFG_DIR", cfg_dir), \
+                 mock.patch.object(setup_mod, "_resolve_instance_name", return_value=("privat", cfg_file)):
+                rc_en = setup_mod.cmd_enable_app(argparse.Namespace(app="meeting", instance="privat", no_deploy=True, dry_run=True))
+                self.assertEqual(rc_en, 0)
+                cfg_after = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertIn("meeting", cfg_after["enabled_modules"])
+                env_file = cfg_dir / "meeting-bot.env"
+                self.assertTrue(env_file.is_file())
+                env_txt = env_file.read_text(encoding="utf-8")
+                self.assertIn("OCTO_PROJECT=demo-proj", env_txt)
+                self.assertIn("OCTO_BOARD_URL=https://octo.example.com", env_txt)
+                unit_file = td_path / ".config/systemd/user/meeting-bot.service"
+                self.assertTrue(unit_file.is_file())
+                self.assertIn("modules/meeting", unit_file.read_text(encoding="utf-8"))
+
+                rc_dis = setup_mod.cmd_disable_app(argparse.Namespace(app="meeting", instance="privat", no_deploy=True, dry_run=True))
+                self.assertEqual(rc_dis, 0)
+                cfg_dis = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertNotIn("meeting", cfg_dis["enabled_modules"])
+
 
 if __name__ == "__main__":
     unittest.main()

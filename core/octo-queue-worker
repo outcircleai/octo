@@ -1770,6 +1770,40 @@ def _main_locked() -> int:
                 continue
             qid = q["id"]
             payload = q.get("payload") or {}
+            if q.get("type") == "app_toggle":
+                app_id = str(payload.get("app") or "").strip().lower()
+                enable = bool(payload.get("enable"))
+                if app_id not in ("meeting",):
+                    tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": f"unknown app: {app_id}"}, ensure_ascii=False))
+                    continue
+                setup_bin = pathlib.Path(__file__).resolve().parent / "octo-setup"
+                subcmd = "enable-app" if enable else "disable-app"
+                try:
+                    lease_until = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    tafel("update", f"queue/{qid}", json.dumps({"status": "running", "started_at": now_iso(), "lease_until": lease_until}, ensure_ascii=False))
+                    tafel("set", "system/live_toast", json.dumps({"job": f"queue/{qid}", "status": "running", "summary": f"App {app_id} {'aktivieren' if enable else 'deaktivieren'}…", "ts": now_iso()}, ensure_ascii=False))
+                    ar = subprocess.run([str(setup_bin), subcmd, app_id], env=ENV, capture_output=True, text=True, timeout=480, check=False)
+                    if ar.returncode == 0:
+                        tafel("update", f"queue/{qid}", json.dumps({"status": "done", "done_at": now_iso(), "result": f"{subcmd}:{app_id}:ok"}, ensure_ascii=False))
+                        tafel("set", f"chat/done-{qid}", json.dumps({
+                            "arm": "System", "status": "erledigt", "antwort_zeit": now_iso(),
+                            "antwort": (
+                                f"✓ App **{app_id}** wurde aktiviert und deployed! Seite kurz neu laden → [/{app_id}](/{app_id})"
+                                if enable else f"✓ App **{app_id}** wurde deaktiviert und deployed."
+                            ),
+                        }, ensure_ascii=False))
+                        log_feedback(f"APP TOGGLE [{qid}] {subcmd} {app_id} -> ok")
+                    else:
+                        err_txt = ((ar.stderr or ar.stdout) or f"rc={ar.returncode}").strip()[:240]
+                        tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": err_txt}, ensure_ascii=False))
+                        log_feedback(f"ERROR app_toggle [{qid}] {subcmd} {app_id}: {err_txt}")
+                        errors += 1
+                    processed += 1
+                except Exception as e:
+                    errors += 1
+                    tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": str(e)[:200]}, ensure_ascii=False))
+                    log_feedback(f"ERROR app_toggle [{qid}]: {e}")
+                continue
             task_txt = str(payload.get("task") or q.get("type") or qid).strip()
             role_name = "Brain"
             try:

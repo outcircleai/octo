@@ -583,6 +583,7 @@ def cmd_update(args) -> int:
             "octo-browser-daemon.service",
             "octo-vm-chrome.service",
             "octo-vm-chrome-bridge.service",
+            "meeting-bot.service",
         ):
             chk = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True, check=False)
             if chk.returncode == 0:
@@ -600,7 +601,226 @@ def cmd_update(args) -> int:
         else:
             print(f"! octo-connector-check warning (non-fatal): {(cr.stderr or cr.stdout).strip()[:120]}")
 
+    sync_apps_status(resolved_cfg_path)
     return cmd_doctor(argparse.Namespace(fix=False, instance=getattr(args, "instance", "")))
+
+
+KNOWN_APPS = {
+    "meeting": {
+        "name": "Live Meeting Companion",
+        "systemd_unit": "meeting-bot.service",
+        "requirements": "modules/meeting/requirements.txt",
+        "workdir": "modules/meeting",
+        "entrypoint": "server.py",
+    },
+}
+
+
+def _find_or_create_app_venv(app_id: str, dry_run: bool = False) -> pathlib.Path:
+    """Return python executable for app backend, creating ~/.local/share/octo/venv if needed."""
+    candidates = [
+        HOME / ".local/share/octo/venv/bin/python",
+        REPO / ".venv/bin/python",
+    ]
+    for py in candidates:
+        if py.is_file():
+            return py
+    venv_dir = HOME / ".local/share/octo/venv"
+    py = venv_dir / "bin/python"
+    if dry_run:
+        return py
+    venv_dir.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+    return py
+
+
+def _write_meeting_env_if_missing(cfg: dict) -> pathlib.Path:
+    """Create or backfill ~/.config/octo/meeting-bot.env (0600) from instance config without overwriting secrets."""
+    env_path = CFG_DIR / "meeting-bot.env"
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    existing: dict[str, str] = {}
+    lines: list[str] = []
+    if env_path.is_file():
+        for raw in env_path.read_text(encoding="utf-8").splitlines():
+            lines.append(raw)
+            s = raw.strip()
+            if s and not s.startswith("#") and "=" in s:
+                k, v = s.split("=", 1)
+                existing[k.strip()] = v.strip()
+    core = cfg.get("core") if isinstance(cfg.get("core"), dict) else {}
+    board_url = str(cfg.get("url") or cfg.get("board_url") or core.get("board_url") or "").strip()
+    if not board_url and cfg.get("domain"):
+        board_url = f"https://{cfg['domain']}"
+    defaults = {
+        "OCTO_PROJECT": str(cfg.get("project") or ""),
+        "OCTO_BOARD_URL": board_url,
+        "OCTO_OWNER_NAME": str(core.get("owner_name") or cfg.get("owner_name") or "Owner"),
+        "OCTO_ORG_NAME": str(core.get("org_name") or cfg.get("title") or "Octo"),
+        "OCTO_COPILOT_NAME": "Maya",
+    }
+    changed = not env_path.is_file()
+    for k, v in defaults.items():
+        if v and k not in existing:
+            lines.append(f"{k}={v}")
+            changed = True
+    if changed:
+        env_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    os.chmod(env_path, 0o600)
+    return env_path
+
+
+def sync_apps_status(resolved_cfg_path: pathlib.Path, extra_states: dict | None = None) -> None:
+    """Publish current app enablement & runtime status to Firestore system/apps."""
+    store_bin = REPO / "core/octo-store"
+    if not store_bin.is_file() or not resolved_cfg_path.is_file():
+        return
+    try:
+        cfg = json.loads(resolved_cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    enabled = {
+        str(m).strip().lower()
+        for m in (cfg.get("enabled_modules") or (cfg.get("core") or {}).get("enabled_modules") or [])
+        if str(m).strip()
+    }
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    states: dict[str, dict] = {}
+    for app_id, meta in KNOWN_APPS.items():
+        is_en = app_id in enabled
+        running = False
+        if is_en and shutil.which("systemctl") and meta.get("systemd_unit"):
+            chk = subprocess.run(["systemctl", "--user", "is-active", meta["systemd_unit"]], capture_output=True, text=True, check=False)
+            running = chk.returncode == 0
+        states[app_id] = {
+            "enabled": is_en,
+            "running": running,
+            "status": ("ready" if running else "enabled") if is_en else "off",
+            "detail": (
+                "Aktiv & Backend läuft" if (is_en and running)
+                else ("Aktiviert (Backend startet…)" if is_en else "Deaktiviert")
+            ),
+            "updated_at": now,
+        }
+    if isinstance(extra_states, dict):
+        states.update(extra_states)
+    env = dict(os.environ, OCTO_CONFIG=str(resolved_cfg_path))
+    subprocess.run(
+        [str(store_bin), "set", "system/apps", json.dumps({"states": states, "updated_at": now}, ensure_ascii=False)],
+        env=env, capture_output=True, text=True, timeout=20, check=False,
+    )
+
+
+def cmd_enable_app(args) -> int:
+    """Enable, install, configure, start & deploy an optional Octo App in one step (zero bash)."""
+    app_id = str(args.app or "").strip().lower()
+    if app_id not in KNOWN_APPS:
+        print(f"ERROR: Unknown app '{app_id}'. Available: {', '.join(sorted(KNOWN_APPS))}", file=sys.stderr)
+        return 1
+    inst, cfg_path = _resolve_instance_name(getattr(args, "instance", ""))
+    if not cfg_path.is_file():
+        print(f"ERROR: Instance config not found: {cfg_path}", file=sys.stderr)
+        return 1
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    mods = [str(m).strip().lower() for m in (cfg.get("enabled_modules") or []) if str(m).strip()]
+    if app_id not in mods:
+        mods.append(app_id)
+    cfg["enabled_modules"] = mods
+    cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    print(f"✓ Enabled '{app_id}' in {cfg_path}")
+
+    meta = KNOWN_APPS[app_id]
+    dry = bool(getattr(args, "dry_run", False))
+    if app_id == "meeting":
+        env_path = _write_meeting_env_if_missing(cfg)
+        print(f"✓ Prepared {env_path} (0600)")
+        py_bin = _find_or_create_app_venv(app_id, dry_run=dry)
+        req_file = REPO / meta["requirements"]
+        if not dry and req_file.is_file():
+            chk_imp = subprocess.run([str(py_bin), "-c", "import fastapi, uvicorn, pydantic"], capture_output=True, check=False)
+            if chk_imp.returncode != 0:
+                pip_bin = py_bin.parent / "pip"
+                print(f"==> Installing {req_file.name} into {py_bin.parent.parent}...")
+                ir = subprocess.run([str(pip_bin), "install", "-q", "-r", str(req_file)], check=False)
+                if ir.returncode != 0:
+                    print("ERROR: pip install for meeting module failed", file=sys.stderr)
+                    return ir.returncode
+        unit_dir = HOME / ".config/systemd/user"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        unit_path = unit_dir / meta["systemd_unit"]
+        unit_body = (
+            "[Unit]\n"
+            "Description=Octo Live Meeting Companion Backend\n"
+            "After=network-online.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"WorkingDirectory={REPO / meta['workdir']}\n"
+            f"EnvironmentFile={env_path}\n"
+            "Environment=PYTHONUNBUFFERED=1\n"
+            f"ExecStart={py_bin} {meta['entrypoint']}\n"
+            "Restart=on-failure\n"
+            "RestartSec=5\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        )
+        unit_path.write_text(unit_body, encoding="utf-8")
+        print(f"✓ Installed systemd unit {unit_path}")
+        if not dry and shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+            subprocess.run(["systemctl", "--user", "enable", "--now", meta["systemd_unit"]], check=False)
+            subprocess.run(["systemctl", "--user", "restart", "octo-chat-daemon.service"], check=False)
+
+    if not dry and not getattr(args, "no_deploy", False):
+        deploy_sh = REPO / "board/deploy.sh"
+        if deploy_sh.is_file():
+            print(f"==> Deploying board for instance '{inst}'...")
+            dr = subprocess.run([str(deploy_sh), inst], check=False)
+            if dr.returncode != 0:
+                print(f"ERROR: board/deploy.sh {inst} failed (exit {dr.returncode})", file=sys.stderr)
+                return dr.returncode
+
+    if not dry:
+        sync_apps_status(cfg_path)
+    print(f"✓ App '{app_id}' is ready.")
+    return 0
+
+
+def cmd_disable_app(args) -> int:
+    """Disable an optional Octo App, stop its service & redeploy board."""
+    app_id = str(args.app or "").strip().lower()
+    if app_id not in KNOWN_APPS:
+        print(f"ERROR: Unknown app '{app_id}'. Available: {', '.join(sorted(KNOWN_APPS))}", file=sys.stderr)
+        return 1
+    inst, cfg_path = _resolve_instance_name(getattr(args, "instance", ""))
+    if not cfg_path.is_file():
+        print(f"ERROR: Instance config not found: {cfg_path}", file=sys.stderr)
+        return 1
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    mods = [str(m).strip().lower() for m in (cfg.get("enabled_modules") or []) if str(m).strip() and str(m).strip().lower() != app_id]
+    cfg["enabled_modules"] = mods
+    cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    print(f"✓ Disabled '{app_id}' in {cfg_path}")
+
+    meta = KNOWN_APPS[app_id]
+    dry = bool(getattr(args, "dry_run", False))
+    if not dry and shutil.which("systemctl") and meta.get("systemd_unit"):
+        subprocess.run(["systemctl", "--user", "disable", "--now", meta["systemd_unit"]], check=False)
+        subprocess.run(["systemctl", "--user", "restart", "octo-chat-daemon.service"], check=False)
+
+    if not dry and not getattr(args, "no_deploy", False):
+        deploy_sh = REPO / "board/deploy.sh"
+        if deploy_sh.is_file():
+            print(f"==> Deploying board for instance '{inst}'...")
+            dr = subprocess.run([str(deploy_sh), inst], check=False)
+            if dr.returncode != 0:
+                print(f"ERROR: board/deploy.sh {inst} failed (exit {dr.returncode})", file=sys.stderr)
+                return dr.returncode
+
+    if not dry:
+        sync_apps_status(cfg_path)
+    print(f"✓ App '{app_id}' disabled.")
+    return 0
 
 
 def cmd_setup_vm_chrome(args) -> int:
@@ -685,6 +905,16 @@ def main() -> int:
     p_doc = sub.add_parser("doctor", help="0-token Onboarding Readiness Gate (verify settings, daemons, sync docs, queue)")
     p_doc.add_argument("--fix", action="store_true", help="Auto-scaffold missing starter files (persona.md, agy settings, 0600)")
     p_doc.add_argument("--instance", default="", help="Instance name in ~/.config/octo/<name>.json (auto-detected if omitted)")
+    p_en = sub.add_parser("enable-app", help="Enable, install, start & deploy an optional Octo App (e.g. meeting)")
+    p_en.add_argument("app", help="App ID (e.g. meeting)")
+    p_en.add_argument("--instance", default="", help="Instance name in ~/.config/octo/<name>.json")
+    p_en.add_argument("--no-deploy", action="store_true", help="Skip board/deploy.sh")
+    p_en.add_argument("--dry-run", action="store_true", help="Write config/env/unit without installing or starting")
+    p_dis = sub.add_parser("disable-app", help="Disable an optional Octo App, stop its service & redeploy board")
+    p_dis.add_argument("app", help="App ID (e.g. meeting)")
+    p_dis.add_argument("--instance", default="", help="Instance name in ~/.config/octo/<name>.json")
+    p_dis.add_argument("--no-deploy", action="store_true", help="Skip board/deploy.sh")
+    p_dis.add_argument("--dry-run", action="store_true", help="Write config only without stopping/deploying")
     args = ap.parse_args()
     if args.cmd == "init":
         return cmd_init(args)
@@ -698,6 +928,10 @@ def main() -> int:
         return cmd_setup_vm_chrome(args)
     if args.cmd == "doctor":
         return cmd_doctor(args)
+    if args.cmd == "enable-app":
+        return cmd_enable_app(args)
+    if args.cmd == "disable-app":
+        return cmd_disable_app(args)
     return cmd_connect_google(args)
 
 

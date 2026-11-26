@@ -450,6 +450,15 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
       </details>
 
       <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span>🧩 Apps (1-Klick aktivieren)</span>
+      </div>
+      <div class="role-card" id="radar-apps">
+        <div id="apps-rows" style="display:grid;gap:8px;font-size:13px">
+          <div style="color:var(--muted)">Lade Apps…</div>
+        </div>
+      </div>
+
+      <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
         <span id="t-sec-conn">Angeschlossene Systeme &amp; Rechte</span>
         <button type="button" id="add-conn-btn" class="btn small" hidden onclick="toggleAddConnForm()">+ Verbindung</button>
       </div>
@@ -926,11 +935,30 @@ function renderRegister(){
 }
 function setRegFilter(k){ regStageFilter = k; renderRegister(); }
 
+async function toggleOctoApp(appId, enable){
+  try{
+    const r = await fetch("/api/apps/toggle", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({app: appId, enable: !!enable}),
+    });
+    if(!r.ok){
+      const err = await r.json().catch(() => ({}));
+      alert("App-Umschaltung fehlgeschlagen: " + (err.error || r.status));
+      return;
+    }
+    await loadAll();
+  }catch(e){
+    alert("Netzwerkfehler beim App-Umschalten: " + e);
+  }
+}
+
 async function loadAll(){
   const normMod = s => String(s || "").toLowerCase().replace(/-/g, "_");
   const modKnown = window.__enabledMods instanceof Set;
   const wantMod = m => !modKnown || window.__enabledMods.has(normMod(m));
-  const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg, stoppsRaw, connectorsDoc] = await Promise.all([
+  const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg, stoppsRaw, connectorsDoc, appsDoc] = await Promise.all([
     getJson("/api/c/meldungen?order=erstellt&dir=desc&limit=120"),
     getJson("/api/c/karten?order=erstellt&dir=desc&limit=40"),
     (wantMod("business") || wantMod("kpis") || wantMod("campaigns")) ? getJson("/api/d/system/geschaeft") : Promise.resolve(null),
@@ -952,6 +980,7 @@ async function loadAll(){
     getJson("/api/board-config"),
     getJson("/api/c/stopps"),
     getJson("/api/d/system/connectors"),
+    getJson("/api/d/system/apps"),
   ]);
   if(boardCfg && Array.isArray(boardCfg.enabled_modules)){
     window.__enabledMods = new Set(boardCfg.enabled_modules.map(normMod));
@@ -1446,6 +1475,48 @@ async function loadAll(){
     </div>
     <div style="display:grid;gap:7px;margin-top:4px">${checksHtml}</div>
   `;
+
+  // Apps section (1-click opt-in apps in 4. RADAR)
+  const appsRows = $("#apps-rows");
+  if(appsRows){
+    const catalog = Array.isArray(boardCfg?.available_apps) ? boardCfg.available_apps : [];
+    const appStates = (appsDoc && typeof appsDoc.states === "object") ? appsDoc.states : {};
+    if(!catalog.length){
+      appsRows.innerHTML = `<div style="color:var(--muted)">Keine optionalen Apps verfügbar.</div>`;
+    } else {
+      appsRows.innerHTML = catalog.map((app, idx) => {
+        const aid = String(app.id || "");
+        const stObj = appStates[aid] || {};
+        const isEnabled = enabledMods.has(aid);
+        const st = String(stObj.status || (isEnabled ? "ready" : "off"));
+        const isBusy = st === "enabling" || st === "disabling";
+        const badge = isBusy
+          ? `<span class="zone gelb">⏳ ${st === "enabling" ? "Wird aktiviert…" : "Wird deaktiviert…"}</span>`
+          : (isEnabled
+              ? `<span class="zone gruen">🟢 Aktiv</span>`
+              : `<span class="zone" style="background:var(--bg);color:var(--muted);border:1px solid var(--line)">⚪ Aus</span>`);
+        const openBtn = (isEnabled && !isBusy && app.route)
+          ? `<a class="btn small primary" href="${esc(app.route)}" style="text-decoration:none">${esc(app.icon || "🚀")} Öffnen</a>`
+          : "";
+        const toggleBtn = isBusy
+          ? `<button type="button" class="btn small" disabled>Läuft…</button>`
+          : (isEnabled
+              ? `<button type="button" class="btn small" onclick="event.stopPropagation();toggleOctoApp('${esc(aid)}',false)">Deaktivieren</button>`
+              : `<button type="button" class="btn small primary" onclick="event.stopPropagation();toggleOctoApp('${esc(aid)}',true)">⚡ Aktivieren</button>`);
+        const detail = stObj.detail ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc(stObj.detail)}</div>` : "";
+        return `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;${idx ? "border-top:1px solid var(--line);padding-top:8px" : ""}">
+          <div style="min-width:0;flex:1">
+            <b>${esc(app.icon || "🧩")} ${esc(app.name || aid)}</b>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(app.description || "")}</div>
+            ${detail}
+          </div>
+          <span style="display:inline-flex;align-items:center;gap:6px;flex:none">
+            ${badge}${openBtn}${toggleBtn}
+          </span>
+        </div>`;
+      }).join("");
+    }
+  }
 
   // Live connectors traffic-light (0-token health check from system/connectors)
   const connRows = $("#conn-rows");

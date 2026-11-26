@@ -563,10 +563,54 @@ def api_chat_flag():
     return jsonify(ok=True, id=cid, silent_error=se)
 
 
+APP_CATALOG = [
+    {
+        "id": "meeting",
+        "name": "Live Meeting Companion",
+        "icon": "🎙️",
+        "route": "/meeting",
+        "description": "Chat-Vorbereitung vorladen, Live-Spickzettel (Next-Best-Move), stummer Notiz-Modus & optionales Live-Visual.",
+    },
+]
+_ALLOWED_APP_IDS = {a["id"] for a in APP_CATALOG}
+
+
 @app.route("/api/board-config")
 def api_board_config():
     need_auth()
-    return jsonify(stopps=STOPPS_CFG, enabled_modules=ENABLED_MODULES)
+    return jsonify(stopps=STOPPS_CFG, enabled_modules=ENABLED_MODULES, available_apps=APP_CATALOG)
+
+
+@app.route("/api/apps/toggle", methods=["POST"])
+def api_apps_toggle():
+    need_auth()
+    body = request.get_json(force=True, silent=True) or {}
+    app_id = str(body.get("app") or "").strip().lower()
+    if app_id not in _ALLOWED_APP_IDS:
+        return jsonify(error="unknown app"), 400
+    enable = bool(body.get("enable"))
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    qid = f"app-{app_id}-{int(time.time() * 1000)}"
+    db.document("queue/" + qid).set({
+        "id": qid,
+        "type": "app_toggle",
+        "status": "pending",
+        "created_at": now,
+        "payload": {"app": app_id, "enable": enable},
+    })
+    # Optimistic status in system/apps so the UI shows immediate feedback
+    apps_ref = db.document("system/apps")
+    snap = apps_ref.get()
+    cur = snap.to_dict() if snap.exists else {}
+    states = dict(cur.get("states") or {})
+    states[app_id] = {
+        "enabled": app_id in ENABLED_MODULES,
+        "status": "enabling" if enable else "disabling",
+        "detail": "Wird im Hintergrund eingerichtet & deployed (ca. 1–2 Min.)…" if enable else "Wird deaktiviert & deployed…",
+        "updated_at": now,
+    }
+    apps_ref.set({"states": states, "updated_at": now}, merge=True)
+    return jsonify(ok=True, queue_id=qid, app=app_id, enable=enable, status=states[app_id]["status"])
 
 
 # Optional App Modules (opt-in via enabled_modules in ~/.config/octo/<instance>.json)
