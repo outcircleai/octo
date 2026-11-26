@@ -856,10 +856,11 @@ def main() -> int:
     if not pending:
         flushed, blocked, failed = flush_pending_cards(paths["pending_dir"], paths["sent_dir"], post_card)
         ok_flag = failed == 0 and blocked == 0
+        inbox_note = f" ({len(all_inbox)} gesamt in INBOX)" if all_inbox else ""
         replied_note = f", {len(skipped_replied)} bereits beantwortet übersprungen" if skipped_replied else ""
         auto_note = f", {'; '.join(auto_dl_notes)}" if auto_dl_notes else ""
-        write_status(paths["status_path"], ok_flag, f"0 neue Inbox-Mails{replied_note}{auto_note} (flushed={flushed}, blocked={blocked}, failed={failed})")
-        print(f"octo-mail-triage: 0 pending inbox mails{replied_note}{auto_note} -> flushed={flushed} blocked={blocked} failed={failed}")
+        write_status(paths["status_path"], ok_flag, f"0 neue Inbox-Mails{inbox_note}{replied_note}{auto_note} (flushed={flushed}, blocked={blocked}, failed={failed})")
+        print(f"octo-mail-triage: 0 pending inbox mails{inbox_note}{replied_note}{auto_note} -> flushed={flushed} blocked={blocked} failed={failed}")
         return 0 if ok_flag else 1
 
     if not os.path.isfile(agy_bin):

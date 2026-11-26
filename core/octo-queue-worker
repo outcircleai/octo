@@ -131,12 +131,27 @@ def list_col(col: str, *, fail_none: bool = False):
     return docs
 
 
-def enqueue_bus_task(arm: str, task_txt: str, card_id: str = "", card_thema: str = "") -> str:
+def enqueue_bus_task(
+    arm: str,
+    task_txt: str,
+    card_id: str = "",
+    card_thema: str = "",
+    msg_id: str = "",
+    thread_id: str = "",
+    job_key: str = "",
+) -> str:
     """Single central Bus Queue (`Firestore queue/*`)."""
     qid = f"q-{int(time.time() * 1000)}"
+    payload = {"arm": arm, "task": task_txt, "card_id": card_id, "card_thema": card_thema}
+    if msg_id:
+        payload["msg_id"] = msg_id
+    if thread_id:
+        payload["thread_id"] = thread_id
+    if job_key:
+        payload["job_key"] = job_key
     tafel("set", f"queue/{qid}", json.dumps({
         "id": qid, "type": "board_note_task", "status": "pending", "created_at": now_iso(),
-        "payload": {"arm": arm, "task": task_txt, "card_id": card_id, "card_thema": card_thema},
+        "payload": payload,
     }, ensure_ascii=False))
     return f"queue->{qid}"
 
@@ -373,7 +388,16 @@ def check_dead_mans_switch(meldungen: list[dict] | None = None) -> int:
     return actions
 
 
-def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, brief: str) -> str:
+def run_e2e_role_step(
+    role_dir: str,
+    role_name: str,
+    card_id: str,
+    thema: str,
+    brief: str,
+    msg_id: str = "",
+    thread_id: str = "",
+    job_key: str = "",
+) -> str:
     """Execute an E2E role step via agy (read-only/drafts, never send/delete/pay) and post an executable result card."""
     if is_emergency_stopped(role_name.lower()):
         return f"blocked_by_stopp:{role_name.lower()}"
@@ -417,6 +441,9 @@ def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, b
             if isinstance(parsed_act, dict) and str(parsed_act.get("type") or "").lower() in ("run_check", "execute_plan", "snooze", "archive", "dismiss"):
                 # Strict key allowlist: never allow LLM output to smuggle learn_rule/archive_mail/follow_action
                 act_spec = {k: parsed_act[k] for k in ("type", "arm", "task", "due") if k in parsed_act}
+                mail_lbl = str(parsed_act.get("mail_label") or "").strip()
+                if mail_lbl and re.fullmatch(r"Agent/[A-Za-z0-9_-]+", mail_lbl):
+                    act_spec["label"] = mail_lbl
                 act_label = str(parsed_act.get("label") or act_label).strip()[:60]
         except Exception:
             act_spec = {}
@@ -451,6 +478,12 @@ def run_e2e_role_step(role_dir: str, role_name: str, card_id: str, thema: str, b
             "haengt_daran": impact,
         },
     }
+    if msg_id:
+        out_card["msg_id"] = msg_id
+    if thread_id:
+        out_card["thread_id"] = thread_id
+    if job_key:
+        out_card["job_key"] = job_key
     res_id = f"e2e-{card_id}"
     rc, msg = post_board_card(res_id, out_card)
     if rc == 2:
@@ -571,6 +604,7 @@ def execute_button_action(m: dict, choice: str) -> str | None:
     arm = str(spec.get("arm") or m.get("arm") or "Ops").strip()
     msg_id = cid.removeprefix("mail-train-") if cid.startswith("mail-train-") else str(m.get("msg_id") or (m.get("karte") or {}).get("msg_id") or "").strip()
     thread_id = str(m.get("thread_id") or (m.get("karte") or {}).get("thread_id") or "").strip()
+    job_key = str(m.get("job_key") or (m.get("karte") or {}).get("job_key") or spec.get("job_key") or "").strip()
 
     def _with_rule(parts: list[str]) -> str:
         rl = _apply_learn_rule_flag(m, spec, choice)
@@ -580,7 +614,10 @@ def execute_button_action(m: dict, choice: str) -> str | None:
 
     if atype in ("run_check", "execute_plan"):
         task_txt = str(spec.get("task") or (m.get("karte") or {}).get("text") or thema).strip()
-        qref = enqueue_bus_task(arm, task_txt, card_id=cid, card_thema=thema)
+        qref = enqueue_bus_task(
+            arm, task_txt, card_id=cid, card_thema=thema,
+            msg_id=msg_id, thread_id=thread_id, job_key=job_key,
+        )
         parts = [f"{atype}->{qref}"]
         if msg_id and spec.get("archive_mail"):
             parts.append(archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/Admin"), thread_id=thread_id))
@@ -598,19 +635,29 @@ def execute_button_action(m: dict, choice: str) -> str | None:
         follow_act = spec.get("follow_action") if isinstance(spec.get("follow_action"), dict) else {
             "type": "run_check", "arm": arm, "task": task_txt,
         }
+        snooze_payload = {
+            "arm": arm, "task": task_txt, "card_id": cid, "card_thema": thema,
+            "on_due": on_due, "original_text": orig_txt, "follow_action": follow_act,
+        }
+        if msg_id:
+            snooze_payload["msg_id"] = msg_id
+        if thread_id:
+            snooze_payload["thread_id"] = thread_id
+        if job_key:
+            snooze_payload["job_key"] = job_key
         rc_s, _, err_s = tafel("set", f"queue/{qid}", json.dumps({
             "id": qid, "type": "snooze_reminder", "status": "scheduled",
             "run_at": run_at, "created_at": now_iso(),
-            "payload": {
-                "arm": arm, "task": task_txt, "card_id": cid, "card_thema": thema,
-                "on_due": on_due, "original_text": orig_txt, "follow_action": follow_act,
-            },
+            "payload": snooze_payload,
         }, ensure_ascii=False))
         if rc_s != 0:
             raise RuntimeError(f"tafel set queue/{qid} failed (rc={rc_s}): {err_s[:120]}")
         parts = [f"snoozed->{run_at[:10]}({qid})"]
-        if msg_id and spec.get("archive_mail", True):
-            parts.append(archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/Admin"), thread_id=thread_id))
+        if spec.get("archive_mail", True):
+            if msg_id:
+                parts.append(archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/Admin"), thread_id=thread_id))
+            else:
+                parts.append("card_only_snoozed")
         out = _with_rule(parts)
         log_feedback(f"CARD SNOOZED [{cid}] -> {out}")
         return out
@@ -618,7 +665,7 @@ def execute_button_action(m: dict, choice: str) -> str | None:
     if atype == "archive":
         parts = [
             archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/FYI"), thread_id=thread_id)
-            if msg_id else "archived"
+            if msg_id else "card_only_archived"
         ]
         out = _with_rule(parts)
         log_feedback(f"CARD ARCHIVED [{cid}] -> {out}")
@@ -940,14 +987,25 @@ def process_other_card(m: dict) -> str:
             except Exception as e:
                 log_feedback(f"ERROR content_calendar sync [{cid}]: {e}")
 
+    card_msg_id = cid.removeprefix("mail-train-") if cid.startswith("mail-train-") else str(m.get("msg_id") or (m.get("karte") or {}).get("msg_id") or "").strip()
+    card_thread_id = str(m.get("thread_id") or (m.get("karte") or {}).get("thread_id") or "").strip()
+    card_job_key = str(m.get("job_key") or (m.get("karte") or {}).get("job_key") or "").strip()
+
     if notiz and ergebnis.lower() != "auto_resolved":
-        qref = enqueue_bus_task(arm, f"Board-Kommentar zu '{thema}' ({ergebnis}): {notiz}", card_id=cid, card_thema=thema)
+        qref = enqueue_bus_task(
+            arm, f"Board-Kommentar zu '{thema}' ({ergebnis}): {notiz}",
+            card_id=cid, card_thema=thema,
+            msg_id=card_msg_id, thread_id=card_thread_id, job_key=card_job_key,
+        )
         log_feedback(f"CARD NOTE [{cid}] -> {qref}: {notiz}")
         actions.append(qref)
 
     if m.get("quelle") == "chat-task-proposal" and ergebnis.lower() in ("ja", "approve", "done"):
         prop_txt = str((m.get("karte") or {}).get("text") or thema).strip()
-        qref = enqueue_bus_task(arm, prop_txt, card_id=cid, card_thema=thema)
+        qref = enqueue_bus_task(
+            arm, prop_txt, card_id=cid, card_thema=thema,
+            msg_id=card_msg_id, thread_id=card_thread_id, job_key=card_job_key,
+        )
         log_feedback(f"CHAT TASK APPROVED [{cid}] -> {qref}")
         actions.append(qref)
 
@@ -1698,6 +1756,9 @@ def _main_locked() -> int:
                             "haengt_daran": f"Startet Prüfung ({arm_s}): {task_s[:140]}",
                         },
                     }
+                    for _k in ("msg_id", "thread_id", "job_key"):
+                        if payload.get(_k):
+                            rem_card[_k] = str(payload[_k]).strip()
                     rc_p, _ = post_board_card(rem_id, rem_card, allow_alarm=True)
                     if rc_p != 0:
                         tafel("set", f"meldungen/{rem_id}", json.dumps(rem_card, ensure_ascii=False))
@@ -1717,7 +1778,12 @@ def _main_locked() -> int:
                 tafel("set", "system/live_toast", json.dumps({"job": f"queue/{qid}", "status": "running", "summary": task_txt[:90], "ts": now_iso()}, ensure_ascii=False))
                 role_dir, role_name = _route_queue_role((task_txt + " " + str(payload.get("card_thema") or "")).lower())
                 brief = f"Auftrag aus der zentralen Bus-Queue ({qid}):\n{task_txt}\n" + (f"Bezugs-Karte: {payload.get('card_id')} ({payload.get('card_thema')})\n" if payload.get("card_id") else "")
-                res = run_e2e_role_step(role_dir, role_name, qid, task_txt[:85], brief)
+                res = run_e2e_role_step(
+                    role_dir, role_name, qid, task_txt[:85], brief,
+                    msg_id=str(payload.get("msg_id") or "").strip(),
+                    thread_id=str(payload.get("thread_id") or "").strip(),
+                    job_key=str(payload.get("job_key") or "").strip(),
+                )
                 if str(res).startswith("blocked_by_gate"):
                     tafel("update", f"queue/{qid}", json.dumps({"status": "blocked", "done_at": now_iso(), "result": res, "role": role_name}, ensure_ascii=False))
                     tafel("set", f"chat/done-{qid}", json.dumps({
