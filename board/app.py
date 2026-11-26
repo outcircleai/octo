@@ -106,7 +106,8 @@ def official_address():
 
 @app.after_request
 def harden(r):
-    if request.method not in ("GET", "HEAD", "OPTIONS"): CACHE.clear(); CARDS.clear()      # the owner's own action (also a failed one) must show at once
+    if request.method not in ("GET", "HEAD", "OPTIONS") and authed() and r.status_code < 400:
+        CACHE.clear()      # the owner's own successful write must show at once
     r.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     r.headers["X-Frame-Options"] = "DENY"
     r.headers["X-Content-Type-Options"] = "nosniff"
@@ -168,7 +169,6 @@ def logout():
     return r
 
 
-@app.before_request
 def _same_origin(origin, fwd_proto, scheme, host):
     if not origin or not host:
         return False
@@ -176,6 +176,7 @@ def _same_origin(origin, fwd_proto, scheme, host):
     return origin.rstrip("/").lower() == f"{proto}://{host.strip().lower()}"
 
 
+@app.before_request
 def _csrf_same_origin():
     """Uniform same-origin CSRF protection for ALL mutating /api/* routes (simple, zero missed endpoints)."""
     # Token-authenticated Chrome Bridge poll route uses X-Octo-Ext-Token (no cookies!)
@@ -244,10 +245,6 @@ def api_list(col):
     parts = clean(col)
     if len(parts) % 2 != 1:
         abort(400)
-    if parts == ["meldungen"] and not request.args:      # the page's cards list (no order, no limit): open cards fresh, the rest seldom
-        c = db.collection("meldungen")
-        return polled(*CARDS.body(lambda: rows(c.where("status", "==", "offen").limit(CARDS_MAX)), lambda: rows(c.limit(CARDS_MAX)),
-                                  lambda docs: app.json.dumps({"docs": docs}).encode("utf-8")))
     q = db.collection("/".join(parts))
     order = request.args.get("order")
     if order:
