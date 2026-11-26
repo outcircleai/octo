@@ -1,8 +1,11 @@
-"""Flask test_client smoke & security regression tests for board/app.py.
+"""Static AST invariant checks + Flask test_client smoke tests for board/app.py.
 
-Catches before_request/after_request wiring bugs (e.g. Issue #13: TypeError/NameError
-on GET / or POST /api/*) and enforces auth + same-origin CSRF on mutating routes.
+Catches before_request/after_request signature bugs and undefined globals (Issue #13)
+even in environments without Flask installed, and runs full HTTP test_client checks
+whenever Flask is available.
 """
+import ast
+import builtins
 import importlib
 import os
 import pathlib
@@ -12,6 +15,63 @@ from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 BOARD_DIR = str(REPO / "board")
+APP_PY = REPO / "board" / "app.py"
+
+try:
+    import flask  # noqa: F401
+    HAS_FLASK = True
+except ImportError:
+    HAS_FLASK = False
+
+
+class TestBoardAppStaticInvariants(unittest.TestCase):
+    """Zero-dependency AST checks that would have caught Issue #13 immediately."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.src = APP_PY.read_text(encoding="utf-8")
+        cls.tree = ast.parse(cls.src, filename=str(APP_PY))
+
+    def test_before_and_after_request_hook_signatures(self):
+        before_names = []
+        for node in ast.walk(self.tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Attribute) and dec.attr == "before_request":
+                    before_names.append(node.name)
+                    req_args = len(node.args.args) - len(node.args.defaults)
+                    self.assertEqual(
+                        req_args, 0,
+                        f"@app.before_request handler {node.name}() takes {req_args} required args (must be 0)",
+                    )
+                elif isinstance(dec, ast.Attribute) and dec.attr == "after_request":
+                    req_args = len(node.args.args) - len(node.args.defaults)
+                    self.assertEqual(
+                        req_args, 1,
+                        f"@app.after_request handler {node.name}() takes {req_args} required args (must be 1)",
+                    )
+        self.assertIn("_csrf_same_origin", before_names, "_csrf_same_origin must be registered as @app.before_request")
+
+    def test_no_undefined_cards_or_dead_module_refs(self):
+        defined = set(dir(builtins))
+        for node in self.tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        defined.add(t.id)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    defined.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    defined.add(alias.asname or alias.name)
+        for forbidden in ("CARDS", "exec_grant", "actions"):
+            for node in ast.walk(self.tree):
+                if isinstance(node, ast.Name) and node.id == forbidden and isinstance(node.ctx, ast.Load):
+                    self.assertIn(forbidden, defined, f"Undefined reference to removed symbol {forbidden!r} in board/app.py")
 
 
 def _load_board_app():
@@ -31,8 +91,7 @@ def _load_board_app():
 
     if BOARD_DIR not in sys.path:
         sys.path.insert(0, BOARD_DIR)
-    for mod_name in ("app",):
-        sys.modules.pop(mod_name, None)
+    sys.modules.pop("app", None)
 
     with mock.patch.dict(os.environ, env, clear=False), \
          mock.patch("google.cloud.firestore.Client", return_value=fake_db), \
@@ -42,6 +101,7 @@ def _load_board_app():
     return mod
 
 
+@unittest.skipUnless(HAS_FLASK, "flask not installed in local CLI venv")
 class TestBoardAppSmoke(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -55,10 +115,8 @@ class TestBoardAppSmoke(unittest.TestCase):
         self.assertIn(b"Google", r.data)
 
     def test_unauthenticated_api_returns_401_no_500(self):
-        r1 = self.client.get("/api/c/meldungen")
-        self.assertEqual(r1.status_code, 401)
-        r2 = self.client.post("/api/chat/ask", json={"frage": "hi"})
-        self.assertEqual(r2.status_code, 401)
+        self.assertEqual(self.client.get("/api/c/meldungen").status_code, 401)
+        self.assertEqual(self.client.post("/api/chat/ask", json={"frage": "hi"}).status_code, 401)
 
     def test_csrf_before_request_blocks_wrong_origin(self):
         r = self.client.post(
