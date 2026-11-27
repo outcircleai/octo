@@ -172,7 +172,7 @@ def ai_review(cid: str, card: dict) -> dict:
         "3. Kein Theater / kein Schein-Button / kein unplausibler Widerspruch (z. B. sinnlose Beförderung ohne Verhaltensänderung, Fehlertext als Ja/Nein-Karte)?\n"
         "4. Keine sensiblen Keys/Passwörter?\n"
         "5. Bei REWRITE: Alle URLs/Links (https://...) aus dem Originaltext MÜSSEN 1:1 erhalten bleiben.\n\n"
-        "Antworte AUSSCHLIESSLICH mit gültigem JSON (ohne Markdown-Text drumherum):\n"
+        "Antworte AUSSCHLIESSLICH mit gültigem JSON (ohne Markdown-Text drumherum). Nutze KEINE Tools, Shell-Befehle oder Dateizugriffe:\n"
         '{"verdict":"PASS"|"REWRITE"|"BLOCK","reason":"1 kurzer deutscher Satz",'
         '"thema":"nur bei REWRITE, sonst leer","text":"nur bei REWRITE, sonst leer",'
         '"haengt_daran":"nur bei REWRITE, sonst leer","warum":"nur bei REWRITE, sonst leer"}\n'
@@ -180,18 +180,20 @@ def ai_review(cid: str, card: dict) -> dict:
     )
     try:
         cmd = [
-            AGY, "-p", prompt,
+            AGY, "--sandbox",
             "--model", MODEL,
-            "--mode", "accept-edits",
             "--output-format", "text",
             "--disable-slash-commands",
             "--print-timeout", "45s",
+            "-p", prompt,
         ]
         if pathlib.Path(AGY_SETTINGS).is_file():
             cmd.extend(["--settings", AGY_SETTINGS])
+        safe_env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME")}
         r = subprocess.run(
             cmd,
-            cwd=str(OCTO_HOME if OCTO_HOME.is_dir() else HOME),
+            cwd="/tmp",
+            env=safe_env,
             capture_output=True, text=True, timeout=60, check=False,
         )
         parsed = _extract_json_obj(r.stdout or "")

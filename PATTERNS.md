@@ -123,3 +123,22 @@ Battle-tested patterns extracted from real production agent loops. Every pattern
   - **Graceful Stop & Container-Safe Reconnect:** Flush the final `MediaRecorder` chunk on `rec.stop()` and keep `onmessage` alive briefly for `CloseStream` finals; on reconnect, always instantiate a brand-new `MediaRecorder` (fresh EBML header) within a sliding-window drop budget.
   - **Region Integrity & Privacy-Safe Diagnostics:** Mint tokens and open streams on the same regional host (`api.eu.deepgram.com` for `europe-*`), never silently downgrade data residency, and log technical-only drop metadata via `POST /api/stt-diag` (zero speech text).
 - **OSS Status:** Implemented in `board/static/stt.js`, `board/app.py`, `board/static/board.html`, `board/static/meeting.html`, and `board/page.html`.
+
+---
+
+## 12. Closed-Loop Goal Design (Produce → Verify + Proof → Bounded Self-Fix → Escalate)
+
+![Octo OSS Closed-Loop Goal Architecture](docs/closed-loop-goal-architecture.png)
+
+- **Problem:** Multi-agent org charts and fire-and-forget cron jobs produce silent false-greens: a worker crashes or returns stale cached data, the verifier reads yesterday's artifact and reports green, and the owner loses trust. Conversely, unbounded self-fix loops burn tokens forever without escalating.
+- **Anti-Pattern:** Relying on process exit codes alone, letting an LLM judge replace hard deterministic checks, placing quality gates only on escalation cards (blind to autonomous `done`/`idle_green` paths), or shipping new goal loops directly to production without sandbox testing.
+- **Octo Pattern:** Every Goal is designed as a single closed loop driven by `core/octo-queue-worker`:
+  1. **Produce (`work.py`):** Runs the goal's work step strictly through `octo_kernel.execute_effect` (idempotency ledger, emergency-stop gate, process-group `SIGTERM`→`SIGKILL` timeout cleanup). Never runs during a pending owner-approval card (`rc=2`).
+  2. **Deterministic Verify + Fresh Proof (`check.py`):** Inspects the **real end-state outcome** (DB rows, CAD/calculation tolerances, unit tests, API state) with a stable `outcome_sig` and freshness proof — **never** trusts `exit 0` alone.
+  3. **Optional Semantic Judge (LLM-as-a-Judge, read-only):** Only runs *after* deterministic checks pass, for subjective/visual quality (e.g., layout, copy, CAD visual inspection). Must run read-only (`--sandbox`, minimal env, zero file edits) and can trigger a bounded self-fix round, never override a failed deterministic check.
+  4. **Bounded Self-Fix (`heal.py` / Retry Cap):** On failure (`rc=1`), attempts bounded internal repair (max `2–3` iterations, never external/destructive) and immediately re-verifies.
+  5. **Honest Completion or Immediate Escalation:**
+     - **Green (`idle_green` / `done`):** Only allowed when `work_errs == 0`, verifier is clean, and outcome is not stagnant (`max_stagnant_hours`).
+     - **Escalation (`waiting_for_owner`):** Triggered immediately when `work.py` hits `max_retries` or `heal.py` fails. Stale check-only ticks and `rc=4` (`ASYNC`) runs can **never** wipe work errors or auto-resolve an open escalation. If `octo-post-card` blocks an `rc=2` card, a minimal alarm fallback ensures the owner is never left blind.
+  6. **Sandbox-Before-Live Rule:** Every new or modified closed-loop state machine (`work.py`, `check.py`, `heal.py`, `octo-queue-worker`) is verified in an isolated sandbox (mocked DB/mail/emergency-stop, zero production side effects) across failure, escalation, auto-resolve, and NOT-AUS paths until 100 % green before going live.
+- **OSS Status:** Core loop hardened in `core/octo-queue-worker` and `core/octo-post-card` (read-only sandbox + minimal env); verifier-generated structured `proof` tracked in GitHub Issue `#21`.
