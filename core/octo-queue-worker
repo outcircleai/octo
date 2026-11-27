@@ -1155,6 +1155,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         work_due_w = is_err_esc and (work_every_w > 0) and ((not next_work_w) or (now >= next_work_w))
         work_py_w = _find_goal_script("work.py") if work_due_w else pathlib.Path("")
         w_errs_w = int(q.get("consecutive_work_errors") or 0)
+        w_rc_w = q.get("last_work_rc")
         if work_due_w and work_py_w.is_file():
             next_w_ts = (datetime.now(timezone.utc) + timedelta(minutes=max(5, work_every_w))).strftime("%Y-%m-%dT%H:%M:%SZ")
             work_env_w = {**ENV, "OCTO_GOAL_ID": qid, "OCTO_GOAL_JOB_KEY": job_key}
@@ -1244,7 +1245,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                             stagnant_w = True
                     except Exception:
                         pass
-                if rc_w in (0, 3) and work_errs_live == 0 and not stagnant_w and not (work_due_w and w_rc_w == 4):
+                if rc_w in (0, 3) and work_errs_live == 0 and not stagnant_w and w_rc_w != 4:
                     if esc_id:
                         tafel("update", f"meldungen/{esc_id}", json.dumps({
                             "status": "erledigt", "ergebnis": "auto_resolved", "erledigt_zeit": now,
@@ -1343,6 +1344,8 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
             work_updates["last_work_rc"] = work_rc_holder[0] if wst == "EXECUTED" else 1
             if wst == "EXECUTED" and work_rc_holder[0] == 0:
                 work_updates["consecutive_work_errors"] = 0
+            elif wst not in ("EXECUTED", "DUPLICATE"):
+                work_updates["consecutive_work_errors"] = int(q.get("consecutive_work_errors") or 0) + 1
             work_updates["last_work_summary"] = str(wout)[:180]
             prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work({wst}): {str(wout)[:110]}"}])[-19:]
             log_feedback(f"GOAL WORK [{qid}] {wst} -> {str(wout)[:140]}")

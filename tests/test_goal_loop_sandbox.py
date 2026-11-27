@@ -51,7 +51,7 @@ class TestGoalLoopSandbox(unittest.TestCase):
         cls.qw = _load_script("octo_queue_worker_sandbox", QW_PATH)
         cls.pc = _load_script("octo_post_card_sandbox", PC_PATH)
 
-    def _run_tick(self, q_doc: dict, meld_by_id: dict, *, work_rc=None, check_rc=3, check_out="Goal healthy", heal_rc=None, post_results=None):
+    def _run_tick(self, q_doc: dict, meld_by_id: dict, *, work_rc=None, check_rc=3, check_out="Goal healthy", heal_rc=None, post_results=None, exec_override=None):
         """Run one isolated tick of process_until_done_goal with mocked side effects."""
         updates = {}
         posted_cards = []
@@ -99,7 +99,7 @@ class TestGoalLoopSandbox(unittest.TestCase):
                  mock.patch.object(self.qw, "update_autonomy", return_value=None), \
                  mock.patch.object(self.qw, "log_feedback", return_value=None), \
                  mock.patch.object(self.qw, "_whitelisted_goal_argv", return_value=["/bin/true"]), \
-                 mock.patch.object(self.qw.octo_kernel, "execute_effect", side_effect=lambda _l, _j, _c, _k, _a, _m, _s, fn, **kw: ("EXECUTED", fn())), \
+                 mock.patch.object(self.qw.octo_kernel, "execute_effect", side_effect=exec_override or (lambda _l, _j, _c, _k, _a, _m, _s, fn, **kw: ("EXECUTED", fn()))), \
                  mock.patch.object(self.qw.subprocess, "Popen", side_effect=fake_popen), \
                  mock.patch.object(self.qw.subprocess, "run", side_effect=fake_run):
                 self.qw.process_until_done_goal(q_doc, meld_by_id)
@@ -230,6 +230,49 @@ class TestGoalLoopSandbox(unittest.TestCase):
         self.assertNotIn("accept-edits", captured["cmd"])
         self.assertEqual(captured["cwd"], "/tmp")
         self.assertNotIn("SECRET_TEST_KEY", captured["env"])
+
+    def test_waiting_escalated_missing_work_py_no_crash(self):
+        q = {
+            "id": "goal-demo-nowork", "job_key": "demo-nowork", "arm": "Ops",
+            "goal": "Demo NoWork", "status": "waiting_for_owner", "phase": "escalated",
+            "escalation_card_id": "goal-ask-goal-demo-nowork",
+            "check_cmd": "octo-goal-check demo", "check_every_min": 60,
+            "work_every_min": 60, "next_work_at": "2020-01-01T00:00:00Z",
+            "next_check_at": "2020-01-01T00:00:00Z",
+            "consecutive_work_errors": 0, "last_work_rc": 0, "max_auto_retries": 2,
+        }
+        meld = {"goal-ask-goal-demo-nowork": {"id": "goal-ask-goal-demo-nowork", "status": "offen"}}
+        updates, _ = self._run_tick(q, meld, work_rc=None, check_rc=3, check_out="clean")
+        self.assertEqual(updates["queue/goal-demo-nowork"]["phase"], "idle_green")
+
+    def test_waiting_escalated_tick2_after_async_rc4_does_not_auto_resolve(self):
+        q = {
+            "id": "goal-demo-async", "job_key": "demo-async", "arm": "Ops",
+            "goal": "Demo Async", "status": "waiting_for_owner", "phase": "escalated",
+            "escalation_card_id": "goal-ask-goal-demo-async",
+            "check_cmd": "octo-goal-check demo", "check_every_min": 60,
+            "work_every_min": 60, "next_work_at": "2099-01-01T00:00:00Z",
+            "next_check_at": "2020-01-01T00:00:00Z",
+            "consecutive_work_errors": 0, "last_work_rc": 4, "max_auto_retries": 2,
+        }
+        meld = {"goal-ask-goal-demo-async": {"id": "goal-ask-goal-demo-async", "status": "offen"}}
+        updates, _ = self._run_tick(q, meld, work_rc=0, check_rc=3, check_out="stale green")
+        self.assertNotIn("meldungen/goal-ask-goal-demo-async", updates)
+
+    def test_scheduled_work_denied_by_stopp_does_not_clear_errors(self):
+        q = {
+            "id": "goal-demo-stopp", "job_key": "demo-stopp", "arm": "Ops",
+            "goal": "Demo Stopp", "status": "watching", "phase": "idle_green",
+            "check_cmd": "octo-goal-check demo", "check_every_min": 60,
+            "work_every_min": 60, "next_work_at": "2020-01-01T00:00:00Z",
+            "next_check_at": "2020-01-01T00:00:00Z",
+            "consecutive_work_errors": 1, "max_auto_retries": 2,
+        }
+        updates, _ = self._run_tick(
+            q, {}, work_rc=0, check_rc=3, check_out="stale green",
+            exec_override=lambda *a, **kw: ("DENY", "emergency_stop"),
+        )
+        self.assertEqual(updates["queue/goal-demo-stopp"]["consecutive_work_errors"], 2)
 
 
 if __name__ == "__main__":
