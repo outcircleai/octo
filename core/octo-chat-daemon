@@ -606,7 +606,7 @@ class AgyAdapter(ChatRunnerAdapter):
             bufsize=1,
             start_new_session=True,
         )
-        idle_timeout_s = 90 if is_fast else int(os.environ.get("OCTO_CHAT_IDLE_TIMEOUT_S", "300"))
+        idle_timeout_s = 90 if is_fast else int(os.environ.get("OCTO_CHAT_IDLE_TIMEOUT_S", "900"))
         last_activity = [time.monotonic()]
         idle_timed_out = [False]
         stop_watch = threading.Event()

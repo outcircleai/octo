@@ -790,10 +790,15 @@ class TestOctoKernel(unittest.TestCase):
                  mock.patch.object(qw, "log_feedback"):
                 self.assertTrue(qw.process_until_done_goal(q_rc2, {}))
 
-            self.assertEqual(post_calls, [("goal-ask-goal-inbox-triage", False)])
-            self.assertFalse(any(w[1].startswith("meldungen/goal-ask-") for w in writes), "Must NOT bypass gate on BLOCK!")
-            q_blocked = [json.loads(w[2]) for w in writes if w[1] == "queue/goal-inbox-triage"][-1]
-            self.assertEqual(q_blocked["phase"], "gate_blocked", "Blocked goal must NEVER silently reset to idle_green")
+            self.assertEqual(
+                post_calls,
+                [("goal-ask-goal-inbox-triage", False), ("goal-ask-goal-inbox-triage", True)],
+            )
+            fallback_cards = [json.loads(w[2]) for w in writes if w[1] == "meldungen/goal-ask-goal-inbox-triage"]
+            self.assertTrue(fallback_cards, "P0 fallback alarm card must prevent silent gate_blocked trap")
+            self.assertIn("Gate-Fallback", fallback_cards[-1]["thema"])
+            q_after = [json.loads(w[2]) for w in writes if w[1] == "queue/goal-inbox-triage"][-1]
+            self.assertEqual(q_after["phase"], "needs_owner")
 
     def test_issue9_rc2_goal_and_stall_guard_pass_real_gate(self):
         import importlib.machinery
