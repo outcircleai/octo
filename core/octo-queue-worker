@@ -115,8 +115,8 @@ def post_board_card(cid: str, card: dict, allow_alarm: bool = False) -> tuple[in
     return rc, (out or err).strip()
 
 
-def list_col(col: str, *, fail_none: bool = False):
-    rc, out, _ = tafel("list", col)
+def list_col(col: str, *filters: str, fail_none: bool = False):
+    rc, out, _ = tafel("list", col, *filters)
     if rc != 0:
         return None if fail_none else []
     docs = []
@@ -314,7 +314,7 @@ def _explain_unit_error(tail: str) -> str:
 def check_dead_mans_switch(meldungen: list[dict] | None = None) -> int:
     """Live Dead-Man's Switch: failed systemd user units (+ optional private checks), auto-retry once, auto-resolve."""
     retries = load_json(RETRY_FILE, {})
-    existing = {m.get("id"): m for m in (meldungen if meldungen is not None else list_col("meldungen"))}
+    existing = {m.get("id"): m for m in (meldungen if meldungen is not None else list_col("meldungen", "status=offen"))}
     actions = 0
     active_issues: dict[str, tuple[str, str, str, str | None]] = {}
 
@@ -850,49 +850,90 @@ def save_gmail_draft_if_requested(m: dict) -> str:
 
 
 def push_buffer_if_requested(m: dict) -> str:
-    if not m.get("buffer_push"):
-        return ""
-    stopp_key = str(m.get("stopp_key") or "all")
-    if is_emergency_stopped(stopp_key):
-        return f"blocked_by_stopp:{stopp_key}"
     ergebnis = (m.get("ergebnis") or "").lower()
     if ergebnis not in ("now", "queue", "ja", "approve", "done", "draft"):
         return ""
+    arm = (m.get("arm") or "").lower()
+    thema = (m.get("thema") or "").lower()
+    quelle = (m.get("quelle") or "").lower()
     k = m.get("karte") or {}
+    is_social_post_card = (
+        (quelle in ("marketing-draft", "chat-suggestion") or quelle.endswith("-content"))
+        and ("linkedin" in arm or "linkedin" in thema)
+        and bool((m.get("text_neu") or k.get("draft") or "").strip())
+    )
+    if not m.get("buffer_push") and not is_social_post_card:
+        return ""
+    stopp_key = str(m.get("stopp_key") or "linkedin-posting")
+    if is_emergency_stopped(stopp_key):
+        return f"blocked_by_stopp:{stopp_key}"
     body = (m.get("text_neu") or k.get("draft") or "").strip()
     if not body:
         return ""
-    img_url = (k.get("bild_url") or k.get("bild") or "").strip()
-    due_at = (m.get("buffer_due_at") or "").strip()
+    raw_vid = (m.get("buffer_video_url") or k.get("buffer_video_url") or k.get("video_url") or "").strip()
+    raw_doc = (m.get("buffer_document_url") or k.get("buffer_document_url") or "").strip()
+    raw_img = (m.get("buffer_image_url") or k.get("buffer_image_url") or k.get("bild_url") or k.get("bild") or "").strip()
+    video_url = raw_vid if raw_vid.startswith("https://") else ""
+    doc_url = raw_doc if raw_doc.startswith("https://") else ""
+    img_url = raw_img if raw_img.startswith("https://") else ""
+    due_at = (m.get("buffer_due_at") or k.get("buffer_due_at") or "").strip()
+    min_gap_days = int(CORE_CFG.get("content_min_gap_days") or 3)
     if ergebnis == "now":
-        mode, save_draft = "shareNow", "false"
+        mode, save_draft = "shareNow", False
     elif ergebnis == "draft":
-        mode, save_draft = "addToQueue", "true"
-    elif due_at:
-        mode, save_draft = "customScheduled", "false"
+        mode, save_draft = "addToQueue", True
     else:
-        mode, save_draft = "addToQueue", "false"
+        mode, save_draft = "customScheduled", False
     tools_dir = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("buffer_tools_dir") or (OCTO_HOME / "goals/content/tools"))))
     if not tools_dir.is_dir():
         return "buffer_tools_missing"
 
     def _do_buffer() -> str:
         sys.path.insert(0, str(tools_dir))
+        if (tools_dir / "buffer_schedule.py").is_file():
+            import buffer_schedule as bs
+            out = bs.schedule_post(
+                text=body,
+                due_at=due_at,
+                video_url=video_url,
+                image_url=img_url,
+                document_url=doc_url,
+                min_gap_days=min_gap_days,
+                skip_weekends=True,
+                mode=mode,
+                save_draft=save_draft,
+                trigger_sync=True,
+            )
+            pid = out["id"]
+            shifted_n = len(out.get("shifted") or [])
+            log_feedback(
+                f"BUFFER {mode.upper()} [{m.get('id','')}] -> post={pid} "
+                f"(due={out.get('dueAt')} shifted={shifted_n} vid={bool(video_url)} img={bool(img_url)})"
+            )
+            return f"buffer_{mode}->{pid}(shifted={shifted_n})"
         import buffer_push as bp
         c = bp.config()
         key = bp.read_key(c)
         due_part = f",dueAt:{bp.gq(due_at)}" if (mode == "customScheduled" and due_at) else ""
-        assets_part = f",assets:[{{image:{{url:{bp.gq(img_url)}}}}}]" if img_url else ""
+        assets_list = []
+        if video_url:
+            assets_list.append(f"{{video:{{url:{bp.gq(video_url)}}}}}")
+        elif doc_url:
+            assets_list.append(f"{{document:{{url:{bp.gq(doc_url)}}}}}")
+        elif img_url:
+            assets_list.append(f"{{image:{{url:{bp.gq(img_url)}}}}}")
+        assets_part = f",assets:[{','.join(assets_list)}]"
+        save_draft_str = "true" if save_draft else "false"
         q = (
             f"mutation{{createPost(input:{{text:{bp.gq(body)},channelId:{bp.gq(c['channel_id'])},"
-            f"schedulingType:automatic,mode:{mode}{due_part},saveToDraft:{save_draft}{assets_part}}})"
+            f"schedulingType:automatic,mode:{mode}{due_part},needsApproval:false,saveToDraft:{save_draft_str}{assets_part}}})"
             "{... on PostActionSuccess{post{id status dueAt}} ... on MutationError{message}}}"
         )
         res = bp.call(key, q)
         cp = (res.get("data") or {}).get("createPost") or {}
         pid = (cp.get("post") or {}).get("id")
         if pid:
-            log_feedback(f"BUFFER {mode.upper()} [{m.get('id','')}] -> post={pid} (img={bool(img_url)})")
+            log_feedback(f"BUFFER {mode.upper()} [{m.get('id','')}] -> post={pid} (vid={bool(video_url)} img={bool(img_url)})")
             return f"buffer_{mode}->{pid}"
         err = cp.get("message") or str(res)[:120]
         raise RuntimeError(f"buffer_mutation_error:{err[:80]}")
@@ -947,47 +988,7 @@ def process_other_card(m: dict) -> str:
             out_md.write_text(f"# {thema}\n\nStatus: approved ({now_iso()})\n\n{final_post}\n", encoding="utf-8")
             log_feedback(f"PUBLISH QUEUE SAVED [{cid}] -> {out_md}")
             actions.append(f"publish_queue->{out_md.name}")
-            # Also insert into Firestore system/content_calendar so it appears immediately in 2. BUSINESS -> Geplante Beiträge
-            try:
-                rc_c, out_c, _ = tafel("get", "system/content_calendar")
-                cal = json.loads(out_c) if (rc_c == 0 and out_c.strip().startswith("{")) else {}
-                posts = list(cal.get("posts") or [])
-                slug = re.sub(r"[^a-z0-9]+", "-", thema.lower()).strip("-")[:40]
-                pid = f"{now_iso()[:10]}-{slug or cid}"
-                if not any(str(p.get("id") or "") == pid or str(p.get("card_id") or "") == cid for p in posts):
-                    taken_dates = []
-                    for p in posts:
-                        if p.get("status") == "withdrawn":
-                            continue
-                        ds = str(p.get("date") or "")[:10]
-                        if len(ds) == 10:
-                            try:
-                                taken_dates.append(datetime.fromisoformat(ds).date())
-                            except Exception:
-                                pass
-                    min_gap_days = int(CORE_CFG.get("content_min_gap_days") or 2)
-                    cur_d = datetime.now(timezone.utc).date()
-                    for _ in range(60):
-                        if cur_d.weekday() < 5 and all(abs((cur_d - td).days) >= min_gap_days for td in taken_dates):
-                            break
-                        cur_d += timedelta(days=1)
-                    posts.append({
-                        "id": pid,
-                        "card_id": cid,
-                        "date": cur_d.isoformat(),
-                        "title": thema[:120],
-                        "channel": "linkedin",
-                        "status": "ready",
-                        "body": final_post,
-                        "created_at": now_iso(),
-                    })
-                    posts.sort(key=lambda p: str(p.get("date") or "9999-99-99"))
-                    cal["posts"] = posts
-                    cal["updated_at"] = now_iso()
-                    tafel("set", "system/content_calendar", json.dumps(cal, ensure_ascii=False))
-                    actions.append(f"calendar_added->{pid}({cur_d.isoformat()})")
-            except Exception as e:
-                log_feedback(f"ERROR content_calendar sync [{cid}]: {e}")
+            # Single Source of Truth: system/content_calendar is ONLY synced from live Buffer (no fake 'ready' calendar rows).
 
     card_msg_id = cid.removeprefix("mail-train-") if cid.startswith("mail-train-") else str(m.get("msg_id") or (m.get("karte") or {}).get("msg_id") or "").strip()
     card_thread_id = str(m.get("thread_id") or (m.get("karte") or {}).get("thread_id") or "").strip()
@@ -1033,7 +1034,7 @@ def process_other_card(m: dict) -> str:
             update_autonomy(job_key, approved=is_approve, has_correction=bool(notiz or ("style_learned" in actions)), is_new_situation=is_new_sit)
             actions.append(f"autonomy->{job_key}")
 
-    for cm in list_col("chat"):
+    for cm in list_col("chat", f"card_id={cid}"):
         if cm.get("card_id") == cid and not cm.get("archived"):
             tafel("update", f"chat/{cm['id']}", json.dumps({"archived": True, "archived_at": now_iso()}))
     if actions:
@@ -1130,6 +1131,13 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
     if is_waiting:
         esc_id = str(q.get("escalation_card_id") or "")
         card = meld_by_id.get(esc_id)
+        if esc_id and card is None:
+            g_rc, g_out, _ = tafel("get", f"meldungen/{esc_id}")
+            if g_rc == 0 and g_out.strip().startswith("{"):
+                try:
+                    card = json.loads(g_out)
+                except Exception:
+                    card = None
         if not esc_id or card is None or card.get("status") == "erledigt":
             decision = str((card or {}).get("ergebnis") or "deleted").lower()
             owner_note = str((card or {}).get("notiz") or (card or {}).get("text_neu") or "").strip()[:500]
@@ -1683,7 +1691,32 @@ def _main_locked() -> int:
         print("octo-queue-worker: NOT-AUS active, skipped all steps")
         return 0
 
-    all_meldungen = list_col("meldungen", fail_none=True)
+    # Global history-replay guard: ignore un-applied legacy cards older than 7 days (or core.history_cutoff_iso)
+    cutoff_iso = str(CORE_CFG.get("history_cutoff_iso") or (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    # Server-side filtered Firestore reads (open cards + recently decided cards since last successful tick - 1h, min 6h window)
+    _retries_init = load_json(RETRY_FILE, {})
+    _last_ok_ts = float(_retries_init.get("last_meldungen_sync_ts") or 0)
+    if _last_ok_ts > 0:
+        _since_dt = min(
+            datetime.fromtimestamp(_last_ok_ts, timezone.utc) - timedelta(hours=1),
+            datetime.now(timezone.utc) - timedelta(hours=6),
+        )
+        _since_iso = max(cutoff_iso, _since_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    else:
+        _since_iso = cutoff_iso
+    _open_m = list_col("meldungen", "status=offen", fail_none=True)
+    _recent_m = list_col("meldungen", f"entschieden>={_since_iso}", fail_none=True)
+    if _open_m is None or _recent_m is None:
+        all_meldungen = None
+    else:
+        _merged_m: dict[str, dict] = {}
+        for _m in _open_m:
+            if _m.get("id"):
+                _merged_m[str(_m["id"])] = _m
+        for _m in _recent_m:
+            if _m.get("id"):
+                _merged_m[str(_m["id"])] = _m
+        all_meldungen = list(_merged_m.values())
 
     for step_name, fn in (
         ("check_dead_mans_switch", lambda: check_dead_mans_switch(all_meldungen) if all_meldungen is not None else 0),
@@ -1704,8 +1737,6 @@ def _main_locked() -> int:
             log_feedback(f"ERROR private_pre_cycle: {e}")
 
     retries = load_json(RETRY_FILE, {})
-    # Global history-replay guard: ignore un-applied legacy cards older than 7 days (or core.history_cutoff_iso)
-    cutoff_iso = str(CORE_CFG.get("history_cutoff_iso") or (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"))
     for m in (all_meldungen or []):
         if m.get("status") != "erledigt" or m.get("applied"):
             continue
@@ -1763,7 +1794,7 @@ def _main_locked() -> int:
             if cnt >= 2:
                 tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": f"failed_after_2_retries:{str(e)[:120]}"}, ensure_ascii=False))
 
-    for c in list_col("chat"):
+    for c in list_col("chat", "status=offen"):
         if c.get("status") != "offen" or c.get("antwort") or not (c.get("frage") or "").strip().startswith("[TRAINING"):
             continue
         try:
@@ -1916,9 +1947,14 @@ def _main_locked() -> int:
                 log_feedback(f"ERROR queue/{qid}: {e}")
 
     # Count persistent failed tasks in queue/* so Radar never falsely resets errors to 0 on an empty tick
-    failed_items = [q for q in list_col("queue") if q.get("status") == "failed"]
+    failed_items = list_col("queue", "status=failed")
     failed_queue = len(failed_items)
     total_errors = errors + failed_queue
+
+    if errors == 0 and all_meldungen is not None:
+        _wm_state = load_json(RETRY_FILE, {})
+        _wm_state["last_meldungen_sync_ts"] = int(time.time())
+        save_json(RETRY_FILE, _wm_state)
 
     # Keep system/zeitplan, system/job_rules & 0-token system/evals_status fresh on every 5-min sync
     sched_bin = pathlib.Path(__file__).resolve().parent / "octo-schedule-view"
