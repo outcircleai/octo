@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Hard OSS-Cleanliness guard: blocks any commit that leaks private identifiers into Octo Core.
+# Hard OSS-Cleanliness & Goal-Loop Sandbox/Ratchet interlock:
+# 1. Always blocks any commit leaking private identifiers into Octo Core.
+# 2. Whenever core/, tests/, or .githooks/ changes are staged, runs the permanent
+#    Goal-Loop Sandbox & Ratchet regression suite (tests/test_goal_loop_sandbox.py).
 set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
@@ -7,6 +10,14 @@ if [[ -f "tests/test_oss_clean.py" ]]; then
   if ! python3 -m unittest tests/test_oss_clean.py >/dev/null 2>&1; then
     echo "BLOCKED by .githooks/pre-commit: Private/non-OSS leak detected!" >&2
     python3 -m unittest tests/test_oss_clean.py >&2 || true
+    exit 1
+  fi
+fi
+STAGED_CORE="$(git diff --cached --name-only -- 'core/' 'tests/' '.githooks/' || true)"
+if [[ -n "$STAGED_CORE" && -f "tests/test_goal_loop_sandbox.py" ]]; then
+  echo "[pre-commit interlock] Running Goal-Loop Sandbox & Ratchet suite ..."
+  if ! python3 -m unittest tests/test_goal_loop_sandbox.py; then
+    echo "BLOCKED by .githooks/pre-commit: Goal-Loop Sandbox & Ratchet suite failed!" >&2
     exit 1
   fi
 fi
