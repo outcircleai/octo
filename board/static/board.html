@@ -1108,6 +1108,36 @@ async function loadAll(){
       const discussBtn = `<button type="button" class="btn" data-discuss-id="${esc(m.id)}">${discussLabel}</button>`;
       const isTriage = !isAlarm && !draftTxt && !hasButtonActions && ((m.id || "").startsWith("mail-train-") || (m.arm || "").toLowerCase() === "mail");
       const isDraft = !isAlarm && Boolean(draftTxt);
+      const proofObj = (kObj.proof && typeof kObj.proof === "object") ? kObj.proof : null;
+      const safeProofUrl = u => (/^(https:\/\/|\/)/i.test(String(u || "").trim()) ? String(u).trim() : "");
+      const proofHtml = proofObj ? (() => {
+        const pType = String(proofObj.type || "summary").toUpperCase();
+        const pCmd = String(proofObj.command || proofObj.check || "").trim();
+        const pBefore = String(proofObj.before || "").trim();
+        const pAfter = String(proofObj.after || "").trim();
+        const pOut = String(proofObj.output || proofObj.summary || proofObj.text || "").trim();
+        const pImg = safeProofUrl(proofObj.bild || (/\.(png|jpe?g|webp|gif)(\?.*)?$/i.test(String(proofObj.artifact_url || "")) ? proofObj.artifact_url : ""));
+        const pLink = safeProofUrl(proofObj.link || proofObj.artifact_url || "");
+        const pOk = proofObj.passed === false ? "🔴" : "🟢";
+        return `
+          <details class="preview-box" style="margin:6px 0;padding:8px 10px;border-left:3px solid var(--green)" onclick="event.stopPropagation()">
+            <summary style="cursor:pointer;font-family:var(--mono);font-size:11.5px;font-weight:700">${pOk} Beweis / Proof (${esc(pType)})${pCmd ? ` · ${esc(pCmd.slice(0, 60))}` : ""}</summary>
+            <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;font-size:12px">
+              ${pCmd ? `<div style="font-family:var(--mono);color:var(--muted)"><b>Check:</b> ${esc(pCmd)}</div>` : ""}
+              ${(pBefore || pAfter) ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-family:var(--mono);font-size:11.5px"><div><b>Vorher:</b><pre style="margin:4px 0 0;white-space:pre-wrap;background:var(--bg);padding:6px;border:1px solid var(--line)">${esc(pBefore || "—")}</pre></div><div><b>Nachher:</b><pre style="margin:4px 0 0;white-space:pre-wrap;background:var(--bg);padding:6px;border:1px solid var(--line)">${esc(pAfter || "—")}</pre></div></div>` : ""}
+              ${pOut ? `<pre style="margin:0;white-space:pre-wrap;font-family:var(--mono);font-size:11.5px;background:var(--bg);padding:6px;border:1px solid var(--line)">${esc(pOut.slice(0, 1200))}</pre>` : ""}
+              ${pImg ? `<img src="${esc(pImg)}" alt="Proof" style="max-width:100%;max-height:260px;object-fit:contain;border:1px solid var(--line);border-radius:4px">` : ""}
+              ${pLink ? `<a href="${esc(pLink)}" target="_blank" rel="noopener noreferrer" style="font-family:var(--mono);font-size:11.5px">🔗 Artefakt öffnen</a>` : ""}
+            </div>
+          </details>`;
+      })() : "";
+      const criticObj = (m.gate_critic && typeof m.gate_critic === "object") ? m.gate_critic : null;
+      const criticHtml = criticObj ? (() => {
+        const cv = String(criticObj.verdict || "SKIP").toUpperCase();
+        const cCls = cv === "PASS" ? "gruen" : (cv === "BLOCK" ? "rot" : "gelb");
+        const cIcon = cv === "PASS" ? "🟢" : (cv === "BLOCK" ? "🔴" : "🟡");
+        return `<div style="font-family:var(--mono);font-size:11px;display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span class="zone ${cCls}">${cIcon} Critic (${esc(criticObj.critic_model || "2nd-model")}): ${esc(cv)}</span><span style="color:var(--muted)">${esc(String(criticObj.reason || "").slice(0, 140))}</span></div>`;
+      })() : "";
 
       // TYPE 1: CLEAN MAIL-TRIAGE / RULE CARD (WENN -> DANN directly editable, zero contradictions)
       if(isTriage){
@@ -1157,7 +1187,12 @@ async function loadAll(){
       if(isDraft){
         const draftLabel = curLang==="en" ? "✍️ Editable Draft (edits train your voice)" : "✍️ Entwurf (direkt editierbar — Änderungen trainieren deinen Stil)";
         const copyDraftBtn = `<button type="button" class="btn" style="padding:3px 8px;font-size:11.5px" data-copy-draft="${esc(m.id)}">${curLang==="en"?"📋 Copy":"📋 Kopieren"}</button>`;
-        const actionBtns = k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + discussBtn;
+        const isExecPlanCard = Boolean(baObj && baObj.ja && String(baObj.ja.type || "").toLowerCase() === "execute_plan");
+      const hasDismissCode = k.some(c => ["verwerfen", "dismiss", "nein", "skip"].includes(String(c || "").toLowerCase()));
+      const dismissFallbackBtn = (isExecPlanCard && !hasDismissCode)
+        ? `<button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="verwerfen">${curLang==="en" ? "✕ Dismiss / Done" : "✕ Verwerfen / Erledigt"}</button>`
+        : "";
+      const actionBtns = k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + dismissFallbackBtn + discussBtn;
         return `
         <article class="card ctx-clickable" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="draft" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
           <div class="card-head">
@@ -1171,6 +1206,8 @@ async function loadAll(){
           <h2>${esc(m.thema || m.id)}</h2>
           ${mediaPreviewHtml}
           ${txt ? `<div style="font-size:13px;color:var(--muted)">${linkify(txt)}</div>` : ""}
+          ${proofHtml}
+          ${criticHtml}
           <div class="preview-box" style="border-color:var(--fg)"><div class="preview-label" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>${draftLabel}</span>${copyDraftBtn}</div><textarea id="draft-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" rows="7" style="width:100%;box-sizing:border-box;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:10px;font-family:inherit;font-size:13.5px;line-height:1.5;resize:vertical">${esc(draftTxt)}</textarea></div>
           <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--amber)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
           <input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: Stil-Feedback (z. B. kürzer, direkter)…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">
@@ -1198,7 +1235,12 @@ async function loadAll(){
               <textarea rows="2" class="rule-input" id="rule-${esc(m.id)}" data-rule-when="${esc(decRuleWhen)}" data-orig="${esc(decRuleThen)}" data-dirty="0" placeholder="Regel gilt sofort ab Klick #1…">${esc(decRuleThen)}</textarea>
             </div>
           </div>` : "";
-      const actionBtns = k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + discussBtn;
+      const isExecPlanCard = Boolean(baObj && baObj.ja && String(baObj.ja.type || "").toLowerCase() === "execute_plan");
+      const hasDismissCode = k.some(c => ["verwerfen", "dismiss", "nein", "skip"].includes(String(c || "").toLowerCase()));
+      const dismissFallbackBtn = (isExecPlanCard && !hasDismissCode)
+        ? `<button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="verwerfen">${curLang==="en" ? "✕ Dismiss / Done" : "✕ Verwerfen / Erledigt"}</button>`
+        : "";
+      const actionBtns = k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + dismissFallbackBtn + discussBtn;
       return `
         <article class="card ctx-clickable ${isAlarm?'alarm':''}" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="decision" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
           <div class="card-head">
@@ -1214,6 +1256,8 @@ async function loadAll(){
           ${vorschlag ? `<div style="font-size:13.5px;font-weight:700;color:var(--fg)">${esc(vorschlag)}</div>` : ""}
           ${mediaPreviewHtml}
           ${txt ? `<div class="preview-box">${linkify(txt)}</div>` : ""}
+          ${proofHtml}
+          ${criticHtml}
           ${ruleBoxHtml}
           <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--amber)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
           ${(hasButtonActions || hasRuleBox) ? "" : `<input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: kurze Notiz…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">`}

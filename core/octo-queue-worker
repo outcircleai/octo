@@ -471,9 +471,9 @@ def run_e2e_role_step(
         "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "queue-e2e",
         "karte": {
             "typ": "text", "text": result_text,
-            "knoepfe": ["ja"],
-            "button_labels": {"ja": act_label},
-            "button_actions": {"ja": act_spec},
+            "knoepfe": ["ja", "verwerfen"],
+            "button_labels": {"ja": act_label, "verwerfen": "✕ Verwerfen / Erledigt"},
+            "button_actions": {"ja": act_spec, "verwerfen": {"type": "dismiss"}},
             "warum": f"Automatische E2E-Ausarbeitung nach deiner Freigabe ({card_id})",
             "haengt_daran": impact,
         },
@@ -597,6 +597,8 @@ def execute_button_action(m: dict, choice: str) -> str | None:
         return None
     spec = ba.get(choice) or (ba.get("ja") if choice in ("approve", "done") and "ja" in ba else None)
     if not isinstance(spec, dict):
+        if choice in ("verwerfen", "dismiss"):
+            return "dismissed"
         return None
     atype = str(spec.get("type") or "").strip().lower()
     cid = str(m.get("id") or "")
@@ -1867,7 +1869,9 @@ def _main_locked() -> int:
                         }, ensure_ascii=False))
                         log_feedback(f"APP TOGGLE [{qid}] {subcmd} {app_id} -> ok")
                     else:
-                        err_txt = ((ar.stderr or ar.stdout) or f"rc={ar.returncode}").strip()[:240]
+                        raw_err = ((ar.stderr or "") + ("\n" + ar.stdout if ar.stdout else "")).strip()
+                        tail_err = raw_err[-400:].strip() if raw_err else ""
+                        err_txt = f"rc={ar.returncode}: {tail_err}" if tail_err else f"rc={ar.returncode}"
                         tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": err_txt}, ensure_ascii=False))
                         log_feedback(f"ERROR app_toggle [{qid}] {subcmd} {app_id}: {err_txt}")
                         errors += 1
@@ -1912,7 +1916,8 @@ def _main_locked() -> int:
                 log_feedback(f"ERROR queue/{qid}: {e}")
 
     # Count persistent failed tasks in queue/* so Radar never falsely resets errors to 0 on an empty tick
-    failed_queue = sum(1 for q in list_col("queue") if q.get("status") == "failed")
+    failed_items = [q for q in list_col("queue") if q.get("status") == "failed"]
+    failed_queue = len(failed_items)
     total_errors = errors + failed_queue
 
     # Keep system/zeitplan, system/job_rules & 0-token system/evals_status fresh on every 5-min sync
@@ -1965,13 +1970,20 @@ def _main_locked() -> int:
         save_json(RETRY_FILE, r_state)
 
     golden_n = sum(1 for _ in open(GOLDEN_FILE)) if GOLDEN_FILE.exists() else 0
+    failed_ids = [str(q.get("id") or "") for q in failed_items[:5] if q.get("id")]
+    fail_detail = ""
+    if failed_items:
+        f0 = failed_items[0]
+        f0_id = str(f0.get("id") or "queue")
+        f0_err = str(f0.get("error") or "").replace("\n", " ").strip()[-90:]
+        fail_detail = f" ({f0_id}: {f0_err})" if f0_err else f" ({f0_id})"
     tafel("set", "system/queue_status", json.dumps({
         "aktualisiert": now_iso(), "verarbeitet_zuletzt": processed, "fehler": total_errors,
-        "failed_queue": failed_queue, "golden_tests": golden_n,
+        "failed_queue": failed_queue, "failed_ids": failed_ids, "golden_tests": golden_n,
     }, ensure_ascii=False))
     tafel("set", "system/live_toast", json.dumps({
         "job": "octo-queue-worker", "status": "error" if total_errors else "ok",
-        "summary": f"{processed} Event(s) verarbeitet" + (f", {total_errors} Fehler" if total_errors else " · alles grün"),
+        "summary": f"{processed} Event(s) verarbeitet" + (f", {total_errors} Fehler{fail_detail}" if total_errors else " · alles grün"),
         "ts": now_iso(),
     }, ensure_ascii=False))
     print(f"octo-queue-worker: processed={processed} errors={errors} failed_queue={failed_queue}")

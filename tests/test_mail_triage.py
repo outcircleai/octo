@@ -538,6 +538,57 @@ class TestMailTriage(unittest.TestCase):
         finally:
             worker.ROLE_ROUTES = orig_routes
 
+    def test_octo_mail_draft_attach_mime_size_and_path_guard(self):
+        mail_mod = _load("core/octo-mail", "octo_mail_attach_test")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            img = td_p / "cover.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            pdf = td_p / "brief.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+            msg, names = mail_mod._build_draft_message(
+                "alice@example.com", "Draft with attachments", "Hello", [str(img), str(pdf)]
+            )
+            self.assertEqual(names, ["cover.png", "brief.pdf"])
+            self.assertTrue(msg.is_multipart())
+            att_parts = list(msg.iter_attachments())
+            self.assertEqual(len(att_parts), 2)
+            self.assertEqual(att_parts[0].get_filename(), "cover.png")
+            self.assertEqual(att_parts[0].get_content_type(), "image/png")
+            self.assertEqual(att_parts[1].get_filename(), "brief.pdf")
+            self.assertEqual(att_parts[1].get_content_type(), "application/pdf")
+
+            # Path guard: secrets/ dir, .env, .pem, token.json must be rejected
+            sec_dir = td_p / "secrets"
+            sec_dir.mkdir()
+            sec_f = sec_dir / "note.txt"
+            sec_f.write_text("top-secret")
+            env_f = td_p / ".env"
+            env_f.write_text("API_KEY=123")
+            pem_f = td_p / "private.pem"
+            pem_f.write_text("dummy-pem-payload")
+            tok_f = td_p / "gmail_token.json"
+            tok_f.write_text("{}")
+            for bad in (sec_f, env_f, pem_f, tok_f, td_p):
+                with self.assertRaises(ValueError):
+                    mail_mod._validate_attachment_path(str(bad))
+
+            # Size guard: > MAX_ATTACH_BYTES rejected
+            orig_max = mail_mod.MAX_ATTACH_BYTES
+            orig_tot = mail_mod.MAX_TOTAL_ATTACH_BYTES
+            try:
+                mail_mod.MAX_ATTACH_BYTES = 16
+                with self.assertRaises(ValueError):
+                    mail_mod._build_draft_message("a@b.c", "s", "b", [str(img)])
+                mail_mod.MAX_ATTACH_BYTES = 1024
+                mail_mod.MAX_TOTAL_ATTACH_BYTES = 45
+                with self.assertRaises(ValueError):
+                    mail_mod._build_draft_message("a@b.c", "s", "b", [str(img), str(pdf)])
+            finally:
+                mail_mod.MAX_ATTACH_BYTES = orig_max
+                mail_mod.MAX_TOTAL_ATTACH_BYTES = orig_tot
+
 
 if __name__ == "__main__":
     unittest.main()

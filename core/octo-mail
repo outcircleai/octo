@@ -13,6 +13,7 @@ import argparse
 import base64
 import email.message
 import json
+import mimetypes
 import os
 import pathlib
 import re
@@ -344,17 +345,93 @@ def cmd_label(args) -> int:
     return 0
 
 
-def cmd_draft(args) -> int:
+MAX_ATTACH_BYTES = 10 * 1024 * 1024        # 10 MB per attachment
+MAX_TOTAL_ATTACH_BYTES = 20 * 1024 * 1024  # 20 MB total across attachments
+_BLOCKED_ATTACH_EXTS = {".pem", ".key", ".p12", ".pfx", ".jks"}
+_BLOCKED_ATTACH_NAME_RE = re.compile(
+    r"^(?:\.env(?:\..+)?|id_rsa.*|id_ed25519.*|.*token.*\.json|.*credentials.*\.json|.*secret.*\.json)$",
+    re.IGNORECASE,
+)
+
+
+def _validate_attachment_path(raw_path: str) -> pathlib.Path:
+    """Strictly validate an attachment path (regular file, size cap, zero secrets leakage)."""
+    try:
+        p = pathlib.Path(raw_path).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as e:
+        raise ValueError(f"Ungültiger Anhang-Pfad ({raw_path}): {e}") from e
+    if not p.is_file():
+        raise ValueError(f"Anhang ist keine reguläre Datei: {p}")
+
+    # Block secrets directories (~/.config/octo/secrets, ~/.ssh, or any `secrets/` folder)
+    blocked_dirs = [
+        (CFG_DIR / "secrets").expanduser().resolve(strict=False),
+        (pathlib.Path.home() / ".config" / "octo" / "secrets").resolve(strict=False),
+        (pathlib.Path.home() / ".ssh").resolve(strict=False),
+    ]
+    for bd in blocked_dirs:
+        if p == bd or bd in p.parents:
+            raise ValueError(f"Sicherheits-Block: sensibler Pfad darf nicht angehängt werden ({p.name})")
+    if any(part.lower() == "secrets" for part in p.parts[:-1]):
+        raise ValueError(f"Sicherheits-Block: Dateien aus secrets/-Ordnern sind gesperrt ({p.name})")
+
+    name = p.name
+    if p.suffix.lower() in _BLOCKED_ATTACH_EXTS or _BLOCKED_ATTACH_NAME_RE.match(name):
+        raise ValueError(f"Sicherheits-Block: sensibler Dateityp/Name gesperrt ({name})")
+
+    size = p.stat().st_size
+    if size > MAX_ATTACH_BYTES:
+        raise ValueError(f"Anhang zu groß ({size / (1024 * 1024):.1f} MB > 10 MB Limit): {name}")
+    return p
+
+
+def _build_draft_message(
+    to: str,
+    subject: str,
+    body: str,
+    attachments: list[str] | None = None,
+) -> tuple[email.message.EmailMessage, list[str]]:
     msg = email.message.EmailMessage()
-    msg["To"] = args.to
-    msg["Subject"] = args.subject
-    msg.set_content(args.body)
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
+
+    attached_names: list[str] = []
+    total_bytes = 0
+    for raw_path in attachments or []:
+        p = _validate_attachment_path(raw_path)
+        data = p.read_bytes()
+        total_bytes += len(data)
+        if total_bytes > MAX_TOTAL_ATTACH_BYTES:
+            raise ValueError(
+                f"Gesamtgröße aller Anhänge überschreitet 20 MB ({total_bytes / (1024 * 1024):.1f} MB)"
+            )
+        ctype, _ = mimetypes.guess_type(str(p))
+        if ctype and "/" in ctype:
+            maintype, subtype = ctype.split("/", 1)
+        else:
+            maintype, subtype = "application", "octet-stream"
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=p.name)
+        attached_names.append(p.name)
+    return msg, attached_names
+
+
+def cmd_draft(args) -> int:
+    try:
+        msg, attached = _build_draft_message(
+            args.to, args.subject, args.body, getattr(args, "attach", None)
+        )
+    except ValueError as e:
+        raise SystemExit(f"FEHLER: {e}") from e
     raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
     payload: dict = {"message": {"raw": raw}}
     if args.thread_id:
         payload["message"]["threadId"] = args.thread_id
     res = api("/drafts", method="POST", payload=payload)
-    print(json.dumps({"draft_id": res.get("id"), "status": "draft_created_not_sent"}, indent=2))
+    out = {"draft_id": res.get("id"), "status": "draft_created_not_sent"}
+    if attached:
+        out["attachments"] = attached
+    print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -389,6 +466,7 @@ def main() -> int:
     p_dr.add_argument("--subject", required=True)
     p_dr.add_argument("--body", required=True)
     p_dr.add_argument("--thread-id")
+    p_dr.add_argument("--attach", action="append", default=[], help="Optional file attachment (repeatable, max 10 MB/file, 20 MB total)")
     p_dr.set_defaults(fn=cmd_draft)
 
     args = ap.parse_args()

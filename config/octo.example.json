@@ -33,6 +33,11 @@
     "job_max_stage": {},
     "board_out_arm_map": {},
     "role_routes": [],
-    "drive_allow_upload": false
+    "drive_allow_upload": false,
+    "card_gate": {
+      "require_proof_for": [],
+      "critic_model": "",
+      "critic_fail_mode": "fail_open"
+    }
   }
 }

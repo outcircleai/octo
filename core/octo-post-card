@@ -49,9 +49,39 @@ def _load_org_owner() -> tuple[str, str, pathlib.Path]:
     return "Octo", "Owner", octo_home
 
 
+def _load_card_gate_cfg() -> dict:
+    """Load optional core.card_gate settings (safe-by-default, backward compatible)."""
+    cfg_gate: dict = {}
+    try:
+        p = pathlib.Path(CONFIG_PATH).expanduser()
+        if p.exists():
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            cg = (cfg.get("core") or {}).get("card_gate")
+            if isinstance(cg, dict):
+                cfg_gate = dict(cg)
+    except Exception:
+        pass
+    req = cfg_gate.get("require_proof_for")
+    require_proof_for = [str(x).strip().lower() for x in req if str(x).strip()] if isinstance(req, list) else []
+    critic_model = (os.environ.get("OCTO_CARD_CRITIC_MODEL") or str(cfg_gate.get("critic_model") or "")).strip()
+    fail_mode = (os.environ.get("OCTO_CARD_CRITIC_FAIL_MODE") or str(cfg_gate.get("critic_fail_mode") or "fail_open")).strip().lower()
+    if fail_mode not in ("fail_open", "fail_closed"):
+        fail_mode = "fail_open"
+    return {
+        "require_proof_for": require_proof_for,
+        "critic_model": critic_model,
+        "critic_fail_mode": fail_mode,
+    }
+
+
 ORG_NAME, OWNER_NAME, OCTO_HOME = _load_org_owner()
+CARD_GATE_CFG = _load_card_gate_cfg()
 AGY_SETTINGS = str(OCTO_HOME / "queue-agy-settings.json")
 GATE_LOG = OCTO_HOME / "card_gate.log"
+
+VALID_PROOF_TYPES = {"diff", "screenshot", "before_after", "test_output", "link", "summary"}
+FILE_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(file://[^)]+\)")
+FILE_RAW_URL_RE = re.compile(r"file://[^\s)]+")
 
 GENERIC_IMPACT_PHRASES = (
     "dein expliziter klick für nächste stufe",
@@ -64,11 +94,35 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def log_gate(cid: str, verdict: str, reason: str, thema: str = "") -> None:
+def log_gate(cid: str, verdict: str, reason: str, thema: str = "", extra: str = "") -> None:
     GATE_LOG.parent.mkdir(parents=True, exist_ok=True)
-    line = f"{now_iso()} | {verdict:10s} | {cid} | {thema[:60]} | {reason[:220]}\n"
+    suffix = f" | {extra}" if extra else ""
+    line = f"{now_iso()} | {verdict:10s} | {cid} | {thema[:60]} | {reason[:220]}{suffix}\n"
     with GATE_LOG.open("a", encoding="utf-8") as fh:
         fh.write(line)
+
+
+def sanitize_card_text(text: str) -> str:
+    """Strip unusable browser file:// links into readable inline paths."""
+    if not text or "file://" not in text:
+        return text
+    cleaned = FILE_MD_LINK_RE.sub(lambda m: f"`{m.group(1)}`", text)
+    cleaned = FILE_RAW_URL_RE.sub(lambda m: f"`{m.group(0).removeprefix('file://')}`", cleaned)
+    return cleaned
+
+
+def validate_proof(proof: object) -> tuple[bool, str]:
+    """Validate optional structured karte.proof object."""
+    if not isinstance(proof, dict) or not proof:
+        return False, "karte.proof fehlt oder ist leer"
+    ptype = str(proof.get("type") or "").strip().lower()
+    if ptype not in VALID_PROOF_TYPES:
+        return False, f"karte.proof.type ungültig ('{ptype}', erlaubt: {', '.join(sorted(VALID_PROOF_TYPES))})"
+    evidence_keys = ("artifact_url", "bild", "command", "check", "before", "after", "summary", "output", "text", "link")
+    has_evidence = any(str(proof.get(k) or "").strip() for k in evidence_keys)
+    if not has_evidence:
+        return False, "karte.proof enthält kein konkretes Beweisfeld (artifact_url/command/before/after/summary)"
+    return True, "ok"
 
 
 def normalize_card(card: dict) -> dict:
@@ -86,6 +140,8 @@ def normalize_card(card: dict) -> dict:
     if not isinstance(k, dict):
         k = {}
         out["karte"] = k
+    if isinstance(k.get("text"), str) and "file://" in k["text"]:
+        k["text"] = sanitize_card_text(k["text"])
     if not str(k.get("typ") or "").strip():
         k["typ"] = "text"
     if not isinstance(k.get("knoepfe"), list) or not k["knoepfe"]:
@@ -93,7 +149,29 @@ def normalize_card(card: dict) -> dict:
     return out
 
 
-def hard_check(cid: str, card: dict) -> tuple[bool, str]:
+def _card_requires_proof(card: dict, require_proof_for: list[str]) -> bool:
+    if not require_proof_for:
+        return False
+    req_set = {str(x).strip().lower() for x in require_proof_for if str(x).strip()}
+    if "*" in req_set or "all" in req_set:
+        return True
+    karte = card.get("karte") if isinstance(card.get("karte"), dict) else {}
+    tags = {
+        str(card.get("quelle") or "").strip().lower(),
+        str(card.get("arm") or "").strip().lower(),
+        str(card.get("job_key") or "").strip().lower(),
+        str(karte.get("typ") or "").strip().lower(),
+    }
+    ba = karte.get("button_actions") or card.get("button_actions")
+    if isinstance(ba, dict):
+        for spec in ba.values():
+            if isinstance(spec, dict) and spec.get("type"):
+                tags.add(str(spec["type"]).strip().lower())
+    tags.discard("")
+    return bool(tags & req_set)
+
+
+def hard_check(cid: str, card: dict, *, require_proof_for: list[str] | None = None) -> tuple[bool, str]:
     """Deterministic Stage-1 sanity check. Returns (ok, reason)."""
     if not isinstance(card, dict):
         return False, "Karte ist kein JSON-Objekt"
@@ -119,6 +197,14 @@ def hard_check(cid: str, card: dict) -> tuple[bool, str]:
     is_generic_ack_btns = bool(knoepfe) and set(knoepfe) <= {"ok", "skip", "ja", "nein"}
     if is_goal_ask and not has_ba and is_generic_ack_btns:
         return False, "Generische Sammel-Quittung (goal-ask ohne button_actions) geblockt — Multi-Item-Goals müssen konkrete Einzelkarten posten"
+    req_rules = CARD_GATE_CFG.get("require_proof_for", []) if require_proof_for is None else require_proof_for
+    proof = karte.get("proof")
+    if proof is not None:
+        p_ok, p_reason = validate_proof(proof)
+        if not p_ok:
+            return False, p_reason
+    elif _card_requires_proof(card, req_rules):
+        return False, "Beweis-Pflicht (karte.proof) aktiv für diesen Kartentyp — bitte Diff, Test-Output, Screenshot oder Vorher/Nachher anhängen"
     return True, "ok"
 
 
@@ -205,8 +291,113 @@ def ai_review(cid: str, card: dict) -> dict:
         return {"verdict": "SKIP", "reason": f"ai_err:{type(e).__name__}"}
 
 
-def post_card(cid: str, card: dict, use_ai: bool = True, dry_run: bool = False, allow_alarm: bool = False) -> tuple[str, str, dict]:
-    """Run 2-stage gate and (unless dry_run or BLOCK) write card to Firestore meldungen/<cid>.
+def parse_critic_verdict(raw: str) -> dict | None:
+    """Parse Stage-2 Cross-Model-Critic JSON output -> PASS | CHALLENGE | BLOCK."""
+    parsed = _extract_json_obj(raw)
+    if not parsed:
+        return None
+    v = str(parsed.get("verdict") or "").strip().upper()
+    if v not in ("PASS", "CHALLENGE", "BLOCK"):
+        return None
+    issues = parsed.get("issues")
+    if not isinstance(issues, list):
+        issues = []
+    return {
+        "verdict": v,
+        "reason": str(parsed.get("reason") or "").strip()[:240] or v,
+        "issues": [str(x).strip()[:180] for x in issues[:5] if str(x).strip()],
+    }
+
+
+def critic_review(
+    cid: str,
+    card: dict,
+    *,
+    critic_model: str,
+    producer_model: str = "",
+    fail_mode: str = "fail_open",
+    runner=None,
+) -> dict:
+    """Optional Stage-2 Cross-Model-Critic (adversarial falsification role).
+
+    Returns {verdict: PASS|CHALLENGE|BLOCK|SKIP, reason, issues, producer_model, critic_model}.
+    """
+    karte = card.get("karte") or {}
+    view = {
+        "id": cid,
+        "arm": card.get("arm", ""),
+        "quelle": card.get("quelle", ""),
+        "thema": card.get("thema", ""),
+        "text": str(karte.get("text") or "")[:1800],
+        "draft": str(karte.get("draft") or "")[:800],
+        "proof": karte.get("proof") or None,
+        "button_actions": karte.get("button_actions") or {},
+        "haengt_daran": karte.get("haengt_daran") or "",
+    }
+    prompt = (
+        f"Du bist ein unabhängiger Adversarial Critic (Falsifikations-Prüfer) für {OWNER_NAME} ({ORG_NAME}).\n"
+        "Dein Auftrag ist NICHT Wohlfühl-Bestätigung, sondern aktives Widerlegen:\n"
+        "1. Fehlen harte Beweise für Behauptungen oder Ergebnisse (`proof` vs. Text)?\n"
+        "2. Gibt es stille Annahmen, ungedeckte Zahlen oder riskante Seiteneffekte?\n"
+        "3. Widerspricht die Aktion den offensichtlichen Grenzen (extern senden/löschen/bezahlen ohne klare Freigabe)?\n\n"
+        f"Zu prüfende Karte:\n{json.dumps(view, ensure_ascii=False, indent=2)}\n\n"
+        "Antworte AUSSCHLIESSLICH mit gültigem JSON (keine Tools, keine Code-Fences):\n"
+        '{"verdict":"PASS"|"CHALLENGE"|"BLOCK","reason":"1 kurzer präziser Satz","issues":["konkreter Mangel 1"]}\n'
+        "Nutze PASS wenn belegt & sauber, CHALLENGE wenn Beweis/Detail nachgebessert werden muss, BLOCK bei gravierendem Fehler/Risiko."
+    )
+    prod = (producer_model or str(card.get("producer_model") or MODEL)).strip()
+    try:
+        if runner is not None:
+            raw_out, rc = runner(critic_model, prompt)
+        else:
+            cmd = [
+                AGY, "--sandbox",
+                "--model", critic_model,
+                "--output-format", "text",
+                "--disable-slash-commands",
+                "--print-timeout", "45s",
+                "-p", prompt,
+            ]
+            if pathlib.Path(AGY_SETTINGS).is_file():
+                cmd.extend(["--settings", AGY_SETTINGS])
+            safe_env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME")}
+            r = subprocess.run(cmd, cwd="/tmp", env=safe_env, capture_output=True, text=True, timeout=60, check=False)
+            raw_out, rc = r.stdout or "", r.returncode
+        parsed = parse_critic_verdict(raw_out)
+        if not parsed:
+            fb_verdict = "BLOCK" if fail_mode == "fail_closed" else "SKIP"
+            return {
+                "verdict": fb_verdict,
+                "reason": f"critic_unparseable(rc={rc})",
+                "issues": [],
+                "producer_model": prod,
+                "critic_model": critic_model,
+            }
+        parsed["producer_model"] = prod
+        parsed["critic_model"] = critic_model
+        return parsed
+    except Exception as e:
+        fb_verdict = "BLOCK" if fail_mode == "fail_closed" else "SKIP"
+        return {
+            "verdict": fb_verdict,
+            "reason": f"critic_err:{type(e).__name__}",
+            "issues": [],
+            "producer_model": prod,
+            "critic_model": critic_model,
+        }
+
+
+def post_card(
+    cid: str,
+    card: dict,
+    use_ai: bool = True,
+    dry_run: bool = False,
+    allow_alarm: bool = False,
+    *,
+    critic_model: str | None = None,
+    critic_fail_mode: str | None = None,
+) -> tuple[str, str, dict]:
+    """Run 2-stage gate (+ optional Cross-Model-Critic) and write card to Firestore meldungen/<cid>.
     Returns (verdict, reason, final_card).
     """
     norm_card = normalize_card(card) if isinstance(card, dict) else card
@@ -232,7 +423,7 @@ def post_card(cid: str, card: dict, use_ai: bool = True, dry_run: bool = False, 
             if (res.get("thema") or "").strip():
                 final_card["thema"] = str(res["thema"]).strip()[:110]
             if (res.get("text") or "").strip():
-                k["text"] = str(res["text"]).strip()[:2400]
+                k["text"] = sanitize_card_text(str(res["text"]).strip()[:2400])
             if (res.get("haengt_daran") or "").strip():
                 k["haengt_daran"] = str(res["haengt_daran"]).strip()[:220]
             if (res.get("warum") or "").strip():
@@ -247,6 +438,26 @@ def post_card(cid: str, card: dict, use_ai: bool = True, dry_run: bool = False, 
             # Fail-open on transient AI timeout so real leads/alerts are never silently dropped
             final_card["gate_verdict"] = "SKIP"
             verdict = "SKIP"
+
+        c_model = (CARD_GATE_CFG.get("critic_model", "") if critic_model is None else critic_model).strip()
+        c_fail = (CARD_GATE_CFG.get("critic_fail_mode", "fail_open") if critic_fail_mode is None else critic_fail_mode).strip().lower()
+        if c_model:
+            cres = critic_review(cid, final_card, critic_model=c_model, fail_mode=c_fail)
+            cv = cres.get("verdict", "SKIP")
+            cr = str(cres.get("reason") or cv).strip()
+            meta_str = f"producer={cres.get('producer_model','')} critic={c_model}"
+            final_card["gate_critic"] = {
+                "producer_model": cres.get("producer_model", ""),
+                "critic_model": c_model,
+                "verdict": cv,
+                "reason": cr[:200],
+                "issues": cres.get("issues") or [],
+            }
+            log_gate(cid, f"CRITIC_{cv}", cr, str(final_card.get("thema") or ""), extra=meta_str)
+            if cv == "BLOCK" and not allow_alarm:
+                return "BLOCK", f"Critic ({c_model}): {cr}", final_card
+            if cv == "CHALLENGE" and not allow_alarm:
+                return "CHALLENGE", f"Critic ({c_model}): {cr}", final_card
 
     log_gate(cid, verdict, v_reason, str(final_card.get("thema") or ""))
     if not dry_run:
@@ -281,6 +492,8 @@ def main() -> int:
     print(f"octo-post-card [{args.card_id}]: {verdict} — {reason}")
     if verdict == "BLOCK":
         return 2
+    if verdict == "CHALLENGE":
+        return 3
     if verdict == "ERROR":
         return 1
     return 0
