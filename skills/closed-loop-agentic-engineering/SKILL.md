@@ -1,0 +1,69 @@
+---
+name: closed-loop-agentic-engineering
+description: End-to-end Closed-Loop Agentic Engineering workflow for real CAD, coupled FEM/multiphysics simulation, SHA-256 spec-freeze governance, honest Flight Recorder telemetry, and Pattern #12 Read-Only Blind-Review (>= 85/100, 0 P0). Use for hardware, mechanical, thermal, structural, or simulation engineering projects using FreeCAD, Gmsh, CalculiX, and Blender.
+---
+
+# Closed-Loop Agentic Engineering
+
+Battle-tested methodology for autonomous yet auditable engineering projects — going far beyond "prompt-to-CAD". Every geometry, mesh, solver result, and spec change is cryptographically anchored, physically gated, and independently verified by a read-only Blind-Reviewer before release.
+
+## Hard Non-Negotiable Rules
+
+1. **SHA-256 Spec-Freeze Before First Sketch**
+   - Write frozen requirements (`spec.json`) before creating any CAD geometry and compute its SHA-256 hash.
+   - Record a `SPEC_FREEZE` event in the append-only Flight Recorder.
+   - **Never silently relax a requirement.** If physics hits a hard wall, stop, document the trade-off, and require an explicit owner decision (`HUMAN_DECISION` + new `SPEC_FREEZE` Engineering Change Request / ECR).
+
+2. **Real Associative CAD Only (FreeCAD `PartDesign::Body`)**
+   - Every sketch must be fully constrained (`DOF = 0`).
+   - Run a **live-recompute mutation test** (perturb a driving parameter, recompute, assert geometry updates cleanly without topological breakage, restore).
+   - Run a **B-Rep collision / interference check** asserting `0.00 mm³` unintended overlap.
+
+3. **Zero-Tensile-Glue Contact Gate (CalculiX `*CONTACT PAIR`)**
+   - Coupled thermal/structural assemblies must never rely on accidental tensile adhesion across unbonded interfaces.
+   - Enforce `sigma_inf = 1e-4 MPa`, `c0 = 1e-4 mm` (or stricter) on `*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=EXPONENTIAL`.
+   - Run a hard Python gate parsing raw `.dat` contact stress (`CSTR`):
+     `assert min_tensile_cstr_mpa >= -0.02` (MPa). See `references/physics_gates.md`.
+
+4. **ASME V&V 20 3-Stage Mesh Convergence**
+   - Run **Coarse → Medium → Fine** with `>= 2.0x` node growth per stage (e.g. C3D10 tetrahedral elements in Gmsh + CalculiX).
+   - Report both `ΔT_max` and `Δσ_p99` across refinement stages.
+   - Disclose local stress singularities (re-entrant corners, bolt head edges) transparently instead of hiding them.
+
+5. **Independent Read-Only Blind-Review (Pattern #12)**
+   - Launch a **separate read-only reviewer agent** with zero builder chat history.
+   - Hand it only raw artifacts: frozen `spec.json`, `.dat`/JSON solver outputs, Python gate logs, rendered screenshots, and the Flight Recorder JSONL.
+   - **Release Gate:** `score >= 85 / 100` AND `0 P0 blockers` (`APPROVED_GREEN`). Any P0 forces a closed-loop fix and a fresh Blind-Review pass.
+
+6. **Honest Flight Recorder Accounting**
+   - Log every tool invocation, solver run, LLM turn, and human decision via `scripts/flight_recorder.py`.
+   - Compute **net active time via interval union** so overlapping wrappers never double-count and idle wall-clock gaps are excluded. See `references/flight_recorder.md`.
+
+## Recommended Project Layout
+
+```text
+<project_dir>/
+├── spec.json                    # Frozen requirements (SHA-256 hashed)
+├── flight_recorder.jsonl        # Append-only telemetry & ECR audit trail
+├── cad/                         # Associative FreeCAD (.FCStd) + exported .step/.stl
+├── fem/                         # Gmsh (.geo/.msh) + CalculiX (.inp/.dat/.frd/.ply)
+├── gates/                       # Deterministic Python physics & CAD assertions
+└── review/                      # Read-only Blind-Review reports & renders
+```
+
+## Standard Execution Loop
+
+1. **Check / Install OSS Stack:** Run `scripts/install_oss_stack.sh --check` (or install FreeCAD, Gmsh, CalculiX `ccx`, Blender, and Python scientific deps with 0 EUR license cost).
+2. **Freeze Spec:** Create `spec.json` and log `SPEC_FREEZE` with `scripts/flight_recorder.py freeze-spec --spec spec.json --log flight_recorder.jsonl`.
+3. **Parametric CAD + Mutation Gate:** Build associative `PartDesign::Body`, assert `DOF = 0`, mutation recompute, and `0.00 mm³` interference.
+4. **Multiphysics FEM + Contact Gate:** Mesh with Gmsh, solve with CalculiX (`*HEAT TRANSFER` → `*STATIC` with `*CONTACT PAIR`), and assert zero-tensile-glue + conservative HTC (VDI Wärmeatlas G1).
+5. **3-Stage Convergence (ASME V&V 20):** Run Coarse → Medium → Fine and log `ΔT_max` / `Δσ_p99`.
+6. **Blind-Review (Pattern #12):** Run read-only review against ground truth. If physics hits a real spec wall, pause for an explicit `HUMAN_DECISION` ECR (`scripts/flight_recorder.py human-decision ...`).
+7. **Publish / Showcase:** Once `>= 85/100` & `0 P0`, optionally pair with the `3d-webgl-showcase` skill to build a `< 1 MB` interactive 3D HTML infographic.
+
+## Bundled References & Scripts
+
+- `references/physics_gates.md` — Contact stress assertions, VDI G1 HTC formulas, ASME V&V 20 criteria, and Blind-Review checklist.
+- `references/flight_recorder.md` — Append-only JSONL schema, interval-union math, and ECR governance rules.
+- `scripts/install_oss_stack.sh` — Check or install FreeCAD, Gmsh, CalculiX, Blender, and headless Chrome on Linux.
+- `scripts/flight_recorder.py` — CLI + library for append-only logging, SHA-256 spec freezing, ECR recording, and net-active-time summarization.
