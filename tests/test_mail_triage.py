@@ -367,6 +367,100 @@ class TestMailTriage(unittest.TestCase):
         with self.assertRaises(ValueError):
             drv.extract_oauth_code("http://localhost/?error=access_denied")
 
+    def test_drive_move_and_mkdir_opt_in_gate_and_requests(self):
+        import io
+        import urllib.parse
+        from unittest import mock
+
+        drv = _load("core/octo-drive", "octo_drive_issue22")
+
+        # 1. Blocked by default before any network call
+        with mock.patch.object(drv, "is_upload_allowed", return_value=False), \
+             mock.patch.object(drv, "_open", side_effect=AssertionError("must not call network")):
+            with self.assertRaises(PermissionError):
+                drv.move_file("file_1", "fld_target")
+            with self.assertRaises(PermissionError):
+                drv.create_folder("New Folder", folder_id="fld_parent")
+
+        # 2. move_file: GET current parents, then PATCH addParents/removeParents only
+        calls = []
+
+        def fake_open_move(url, *, data=None, headers=None, method=None, timeout=20):
+            calls.append((method or "GET", url, data))
+            if (method or "GET") == "GET":
+                return io.BytesIO(json.dumps({
+                    "id": "file_1",
+                    "name": "Deck.pptx",
+                    "parents": ["fld_old_a", "fld_old_b"],
+                }).encode("utf-8"))
+            return io.BytesIO(json.dumps({
+                "id": "file_1",
+                "name": "Deck.pptx",
+                "parents": ["fld_target"],
+                "webViewLink": "https://drive.google.com/file/d/file_1/view",
+            }).encode("utf-8"))
+
+        with mock.patch.object(drv, "is_upload_allowed", return_value=True), \
+             mock.patch.object(drv, "_open", side_effect=fake_open_move):
+            res = drv.move_file("file_1", "fld_target")
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "GET")
+        self.assertIn("supportsAllDrives=true", calls[0][1])
+        self.assertEqual(calls[1][0], "PATCH")
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(calls[1][1]).query)
+        self.assertEqual(qs["addParents"], ["fld_target"])
+        self.assertEqual(qs["removeParents"], ["fld_old_a,fld_old_b"])
+        self.assertEqual(qs["supportsAllDrives"], ["true"])
+        self.assertEqual(calls[1][2], b"{}")
+        self.assertEqual(res["parents"], ["fld_target"])
+
+        # 3. move_file idempotent no-op when already solely in target folder
+        noop_calls = []
+
+        def fake_open_noop(url, *, data=None, headers=None, method=None, timeout=20):
+            noop_calls.append(method or "GET")
+            return io.BytesIO(json.dumps({
+                "id": "file_1", "name": "Deck.pptx", "parents": ["fld_target"],
+            }).encode("utf-8"))
+
+        with mock.patch.object(drv, "is_upload_allowed", return_value=True), \
+             mock.patch.object(drv, "_open", side_effect=fake_open_noop):
+            res_noop = drv.move_file("file_1", "fld_target")
+        self.assertEqual(noop_calls, ["GET"])
+        self.assertEqual(res_noop["parents"], ["fld_target"])
+
+        # 4. create_folder: POST folder metadata with and without parent
+        mk_calls = []
+
+        def fake_open_mkdir(url, *, data=None, headers=None, method=None, timeout=20):
+            mk_calls.append((method, url, json.loads(data.decode("utf-8"))))
+            return io.BytesIO(json.dumps({
+                "id": "fld_new_1",
+                "name": "Q4 Archive",
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": ["fld_parent"],
+                "webViewLink": "https://drive.google.com/drive/folders/fld_new_1",
+            }).encode("utf-8"))
+
+        with mock.patch.object(drv, "is_upload_allowed", return_value=True), \
+             mock.patch.object(drv, "_open", side_effect=fake_open_mkdir):
+            f1 = drv.create_folder("Q4 Archive", folder_id="fld_parent")
+            drv.create_folder("Root Folder")
+
+        self.assertEqual(mk_calls[0][0], "POST")
+        self.assertIn("supportsAllDrives=true", mk_calls[0][1])
+        self.assertEqual(mk_calls[0][2], {
+            "name": "Q4 Archive",
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": ["fld_parent"],
+        })
+        self.assertEqual(mk_calls[1][2], {
+            "name": "Root Folder",
+            "mimeType": "application/vnd.google-apps.folder",
+        })
+        self.assertEqual(f1["id"], "fld_new_1")
+
     def test_zero_tool_sandbox_and_deterministic_decision_executor(self):
         mod = _load("core/octo-mail-triage", "octo_mail_triage_zt")
         with tempfile.TemporaryDirectory() as td:

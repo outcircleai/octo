@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""octo-drive: Google Drive CLI for Octo Core (read-only by default; capability-safe opt-in upload, never delete/share/overwrite)."""
+"""octo-drive: Google Drive CLI for Octo Core (read-only by default; capability-safe opt-in upload/move/mkdir, never delete/share/overwrite)."""
 from __future__ import annotations
 
 import argparse
@@ -344,8 +344,81 @@ def upload_file(src_path: pathlib.Path, *, name: str = "", folder_id: str = "", 
         return json.loads(resp.read().decode("utf-8"))
 
 
+def move_file(file_id: str, folder_id: str) -> dict:
+    """Capability-safe opt-in move (PATCH parents only; never DELETE, overwrite, or permissions)."""
+    if not is_upload_allowed():
+        raise PermissionError(
+            "octo-drive move is disabled by default (read-only). "
+            'Enable opt-in via core.drive_allow_upload: true in ~/.config/octo/config.json '
+            "or OCTO_DRIVE_ALLOW_UPLOAD=1."
+        )
+    fid = (file_id or "").strip()
+    dst = (folder_id or "").strip()
+    if not fid or not dst:
+        raise ValueError("Both file_id and folder_id are required")
+    qfid = urllib.parse.quote(fid, safe="")
+    meta_qs = urllib.parse.urlencode({
+        "fields": "id,name,parents,webViewLink",
+        "supportsAllDrives": "true",
+    })
+    with _open(f"{BASE}/{qfid}?{meta_qs}", timeout=20) as resp:
+        cur = json.loads(resp.read().decode("utf-8"))
+    cur_parents = [str(p).strip() for p in (cur.get("parents") or []) if str(p).strip()]
+    remove_parents = [p for p in cur_parents if p != dst]
+    if dst in cur_parents and not remove_parents:
+        return cur
+    patch_params: dict[str, str] = {
+        "supportsAllDrives": "true",
+        "fields": "id,name,parents,webViewLink",
+    }
+    if dst not in cur_parents:
+        patch_params["addParents"] = dst
+    if remove_parents:
+        patch_params["removeParents"] = ",".join(remove_parents)
+    patch_qs = urllib.parse.urlencode(patch_params)
+    with _open(
+        f"{BASE}/{qfid}?{patch_qs}",
+        data=b"{}",
+        headers={"Content-Type": "application/json; charset=UTF-8"},
+        method="PATCH",
+        timeout=30,
+    ) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def create_folder(name: str, *, folder_id: str = "") -> dict:
+    """Capability-safe opt-in folder creation (POST folder metadata only; never DELETE/overwrite/permissions)."""
+    if not is_upload_allowed():
+        raise PermissionError(
+            "octo-drive mkdir is disabled by default (read-only). "
+            'Enable opt-in via core.drive_allow_upload: true in ~/.config/octo/config.json '
+            "or OCTO_DRIVE_ALLOW_UPLOAD=1."
+        )
+    fname = (name or "").strip()
+    if not fname:
+        raise ValueError("Folder name is required")
+    meta: dict = {
+        "name": fname,
+        "mimeType": "application/vnd.google-apps.folder",
+    }
+    if folder_id and folder_id.strip():
+        meta["parents"] = [folder_id.strip()]
+    qs = urllib.parse.urlencode({
+        "supportsAllDrives": "true",
+        "fields": "id,name,mimeType,parents,webViewLink",
+    })
+    with _open(
+        f"{BASE}?{qs}",
+        data=json.dumps(meta, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=UTF-8"},
+        method="POST",
+        timeout=30,
+    ) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Google Drive CLI (read-only by default; opt-in upload).")
+    ap = argparse.ArgumentParser(description="Google Drive CLI (read-only by default; opt-in upload/move/mkdir).")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_s = sub.add_parser("search")
@@ -368,6 +441,14 @@ def main(argv: list[str] | None = None) -> int:
     conv.add_argument("--as-slides", action="store_true", help="Convert upload into native Google Slides")
     conv.add_argument("--as-doc", action="store_true", help="Convert upload into native Google Docs")
     conv.add_argument("--as-sheet", action="store_true", help="Convert upload into native Google Sheets")
+
+    p_m = sub.add_parser("move", help="Opt-in move a file to another folder (patches parents only; requires core.drive_allow_upload=true)")
+    p_m.add_argument("file_id")
+    p_m.add_argument("folder_id")
+
+    p_mk = sub.add_parser("mkdir", help="Opt-in create a new Google Drive folder (requires core.drive_allow_upload=true)")
+    p_mk.add_argument("name")
+    p_mk.add_argument("--folder-id", default="")
 
     p_au = sub.add_parser("auth-url", help="Print least-privilege Google OAuth consent URL for Drive")
     p_au.add_argument("--write", action="store_true", help="Include drive.file scope (own created files only)")
@@ -436,6 +517,16 @@ def main(argv: list[str] | None = None) -> int:
                 folder_id=args.folder_id,
                 convert_to=convert_to,
             )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "move":
+            res = move_file(args.file_id, args.folder_id)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "mkdir":
+            res = create_folder(args.name, folder_id=args.folder_id)
             print(json.dumps(res, indent=2, ensure_ascii=False))
             return 0
 
