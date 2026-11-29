@@ -7,10 +7,10 @@ import hashlib
 import threading
 import time
 
-# seconds, by collection (board cost 2026-11-13: the reads follow these lifetimes, not the number of polls; ~30k reads per open hour before)
-LIST_TTL = {"meldungen": 20, "chat": 6, "arms": 30, "kennzahlen": 600, "regeln": 600, "links": 600}
-DOC_TTL = {"system/brain": 20}
-DEFAULT_LIST, DEFAULT_DOC, DEFAULT_SYSTEM = 15, 10, 60
+# seconds, by collection (board cost 2026-11-13 / 2026-11-29: reads follow these lifetimes, not the number of polls)
+LIST_TTL = {"meldungen": 60, "chat": 20, "arms": 120, "kennzahlen": 600, "regeln": 600, "links": 600}
+DOC_TTL = {"system/brain": 30}
+DEFAULT_LIST, DEFAULT_DOC, DEFAULT_SYSTEM = 30, 15, 120
 MAX_ENTRIES = 200
 
 

@@ -378,7 +378,12 @@ def api_chat_threads():
 
     by_thread = {}
     archived_msgs = []
-    for s in db.collection("chat").stream():
+    # Project only lightweight metadata fields to avoid streaming large `antwort`/`stream_text` payloads on every poll.
+    _thread_fields = [
+        "thread_id", "zeit", "antwort_zeit", "erstellt", "archived",
+        "frage", "card_thema", "card_id", "status", "arm", "von",
+    ]
+    for s in db.collection("chat").select(_thread_fields).stream():
         d = s.to_dict() or {}
         d["id"] = s.id
         ts = str(d.get("zeit") or d.get("antwort_zeit") or d.get("erstellt") or "")
@@ -462,7 +467,7 @@ def api_chat_threads():
     ]
 
     hit = pack({"threads": threads, "archived": archived_preview})
-    CACHE.put(key, hit, readcache.ttl_for("c/chat"))
+    CACHE.put(key, hit, 90)
     return polled(*hit)
 
 

@@ -2842,12 +2842,19 @@ document.addEventListener("input", (ev) => {
 });
 loadAll();
 setInterval(() => {
+  if (document.hidden) return;
   const active = document.activeElement;
   const editingCard = active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT") && active.id !== "chat-input";
   const dirty = document.querySelector('[data-dirty="1"]');
   if (!editingCard && !dirty) loadAll();
-}, 30000);
-setInterval(async () => { renderLiveToast(await getJson("/api/d/system/live_toast")); }, 5000);
+}, 60000);
+setInterval(async () => {
+  if (document.hidden) return;
+  renderLiveToast(await getJson("/api/d/system/live_toast"));
+}, 15000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) loadAll();
+});
 
 // Live dictation via shared Octo-OSS STT engine (/stt.js -> Deepgram Nova-3)
 (function(){
