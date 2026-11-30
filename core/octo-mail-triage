@@ -177,7 +177,7 @@ def collect_active_board_mail_ids(store_bin: str) -> set[str]:
     """
     active: set[str] = set()
     for col, status_ok in (("meldungen", "offen"), ("queue", "scheduled")):
-        r = subprocess.run([store_bin, "list", col], capture_output=True, text=True, timeout=15, check=False)
+        r = subprocess.run([store_bin, "list", col, f"status={status_ok}"], capture_output=True, text=True, timeout=15, check=False)
         if r.returncode != 0:
             if col == "meldungen":
                 raise RuntimeError(f"octo-store list {col} failed rc={r.returncode}: {(r.stderr or '').strip()[:120]}")
