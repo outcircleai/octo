@@ -104,7 +104,8 @@ def main() -> int:
     if args.cmd == "open":
         payload["url"] = args.arg1
     elif args.cmd in ("switch", "close"):
-        payload["tab_id"] = args.arg1
+        if args.arg1:
+            payload["tab_id"] = args.arg1
     elif args.cmd in ("click", "native-click"):
         payload["id"] = args.arg1
     elif args.cmd == "native-click-text":
