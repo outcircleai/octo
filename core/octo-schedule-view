@@ -177,7 +177,7 @@ def fmt_us(us):
 def list_goals() -> list:
     """Read active universal until_done goals from Firestore queue/* and attach each directly to its own area."""
     env = dict(os.environ, OCTO_CONFIG=CONFIG)
-    r = subprocess.run([str(TAFEL), "list", "queue"], env=env, capture_output=True, text=True, check=False)
+    r = subprocess.run([str(TAFEL), "list", "queue", "mode=until_done"], env=env, capture_output=True, text=True, check=False)
     if r.returncode != 0 or not r.stdout.strip():
         return []
     out = []

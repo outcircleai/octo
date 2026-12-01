@@ -1062,8 +1062,21 @@ def _whitelisted_goal_argv(check_cmd: str) -> list[str] | None:
     return octo_kernel.whitelisted_goal_argv(check_cmd, CORE_CFG.get("goal_check_allowlist"), goal_bin)
 
 
-def active_stopps() -> set[str]:
-    """Fail-closed NOT-AUS check: if Firestore stopps cannot be read, treat global stop as active."""
+_STOPPS_CACHE: set[str] | None = None
+
+
+def reset_stopps_cache() -> None:
+    """Clear per-loop NOT-AUS cache so each worker tick performs at most one stopps read."""
+    global _STOPPS_CACHE
+    _STOPPS_CACHE = None
+
+
+def active_stopps(force_refresh: bool = False) -> set[str]:
+    """Fail-closed NOT-AUS check: if Firestore stopps cannot be read, treat global stop as active.
+    Cached per loop pass to avoid redundant Firestore reads."""
+    global _STOPPS_CACHE
+    if not force_refresh and _STOPPS_CACHE is not None:
+        return set(_STOPPS_CACHE)
     rc, out, err = tafel("list", "stopps")
     if rc != 0:
         log_feedback(f"FAIL-CLOSED NOT-AUS: tafel list stopps failed (rc={rc}): {(err or '')[:120]}")
@@ -1078,7 +1091,9 @@ def active_stopps() -> set[str]:
         except Exception as exc:
             log_feedback(f"FAIL-CLOSED NOT-AUS: stopps parse error: {exc}")
             return {"all"}
-    return octo_kernel.active_stopps_from_docs(docs)
+    res = octo_kernel.active_stopps_from_docs(docs)
+    _STOPPS_CACHE = set(res)
+    return res
 
 
 def is_emergency_stopped(scope: str = "all") -> bool:
@@ -1675,7 +1690,22 @@ def main() -> int:
         return _main_locked()
 
 
+def _list_active_queue_docs() -> list[dict] | None:
+    """Server-side filtered queue reads (until_done goals + pending/running/scheduled items only)."""
+    by_id: dict[str, dict] = {}
+    for flt in ("mode=until_done", "status=pending", "status=running", "status=scheduled"):
+        part = list_col("queue", flt, fail_none=True)
+        if part is None:
+            return None
+        for d in part:
+            did = str(d.get("id") or "")
+            if did and did not in by_id:
+                by_id[did] = d
+    return list(by_id.values())
+
+
 def _main_locked() -> int:
+    reset_stopps_cache()
     processed = 0
     errors = 0
     tafel("set", "system/live_toast", json.dumps({
@@ -1808,7 +1838,7 @@ def _main_locked() -> int:
         log_feedback("WARN: skipping goal loop because meldungen read failed (fail-closed)")
     elif not is_emergency_stopped():
         meld_by_id = {str(m.get("id") or ""): m for m in all_meldungen if m.get("id")}
-        q_docs = list_col("queue", fail_none=True)
+        q_docs = _list_active_queue_docs()
         if q_docs is None:
             log_feedback("WARN: skipping queue loop because queue read failed (fail-closed)")
             q_docs = []

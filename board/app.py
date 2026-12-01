@@ -383,12 +383,17 @@ def api_chat_threads():
         "thread_id", "zeit", "antwort_zeit", "erstellt", "archived",
         "frage", "card_thema", "card_id", "status", "arm", "von",
     ]
-    for s in db.collection("chat").select(_thread_fields).stream():
+    _active_q = (
+        db.collection("chat")
+        .where(filter=firestore.FieldFilter("archived", "==", False))
+        .select(_thread_fields)
+        .limit(500)
+    )
+    for s in _active_q.stream():
         d = s.to_dict() or {}
         d["id"] = s.id
         ts = str(d.get("zeit") or d.get("antwort_zeit") or d.get("erstellt") or "")
         if d.get("archived"):
-            archived_msgs.append((ts, d))
             continue
         tid = str(d.get("thread_id") or "default").strip() or "default"
         frage = str(d.get("frage") or "").strip()
@@ -453,6 +458,18 @@ def api_chat_threads():
         })
     threads.sort(key=lambda x: x["last_ts"], reverse=True)
 
+    _arch_fields = ["thread_id", "zeit", "antwort_zeit", "erstellt", "frage", "antwort", "arm", "von"]
+    for s in (
+        db.collection("chat")
+        .where(filter=firestore.FieldFilter("archived", "==", True))
+        .select(_arch_fields)
+        .limit(30)
+        .stream()
+    ):
+        d = s.to_dict() or {}
+        d["id"] = s.id
+        ts = str(d.get("zeit") or d.get("antwort_zeit") or d.get("erstellt") or "")
+        archived_msgs.append((ts, d))
     archived_msgs.sort(key=lambda pair: pair[0], reverse=True)
     archived_preview = [
         {
@@ -485,7 +502,12 @@ def api_chat_thread(tid):
 
     docs = []
     if tid == "default":
-        for s in db.collection("chat").stream():
+        q = (
+            db.collection("chat")
+            .where(filter=firestore.FieldFilter("archived", "==", False))
+            .limit(500)
+        )
+        for s in q.stream():
             d = s.to_dict() or {}
             if d.get("archived"):
                 continue
