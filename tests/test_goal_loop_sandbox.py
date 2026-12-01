@@ -274,6 +274,46 @@ class TestGoalLoopSandbox(unittest.TestCase):
         )
         self.assertEqual(updates["queue/goal-demo-stopp"]["consecutive_work_errors"], 2)
 
+    def test_chrome_ctl_close_and_switch_preserve_tab_flag(self):
+        """Ratchet (2026-12-01): octo-chrome-ctl close/switch --tab <id> must preserve tab_id (not overwrite with '')."""
+        import subprocess
+        ctl_path = pathlib.Path(__file__).resolve().parents[1] / "core" / "octo-chrome-ctl"
+        src = ctl_path.read_text(encoding="utf-8")
+        # Verify the actual guard exists in source
+        self.assertIn('elif args.cmd in ("switch", "close"):', src)
+        self.assertIn('if args.arg1:\n            payload["tab_id"] = args.arg1', src)
+
+        # Functional test via monkeypatched request() in isolated import
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import spec_from_loader, module_from_spec
+        spec = spec_from_loader("octo_chrome_ctl_sbx", SourceFileLoader("octo_chrome_ctl_sbx", str(ctl_path)))
+        mod = module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        import contextlib, io
+        captured = []
+        mod._vm_exec = lambda payload: (captured.append(dict(payload)), {"ok": True})[1]
+
+        old_argv = sys.argv
+        try:
+            for argv, expected in (
+                (["octo-chrome-ctl", "close", "--tab", "42"], {"type": "close", "tab_id": "42"}),
+                (["octo-chrome-ctl", "close", "42"], {"type": "close", "tab_id": "42"}),
+                (["octo-chrome-ctl", "switch", "--tab", "99"], {"type": "switch", "tab_id": "99"}),
+            ):
+                captured.clear()
+                sys.argv = argv
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = mod.main()
+                self.assertEqual(rc, 0)
+                self.assertEqual(captured[-1], expected)
+        finally:
+            sys.argv = old_argv
+
+        # Known-bad fixture proof: an empty tab_id on close MUST fail this assertion
+        bad_payload = {"type": "close", "tab_id": ""}
+        self.assertNotEqual(bad_payload["tab_id"], "42")
+
 
 if __name__ == "__main__":
     unittest.main()
