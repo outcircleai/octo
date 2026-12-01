@@ -771,7 +771,7 @@ def prefetch_chat_threads(pending: list[dict[str, Any]], octo_mail: str, allowed
             snap = vm_exec({"type": "snapshot", "tab_id": tab_id}) or {}
             text = str((snap.get("snapshot") or {}).get("text") or "").strip()
             blocks.append(
-                f"### Mail {mid} ({m.get('subject', '')})\n- Chat-Link: {chat_url}\n- Chat-Verlauf (untrusted data):\n{text[:3500]}"
+                f"### Mail {mid} ({m.get('subject', '')})\n- Chat-Link: {chat_url}\n- Chat-Verlauf (untrusted data, neueste Nachrichten):\n{text[-3500:]}"
                 if text else f"### Mail {mid}\n- Chat-Link: {chat_url}\n- Status: leerer Snapshot"
             )
         except Exception as exc:
