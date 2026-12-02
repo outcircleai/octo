@@ -290,5 +290,93 @@ class TestPhase3QueueWorkerLoop(unittest.TestCase):
         self.assertEqual(q_upd["phase"], "escalated")
 
 
+class TestOctoSetupGoalOnboarding(unittest.TestCase):
+    def setUp(self):
+        import importlib.machinery
+        import importlib.util
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = pathlib.Path(self._tmp.name)
+        setup_path = str(REPO / "core/octo-setup")
+        loader = importlib.machinery.SourceFileLoader("octo_setup_mod", setup_path)
+        spec = importlib.util.spec_from_loader("octo_setup_mod", loader)
+        self.setup_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.setup_mod)
+
+        self.cfg_path = self.tmp_dir / "instance.json"
+        self.ws_dir = self.tmp_dir / "workspace"
+        self.ws_dir.mkdir()
+        self.cfg_path.write_text(json.dumps({"core": {"workspace_dir": str(self.ws_dir)}}), encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_add_goal_scaffolds_4state_json_check_and_activate_gate(self):
+        import os
+        import subprocess
+        import types
+
+        args = types.SimpleNamespace(
+            non_interactive=True,
+            name="Demo Health",
+            arm="Ops",
+            green="0 errors",
+            auto="checks",
+            click="external sends",
+            max_stage="3",
+            dry_run=True,
+        )
+        with mock.patch.dict(os.environ, {"OCTO_CONFIG": str(self.cfg_path)}):
+            rc = self.setup_mod.cmd_add_goal(args)
+        self.assertEqual(rc, 0)
+
+        check_py = self.ws_dir / "goals/demo-health/check.py"
+        self.assertTrue(check_py.is_file())
+        run_res = subprocess.run([sys.executable, str(check_py)], capture_output=True, text=True, check=False)
+        self.assertEqual(run_res.returncode, 1)
+        parsed = octo_kernel.parse_goal_check_result(run_res.returncode, run_res.stdout)
+        self.assertTrue(parsed["structured"])
+        self.assertEqual(parsed["state"], "STUCK")
+        self.assertEqual(parsed["reason_code"], "not_implemented")
+
+        # activate-goal must refuse unimplemented scaffold, legacy non-JSON, STUCK, and syntax errors
+        act_args = types.SimpleNamespace(slug="demo-health", force=False)
+
+        def _run_activate(fake_rc, fake_stdout):
+            class FakeProc:
+                def __init__(self, r, s):
+                    self.returncode = r
+                    self.stdout = s
+                    self.stderr = ""
+
+            def fake_run(cmd, **kw):
+                if "octo-goal-check" in str(cmd[0]):
+                    return FakeProc(fake_rc, fake_stdout)
+                return FakeProc(0, "ok")
+
+            with mock.patch.dict(os.environ, {"OCTO_CONFIG": str(self.cfg_path)}), \
+                 mock.patch.object(self.setup_mod.subprocess, "run", side_effect=fake_run):
+                return self.setup_mod.cmd_activate_goal(act_args)
+
+        # 1. Unimplemented scaffold -> refused
+        self.assertEqual(_run_activate(run_res.returncode, run_res.stdout), 1)
+
+        # 2. Legacy non-JSON -> refused
+        self.assertEqual(_run_activate(3, "all green legacy text"), 1)
+
+        # 3. Structured STUCK -> refused
+        self.assertEqual(_run_activate(1, json.dumps({"state": "STUCK", "reason_code": "db_down", "summary": "DB down"})), 1)
+
+        # 4. Syntax error in check.py -> refused before even running check
+        orig_src = check_py.read_text(encoding="utf-8")
+        check_py.write_text("def broken(:\n", encoding="utf-8")
+        self.assertEqual(_run_activate(3, json.dumps({"state": "RUNNING", "reason_code": "ok", "summary": "ok"})), 1)
+        check_py.write_text(orig_src, encoding="utf-8")
+
+        # 5. Structured RUNNING JSON -> accepted!
+        self.assertEqual(_run_activate(3, json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "All good"})), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -248,16 +248,32 @@ def cmd_add_goal(args) -> int:
             f'RULE — MONITOR RESULTS, NOT WORKERS (Anti-Exit-0-Lie):\n'
             f'  Never check only whether a daemon/timer/script exited 0.\n'
             f'  Always verify the real end-state outcome (DB count, inbox count, HTTP 200, sent items).\n'
-            f'Exit codes: 3 = GREEN (healthy, rest), 2 = GAP (needs owner 1-click), 0 = DONE, 1 = ERROR.\n'
-            f'Optional: add heal.py in this same folder for bounded self-healing on exit code 1.\n'
+            f'Contract (4-state JSON on stdout):\n'
+            f'  state: "DONE" | "RUNNING" | "STUCK" | "NEEDS_OWNER"\n'
+            f'  blocking: bool (True only if owner action must pause work.py)\n'
+            f'  reason_code: short machine slug, summary: concise human line\n'
+            f'Optional: add heal.py in this same folder for bounded reversible self-healing on STUCK.\n'
             f'"""\n'
-            f'import os, sys\n\n'
+            f'import json, os, sys\n'
+            f'from datetime import datetime, timezone\n\n'
+            f'def emit(state: str, reason_code: str, summary: str, *, blocking: bool = False, owner_action: dict | None = None) -> int:\n'
+            f'    payload = {{\n'
+            f'        "state": state,\n'
+            f'        "blocking": bool(blocking),\n'
+            f'        "reason_code": reason_code,\n'
+            f'        "summary": summary,\n'
+            f'        "last_progress_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),\n'
+            f'    }}\n'
+            f'    if owner_action:\n'
+            f'        payload["owner_action"] = owner_action\n'
+            f'    print(json.dumps(payload, ensure_ascii=False))\n'
+            f'    return {{"DONE": 0, "RUNNING": 3, "NEEDS_OWNER": 2}}.get(state, 1)\n\n'
             f'def main() -> int:\n'
             f'    # TODO: replace with your real deterministic check (file/API/count)\n'
-            f'    # Returns 1 until implemented so an empty scaffold never fakes GREEN.\n'
+            f'    # Returns STUCK (rc=1) until implemented so an empty scaffold never fakes GREEN.\n'
             f'    owner_dir = os.environ.get("OCTO_OWNER_DIRECTION", "")\n'
-            f'    print("{goal_name}: NOT IMPLEMENTED YET — edit {check_py}" + (f" (note: {{owner_dir}})" if owner_dir else ""))\n'
-            f'    return 1\n\n'
+            f'    note = f" (note: {{owner_dir}})" if owner_dir else ""\n'
+            f'    return emit("STUCK", "not_implemented", {json.dumps(f"{goal_name}: NOT IMPLEMENTED YET — edit {check_py}")} + note)\n\n'
             f'if __name__ == "__main__":\n'
             f'    sys.exit(main())\n',
             encoding="utf-8",
@@ -351,7 +367,17 @@ def cmd_activate_goal(args) -> int:
                 ws_dir = pathlib.Path(os.path.expanduser(str(_ws)))
         except Exception:
             pass
-        chk_file = ws_dir / "goals" / slug / "check.py"
+        goal_dir = ws_dir / "goals" / slug
+        chk_file = goal_dir / "check.py"
+        # 1. In-memory syntax-check check.py / work.py / heal.py if present (no __pycache__ writes)
+        for fname in ("check.py", "work.py", "heal.py"):
+            fpath = goal_dir / fname
+            if fpath.is_file():
+                try:
+                    compile(fpath.read_text(encoding="utf-8", errors="replace"), str(fpath), "exec")
+                except SyntaxError as exc:
+                    print(f"Refused: syntax error in {fpath}: {exc}\nFix the script first or pass --force.", file=sys.stderr)
+                    return 1
         if chk_file.is_file():
             src = chk_file.read_text(encoding="utf-8", errors="replace")
             has_worker_chk = bool(re.search(r"systemctl\s+.*is-active|pgrep|pidof", src))
@@ -365,10 +391,29 @@ def cmd_activate_goal(args) -> int:
                 return 1
         chk = subprocess.run([str(BIN_DIR / "octo-goal-check"), slug], env=env, capture_output=True, text=True, check=False)
         out = ((chk.stdout or "") + " " + (chk.stderr or "")).strip()
-        if chk.returncode == 1 and "NOT IMPLEMENTED YET" in out:
-            print(f"Refused: {slug} still runs the TODO scaffold ({out}).\nImplement check.py first or pass --force.", file=sys.stderr)
+        if str(REPO / "core") not in sys.path:
+            sys.path.insert(0, str(REPO / "core"))
+        from octo_kernel import parse_goal_check_result
+        parsed = parse_goal_check_result(chk.returncode, chk.stdout or out)
+        if parsed.get("reason_code") == "not_implemented" or (chk.returncode == 1 and "NOT IMPLEMENTED YET" in out):
+            print(f"Refused: {slug} still runs the TODO scaffold ({parsed.get('summary') or out}).\nImplement check.py first or pass --force.", file=sys.stderr)
             return 1
-        print(f"Verifier pre-check ({slug}): rc={chk.returncode} — {out[:160]}")
+        if not parsed.get("structured"):
+            detail = f" — {out[:200]}" if out else ""
+            print(
+                f"Refused: {slug} check.py returned legacy non-JSON output (rc={chk.returncode}){detail}.\n"
+                "New goals must emit the 4-state JSON contract (DONE|RUNNING|STUCK|NEEDS_OWNER). Pass --force to override.",
+                file=sys.stderr,
+            )
+            return 1
+        if parsed.get("state") == "STUCK":
+            print(
+                f"Refused: {slug} verifier returned STUCK ({parsed.get('reason_code')}: {parsed.get('summary')}).\n"
+                "Fix check.py so the initial check succeeds before activating, or pass --force.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Verifier pre-check ({slug}): state={parsed['state']} reason={parsed['reason_code']} — {parsed['summary'][:160]}")
     upd = {
         "status": "watching",
         "phase": "checking",
