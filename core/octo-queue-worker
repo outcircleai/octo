@@ -250,7 +250,12 @@ def autonomy_key_for_card(m: dict) -> str:
 
 
 def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_situation: bool = False, verifier_only: bool = False) -> dict:
-    """Rule-based autonomy audit tracker powered by octo_kernel (no artificial 5/5 stage promotions)."""
+    """Rule-based autonomy tracker powered by octo_kernel.
+
+    Tracks clean streaks, resets on human corrections, and offers a single
+    explicit 1-click On-the-Loop (`learn_rule`) card once a reversible job
+    reaches `ROUTINE_TARGET` clean approvals (when `JOB_MAX_STAGE[job_key] >= 3`).
+    """
     if verifier_only:
         ev = "verifier_green"
     elif is_new_situation and approved:
@@ -260,12 +265,50 @@ def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_s
     else:
         ev = "human_corrected"
 
+    max_st = int(JOB_MAX_STAGE.get(job_key, 2))
+    should_offer = False
     with octo_kernel.StateFileLock(OCTO_HOME / "state.lock"):
         state = load_json(AUTONOMY_FILE, {})
-        entry, _, _ = octo_kernel.update_autonomy_state(state, job_key, ev)
+        entry, _, _ = octo_kernel.update_autonomy_state(
+            state, job_key, ev, max_stage=max_st, routine_target=ROUTINE_TARGET,
+        )
+        if entry.get("eligible_for_autopilot") and not entry.get("autopilot_proposed"):
+            entry["autopilot_proposed"] = now_iso()
+            state[job_key] = entry
+            should_offer = True
         save_json(AUTONOMY_FILE, state)
     tafel("set", "system/autonomy", json.dumps(state, ensure_ascii=False))
     LEDGER.append_event("autonomy_update", {"job_key": job_key, "event": ev, "mode": entry.get("mode", "one_click")})
+    if should_offer:
+        offer_id = f"autopilot-offer-{job_key}"
+        streak = int(entry.get("clean_streak") or ROUTINE_TARGET)
+        post_board_card(offer_id, {
+            "arm": "System", "job_key": job_key,
+            "thema": f"On-the-Loop vorschlagen: {job_key} ({streak}/{ROUTINE_TARGET} ohne Korrektur)",
+            "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "autonomy-promotion",
+            "karte": {
+                "typ": "text",
+                "text": (
+                    f"**Job:** `{job_key}`\n"
+                    f"**Nachweis:** {streak}× in Folge fehlerfrei bestätigt (0 Korrekturen).\n"
+                    f"**Vorschlag:** Reversible Routine-Schritte künftig **On-the-Loop** automatisch ausführen.\n\n"
+                    "**Harte Grenze bleibt:** Externe Nachrichten, Postings, Zahlungen & Löschen bleiben **immer 1-Klick**."
+                ),
+                "knoepfe": ["ja", "nein"],
+                "button_labels": {"ja": "✓ On-the-Loop aktivieren", "nein": "In-the-Loop bleiben"},
+                "warum": f"{streak}/{ROUTINE_TARGET} fehlerfreie Freigaben für reversiblen Routine-Job",
+                "haengt_daran": f"Speichert explizite Regel für `{job_key}` (ab sofort aktiv)",
+                "button_actions": {
+                    "ja": {
+                        "type": "learn_rule",
+                        "job": job_key,
+                        "when": f"Reversible Routine-Aktion in {job_key}",
+                        "then": f"Nach {streak}/{ROUTINE_TARGET} fehlerfreien Freigaben On-the-Loop automatisch ausführen (external/destructive bleiben 1-Klick)",
+                    },
+                    "nein": {"type": "dismiss"},
+                },
+            },
+        }, allow_alarm=False)
     return entry
 
 
@@ -1262,32 +1305,34 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                     rw = subprocess.run(argv_w, shell=False, env=dict(ENV), capture_output=True, text=True, timeout=90, check=False)
                     rc_w = rw.returncode
                     out_w = ((rw.stdout or "") + "\n" + (rw.stderr or "")).strip()
-                    sum_w = ([ln.strip() for ln in out_w.splitlines() if ln.strip()] or [f"rc={rc_w}"])[0][:220]
+                    chk_w = octo_kernel.parse_goal_check_result(rc_w, out_w)
+                    sum_w = chk_w["summary"]
+                    state_w = chk_w["state"]
                 except Exception as exc:
-                    rc_w, sum_w = 1, f"recheck_err:{str(exc)[:100]}"
+                    rc_w, sum_w, state_w = 1, f"recheck_err:{str(exc)[:100]}", "STUCK"
                 stagnant_w = False
                 max_stag_w = float(q.get("max_stagnant_hours") or 0)
-                if rc_w == 3 and max_stag_w > 0 and sum_w.strip() == str(q.get("last_outcome_sig") or "").strip():
+                if state_w == "RUNNING" and max_stag_w > 0 and sum_w.strip() == str(q.get("last_outcome_sig") or "").strip():
                     try:
                         dt_chg_w = datetime.fromisoformat(str(q.get("last_outcome_changed_at") or q.get("created_at") or now).replace("Z", "+00:00"))
                         if (datetime.now(timezone.utc) - dt_chg_w).total_seconds() / 3600.0 >= max_stag_w:
                             stagnant_w = True
                     except Exception:
                         pass
-                if rc_w in (0, 3) and work_errs_live == 0 and not stagnant_w and w_rc_w != 4:
+                if state_w in ("DONE", "RUNNING") and work_errs_live == 0 and not stagnant_w and w_rc_w != 4:
                     if esc_id:
                         tafel("update", f"meldungen/{esc_id}", json.dumps({
                             "status": "erledigt", "ergebnis": "auto_resolved", "erledigt_zeit": now,
                             "applied": True, "applied_at": now, "applied_result": "auto_resolved_by_verifier",
                             "notiz": f"Automatisch behoben: {sum_w}",
                         }, ensure_ascii=False))
-                    new_phase = "done" if rc_w == 0 else "idle_green"
-                    new_status = "done" if rc_w == 0 else "watching"
+                    new_phase = "done" if state_w == "DONE" else "idle_green"
+                    new_status = "done" if state_w == "DONE" else "watching"
                     upd_w = _with_trace(new_phase, f"Automatisch grün: {sum_w}", {
                         "status": new_status, "consecutive_errors": 0, "async_heal_waits": 0,
                         "escalation_card_id": "", "last_checked_at": now, "next_check_at": next_green_ts,
-                        "last_rc": rc_w, "last_summary": sum_w[:240],
-                        **({"done_at": now} if rc_w == 0 else {}),
+                        "last_rc": 0 if state_w == "DONE" else 3, "last_state": state_w, "last_summary": sum_w[:240],
+                        **({"done_at": now} if state_w == "DONE" else {}),
                     })
                     tafel("update", f"queue/{qid}", json.dumps(upd_w, ensure_ascii=False))
                     LEDGER.append_event("goal_auto_resolved", {"goal_id": qid, "rc": rc_w, "summary": sum_w[:160]})
@@ -1406,22 +1451,31 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
             return 1, f"check_cmd failed: {exc}"
 
     rc, out_full = _run_verifier()
-    lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
-    summary = (lines[0] if lines else f"rc={rc}")[:220]
+    chk = octo_kernel.parse_goal_check_result(rc, out_full)
+    summary = chk["summary"]
     adaptive = bool(q.get("adaptive_cadence", True))
 
-    # Policy-gated autonomous Self-Heal on rc == 1 (internal remediation only, zero external comms;
-    # still gated by emergency_stop + idempotency ledger via action_class="self_heal").
+    today_utc = now[:10]
+    heals_today = int(q.get("heals_today") or 0) if str(q.get("heal_day") or "") == today_utc else 0
+    max_heals_per_day = max(1, int(q.get("max_heals_per_day") or 2))
+    heal_note = ""
+    heal_py = _find_goal_script("heal.py")
+
+    # Policy-gated autonomous Self-Heal on STUCK (internal remediation only, zero external comms;
+    # bounded by BOTH consecutive max_retries AND daily max_heals_per_day to stop flapping loops).
     # heal.py exit codes: 0 = fixed synchronously (re-verify now), 4 = async processor active/triggered
     # (bounded wait in `working` phase, no premature red alarm), other = failure.
-    if rc == 1:
+    if chk["state"] == "STUCK":
         errs_now = int(q.get("consecutive_errors") or 0) + 1
         async_waits = int(q.get("async_heal_waits") or 0)
         max_async_waits = max(1, int(q.get("max_async_heal_waits") or 3))
-        heal_py = _find_goal_script("heal.py")
-        if not work_failed_msg and heal_py.is_file() and errs_now <= max_retries:
+        if not work_failed_msg and heal_py.is_file() and errs_now <= max_retries and heals_today < max_heals_per_day:
             heal_env = {**run_env, "OCTO_LAST_ERROR": out_full[-1000:], "OCTO_LAST_RC": str(rc)}
+            heal_ran = False
+            next_heal = heals_today + 1
             def _do_heal() -> str:
+                nonlocal heal_ran
+                heal_ran = True
                 hr = subprocess.run([sys.executable, str(heal_py)], shell=False, env=heal_env, capture_output=True, text=True, timeout=120, check=False)
                 out_h = ((hr.stdout or "") + " " + (hr.stderr or "")).strip()[:160]
                 if hr.returncode == 0:
@@ -1431,19 +1485,23 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 raise RuntimeError(f"heal.py rc={hr.returncode}: {out_h[:140]}")
             try:
                 hst, hout = octo_kernel.execute_effect(
-                    LEDGER, job_key, "self_heal", f"heal:{qid}:{prev_iter}:{errs_now}:{async_waits}",
+                    LEDGER, job_key, "self_heal", f"heal:{qid}:{today_utc}:{next_heal}:{prev_iter}:{errs_now}:{async_waits}",
                     load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, _do_heal,
                     scope=arm.lower(), owner_approved=False, meta={"goal_id": qid},
                 )
+                if hst == "EXECUTED" or heal_ran:
+                    heals_today = next_heal
+                heal_note = f"{hst}: {str(hout)[:110]}"
                 prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal({hst}): {str(hout)[:110]}"}])[-19:]
-                log_feedback(f"GOAL SELF-HEAL [{qid}] {hst} -> {str(hout)[:140]}")
+                log_feedback(f"GOAL SELF-HEAL [{qid}] {hst} ({heals_today}/{max_heals_per_day}) -> {str(hout)[:140]}")
                 if hst == "EXECUTED" and str(hout).startswith("ASYNC:"):
                     detail = str(hout).removeprefix("ASYNC:").strip()[:160]
                     wait_min = min(25, every_min)
                     wait_ts = (datetime.now(timezone.utc) + timedelta(minutes=wait_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
                     tafel("update", f"queue/{qid}", json.dumps(_with_trace("working", f"Auto-Repair läuft ({async_waits + 1}/{max_async_waits}): {detail}", {
                         "status": "watching", "consecutive_errors": 0, "async_heal_waits": async_waits + 1,
-                        "last_checked_at": now, "next_check_at": wait_ts, "last_rc": 4,
+                        "heal_day": today_utc, "heals_today": heals_today,
+                        "last_checked_at": now, "next_check_at": wait_ts, "last_rc": 4, "last_state": "STUCK",
                         "last_summary": f"Auto-Repair läuft ({async_waits + 1}/{max_async_waits}): {detail}"[:240],
                         **work_updates,
                     }), ensure_ascii=False))
@@ -1451,14 +1509,17 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                     return True
                 if hst == "EXECUTED":
                     rc, out_full = _run_verifier()
-                    lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
-                    summary = (lines[0] if lines else f"rc={rc}")[:220]
+                    chk = octo_kernel.parse_goal_check_result(rc, out_full)
+                    summary = chk["summary"]
             except Exception as exc:
+                if heal_ran:
+                    heals_today = next_heal
+                heal_note = f"err: {str(exc)[:110]}"
                 prev_trace = (prev_trace + [{"ts": now, "phase": "healing", "msg": f"heal.py error: {exc}"[:140]}])[-19:]
                 log_feedback(f"GOAL SELF-HEAL ERR [{qid}]: {exc}")
 
-    # Policy-gated autonomous work.py on rc == 2 (skip if scheduled work.py already ran in this tick)
-    if rc == 2 and not work_updates:
+    # Policy-gated autonomous work.py on NEEDS_OWNER (skip if scheduled work.py already ran in this tick)
+    if chk["state"] == "NEEDS_OWNER" and not work_updates:
         if work_py.is_file():
             work_env = {**run_env, "OCTO_LAST_OUTPUT": out_full[-1000:], "OCTO_GOAL_ID": qid, "OCTO_GOAL_JOB_KEY": job_key}
             def _do_work() -> str:
@@ -1481,26 +1542,46 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                     wait_ts = (datetime.now(timezone.utc) + timedelta(minutes=min(25, every_min))).strftime("%Y-%m-%dT%H:%M:%SZ")
                     tafel("update", f"queue/{qid}", json.dumps(_with_trace("working", f"Arbeitet: {detail}", {
                         "status": "watching", "last_checked_at": now, "next_check_at": wait_ts,
-                        "last_rc": 4, "last_summary": f"Arbeitet: {detail}"[:240], **work_updates,
+                        "last_rc": 4, "last_state": "RUNNING", "last_summary": f"Arbeitet: {detail}"[:240], **work_updates,
                     }), ensure_ascii=False))
                     return True
                 if wst == "EXECUTED":
                     rc, out_full = _run_verifier()
-                    lines = [ln.strip() for ln in out_full.splitlines() if ln.strip()]
-                    summary = (lines[0] if lines else f"rc={rc}")[:220]
+                    chk = octo_kernel.parse_goal_check_result(rc, out_full)
+                    summary = chk["summary"]
             except Exception as exc:
                 prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work.py error: {exc}"[:140]}])[-19:]
-                log_feedback(f"GOAL WORK ERR [{qid}] (rc=2): {exc}")
+                log_feedback(f"GOAL WORK ERR [{qid}] (needs_owner): {exc}")
 
-    if work_failed_msg and rc in (0, 3):
+    if work_failed_msg and chk["state"] in ("DONE", "RUNNING"):
+        chk = {
+            **chk, "state": "STUCK", "blocking": False,
+            "reason_code": "work_failed", "summary": work_failed_msg[:220],
+        }
         rc = 1
         summary = work_failed_msg[:220]
         out_full = work_failed_msg
 
-    if rc == 0:
+    def _auto_resolve_open_card(reason_msg: str) -> None:
+        old_esc = str(q.get("escalation_card_id") or "")
+        if not old_esc:
+            return
+        old_card = meld_by_id.get(old_esc)
+        if not isinstance(old_card, dict) or old_card.get("status") != "offen":
+            return
+        tafel("update", f"meldungen/{old_esc}", json.dumps({
+            "status": "erledigt", "ergebnis": "auto_resolved", "erledigt_zeit": now,
+            "applied": True, "applied_at": now, "applied_result": "auto_resolved_by_verifier",
+            "notiz": f"Automatisch erledigt: {reason_msg[:180]}",
+        }, ensure_ascii=False))
+
+    if chk["state"] == "DONE":
+        _auto_resolve_open_card(summary)
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("done", summary, {
-            "status": "done", "done_at": now, "last_checked_at": now, "last_rc": 0, "last_summary": summary,
-            "consecutive_errors": 0, "async_heal_waits": 0, **work_updates,
+            "status": "done", "done_at": now, "last_checked_at": now, "last_rc": 0, "last_state": "DONE",
+            "last_summary": summary, "escalation_card_id": "", "last_reason_code": chk["reason_code"],
+            "consecutive_errors": 0, "async_heal_waits": 0, "heal_day": today_utc, "heals_today": heals_today,
+            **work_updates,
         }), ensure_ascii=False))
         append_golden({"ts": now, "kind": "goal_done", "job_key": job_key, "goal_id": qid, "summary": summary, "ok": True})
         update_autonomy(job_key, approved=True, has_correction=False, verifier_only=True)
@@ -1511,13 +1592,14 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         log_feedback(f"GOAL DONE [{qid}] -> {summary}")
         return True
 
-    if rc == 3:
+    sig_changed_at = str(chk.get("last_progress_at") or q.get("last_outcome_changed_at") or q.get("created_at") or now)
+    cur_sig = summary.strip()
+    stagnant_triggered = False
+    if chk["state"] == "RUNNING":
         # Anti-Exit-0-Lie Guard: if a throughput goal sets max_stagnant_hours > 0 and its
-        # real outcome summary has not changed for > max_stagnant_hours, escalate to rc=2!
+        # real outcome summary has not changed for > max_stagnant_hours, escalate immediately as STUCK!
         max_stag_h = float(q.get("max_stagnant_hours") or 0)
         prev_sig = str(q.get("last_outcome_sig") or "")
-        sig_changed_at = str(q.get("last_outcome_changed_at") or q.get("created_at") or now)
-        cur_sig = summary.strip()
         if cur_sig != prev_sig:
             sig_changed_at = now
         elif max_stag_h > 0:
@@ -1525,17 +1607,24 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 dt_chg = datetime.fromisoformat(sig_changed_at.replace("Z", "+00:00"))
                 stag_h = (datetime.now(timezone.utc) - dt_chg).total_seconds() / 3600.0
                 if stag_h >= max_stag_h:
+                    stagnant_triggered = True
+                    chk = {
+                        **chk, "state": "NEEDS_OWNER", "blocking": True, "reason_code": "stagnant_outcome",
+                        "summary": f"Stillstand ({stag_h:.0f}h unverändert): {summary}"[:220],
+                        "last_progress_at": sig_changed_at,
+                    }
                     rc = 2
                     out_full = (
                         f"STILLSTAND (Anti-Exit-0-Lie Guard): Outcome seit {stag_h:.0f}h unverändert "
-                        f"(Limit {max_stag_h:.0f}h) obwohl Verifier rc=3 meldet:\n{summary}\n\n"
+                        f"(Limit {max_stag_h:.0f}h) obwohl Verifier RUNNING meldet:\n{summary}\n\n"
                         "Prüfe den echten Output (nicht nur ob der Worker lief)."
                     )
-                    summary = f"Stillstand ({stag_h:.0f}h unverändert): {summary}"[:220]
+                    summary = chk["summary"]
             except Exception:
                 pass
 
-    if rc == 3:
+    if chk["state"] == "RUNNING":
+        _auto_resolve_open_card(summary)
         clean_runs = int(q.get("clean_runs") or 0) + 1
         if clean_runs % golden_every == 0:
             append_golden({"ts": now, "kind": "goal_golden_check", "job_key": job_key, "goal_id": qid, "clean_runs": clean_runs, "summary": summary, "ok": True})
@@ -1544,8 +1633,11 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         rest_ts = (datetime.now(timezone.utc) + timedelta(minutes=rest_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("idle_green", summary, {
             "status": "watching", "clean_runs": clean_runs, "consecutive_errors": 0, "async_heal_waits": 0,
-            "last_checked_at": now, "next_check_at": rest_ts, "last_rc": 3, "last_summary": summary[:240],
-            "last_outcome_sig": cur_sig[:240], "last_outcome_changed_at": sig_changed_at, **work_updates,
+            "escalation_card_id": "", "last_reason_code": chk["reason_code"],
+            "heal_day": today_utc, "heals_today": heals_today,
+            "last_checked_at": now, "next_check_at": rest_ts, "last_rc": 3, "last_state": "RUNNING",
+            "last_summary": summary[:240], "last_outcome_sig": cur_sig[:240],
+            "last_outcome_changed_at": sig_changed_at, **work_updates,
         }), ensure_ascii=False))
         log_feedback(f"GOAL TICK [{qid}] clean={clean_runs} -> {summary}")
         return True
@@ -1565,80 +1657,151 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         t_rc, _, _ = tafel("set", f"meldungen/{esc_id}", json.dumps(card_obj, ensure_ascii=False))
         return t_rc == 0
 
-    if rc == 2:
+    if chk["state"] == "NEEDS_OWNER":
         esc_id = f"goal-ask-{qid}"
-        posted = _post_goal_card_safe(esc_id, {
-            "arm": arm, "job_key": job_key, "thema": f"Entscheidung nötig: {goal_txt[:65]}",
-            "status": "offen", "braucht": "klick", "erstellt": now, "quelle": "goal-loop",
-            "karte": {
-                "typ": "text",
-                "text": f"Ziel: {goal_txt}\n\nAktueller Stand:\n{out_full[-1000:]}\n\nNach deinem Klick läuft das Ziel automatisch weiter (Skip pausiert 4h).",
-                "knoepfe": ["ok", "skip"], "warum": "Einmalige Freigabe oder Hinweis für den nächsten Schritt nötig",
-                "haengt_daran": f"Setzt Ziel {qid} danach selbstständig fort",
-                "button_actions": {
-                    "ok": {"type": "resume_goal", "goal_id": qid},
-                    "skip": {"type": "dismiss"},
-                },
-            },
-        }, allow_alarm=False)
-        if not posted:
-            # P0 fallback: never trap owner in a silent infinite gate_blocked loop!
+        is_blocking = bool(chk["blocking"])
+        md_body = octo_kernel.format_goal_escalation_md(
+            goal_txt=goal_txt, state="NEEDS_OWNER", blocking=is_blocking,
+            reason_code=chk["reason_code"], summary=summary, detail=out_full[-1000:],
+            last_progress_at=sig_changed_at, heals_today=heals_today,
+            max_heals_per_day=max_heals_per_day, owner_action=chk.get("owner_action"),
+        )
+        # Idempotent non-blocking card + snooze/ack suppression so dismissed cards don't spam the owner!
+        existing_card = meld_by_id.get(esc_id) if isinstance(meld_by_id.get(esc_id), dict) else None
+        same_reason = str(q.get("last_reason_code") or "") == chk["reason_code"]
+        existing_open = (
+            not is_blocking
+            and existing_card is not None
+            and existing_card.get("status") == "offen"
+            and same_reason
+        )
+        ack_until = str(q.get("nonblocking_ack_until") or "")
+        ack_reason = str(q.get("nonblocking_ack_reason") or "")
+        if (
+            not is_blocking
+            and not existing_open
+            and existing_card is not None
+            and existing_card.get("status") == "erledigt"
+            and str(existing_card.get("ergebnis") or "").lower() != "auto_resolved"
+            and same_reason
+        ):
+            dec_nb = str(existing_card.get("ergebnis") or "ok").lower()
+            snooze_min = 240 if dec_nb in REJECT_CHOICES else 1440
+            base_ts = str(existing_card.get("erledigt_zeit") or now)
+            try:
+                base_dt = datetime.fromisoformat(base_ts.replace("Z", "+00:00"))
+            except ValueError:
+                base_dt = datetime.now(timezone.utc)
+            cand_until = (base_dt + timedelta(minutes=snooze_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if cand_until > ack_until or ack_reason != chk["reason_code"]:
+                ack_until = cand_until
+                ack_reason = chk["reason_code"]
+        suppressed_by_ack = (
+            not is_blocking
+            and bool(ack_until)
+            and ack_reason == chk["reason_code"]
+            and now < ack_until
+        )
+        if existing_open or suppressed_by_ack:
+            posted = existing_open
+        else:
+            thema_prefix = "Entscheidung nötig" if is_blocking else "Hinweis (läuft weiter)"
             posted = _post_goal_card_safe(esc_id, {
-                "arm": arm, "job_key": job_key, "thema": f"Prüfung nötig (Gate-Fallback): {goal_txt[:55]}",
+                "arm": arm, "job_key": job_key, "thema": f"{thema_prefix}: {goal_txt[:60]}",
                 "status": "offen", "braucht": "klick", "erstellt": now, "quelle": "goal-loop",
                 "karte": {
-                    "typ": "text",
-                    "text": f"Ziel: {goal_txt}\n\nDie reguläre Karte wurde vom Quality-Gate blockiert. Rohstatus:\n{summary}\n\nOK = neu prüfen (Skip = 4h pausieren).",
-                    "knoepfe": ["ok", "skip"], "warum": "Fallback-Alarm gegen stilles Gate-Blocking",
-                    "haengt_daran": f"Verhindert Endlos-Blockade bei Ziel {qid}",
+                    "typ": "text", "text": md_body, "knoepfe": ["ok", "skip"],
+                    "warum": "Einmalige Freigabe oder Hinweis für den nächsten Schritt nötig" if is_blocking else "Hinweis für Owner (Ziel arbeitet im Hintergrund weiter)",
+                    "haengt_daran": f"Setzt Ziel {qid} danach selbstständig fort" if is_blocking else f"Hakt Hinweis ab; Ziel {qid} läuft ohnehin weiter",
                     "button_actions": {
-                        "ok": {"type": "resume_goal", "goal_id": qid},
+                        "ok": {"type": "resume_goal", "goal_id": qid} if is_blocking else {"type": "dismiss"},
                         "skip": {"type": "dismiss"},
                     },
                 },
-            }, allow_alarm=True)
-        tafel("update", f"queue/{qid}", json.dumps(_with_trace("needs_owner" if posted else "gate_blocked", summary, {
-            "status": "waiting_for_owner" if posted else "watching",
+            }, allow_alarm=False)
+            if not posted:
+                # P0 fallback: never trap owner in a silent infinite gate_blocked loop!
+                posted = _post_goal_card_safe(esc_id, {
+                    "arm": arm, "job_key": job_key, "thema": f"Prüfung nötig (Gate-Fallback): {goal_txt[:55]}",
+                    "status": "offen", "braucht": "klick", "erstellt": now, "quelle": "goal-loop",
+                    "karte": {
+                        "typ": "text", "text": md_body, "knoepfe": ["ok", "skip"],
+                        "warum": "Fallback-Alarm gegen stilles Gate-Blocking",
+                        "haengt_daran": f"Verhindert Endlos-Blockade bei Ziel {qid}",
+                        "button_actions": {
+                            "ok": {"type": "resume_goal", "goal_id": qid} if is_blocking else {"type": "dismiss"},
+                            "skip": {"type": "dismiss"},
+                        },
+                    },
+                }, allow_alarm=True)
+
+        if is_blocking:
+            new_phase = "needs_owner" if posted else "gate_blocked"
+            new_status = "waiting_for_owner" if posted else "watching"
+        else:
+            new_phase = "needs_owner_nonblocking" if (posted or suppressed_by_ack) else "gate_blocked"
+            new_status = "watching"
+        tafel("update", f"queue/{qid}", json.dumps(_with_trace(new_phase, summary, {
+            "status": new_status,
             "escalation_card_id": esc_id if posted else "",
             "last_checked_at": now, "next_check_at": next_ts, "last_rc": 2,
-            "last_summary": (summary if posted else f"Karte vom Quality-Gate geblockt (prüfen): {summary}")[:240],
+            "last_state": "NEEDS_OWNER", "last_reason_code": chk["reason_code"],
+            "nonblocking_ack_until": ack_until if not is_blocking else "",
+            "nonblocking_ack_reason": ack_reason if not is_blocking else "",
+            "heal_day": today_utc, "heals_today": heals_today,
+            "last_summary": (summary if (posted or suppressed_by_ack) else f"Karte vom Quality-Gate geblockt (prüfen): {summary}")[:240],
             **work_updates,
         }), ensure_ascii=False))
-        log_feedback(f"GOAL NEEDS OWNER [{qid}] -> {esc_id} (posted={posted})")
+        log_feedback(f"GOAL NEEDS OWNER [{qid}] blocking={is_blocking} -> {esc_id} (posted={posted}, suppressed={suppressed_by_ack})")
         return True
 
     errs = int(q.get("consecutive_errors") or 0) + 1
-    if not work_failed_msg and errs <= max_retries:
+    heal_budget_left = (not heal_py.is_file()) or (heals_today < max_heals_per_day)
+    if not work_failed_msg and not stagnant_triggered and errs <= max_retries and heal_budget_left:
         retry_ts = (datetime.now(timezone.utc) + timedelta(minutes=min(15, every_min))).strftime("%Y-%m-%dT%H:%M:%SZ")
         tafel("update", f"queue/{qid}", json.dumps(_with_trace("retrying", f"Retry {errs}/{max_retries}: {summary}", {
             "status": "watching", "consecutive_errors": errs, "last_checked_at": now,
-            "next_check_at": retry_ts, "last_rc": rc, "last_summary": f"Retry {errs}/{max_retries}: {summary}"[:240],
+            "next_check_at": retry_ts, "last_rc": rc, "last_state": "STUCK",
+            "last_reason_code": chk["reason_code"], "heal_day": today_utc, "heals_today": heals_today,
+            "last_summary": f"Retry {errs}/{max_retries}: {summary}"[:240],
             **work_updates,
         }), ensure_ascii=False))
-        log_feedback(f"GOAL RETRY [{qid}] {errs}/{max_retries} -> {summary}")
+        log_feedback(f"GOAL RETRY [{qid}] {errs}/{max_retries} (heals={heals_today}/{max_heals_per_day}) -> {summary}")
         return True
 
     esc_id = f"goal-ask-{qid}"
     update_autonomy(job_key, approved=False, has_correction=True)
     esc_recheck_ts = (datetime.now(timezone.utc) + timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    esc_md = octo_kernel.format_goal_escalation_md(
+        goal_txt=goal_txt, state="STUCK", blocking=True,
+        reason_code=chk["reason_code"], summary=summary, detail=out_full[-1000:],
+        last_progress_at=sig_changed_at, heals_today=heals_today,
+        max_heals_per_day=max_heals_per_day, heal_note=heal_note,
+        owner_action=chk.get("owner_action"),
+    )
     posted = _post_goal_card_safe(esc_id, {
-        "arm": arm, "job_key": job_key, "thema": f"Ziel klemmt nach {max_retries}× Prüfung: {goal_txt[:55]}",
+        "arm": arm, "job_key": job_key, "thema": f"🔴 Ziel klemmt ({heals_today}/{max_heals_per_day} Heals): {goal_txt[:50]}",
         "status": "offen", "braucht": "klick", "erstellt": now, "quelle": "goal-loop",
         "karte": {
-            "typ": "text",
-            "text": f"Ziel: {goal_txt}\n\nCheck & Auto-Repair scheiterten {errs}× (rc={rc}):\n{out_full[-1000:]}\n\nOK = sofort neu prüfen & Auto-Repair starten (Skip = 4h pausieren). Erholt sich der Wert im Hintergrund, schließt sich diese Karte alle 15 Min automatisch.",
-            "knoepfe": ["ok", "skip"], "warum": "Wiederholter Fehler nach Auto-Repair — Übergabe an Owner",
+            "typ": "text", "text": esc_md, "knoepfe": ["ok", "skip"],
+            "warum": f"Wiederholter Fehler nach {heals_today}/{max_heals_per_day} Auto-Repair-Versuchen — Übergabe an Owner",
             "haengt_daran": f"OK prüft Ziel {qid} beim nächsten 2-Min-Takt sofort neu; Auto-Resolve läuft weiter",
+            "button_actions": {
+                "ok": {"type": "resume_goal", "goal_id": qid},
+                "skip": {"type": "dismiss"},
+            },
         },
     }, allow_alarm=True)
     tafel("update", f"queue/{qid}", json.dumps(_with_trace("escalated", f"Eskaliert: {summary}", {
         "status": "waiting_for_owner" if posted else "watching",
         "escalation_card_id": esc_id if posted else "",
         "consecutive_errors": errs, "last_checked_at": now, "next_check_at": esc_recheck_ts,
-        "last_rc": rc, "last_summary": f"Eskaliert: {summary}"[:240],
+        "last_rc": rc, "last_state": "STUCK", "last_reason_code": chk["reason_code"],
+        "heal_day": today_utc, "heals_today": heals_today,
+        "last_summary": f"Eskaliert: {summary}"[:240],
         **work_updates,
     }), ensure_ascii=False))
-    log_feedback(f"GOAL ESCALATED [{qid}] after {errs} errors -> {esc_id} (posted={posted})")
+    log_feedback(f"GOAL ESCALATED [{qid}] after {errs} errors ({heals_today}/{max_heals_per_day} heals) -> {esc_id} (posted={posted})")
     return True
 
 

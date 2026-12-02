@@ -20,6 +20,7 @@ from typing import Any, Iterable
 
 VALID_SLUG_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 VALID_ACTION_CLASSES = ("self_heal", "reversible", "external", "destructive")
+GOAL_STATES = ("DONE", "RUNNING", "STUCK", "NEEDS_OWNER")
 
 
 def now_iso() -> str:
@@ -470,11 +471,168 @@ def update_autonomy_state(
         entry["learned_rules"] = int(entry.get("learned_rules") or 0) + 1
     elif event_type == "human_approved":
         entry["human_clean"] = int(entry.get("human_clean") or 0) + 1
+        entry["clean_streak"] = int(entry.get("clean_streak") or 0) + 1
+    elif event_type == "human_corrected":
+        entry["human_corrected"] = int(entry.get("human_corrected") or 0) + 1
+        entry["clean_streak"] = 0
+        entry["last_correction_at"] = now_iso()
 
+    entry.setdefault("human_corrected", 0)
+    entry.setdefault("clean_streak", 0)
     entry["mode"] = "rule_autopilot" if int(entry.get("learned_rules") or 0) > 0 else "one_click"
+    entry["eligible_for_autopilot"] = (
+        entry["mode"] == "one_click"
+        and int(max_stage) >= 3
+        and int(entry.get("clean_streak") or 0) >= max(1, int(routine_target))
+    )
     entry["updated_at"] = now_iso()
     state[job_key] = entry
     return entry, False, False
+
+
+def parse_goal_check_result(rc: int, out_full: str) -> dict[str, Any]:
+    """Parse a goal verifier result into the canonical 4-state contract.
+
+    Supports BOTH:
+    1. Structured JSON (on the last non-empty line or full stdout) with
+       `state` in (`DONE`, `RUNNING`, `STUCK`, `NEEDS_OWNER`), optional
+       `blocking` (bool), `reason_code`, `summary`, `last_progress_at`,
+       `owner_action` (`{label, url}`).
+    2. Legacy exit codes (`0=DONE`, `3=RUNNING`, `2=NEEDS_OWNER (blocking=True)`,
+       anything else=`STUCK`).
+    """
+    raw = str(out_full or "").strip()
+    non_empty = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+
+    parsed: dict[str, Any] | None = None
+    candidates = []
+    if non_empty:
+        candidates.append(non_empty[-1])
+    if raw and raw != (non_empty[-1] if non_empty else ""):
+        candidates.append(raw)
+    for cand in candidates:
+        if not cand.startswith("{"):
+            continue
+        try:
+            obj = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and str(obj.get("state") or "").upper() in GOAL_STATES:
+            parsed = obj
+            break
+
+    if parsed is not None:
+        state = str(parsed["state"]).upper()
+        default_blocking = state == "NEEDS_OWNER"
+        blocking = bool(parsed["blocking"]) if "blocking" in parsed else default_blocking
+        if state in ("DONE", "RUNNING"):
+            blocking = False
+        reason_code = re.sub(r"[^a-zA-Z0-9._-]", "_", str(parsed.get("reason_code") or state.lower()))[:64]
+        summary = str(parsed.get("summary") or "").strip()
+        if not summary:
+            # Prefer non-JSON preamble line if present
+            text_lines = [ln for ln in non_empty if not ln.startswith("{")]
+            summary = text_lines[0] if text_lines else f"{state} ({reason_code})"
+        owner_action = parsed.get("owner_action") if isinstance(parsed.get("owner_action"), dict) else {}
+        return {
+            "state": state,
+            "blocking": blocking,
+            "reason_code": reason_code,
+            "summary": summary[:220],
+            "last_progress_at": str(parsed.get("last_progress_at") or "").strip()[:40],
+            "owner_action": {
+                "label": str(owner_action.get("label") or "").strip()[:120],
+                "url": str(owner_action.get("url") or "").strip()[:400],
+            } if owner_action else {},
+            "structured": True,
+        }
+
+    # Legacy rc fallback (100% backward compatible)
+    summary = (non_empty[0] if non_empty else f"rc={rc}")[:220]
+    if rc == 0:
+        state, blocking, reason = "DONE", False, "goal_done"
+    elif rc == 3:
+        state, blocking, reason = "RUNNING", False, "healthy"
+    elif rc == 2:
+        state, blocking, reason = "NEEDS_OWNER", True, "needs_owner"
+    else:
+        state, blocking, reason = "STUCK", False, f"rc_{rc}"
+    return {
+        "state": state,
+        "blocking": blocking,
+        "reason_code": reason,
+        "summary": summary,
+        "last_progress_at": "",
+        "owner_action": {},
+        "structured": False,
+    }
+
+
+def format_goal_escalation_md(
+    *,
+    goal_txt: str,
+    state: str,
+    blocking: bool,
+    reason_code: str,
+    summary: str,
+    detail: str = "",
+    last_progress_at: str = "",
+    heals_today: int = 0,
+    max_heals_per_day: int = 2,
+    heal_note: str = "",
+    owner_action: dict[str, Any] | None = None,
+) -> str:
+    """Render a clean, scannable Markdown escalation/owner-action card body."""
+    st = str(state or "STUCK").upper()
+    if st == "STUCK":
+        badge = f"🔴 **Klemmt** (`{reason_code or 'stuck'}`)"
+    elif blocking:
+        badge = f"🟡 **Owner-Aktion nötig (pausiert)** (`{reason_code or 'needs_owner'}`)"
+    else:
+        badge = f"🟡 **Hinweis — Ziel läuft weiter** (`{reason_code or 'needs_owner'}`)"
+
+    parts = [
+        f"**Ziel:** {goal_txt}",
+        f"**Status:** {badge}",
+        f"**Ursache:** {summary or 'Unbekannt'}",
+    ]
+    if last_progress_at:
+        parts.append(f"**Letzter Fortschritt:** `{last_progress_at}`")
+    if st == "STUCK" or heals_today > 0:
+        heal_txt = f"{heals_today}/{max_heals_per_day} Auto-Repair-Versuche heute"
+        if heal_note:
+            heal_txt += f" ({heal_note[:120]})"
+        parts.append(f"**Auto-Repair:** {heal_txt}")
+
+    # Trim raw detail cleanly (strip trailing JSON contract line if present)
+    det_lines = [
+        ln.strip() for ln in str(detail or "").splitlines()
+        if ln.strip() and not (ln.strip().startswith("{") and '"state"' in ln)
+    ]
+    if det_lines:
+        # Avoid repeating identical summary line
+        if det_lines[0] == summary:
+            det_lines = det_lines[1:]
+        if det_lines:
+            snippet = "\n".join(det_lines[:6])[:480]
+            parts.append(f"\n**Details:**\n{snippet}")
+
+    oa = owner_action if isinstance(owner_action, dict) else {}
+    oa_label = str(oa.get("label") or "").strip()
+    oa_url = str(oa.get("url") or "").strip()
+    if oa_url and oa_url.startswith(("https://", "http://")):
+        link_md = f"[{oa_label or oa_url}]({oa_url})"
+        parts.append(f"\n**Direktlink:** {link_md}")
+    elif oa_label:
+        parts.append(f"\n**Nächster Schritt:** {oa_label}")
+
+    if st == "STUCK":
+        parts.append("\n**1-Klick:** `OK` = sofort neu prüfen & Auto-Repair starten · `Skip` = 4h pausieren (Auto-Resolve läuft alle 15 Min weiter).")
+    elif blocking:
+        parts.append("\n**1-Klick:** `OK` = Ziel sofort fortsetzen · `Skip` = 4h pausieren.")
+    else:
+        parts.append("\n**1-Klick:** `OK` = Hinweis abhaken (Ziel arbeitet im Hintergrund weiter) · `Skip` = 4h ausblenden.")
+    return "\n".join(parts)
 
 
 def whitelisted_goal_argv(
