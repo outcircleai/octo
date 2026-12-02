@@ -98,6 +98,47 @@ class TestOssClean(unittest.TestCase):
         bad = [f for f in out.splitlines() if bad_patterns.search(f)]
         self.assertEqual(bad, [], "Legacy/German/versioned filenames found in OSS repo:\n" + "\n".join(bad))
 
+    def test_octo_guard_hex_digest_exemption_keeps_long_numbers_blocked(self):
+        """SHA-1/SHA-256 hex digests starting with 11+ digits must not false-positive,
+        while real long numbers (alone, all-digit 40-char, or on the same line as a hash) still fail."""
+        import importlib.machinery
+        import importlib.util
+
+        guard_path = str(REPO / "core/octo-guard")
+        loader = importlib.machinery.SourceFileLoader("octo_guard_mod", guard_path)
+        spec = importlib.util.spec_from_loader("octo_guard_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        mod.LOCAL = []
+
+        sha256 = "76926672" + "504946" + "c0ec7e8bc1d4ca4c428792bf9790bcbce3331f907f3410cf34"
+        sha1 = "123456" + "789012" + "abcdef1234567890abcdef123456"
+        proj_num = "123456" + "789012"
+        all_digits_40 = ("98765" + "43210") * 4
+
+        # 1. Pure SHA-256 and SHA-1 digests: 0 findings
+        f_ok: list[str] = []
+        mod.scan("sample.sh", f"{sha256}  contracts/auftrag.schema.json\ncommit {sha1}\n", f_ok)
+        self.assertEqual(f_ok, [])
+
+        # 2. Standalone 12-digit project number: must flag
+        f_num: list[str] = []
+        mod.scan("cfg.json", f'project_number = "{proj_num}"\n', f_num)
+        self.assertEqual(len(f_num), 1)
+        self.assertIn("long number", f_num[0])
+
+        # 3. SHA-256 AND real project number on the SAME line: must still flag the project number
+        f_both: list[str] = []
+        mod.scan("mixed.txt", f"{sha256} project={proj_num}\n", f_both)
+        self.assertEqual(len(f_both), 1)
+        self.assertIn("long number", f_both[0])
+
+        # 4. 40-char all-digit string (no a-f hex letters): must still flag
+        f_all_digits: list[str] = []
+        mod.scan("digits.txt", f"id={all_digits_40}\n", f_all_digits)
+        self.assertEqual(len(f_all_digits), 1)
+        self.assertIn("long number", f_all_digits[0])
+
 
 if __name__ == "__main__":
     unittest.main()

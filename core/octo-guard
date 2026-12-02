@@ -41,14 +41,23 @@ BUILTIN = [
 LOCAL = []
 lf = os.environ.get("OCTO_GUARD_FILE") or os.path.expanduser("~/.config/octo/guard-strings.txt")
 if os.path.isfile(lf):
-    for line in open(lf, encoding="utf-8"):
-        s = line.strip()
-        if not s or s.startswith("#"): continue
-        if s.startswith("w:"): LOCAL.append((f"your string '{s[2:]}' (word)", re.compile(r"\b" + re.escape(s[2:]) + r"\b", re.I)))
-        else: LOCAL.append((f"your string '{s}'", re.compile(re.escape(s), re.I)))
+    with open(lf, encoding="utf-8") as _fh:
+        for line in _fh:
+            s = line.strip()
+            if not s or s.startswith("#"): continue
+            if s.startswith("w:"): LOCAL.append((f"your string '{s[2:]}' (word)", re.compile(r"\b" + re.escape(s[2:]) + r"\b", re.I)))
+            else: LOCAL.append((f"your string '{s}'", re.compile(re.escape(s), re.I)))
 # these two files name the patterns and plant test strings on purpose: exempt from the BUILT-IN rules, still checked against your list
 SELF = {"core/octo-guard", "bin/octo-guard", "tests/test_guard.sh"}
 TEXT_OK_BINARY = (".png", ".ico")
+HEX_DIGEST_RX = re.compile(r"(?<![0-9a-fA-F])(?:[0-9a-f]{40}|[0-9a-f]{64})(?![0-9a-fA-F])")
+
+def _hex_digest_spans(line):
+    return [
+        m.span()
+        for m in HEX_DIGEST_RX.finditer(line)
+        if any(ch in "abcdef" for ch in m.group(0))
+    ]
 
 def git(*a, **k):
     return subprocess.run(["git", *a], capture_output=True, **k)
@@ -56,7 +65,18 @@ def git(*a, **k):
 def scan(label, text, findings, self_file=False):
     rules = LOCAL if self_file else BUILTIN + LOCAL
     for n, line in enumerate(text.splitlines(), 1):
+        hex_spans = None
         for name, rx in rules:
+            if name == "long number (project number?)":
+                for m in rx.finditer(line):
+                    if hex_spans is None:
+                        hex_spans = _hex_digest_spans(line)
+                    if any(s <= m.start() and m.end() <= e for s, e in hex_spans):
+                        continue
+                    snippet = f"...{line[max(0, m.start()-15):m.end()+15].strip()}..."
+                    findings.append(f"{label}:{n}: {name}: {snippet}")
+                    break
+                continue
             m = rx.search(line)
             if m:
                 if name.startswith("secret:"):
@@ -136,17 +156,18 @@ def pre_push():
         if lref.startswith("refs/tags/"): scan_tags(findings, [lref])
     report(findings, "refs and commits to be pushed")
 
-if "--pre-push" in sys.argv:
-    pre_push(); sys.exit(0)
-findings = []
-lf_res = git("ls-files", "-co", "-z", "--exclude-standard", text=True)
-if lf_res.returncode != 0:
-    findings.append(f"git ls-files failed (rc={lf_res.returncode})")
-for f in filter(None, lf_res.stdout.split("\0")):
-    scan(f"name {f}", f, findings)
-    if os.path.isfile(f): scan_blob(f, f, open(f, "rb").read(), findings)
-if "--history" in sys.argv:
-    seen = set()
-    for c in git("rev-list", "HEAD", "--tags", text=True).stdout.split(): scan_commit(c, findings, seen)
-    scan_tags(findings)
-report(findings, "working tree and history" if "--history" in sys.argv else "working tree")
+if __name__ == "__main__":
+    if "--pre-push" in sys.argv:
+        pre_push(); sys.exit(0)
+    findings = []
+    lf_res = git("ls-files", "-co", "-z", "--exclude-standard", text=True)
+    if lf_res.returncode != 0:
+        findings.append(f"git ls-files failed (rc={lf_res.returncode})")
+    for f in filter(None, lf_res.stdout.split("\0")):
+        scan(f"name {f}", f, findings)
+        if os.path.isfile(f): scan_blob(f, f, open(f, "rb").read(), findings)
+    if "--history" in sys.argv:
+        seen = set()
+        for c in git("rev-list", "HEAD", "--tags", text=True).stdout.split(): scan_commit(c, findings, seen)
+        scan_tags(findings)
+    report(findings, "working tree and history" if "--history" in sys.argv else "working tree")
