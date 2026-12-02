@@ -163,7 +163,7 @@ class TestGoalLoopSandbox(unittest.TestCase):
             "consecutive_work_errors": 0, "max_auto_retries": 2,
         }
         meld = {"goal-ask-goal-demo-ops": {"id": "goal-ask-goal-demo-ops", "status": "offen"}}
-        updates, _ = self._run_tick(q, meld, work_rc=4, check_rc=3, check_out="stale green")
+        updates, _ = self._run_tick(q, meld, work_rc=4, check_rc=3, check_out=json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "stale green"}))
         self.assertNotIn("meldungen/goal-ask-goal-demo-ops", updates)
 
     def test_waiting_escalated_work_ok_and_check_green_auto_resolves(self):
@@ -177,7 +177,7 @@ class TestGoalLoopSandbox(unittest.TestCase):
             "consecutive_work_errors": 2, "max_auto_retries": 2,
         }
         meld = {"goal-ask-goal-demo-ops": {"id": "goal-ask-goal-demo-ops", "status": "offen"}}
-        updates, _ = self._run_tick(q, meld, work_rc=0, check_rc=3, check_out="fresh green")
+        updates, _ = self._run_tick(q, meld, work_rc=0, check_rc=3, check_out=json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "fresh green"}))
         self.assertEqual(updates["queue/goal-demo-ops"]["phase"], "idle_green")
         self.assertEqual(updates["queue/goal-demo-ops"]["status"], "watching")
         self.assertEqual(updates["meldungen/goal-ask-goal-demo-ops"]["ergebnis"], "auto_resolved")
@@ -205,7 +205,7 @@ class TestGoalLoopSandbox(unittest.TestCase):
             "next_check_at": "2020-01-01T00:00:00Z", "max_auto_retries": 2,
         }
         updates, cards = self._run_tick(
-            q, {}, check_rc=2, check_out="Needs owner input",
+            q, {}, check_rc=2, check_out=json.dumps({"state": "NEEDS_OWNER", "blocking": True, "reason_code": "needs_input", "summary": "Needs owner input"}),
             post_results=[(1, "BLOCK_AI"), (0, "PASS")],
         )
         self.assertEqual(len(cards), 2)
@@ -242,7 +242,7 @@ class TestGoalLoopSandbox(unittest.TestCase):
             "consecutive_work_errors": 0, "last_work_rc": 0, "max_auto_retries": 2,
         }
         meld = {"goal-ask-goal-demo-nowork": {"id": "goal-ask-goal-demo-nowork", "status": "offen"}}
-        updates, _ = self._run_tick(q, meld, work_rc=None, check_rc=3, check_out="clean")
+        updates, _ = self._run_tick(q, meld, work_rc=None, check_rc=3, check_out=json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "clean"}))
         self.assertEqual(updates["queue/goal-demo-nowork"]["phase"], "idle_green")
 
     def test_waiting_escalated_tick2_after_async_rc4_does_not_auto_resolve(self):

@@ -507,7 +507,7 @@ class TestOctoKernel(unittest.TestCase):
                  mock.patch.object(mod, "active_stopps", return_value=set()), \
                  mock.patch.object(mod, "tafel", side_effect=fake_tafel), \
                  mock.patch.object(mod, "log_feedback"), \
-                 mock.patch.object(mod.subprocess, "run", return_value=mock.Mock(returncode=3, stdout="All healthy now\n", stderr="")):
+                 mock.patch.object(mod.subprocess, "run", return_value=mock.Mock(returncode=3, stdout=json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "All healthy now"}) + "\n", stderr="")):
                 self.assertTrue(mod.process_until_done_goal(q_esc, meld_open))
 
             card_upd = [json.loads(w[2]) for w in writes if w[0] == "update" and w[1] == "meldungen/goal-ask-goal-demo"]
@@ -825,7 +825,7 @@ class TestOctoKernel(unittest.TestCase):
                  mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
                  mock.patch.object(qw, "post_board_card", side_effect=fake_post), \
                  mock.patch.object(qw, "_whitelisted_goal_argv", return_value=["/bin/true"]), \
-                 mock.patch.object(qw.subprocess, "run", return_value=mock.Mock(returncode=2, stdout="3 Mails offen", stderr="")), \
+                 mock.patch.object(qw.subprocess, "run", return_value=mock.Mock(returncode=2, stdout=json.dumps({"state": "NEEDS_OWNER", "blocking": True, "reason_code": "open_mails", "summary": "3 Mails offen"}), stderr="")), \
                  mock.patch.object(qw, "log_feedback"):
                 self.assertTrue(qw.process_until_done_goal(q_rc2, {}))
 
@@ -885,7 +885,7 @@ class TestOctoKernel(unittest.TestCase):
                  mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
                  mock.patch.object(qw, "post_board_card", side_effect=real_hard_gate), \
                  mock.patch.object(qw, "_whitelisted_goal_argv", return_value=["/bin/true"]), \
-                 mock.patch.object(qw.subprocess, "run", return_value=mock.Mock(returncode=2, stdout="Rechnung #42 unbezahlt", stderr="")), \
+                 mock.patch.object(qw.subprocess, "run", return_value=mock.Mock(returncode=2, stdout=json.dumps({"state": "NEEDS_OWNER", "blocking": True, "reason_code": "unpaid_invoice", "summary": "Rechnung #42 unbezahlt"}), stderr="")), \
                  mock.patch.object(qw, "log_feedback"):
                 self.assertTrue(qw.process_until_done_goal(q_rc2, {}))
             q_upd = [json.loads(w[2]) for w in writes if w[1] == "queue/goal-billing-check"][-1]
@@ -909,7 +909,7 @@ class TestOctoKernel(unittest.TestCase):
                  mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
                  mock.patch.object(qw, "post_board_card", side_effect=real_hard_gate), \
                  mock.patch.object(qw, "_whitelisted_goal_argv", return_value=["/bin/true"]), \
-                 mock.patch.object(qw.subprocess, "run", return_value=mock.Mock(returncode=3, stdout="0 replies sent", stderr="")), \
+                 mock.patch.object(qw.subprocess, "run", return_value=mock.Mock(returncode=3, stdout=json.dumps({"state": "RUNNING", "reason_code": "watching", "summary": "0 replies sent"}), stderr="")), \
                  mock.patch.object(qw, "log_feedback"):
                 self.assertTrue(qw.process_until_done_goal(q_stall, {}))
             q_st_upd = [json.loads(w[2]) for w in writes if w[1] == "queue/goal-outreach"][-1]

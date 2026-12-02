@@ -54,16 +54,20 @@ class TestPhase3GoalContract(unittest.TestCase):
         self.assertEqual(res_stuck["state"], "STUCK")
         self.assertEqual(res_stuck["reason_code"], "api_500")
 
-    def test_parse_legacy_rc_fallback(self):
-        self.assertEqual(octo_kernel.parse_goal_check_result(0, "All done")["state"], "DONE")
-        self.assertEqual(octo_kernel.parse_goal_check_result(3, "Healthy")["state"], "RUNNING")
-        r2 = octo_kernel.parse_goal_check_result(2, "Need owner")
-        self.assertEqual(r2["state"], "NEEDS_OWNER")
-        self.assertTrue(r2["blocking"])
-        self.assertFalse(r2["structured"])
-        self.assertEqual(octo_kernel.parse_goal_check_result(1, "Error")["state"], "STUCK")
-        # Malformed JSON falls back cleanly to legacy rc
-        self.assertEqual(octo_kernel.parse_goal_check_result(3, "{not-json")["state"], "RUNNING")
+    def test_parse_non_json_fails_closed_to_stuck(self):
+        for rc, out in (
+            (0, "All done"),
+            (3, "Healthy"),
+            (2, "Need owner"),
+            (1, "Error"),
+            (3, "{not-json"),
+            (0, ""),
+        ):
+            res = octo_kernel.parse_goal_check_result(rc, out)
+            self.assertEqual(res["state"], "STUCK")
+            self.assertFalse(res["blocking"])
+            self.assertFalse(res["structured"])
+            self.assertEqual(res["reason_code"], "invalid_check_contract")
 
     def test_format_goal_escalation_md_structure_and_url(self):
         md = octo_kernel.format_goal_escalation_md(
@@ -198,14 +202,15 @@ class TestPhase3QueueWorkerLoop(unittest.TestCase):
 
         # Third tick returns RUNNING -> auto-resolves the open non-blocking card even after phase changed to `working`!
         q3 = {**q2, "phase": "working"}
-        ok3, calls3, _ = self._run_goal(q3, {"goal-ask-goal-demo": {"status": "offen"}}, 3, "All green now")
+        running_json = json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "All green now"})
+        ok3, calls3, _ = self._run_goal(q3, {"goal-ask-goal-demo": {"status": "offen"}}, 3, running_json)
         self.assertTrue(ok3)
         resolved = [c for c in calls3 if c[0] == "update" and c[1] == "meldungen/goal-ask-goal-demo"]
         self.assertEqual(len(resolved), 1)
         self.assertEqual(json.loads(resolved[0][2])["ergebnis"], "auto_resolved")
 
         # Aged-out/deleted card (not in meld_by_id) must NEVER be overwritten with auto_resolved
-        ok4, calls4, _ = self._run_goal(q3, {}, 3, "All green now")
+        ok4, calls4, _ = self._run_goal(q3, {}, 3, running_json)
         self.assertTrue(ok4)
         self.assertEqual([c for c in calls4 if c[0] == "update" and c[1].startswith("meldungen/")], [])
 
@@ -288,6 +293,33 @@ class TestPhase3QueueWorkerLoop(unittest.TestCase):
         q_upd = json.loads([c[2] for c in calls if c[0] == "update" and c[1] == "queue/goal-demo"][-1])
         self.assertEqual(q_upd["status"], "waiting_for_owner")
         self.assertEqual(q_upd["phase"], "escalated")
+
+    def test_stderr_warning_does_not_corrupt_structured_stdout_json(self):
+        q = {
+            "id": "goal-demo", "status": "watching", "arm": "Ops", "job_key": "demo-goal",
+            "goal": "Demo reliability goal", "check_cmd": "octo-goal-check demo-goal",
+            "check_every_min": 60,
+        }
+        calls = []
+
+        class FakeProc:
+            returncode = 3
+            stdout = json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "All systems green"}) + "\n"
+            stderr = "WARNING: UserWarning: urllib3 deprecation warning\n"
+
+        with mock.patch.object(self.mod, "OCTO_HOME", self.tmp_path), \
+             mock.patch.object(self.mod, "AUTONOMY_FILE", self.tmp_path / "autonomy.json"), \
+             mock.patch.object(self.mod, "active_stopps", return_value=set()), \
+             mock.patch.object(self.mod, "tafel", side_effect=lambda *a: (calls.append(a), (0, "{}", ""))[1]), \
+             mock.patch.object(self.mod, "post_board_card", return_value=(0, "ok")), \
+             mock.patch.object(self.mod, "log_feedback"), \
+             mock.patch.object(self.mod.subprocess, "run", return_value=FakeProc()):
+            ok = self.mod.process_until_done_goal(q, {})
+        self.assertTrue(ok)
+        q_upd = json.loads([c[2] for c in calls if c[0] == "update" and c[1] == "queue/goal-demo"][-1])
+        self.assertEqual(q_upd["status"], "watching")
+        self.assertEqual(q_upd["last_state"], "RUNNING")
+        self.assertEqual(q_upd["last_reason_code"], "healthy")
 
 
 class TestOctoSetupGoalOnboarding(unittest.TestCase):

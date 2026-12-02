@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Universal deterministic goal check runner for Octo's Goal-Loop (0 tokens).
 
-Exit codes (shared with core/octo-queue-worker):
-  0 = one-shot goal finished
-  3 = continuous goal healthy / in progress (keep watching, build earned autonomy)
-  2 = needs owner's manual action or proof (posts 1 card, pauses on waiting_for_owner)
-  1 = technical error / stale monitor (triggers autonomous self-heal)
+Every verifier emits the canonical 4-state JSON contract on stdout:
+  {"state": "DONE"|"RUNNING"|"STUCK"|"NEEDS_OWNER", "reason_code": "...", "summary": "..."}
+  (optional: "blocking": bool, "last_progress_at": ISO8601, "owner_action": {"label", "url"})
+
+Conventional exit codes (informational; JSON `state` is authoritative):
+  0 = DONE, 1 = STUCK, 2 = NEEDS_OWNER, 3 = RUNNING
 
 Resolution order for `octo-goal-check <slug> [args...]`:
   1. `<workspace_dir>/goals/<slug>/check.py` (or `check.sh`)
@@ -38,7 +39,7 @@ def main() -> int:
         return 1
     slug = sys.argv[1].strip()
     if not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", slug):
-        print(f"ERROR: invalid goal slug: {slug!r}")
+        print(json.dumps({"state": "STUCK", "reason_code": "invalid_goal_slug", "summary": f"ERROR: invalid goal slug: {slug!r}"}, ensure_ascii=False))
         return 1
     extra_args = sys.argv[2:]
     cfg = _core_cfg()
@@ -59,7 +60,7 @@ def main() -> int:
             r = subprocess.run([sys.executable, str(priv_path), slug, *extra_args], check=False)
             return r.returncode
 
-    print(f"ERROR: no goal verifier found for '{slug}' in {ws / 'goals' / slug}")
+    print(json.dumps({"state": "STUCK", "reason_code": "verifier_not_found", "summary": f"ERROR: no goal verifier found for '{slug}' in {ws / 'goals' / slug}"}, ensure_ascii=False))
     return 1
 
 

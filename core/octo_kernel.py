@@ -491,15 +491,16 @@ def update_autonomy_state(
 
 
 def parse_goal_check_result(rc: int, out_full: str) -> dict[str, Any]:
-    """Parse a goal verifier result into the canonical 4-state contract.
+    """Parse a goal verifier result into the canonical 4-state JSON contract.
 
-    Supports BOTH:
-    1. Structured JSON (on the last non-empty line or full stdout) with
-       `state` in (`DONE`, `RUNNING`, `STUCK`, `NEEDS_OWNER`), optional
-       `blocking` (bool), `reason_code`, `summary`, `last_progress_at`,
-       `owner_action` (`{label, url}`).
-    2. Legacy exit codes (`0=DONE`, `3=RUNNING`, `2=NEEDS_OWNER (blocking=True)`,
-       anything else=`STUCK`).
+    Requires structured JSON (on the last non-empty line or full stdout) with
+    `state` in (`DONE`, `RUNNING`, `STUCK`, `NEEDS_OWNER`), optional
+    `blocking` (bool), `reason_code`, `summary`, `last_progress_at`,
+    `owner_action` (`{label, url}`).
+
+    Fail-closed: non-JSON or malformed output ALWAYS returns `STUCK`
+    (`reason_code="invalid_check_contract"`, `structured=False`) — never
+    silently trusts legacy exit codes.
     """
     raw = str(out_full or "").strip()
     non_empty = [ln.strip() for ln in raw.splitlines() if ln.strip()]
@@ -547,20 +548,13 @@ def parse_goal_check_result(rc: int, out_full: str) -> dict[str, Any]:
             "structured": True,
         }
 
-    # Legacy rc fallback (100% backward compatible)
-    summary = (non_empty[0] if non_empty else f"rc={rc}")[:220]
-    if rc == 0:
-        state, blocking, reason = "DONE", False, "goal_done"
-    elif rc == 3:
-        state, blocking, reason = "RUNNING", False, "healthy"
-    elif rc == 2:
-        state, blocking, reason = "NEEDS_OWNER", True, "needs_owner"
-    else:
-        state, blocking, reason = "STUCK", False, f"rc_{rc}"
+    # Fail-closed: legacy non-JSON output or crash tracebacks never fake DONE/RUNNING
+    first_line = non_empty[0] if non_empty else f"rc={rc}"
+    summary = f"Non-JSON verifier output (rc={rc}): {first_line}"[:220]
     return {
-        "state": state,
-        "blocking": blocking,
-        "reason_code": reason,
+        "state": "STUCK",
+        "blocking": False,
+        "reason_code": "invalid_check_contract",
         "summary": summary,
         "last_progress_at": "",
         "owner_action": {},

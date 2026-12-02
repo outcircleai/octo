@@ -1304,8 +1304,10 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 try:
                     rw = subprocess.run(argv_w, shell=False, env=dict(ENV), capture_output=True, text=True, timeout=90, check=False)
                     rc_w = rw.returncode
-                    out_w = ((rw.stdout or "") + "\n" + (rw.stderr or "")).strip()
-                    chk_w = octo_kernel.parse_goal_check_result(rc_w, out_w)
+                    stdout_w = (rw.stdout or "").strip()
+                    stderr_w = (rw.stderr or "").strip()
+                    out_w = (stdout_w + ("\n" + stderr_w if stderr_w else "")).strip()
+                    chk_w = octo_kernel.parse_goal_check_result(rc_w, stdout_w or stderr_w)
                     sum_w = chk_w["summary"]
                     state_w = chk_w["state"]
                 except Exception as exc:
@@ -1441,17 +1443,21 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
             prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work.py error: {exc}"[:140]}])[-19:]
             log_feedback(f"GOAL WORK ERR [{qid}] ({w_errs}x): {exc}")
 
-    def _run_verifier() -> tuple[int, str]:
+    def _run_verifier() -> tuple[int, str, str]:
         try:
             r = subprocess.run(argv, shell=False, env=run_env, capture_output=True, text=True, timeout=90, check=False)
-            return r.returncode, ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+            out_s = (r.stdout or "").strip()
+            err_s = (r.stderr or "").strip()
+            combined = (out_s + ("\n" + err_s if err_s else "")).strip()
+            return r.returncode, out_s or err_s, combined
         except subprocess.TimeoutExpired:
-            return 1, "check_cmd timed out after 90s"
+            return 1, "check_cmd timed out after 90s", "check_cmd timed out after 90s"
         except Exception as exc:
-            return 1, f"check_cmd failed: {exc}"
+            msg = f"check_cmd failed: {exc}"
+            return 1, msg, msg
 
-    rc, out_full = _run_verifier()
-    chk = octo_kernel.parse_goal_check_result(rc, out_full)
+    rc, out_parse, out_full = _run_verifier()
+    chk = octo_kernel.parse_goal_check_result(rc, out_parse)
     summary = chk["summary"]
     adaptive = bool(q.get("adaptive_cadence", True))
 
@@ -1508,8 +1514,8 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                     log_feedback(f"GOAL SELF-HEAL ASYNC [{qid}] {async_waits + 1}/{max_async_waits} -> {detail}")
                     return True
                 if hst == "EXECUTED":
-                    rc, out_full = _run_verifier()
-                    chk = octo_kernel.parse_goal_check_result(rc, out_full)
+                    rc, out_parse, out_full = _run_verifier()
+                    chk = octo_kernel.parse_goal_check_result(rc, out_parse)
                     summary = chk["summary"]
             except Exception as exc:
                 if heal_ran:
@@ -1546,8 +1552,8 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                     }), ensure_ascii=False))
                     return True
                 if wst == "EXECUTED":
-                    rc, out_full = _run_verifier()
-                    chk = octo_kernel.parse_goal_check_result(rc, out_full)
+                    rc, out_parse, out_full = _run_verifier()
+                    chk = octo_kernel.parse_goal_check_result(rc, out_parse)
                     summary = chk["summary"]
             except Exception as exc:
                 prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work.py error: {exc}"[:140]}])[-19:]
