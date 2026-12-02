@@ -76,15 +76,20 @@ class TestChatDaemonTurnQueue(unittest.TestCase):
         q.leave("c1")
 
     def test_kill_proc_group_terminates_child_holding_stdout(self):
+        import os
         proc = subprocess.Popen(
-            ["bash", "-c", "sleep 30 & wait"],
+            ["bash", "-c", "sleep 30 & echo $!; wait"],
             stdout=subprocess.PIPE,
             text=True,
             start_new_session=True,
         )
-        time.sleep(0.1)
+        child_pid = int(proc.stdout.readline().strip())
         self.mod.kill_proc_group(proc, grace_s=1.0)
         self.assertIsNotNone(proc.poll())
+        # Verify the grandchild process in the group was actually terminated (not orphaned)
+        time.sleep(0.1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
 
 
 if __name__ == "__main__":

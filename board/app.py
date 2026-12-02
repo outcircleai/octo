@@ -334,7 +334,7 @@ def api_chat_ask():
     cid = "c-" + str(int(time.time() * 1000))
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-    doc = {"frage": frage, "an": "Brain", "status": "offen", "zeit": now_iso, "thread_id": thread_id}
+    doc = {"frage": frage, "an": "Brain", "status": "offen", "zeit": now_iso, "thread_id": thread_id, "archived": False}
     if model:
         doc["model"] = model
     if effort:
@@ -379,21 +379,18 @@ def api_chat_threads():
     by_thread = {}
     archived_msgs = []
     # Project only lightweight metadata fields to avoid streaming large `antwort`/`stream_text` payloads on every poll.
+    # NOTE: Do NOT filter `.where("archived", "==", False)` here because legacy chat docs may omit `archived`
+    # and Firestore equality+select queries require composite indexes.
     _thread_fields = [
         "thread_id", "zeit", "antwort_zeit", "erstellt", "archived",
         "frage", "card_thema", "card_id", "status", "arm", "von",
     ]
-    _active_q = (
-        db.collection("chat")
-        .where(filter=firestore.FieldFilter("archived", "==", False))
-        .select(_thread_fields)
-        .limit(500)
-    )
-    for s in _active_q.stream():
+    for s in db.collection("chat").select(_thread_fields).stream():
         d = s.to_dict() or {}
         d["id"] = s.id
         ts = str(d.get("zeit") or d.get("antwort_zeit") or d.get("erstellt") or "")
         if d.get("archived"):
+            archived_msgs.append((ts, d))
             continue
         tid = str(d.get("thread_id") or "default").strip() or "default"
         frage = str(d.get("frage") or "").strip()
@@ -458,30 +455,26 @@ def api_chat_threads():
         })
     threads.sort(key=lambda x: x["last_ts"], reverse=True)
 
-    _arch_fields = ["thread_id", "zeit", "antwort_zeit", "erstellt", "frage", "antwort", "arm", "von"]
-    for s in (
-        db.collection("chat")
-        .where(filter=firestore.FieldFilter("archived", "==", True))
-        .select(_arch_fields)
-        .limit(30)
-        .stream()
-    ):
-        d = s.to_dict() or {}
-        d["id"] = s.id
-        ts = str(d.get("zeit") or d.get("antwort_zeit") or d.get("erstellt") or "")
-        archived_msgs.append((ts, d))
     archived_msgs.sort(key=lambda pair: pair[0], reverse=True)
-    archived_preview = [
-        {
+    top_archived = archived_msgs[:30]
+    arch_full = {}
+    if top_archived:
+        refs = [db.collection("chat").document(m["id"]) for _, m in top_archived if m.get("id")]
+        if refs:
+            for snap in db.get_all(refs):
+                if getattr(snap, "exists", False):
+                    arch_full[snap.id] = snap.to_dict() or {}
+    archived_preview = []
+    for _, m in top_archived:
+        full = arch_full.get(m.get("id"), m)
+        archived_preview.append({
             "id": m.get("id"),
-            "thread_id": m.get("thread_id") or "default",
-            "zeit": m.get("zeit") or m.get("antwort_zeit") or "",
-            "frage": str(m.get("frage") or "")[:400],
-            "antwort": str(m.get("antwort") or "")[:800],
-            "arm": m.get("arm") or m.get("von") or "Brain",
-        }
-        for _, m in archived_msgs[:30]
-    ]
+            "thread_id": full.get("thread_id") or m.get("thread_id") or "default",
+            "zeit": full.get("zeit") or full.get("antwort_zeit") or m.get("zeit") or "",
+            "frage": str(full.get("frage") or m.get("frage") or "")[:400],
+            "antwort": str(full.get("antwort") or "")[:800],
+            "arm": full.get("arm") or full.get("von") or m.get("arm") or m.get("von") or "Brain",
+        })
 
     hit = pack({"threads": threads, "archived": archived_preview})
     CACHE.put(key, hit, 90)
@@ -502,12 +495,7 @@ def api_chat_thread(tid):
 
     docs = []
     if tid == "default":
-        q = (
-            db.collection("chat")
-            .where(filter=firestore.FieldFilter("archived", "==", False))
-            .limit(500)
-        )
-        for s in q.stream():
+        for s in db.collection("chat").stream():
             d = s.to_dict() or {}
             if d.get("archived"):
                 continue

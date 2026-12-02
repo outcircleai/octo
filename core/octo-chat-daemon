@@ -17,6 +17,7 @@ import mimetypes
 import os
 import pathlib
 import shutil
+import signal
 import re
 import subprocess
 import sys
@@ -172,24 +173,24 @@ def kill_proc_group(p: subprocess.Popen, grace_s: float = 3.0) -> None:
     """Terminate an entire process group cleanly (SIGTERM -> SIGKILL) and close stdout to unblock readers."""
     try:
         os.killpg(p.pid, signal.SIGTERM)
-    except Exception:
+    except OSError:
         try:
             p.terminate()
-        except Exception:
+        except OSError:
             pass
     try:
         p.wait(timeout=grace_s)
-    except Exception:
+    except subprocess.TimeoutExpired:
         try:
             os.killpg(p.pid, signal.SIGKILL)
-        except Exception:
+        except OSError:
             try:
                 p.kill()
-            except Exception:
+            except OSError:
                 pass
         try:
             p.wait(timeout=3.0)
-        except Exception:
+        except subprocess.TimeoutExpired:
             pass
     try:
         if p.stdout is not None and not p.stdout.closed:
@@ -1119,17 +1120,12 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
         if _check_not_aus(db, doc_id):
             return
 
-        if not allow_parallel:
-            def _on_wait(pos: int):
-                print(f"[octo-chat-daemon] queued chat/{doc_id} (thread={thread_id}, pos={pos}, max_parallel={TURN_QUEUE._max_concurrent}) waiting for slot", flush=True)
-                db.collection("chat").document(doc_id).update({
-                    "status": "streaming",
-                    "stream_steps": [f"⏳ Wartet auf freien Chat-Slot (Platz {pos}, max. {TURN_QUEUE._max_concurrent} parallel)…"],
-                    "stream_trace": [{"idx": -1, "k": "thinking", "lbl": f"Wartet in Schlange (#{pos})…", "st": "active", "dur": 0.5}],
-                    "stream_text": "",
-                })
-
-            if not TURN_QUEUE.enter(doc_id, on_wait=_on_wait):
+        # Acquire per-thread lock BEFORE global TURN_QUEUE slot so queued messages in one
+        # thread cannot consume all global concurrency slots and starve other threads.
+        with tlock:
+            with LOCK:
+                cancelled_before_slot = doc_id in CANCELLED_IDS
+            if cancelled_before_slot:
                 db.collection("chat").document(doc_id).update({
                     "status": "abgebrochen",
                     "arm": "Brain",
@@ -1137,14 +1133,34 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                     "stream_trace": firestore.DELETE_FIELD,
                     "antwort_zeit": now_iso(),
                 })
-                print(f"[octo-chat-daemon] cancelled queued chat/{doc_id}", flush=True)
-                return
-            queue_entered = True
-            # Re-check NOT-AUS in case it was activated while waiting in queue
-            if _check_not_aus(db, doc_id):
+                print(f"[octo-chat-daemon] cancelled waiting chat/{doc_id} before slot", flush=True)
                 return
 
-        with tlock:
+            if not allow_parallel:
+                def _on_wait(pos: int):
+                    print(f"[octo-chat-daemon] queued chat/{doc_id} (thread={thread_id}, pos={pos}, max_parallel={TURN_QUEUE._max_concurrent}) waiting for slot", flush=True)
+                    db.collection("chat").document(doc_id).update({
+                        "status": "streaming",
+                        "stream_steps": [f"⏳ Wartet auf freien Chat-Slot (Platz {pos}, max. {TURN_QUEUE._max_concurrent} parallel)…"],
+                        "stream_trace": [{"idx": -1, "k": "thinking", "lbl": f"Wartet in Schlange (#{pos})…", "st": "active", "dur": 0.5}],
+                        "stream_text": "",
+                    })
+
+                if not TURN_QUEUE.enter(doc_id, on_wait=_on_wait):
+                    db.collection("chat").document(doc_id).update({
+                        "status": "abgebrochen",
+                        "arm": "Brain",
+                        "antwort": "*(⏹ In der Warteschlange abgebrochen)*",
+                        "stream_trace": firestore.DELETE_FIELD,
+                        "antwort_zeit": now_iso(),
+                    })
+                    print(f"[octo-chat-daemon] cancelled queued chat/{doc_id}", flush=True)
+                    return
+                queue_entered = True
+                # Re-check NOT-AUS in case it was activated while waiting in queue
+                if _check_not_aus(db, doc_id):
+                    return
+
             model = str(c.get("model") or "gemini-4-neon").strip()
             effort = str(c.get("effort") or "medium").strip()
             session_id = load_session_id(db, thread_id)
@@ -1334,6 +1350,9 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 except Exception:
                     pass
             print(f"[octo-chat-daemon] answered chat/{doc_id} ({u.get('model')}/{u.get('effort')}, {u.get('duration_s')}s, {u.get('total_tokens')} tok)", flush=True)
+            if queue_entered:
+                TURN_QUEUE.leave(doc_id)
+                queue_entered = False
     except Exception as e:
         print(f"[octo-chat-daemon] ERROR chat/{doc_id}: {e}", file=sys.stderr, flush=True)
         try:
@@ -1345,8 +1364,7 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
         except Exception:
             pass
     finally:
-        if queue_entered:
-            TURN_QUEUE.leave(doc_id)
+        TURN_QUEUE.leave(doc_id)
         with LOCK:
             IN_FLIGHT.discard(doc_id)
             CANCELLED_IDS.discard(doc_id)

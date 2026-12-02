@@ -93,9 +93,22 @@ def _load_board_app():
         sys.path.insert(0, BOARD_DIR)
     sys.modules.pop("app", None)
 
+    fake_google = mock.MagicMock()
+    fake_google.firestore.Client.return_value = fake_db
+    fake_google.storage.Client.return_value = mock.MagicMock()
+
     with mock.patch.dict(os.environ, env, clear=False), \
-         mock.patch("google.cloud.firestore.Client", return_value=fake_db), \
-         mock.patch("google.cloud.storage.Client", return_value=mock.MagicMock()):
+         mock.patch.dict(sys.modules, {
+             "google": fake_google,
+             "google.cloud": fake_google,
+             "google.cloud.firestore": fake_google.firestore,
+             "google.cloud.storage": fake_google.storage,
+             "google.oauth2": fake_google,
+             "google.oauth2.id_token": fake_google,
+             "google.auth": fake_google,
+             "google.auth.transport": fake_google,
+             "google.auth.transport.requests": fake_google,
+         }):
         mod = importlib.import_module("app")
     mod.db = fake_db
     return mod
@@ -107,7 +120,10 @@ class TestBoardAppSmoke(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = _load_board_app()
         cls.mod.app.config["TESTING"] = True
-        cls.client = cls.mod.app.test_client()
+
+    def setUp(self):
+        self.client = self.mod.app.test_client()
+        self.mod.CACHE.clear()
 
     def test_get_root_returns_200_login_page(self):
         r = self.client.get("/")
@@ -142,7 +158,7 @@ class TestBoardAppSmoke(unittest.TestCase):
         s_done = mock.MagicMock()
         s_done.to_dict.return_value = {"thread_id": "t-1", "status": "erledigt"}
         self.mod.db.collection.return_value.where.return_value.stream.return_value = [s_streaming, s_done]
-        r = self.client.post("/api/chat/thread/t-1/archive")
+        r = self.client.post("/api/chat/thread/t-1/archive", headers={"Origin": "http://localhost"})
         self.assertEqual(r.status_code, 200)
         body = r.get_json()
         self.assertEqual(body["archived"], 2)
@@ -153,6 +169,45 @@ class TestBoardAppSmoke(unittest.TestCase):
         call_done = s_done.reference.set.call_args[0][0]
         self.assertTrue(call_done.get("archived"))
         self.assertNotIn("cancel_requested", call_done)
+
+    def test_chat_threads_keeps_legacy_docs_and_archived_antwort(self):
+        """Phase 0 ratchet: legacy chat docs without 'archived' stay visible and archived_preview includes 'antwort'."""
+        tok = self.mod.sign("owner@example.com")
+        self.client.set_cookie(self.mod.COOKIE, tok)
+        self.mod.CACHE.clear()
+
+        s_legacy = mock.MagicMock()
+        s_legacy.id = "c-legacy"
+        s_legacy.to_dict.return_value = {
+            "thread_id": "t-legacy", "zeit": "2026-12-01T10:00:00Z",
+            "frage": "Legacy Frage ohne archived Feld", "status": "erledigt",
+        }
+        s_arch_meta = mock.MagicMock()
+        s_arch_meta.id = "c-arch"
+        s_arch_meta.to_dict.return_value = {
+            "thread_id": "t-old", "zeit": "2026-12-01T09:00:00Z",
+            "archived": True, "frage": "Archivierte Frage", "status": "erledigt",
+        }
+        s_arch_full = mock.MagicMock()
+        s_arch_full.id = "c-arch"
+        s_arch_full.exists = True
+        s_arch_full.to_dict.return_value = {
+            "thread_id": "t-old", "zeit": "2026-12-01T09:00:00Z",
+            "archived": True, "frage": "Archivierte Frage",
+            "antwort": "Volle Brain-Antwort im Archiv", "arm": "Brain",
+        }
+
+        self.mod.db.collection.return_value.select.return_value.stream.return_value = [s_legacy, s_arch_meta]
+        self.mod.db.document.return_value.get.return_value.exists = False
+        self.mod.db.get_all.return_value = [s_arch_full]
+
+        r = self.client.get("/api/chat/threads")
+        self.assertEqual(r.status_code, 200)
+        body = r.get_json()
+        thread_ids = [t["id"] for t in body["threads"]]
+        self.assertIn("t-legacy", thread_ids)
+        self.assertEqual(len(body["archived"]), 1)
+        self.assertEqual(body["archived"][0]["antwort"], "Volle Brain-Antwort im Archiv")
 
 
 if __name__ == "__main__":

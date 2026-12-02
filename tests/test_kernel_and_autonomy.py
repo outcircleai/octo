@@ -247,7 +247,14 @@ class TestOctoKernel(unittest.TestCase):
         loader = importlib.machinery.SourceFileLoader("octo_cd_mod", str(REPO / "core/octo-chat-daemon"))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
+        fake_google = mock.MagicMock()
+        with mock.patch.dict(sys.modules, {
+            "google": fake_google,
+            "google.cloud": fake_google,
+            "google.cloud.firestore": fake_google,
+            "google.cloud.storage": fake_google,
+        }):
+            loader.exec_module(mod)
 
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
@@ -289,10 +296,17 @@ class TestOctoKernel(unittest.TestCase):
         loader = importlib.machinery.SourceFileLoader("octo_cd_q_mod", str(REPO / "core/octo-chat-daemon"))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
+        fake_google = mock.MagicMock()
+        with mock.patch.dict(sys.modules, {
+            "google": fake_google,
+            "google.cloud": fake_google,
+            "google.cloud.firestore": fake_google,
+            "google.cloud.storage": fake_google,
+        }):
+            loader.exec_module(mod)
 
         # 1) TurnQueue enforces strict FIFO single-turn serialization + instant cancel while waiting
-        tq = mod.TurnQueue()
+        tq = mod.TurnQueue(max_concurrent=1)
         events: list[str] = []
         waits: list[tuple[str, int]] = []
         t1_acquired = threading.Event()
