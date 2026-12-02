@@ -191,9 +191,13 @@ details.box summary{cursor:pointer;font-family:var(--mono);font-weight:700;color
 .msg{max-width:95%;padding:11px 14px;font-size:14px;white-space:pre-wrap;border:1px solid var(--line);word-break:break-word}
 .msg.brain{align-self:flex-start;background:var(--card);border-left:4px solid var(--ink)}
 .msg.brain.live{width:95%;box-sizing:border-box;padding:8px 12px}
-.live-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px}
-.live-head small{margin:0}
-.live-stop{font-family:var(--mono);font-size:10.5px;padding:1px 7px;background:transparent;border:1px solid var(--red);color:var(--red);border-radius:3px;cursor:pointer;opacity:0;transition:opacity .15s ease}
+.live-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;flex-wrap:wrap}
+.live-head small{margin:0;opacity:.92}
+.live-status-line{font-family:var(--mono);font-size:11.5px;color:var(--fg);background:var(--surface);border-left:2.5px solid var(--ink);padding:4px 8px;margin:0 0 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.live-queue-banner{font-family:var(--mono);font-size:11.5px;color:var(--muted);background:var(--surface);border:1px dashed var(--line);padding:6px 9px;border-radius:var(--radius)}
+.msg.brain.live.stale{border-left-color:var(--red)}
+.msg.brain.live.stale .live-stop{opacity:1;background:var(--red);color:#fff;font-weight:700}
+.live-stop{font-family:var(--mono);font-size:10.5px;padding:1px 7px;background:transparent;border:1px solid var(--red);color:var(--red);border-radius:3px;cursor:pointer;opacity:.75;transition:opacity .15s ease}
 .msg.brain.live:hover .live-stop,.msg.brain.live:focus-within .live-stop{opacity:1}
 @media (hover:none){.live-stop{opacity:1}}
 .msg.owner{align-self:flex-end;background:var(--ink);color:var(--card);font-weight:600;max-width:86%}
@@ -2286,6 +2290,78 @@ async function closeTaskThread(tid){
   renderThreadBar();
   await loadAll();
 }
+function _parseIsoMs(iso){
+  if(!iso) return 0;
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? t : 0;
+}
+function _fmtElapsed(sec){
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m > 0 ? `${String(m).padStart(2,"0")}:${String(r).padStart(2,"0")}` : `${s}s`;
+}
+function _fmtSignalAge(sec){
+  const s = Math.max(0, Math.floor(sec));
+  if(s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r > 0 ? `${m}m ${r}s` : `${m}m`;
+}
+function _liveAmpelInfo(startMs, actMs, nowMs){
+  const elapsedS = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  const idleS = Math.max(0, Math.floor((nowMs - actMs) / 1000));
+  const el = _fmtElapsed(elapsedS);
+  const ag = _fmtSignalAge(idleS);
+  if(idleS < 30) return {stale:false, text:`🟢 Aktiv · ${el} · Signal vor ${ag}`, short:`🟢 aktiv vor ${ag}`};
+  if(idleS < 180) return {stale:false, text:`🟡 Wartet auf Tool/Subagent · ${el} · Signal vor ${ag}`, short:`🟡 vor ${ag}`};
+  return {stale:true, text:`🔴 Vermutlich fest · ${el} · seit ${ag} kein Signal`, short:`🔴 seit ${ag} kein Signal`};
+}
+function renderLiveBubble(m, opts){
+  opts = opts || {};
+  const nowMs = Date.now();
+  const cid = opts.cid || m.id || "";
+  const tidAttr = opts.threadId ? ` data-live-thread="${esc(opts.threadId)}"` : "";
+  const stopBtn = cid ? `<button type="button" class="live-stop" data-cancel-chat="${esc(cid)}">⏹ Stop</button>` : "";
+  if(m.status === "offen" && opts.aheadStreaming){
+    const ah = opts.aheadStreaming;
+    const ahQ = String(ah.frage || "").trim().replace(/\s+/g, " ");
+    const ahShort = ahQ.length > 48 ? ahQ.slice(0, 48) + "…" : (ahQ || "laufende Aufgabe");
+    const ahStart = _parseIsoMs(ah.started_at) || _parseIsoMs(ah.zeit) || nowMs;
+    const ahAct = _parseIsoMs(ah.last_activity_at) || ahStart;
+    const ahAmp = _liveAmpelInfo(ahStart, ahAct, nowMs);
+    return `<div class="msg brain live" data-live-id="${esc(cid)}"${tidAttr} data-live-queued="1"><div class="live-head"><small>⏳ Warteschlange</small>${stopBtn}</div><div class="live-queue-banner">⏳ In Warteschlange hinter „${esc(ahShort)}“ (${esc(ahAmp.short)})</div></div>`;
+  }
+  const startMs = _parseIsoMs(m.started_at) || _parseIsoMs(m.zeit) || opts.fallbackStartMs || nowMs;
+  const actMs = _parseIsoMs(m.last_activity_at) || startMs;
+  const amp = _liveAmpelInfo(startMs, actMs, nowMs);
+  const liveTrace = Array.isArray(m.stream_trace) && m.stream_trace.length
+    ? m.stream_trace
+    : [{k:"thinking", lbl: m.status === "offen" ? "Wartet auf Start…" : "Denkt…", st:"active", dur:0.5}];
+  const elapsedS = Math.max(1, (nowMs - startMs) / 1000);
+  const stHtml = renderTraceBar(liveTrace, null, true, elapsedS);
+  const liveStatus = String(m.live_status || (Array.isArray(m.stream_steps) && m.stream_steps.length ? m.stream_steps[m.stream_steps.length - 1] : "") || "").trim();
+  const statusLineHtml = liveStatus ? `<div class="live-status-line" title="${esc(liveStatus)}">${esc(liveStatus)}</div>` : "";
+  const bodyHtml = m.stream_text ? `<div class="chat-md">${renderChatMd(m.stream_text)}</div>` : "";
+  const cls = amp.stale ? "msg brain live stale" : "msg brain live";
+  return `<div class="${cls}" data-live-id="${esc(cid)}"${tidAttr} data-live-start="${startMs}" data-live-act="${actMs}"><div class="live-head"><small class="live-ampel">${esc(amp.text)}</small>${stopBtn}</div>${statusLineHtml}${stHtml}${bodyHtml}</div>`;
+}
+if(!window.__octoLiveTicker){
+  window.__octoLiveTicker = setInterval(() => {
+    const els = document.querySelectorAll(".msg.brain.live[data-live-start]");
+    if(!els.length) return;
+    const nowMs = Date.now();
+    els.forEach(el => {
+      const startMs = Number(el.getAttribute("data-live-start") || 0);
+      const actMs = Number(el.getAttribute("data-live-act") || startMs);
+      if(!startMs) return;
+      const amp = _liveAmpelInfo(startMs, actMs, nowMs);
+      const sm = el.querySelector(".live-ampel");
+      if(sm && sm.textContent !== amp.text) sm.textContent = amp.text;
+      el.classList.toggle("stale", amp.stale);
+    });
+  }, 1000);
+}
 function renderChatLog(forceScroll){
   const chatLogEl = $("#chat-log");
   if(!chatLogEl) return;
@@ -2297,6 +2373,16 @@ function renderChatLog(forceScroll){
   const primaryId = chatThreads[0]?.id;
   const flight = inFlightByThread[activeThreadId];
   let sawFlightInMsgs = false;
+  let activeStreamingInThread = null;
+  msgs.forEach(m => {
+    if(m.archived) return;
+    const mTid = m.thread_id || "default";
+    const belongs = (mTid === activeThreadId) || (mTid === "default" && activeThreadId === primaryId && !chatThreads.some(t => t.id === "default"));
+    if(!belongs) return;
+    if(m.frage && !m.antwort && m.status === "streaming" && !activeStreamingInThread){
+      activeStreamingInThread = m;
+    }
+  });
   msgs.forEach(m => {
     if(m.archived) return;
     const mTid = m.thread_id || "default";
@@ -2330,13 +2416,8 @@ function renderChatLog(forceScroll){
       const footHtml = renderMsgFooter(m, false);
       activeBubbles.push(`<div class="msg brain" data-chat-id="${esc(m.id||'')}"><small>${esc(who)}${ts?` · ${esc(ts)}`:""}</small>${traceHtml}<div class="chat-md">${renderChatMd(m.antwort)}</div>${imgHtml}${sugHtml}${footHtml}</div>`);
     } else if(m.frage && (m.status === "offen" || m.status === "streaming")){
-      const liveTrace = Array.isArray(m.stream_trace) && m.stream_trace.length
-        ? m.stream_trace
-        : [{k:"thinking", lbl:"Denkt…", st:"active", dur:0.5}];
-      const stHtml = renderTraceBar(liveTrace, null, true);
-      const bodyHtml = m.stream_text ? `<div class="chat-md">${renderChatMd(m.stream_text)}</div>` : "";
-      const stopBtn = m.id ? `<button type="button" class="live-stop" data-cancel-chat="${esc(m.id)}">⏹ Stop</button>` : "";
-      activeBubbles.push(`<div class="msg brain live" data-live-id="${esc(m.id||'')}"><div class="live-head"><small>Brain · live</small>${stopBtn}</div>${stHtml}${bodyHtml}</div>`);
+      const ahead = (m.status === "offen" && activeStreamingInThread && activeStreamingInThread.id !== m.id) ? activeStreamingInThread : null;
+      activeBubbles.push(renderLiveBubble(m, {cid: m.id || "", aheadStreaming: ahead}));
     } else if(!m.frage && (m.text || m.inhalt)){
       const senderLow = (m.von || m.sender || "").toLowerCase();
       const isOwner = m.role === "owner" || ["owner", "user", "ich"].includes(senderLow);
@@ -2743,20 +2824,18 @@ async function sendChat(text){
     const cid = j && j.id;
     if(cid){
       inFlightByThread[targetThreadId].cid = cid;
-      // Live 1.2s streaming poll up to 10 min (600s) — isolated per thread!
-      for(let i = 0; i < 500; i++){
+      // Live 1.2s streaming poll up to 2h (7200s) — isolated per thread!
+      for(let i = 0; i < 6000; i++){
         await new Promise(r => setTimeout(r, 1200));
         const pr = await fetch(`/api/d/chat/${encodeURIComponent(cid)}`, {cache:"no-store"});
         const pj = await pr.json().catch(()=>null);
         const m = pj && pj.data;
         if(m && (m.status === "streaming" || m.status === "offen")){
-          const elapsedS = Math.max(1, (Date.now() - sendT0) / 1000);
-          const liveTrace = Array.isArray(m.stream_trace) && m.stream_trace.length
-            ? m.stream_trace
-            : [{k:"thinking", lbl:"Denkt…", st:"active", dur:0.5}];
-          const stHtml = renderTraceBar(liveTrace, null, true, elapsedS);
-          const bodyHtml = m.stream_text ? `<div class="chat-md">${renderChatMd(m.stream_text)}</div>` : "";
-          const liveHtml = `<div class="msg brain live" data-live-id="${esc(cid)}" data-live-thread="${esc(targetThreadId)}"><div class="live-head"><small>Brain · live (${esc(model)}) · ${elapsedS.toFixed(0)}s</small><button type="button" class="live-stop" data-cancel-chat="${esc(cid)}">⏹ Stop</button></div>${stHtml}${bodyHtml}</div>`;
+          const allMsgs = window.__lastChatMsgs || [];
+          const ahead = m.status === "offen"
+            ? allMsgs.find(x => !x.archived && x.id !== cid && (x.thread_id || "default") === targetThreadId && x.status === "streaming" && !x.antwort) || null
+            : null;
+          const liveHtml = renderLiveBubble(m, {cid, threadId: targetThreadId, model, fallbackStartMs: sendT0, aheadStreaming: ahead});
           if(inFlightByThread[targetThreadId]) inFlightByThread[targetThreadId].liveHtml = liveHtml;
           if(activeThreadId === targetThreadId){
             const log = $("#chat-log");
@@ -2771,7 +2850,7 @@ async function sendChat(text){
           }
           continue;
         }
-        if(m && m.antwort){
+        if(m && (m.antwort || m.status === "erledigt" || m.status === "abgebrochen")){
           delete inFlightByThread[targetThreadId];
           if(activeThreadId !== targetThreadId){
             unreadThreads.add(targetThreadId);

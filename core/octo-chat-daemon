@@ -383,6 +383,21 @@ def _short_param_label(tool_name: str, params: dict) -> str:
         q = str(params.get("query") or "").strip()
         if q:
             return q[:38]
+    if tool_name == "invoke_subagent":
+        role = str(params.get("Role") or params.get("role") or params.get("TypeName") or "").strip()
+        return f"🤖 Subagent: {role[:34]}" if role else "🤖 Subagent"
+    if tool_name == "send_message":
+        return "💬 Nachricht an Subagent"
+    if tool_name == "update_steps":
+        st_list = params.get("steps")
+        if isinstance(st_list, list):
+            for st in st_list:
+                if isinstance(st, dict) and st.get("status") == "in_progress" and st.get("title"):
+                    return f"📋 {str(st['title']).strip()[:38]}"
+        return "📋 Schrittplan"
+    if tool_name == "manage_task":
+        act = str(params.get("Action") or "").strip()
+        return f"⚙️ Task: {act}" if act else "⚙️ Task"
     return tool_name
 
 
@@ -568,7 +583,7 @@ class AgyAdapter(ChatRunnerAdapter):
         is_fast = self._is_fast(model)
         settings_path = FAST_SETTINGS if is_fast else (DEEP_SETTINGS if pathlib.Path(DEEP_SETTINGS).exists() else FAST_SETTINGS)
         exec_mode = "accept-edits"
-        timeout_s = 120 if is_fast else int(os.environ.get("OCTO_CHAT_TIMEOUT_S", "1800"))
+        timeout_s = 120 if is_fast else int(os.environ.get("OCTO_CHAT_TIMEOUT_S", "7200"))
 
         cmd = [
             AGY, "-p", prompt,
@@ -1170,8 +1185,12 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
             if not allow_parallel:
                 def _on_wait(pos: int):
                     print(f"[octo-chat-daemon] queued chat/{doc_id} (thread={thread_id}, pos={pos}, max_parallel={TURN_QUEUE._max_concurrent}) waiting for slot", flush=True)
+                    ts_now = now_iso()
                     db.collection("chat").document(doc_id).update({
                         "status": "streaming",
+                        "started_at": ts_now,
+                        "last_activity_at": ts_now,
+                        "live_status": f"⏳ Wartet auf freien Chat-Slot (Platz {pos}, max. {TURN_QUEUE._max_concurrent} parallel)…",
                         "stream_steps": [f"⏳ Wartet auf freien Chat-Slot (Platz {pos}, max. {TURN_QUEUE._max_concurrent} parallel)…"],
                         "stream_trace": [{"idx": -1, "k": "thinking", "lbl": f"Wartet in Schlange (#{pos})…", "st": "active", "dur": 0.5}],
                         "stream_text": "",
@@ -1203,8 +1222,12 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 silent_errors=silent_errors, thread_history=thread_history,
             )
 
+            ts_start = now_iso()
             db.collection("chat").document(doc_id).update({
                 "status": "streaming",
+                "started_at": ts_start,
+                "last_activity_at": ts_start,
+                "live_status": f"🚀 {model} ({effort})…",
                 "stream_steps": [f"🚀 {model} ({effort})…"],
                 "stream_trace": [{"idx": -1, "k": "thinking", "lbl": "Denkt…", "st": "active", "dur": 0.5}],
                 "stream_text": "",
@@ -1212,8 +1235,11 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
 
             def on_progress(partial_text: str, steps: list[str], trace_items: list[dict]):
                 try:
+                    live_st = str(steps[-1]).strip() if steps else ""
                     db.collection("chat").document(doc_id).update({
                         "status": "streaming",
+                        "last_activity_at": now_iso(),
+                        "live_status": live_st,
                         "stream_text": partial_text,
                         "stream_steps": steps,
                         "stream_trace": trace_items,
@@ -1236,6 +1262,7 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                     "usage": res.get("usage") or {},
                     "trace": res.get("trace") or [],
                     "stream_trace": firestore.DELETE_FIELD,
+                    "live_status": firestore.DELETE_FIELD,
                     "antwort_zeit": now_iso(),
                 })
                 print(f"[octo-chat-daemon] cancelled chat/{doc_id}", flush=True)
@@ -1365,6 +1392,7 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 "stream_text": firestore.DELETE_FIELD,
                 "stream_steps": firestore.DELETE_FIELD,
                 "stream_trace": firestore.DELETE_FIELD,
+                "live_status": firestore.DELETE_FIELD,
                 "antwort_zeit": now_iso(),
             }
             if draft_sug and c.get("card_id"):
@@ -1419,6 +1447,7 @@ def main() -> int:
                     "status": "abgebrochen",
                     "antwort": (str(sdata.get("stream_text") or "").strip() + "\n\n*(⚠️ Chat-Daemon neu gestartet — bitte ggf. kurz wiederholen)*").strip(),
                     "stream_trace": firestore.DELETE_FIELD,
+                    "live_status": firestore.DELETE_FIELD,
                     "antwort_zeit": now_iso(),
                 })
         if stale:
