@@ -1062,23 +1062,26 @@ def _whitelisted_goal_argv(check_cmd: str) -> list[str] | None:
     return octo_kernel.whitelisted_goal_argv(check_cmd, CORE_CFG.get("goal_check_allowlist"), goal_bin)
 
 
-_STOPPS_CACHE: set[str] | None = None
+_STOPPS_CACHE: tuple[float, set[str]] | None = None
+_STOPPS_CACHE_TTL_S: float = 5.0
 
 
 def reset_stopps_cache() -> None:
-    """Clear per-loop NOT-AUS cache so each worker tick performs at most one stopps read."""
+    """Clear NOT-AUS cache immediately (also expires automatically after _STOPPS_CACHE_TTL_S)."""
     global _STOPPS_CACHE
     _STOPPS_CACHE = None
 
 
 def active_stopps(force_refresh: bool = False) -> set[str]:
     """Fail-closed NOT-AUS check: if Firestore stopps cannot be read, treat global stop as active.
-    Cached per loop pass to avoid redundant Firestore reads."""
+    Cached for at most _STOPPS_CACHE_TTL_S (5s) so mid-tick emergency stops take effect promptly."""
     global _STOPPS_CACHE
-    if not force_refresh and _STOPPS_CACHE is not None:
-        return set(_STOPPS_CACHE)
+    now_m = time.monotonic()
+    if not force_refresh and _STOPPS_CACHE is not None and (now_m - _STOPPS_CACHE[0]) < _STOPPS_CACHE_TTL_S:
+        return set(_STOPPS_CACHE[1])
     rc, out, err = tafel("list", "stopps")
     if rc != 0:
+        _STOPPS_CACHE = None
         log_feedback(f"FAIL-CLOSED NOT-AUS: tafel list stopps failed (rc={rc}): {(err or '')[:120]}")
         return {"all"}
     docs = []
@@ -1089,10 +1092,11 @@ def active_stopps(force_refresh: bool = False) -> set[str]:
         try:
             docs.append(json.loads(ln))
         except Exception as exc:
+            _STOPPS_CACHE = None
             log_feedback(f"FAIL-CLOSED NOT-AUS: stopps parse error: {exc}")
             return {"all"}
     res = octo_kernel.active_stopps_from_docs(docs)
-    _STOPPS_CACHE = set(res)
+    _STOPPS_CACHE = (time.monotonic(), set(res))
     return res
 
 

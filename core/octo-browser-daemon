@@ -27,6 +27,7 @@ import time
 from typing import Any
 
 from google.cloud import firestore
+from google.cloud.firestore_v1.base_query import FieldFilter
 from playwright.async_api import async_playwright
 
 CORE_DIR = pathlib.Path(__file__).resolve().parent
@@ -351,17 +352,28 @@ async def _run_session(db: firestore.Client, sid: str, doc: dict[str, Any]) -> N
         await asyncio.to_thread(subprocess.run, [str(CHECKER_BIN)], check=False, timeout=25)
 
 
-def _process_connector_requests(db: firestore.Client) -> None:
-    try:
-        docs = list(db.collection("connector_requests").limit(10).stream())
-    except Exception:
-        return
+WATCH_REFRESH_S = 1800  # 30-min safety-net re-attach (vs old 1.5s polling)
+
+
+def _process_connector_requests(db: firestore.Client, snaps: list[Any] | None = None) -> int:
+    if snaps is None:
+        try:
+            snaps = list(
+                db.collection("connector_requests")
+                .where(filter=FieldFilter("processed", "==", False))
+                .limit(10)
+                .stream()
+            )
+        except Exception:
+            return 0
     changed = False
-    for snap in docs:
+    processed_count = 0
+    for snap in snaps:
         d = snap.to_dict() or {}
         if d.get("processed"):
             continue
         snap.reference.update({"processed": True})
+        processed_count += 1
         if d.get("action") == "add_portal":
             cid = str(d.get("id") or "").strip().lower()
             name = str(d.get("name") or cid).strip()
@@ -391,23 +403,110 @@ def _process_connector_requests(db: firestore.Client) -> None:
                 print(f"[browser-daemon] Added portal connector '{cid}' ({url})", flush=True)
     if changed and CHECKER_BIN.is_file():
         subprocess.run([str(CHECKER_BIN)], check=False, timeout=25)
+    return processed_count
+
+
+def _attach_watchers(
+    db: firestore.Client,
+    loop: asyncio.AbstractEventLoop,
+    session_queue: asyncio.Queue[tuple[str, dict[str, Any]]],
+    connector_event: asyncio.Event,
+    wake_event: asyncio.Event,
+    seen_sids: set[str],
+) -> tuple[Any, Any]:
+    """Attach Firestore on_snapshot watchers (0 reads while idle; event-driven wakeup)."""
+    def _enqueue_session(sid: str, doc: dict[str, Any]) -> None:
+        if sid not in seen_sids:
+            seen_sids.add(sid)
+            session_queue.put_nowait((sid, doc))
+            wake_event.set()
+
+    def _signal_connector() -> None:
+        connector_event.set()
+        wake_event.set()
+
+    def _on_sessions(col_snap, changes, read_time):
+        for snap in col_snap:
+            d = snap.to_dict() or {}
+            if d.get("status") == "starting":
+                loop.call_soon_threadsafe(_enqueue_session, snap.id, d)
+
+    def _on_connectors(col_snap, changes, read_time):
+        for snap in col_snap:
+            d = snap.to_dict() or {}
+            if not d.get("processed"):
+                loop.call_soon_threadsafe(_signal_connector)
+                break
+
+    sess_watch = (
+        db.collection("browser_sessions")
+        .where(filter=FieldFilter("status", "==", "starting"))
+        .on_snapshot(_on_sessions)
+    )
+    try:
+        conn_watch = (
+            db.collection("connector_requests")
+            .where(filter=FieldFilter("processed", "==", False))
+            .on_snapshot(_on_connectors)
+        )
+    except Exception:
+        try:
+            sess_watch.unsubscribe()
+        except Exception:
+            pass
+        raise
+    return sess_watch, conn_watch
 
 
 async def main() -> None:
     proj = _load_project_id()
     db = firestore.Client(project=proj) if proj else firestore.Client()
-    print(f"[browser-daemon] Ready (project={proj or 'default'}, profiles={PROFILES_DIR})", flush=True)
+    loop = asyncio.get_running_loop()
+    print(f"[browser-daemon] Ready (on_snapshot mode, project={proj or 'default'}, profiles={PROFILES_DIR})", flush=True)
+
     while True:
+        session_queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+        connector_event = asyncio.Event()
+        wake_event = asyncio.Event()
+        seen_sids: set[str] = set()
+        sess_watch = None
+        conn_watch = None
         try:
-            await asyncio.to_thread(_process_connector_requests, db)
-            docs = await asyncio.to_thread(lambda: list(db.collection("browser_sessions").limit(5).stream()))
-            for snap in docs:
-                d = snap.to_dict() or {}
-                if d.get("status") == "starting":
-                    await _run_session(db, snap.id, d)
+            sess_watch, conn_watch = _attach_watchers(db, loop, session_queue, connector_event, wake_event, seen_sids)
+            deadline = time.monotonic() + WATCH_REFRESH_S
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wake_event.clear()
+                did_work = False
+                if connector_event.is_set():
+                    connector_event.clear()
+                    did_work = True
+                    await asyncio.to_thread(_process_connector_requests, db)
+                while not session_queue.empty():
+                    sid, doc = session_queue.get_nowait()
+                    did_work = True
+                    try:
+                        await _run_session(db, sid, doc)
+                    finally:
+                        seen_sids.discard(sid)
+                if did_work or connector_event.is_set() or not session_queue.empty():
+                    continue
+                try:
+                    await asyncio.wait_for(wake_event.wait(), timeout=min(remaining, 60.0))
+                except asyncio.TimeoutError:
+                    pass
         except Exception as e:
-            print(f"[browser-daemon] poll warn: {e}", flush=True)
-        await asyncio.sleep(1.5)
+            print(f"[browser-daemon] watch warn: {e}", flush=True)
+            await asyncio.sleep(5.0)
+        finally:
+            for w in (sess_watch, conn_watch):
+                if w is not None:
+                    try:
+                        w.unsubscribe()
+                    except Exception:
+                        pass
 
 
 if __name__ == "__main__":

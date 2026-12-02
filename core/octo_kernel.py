@@ -119,30 +119,111 @@ def decide(
     return Decision("CARD", "human_in_loop:no_explicit_rule")
 
 
+RECLAIMABLE_ACTION_CLASSES = frozenset({"self_heal", "reversible"})
+DEFAULT_CLAIM_RECLAIM_S = 900.0  # 15 min
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if process `pid` exists (fail-closed: PermissionError counts as alive)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
 class EffectLedger:
     """Two-phase atomic local idempotency store (claimed -> done | released) + append-only event ledger."""
 
-    def __init__(self, base_dir: pathlib.Path):
+    def __init__(self, base_dir: pathlib.Path, reclaim_after_s: float = DEFAULT_CLAIM_RECLAIM_S):
         self.base_dir = base_dir
         self.effects_dir = base_dir / "effects"
         self.events_file = base_dir / "events.jsonl"
+        self.reclaim_after_s = float(reclaim_after_s)
 
     def _target(self, idempotency_key: str) -> pathlib.Path:
         digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:32]
         return self.effects_dir / f"{digest}.json"
+
+    def _try_reclaim_stale_claim(self, target: pathlib.Path, idempotency_key: str) -> bool:
+        """Safely reclaim an orphaned claim ONLY if ALL conditions hold:
+        1. status == 'claimed' (NEVER reclaim 'done')
+        2. action_class in ('self_heal', 'reversible') (NEVER reclaim 'external' / 'destructive' / unknown)
+        3. claim age >= reclaim_after_s
+        4. recorded PID is dead (if present; live process is NEVER reclaimed)
+        Protected by StateFileLock to avoid concurrent double-reclaim races.
+        """
+        lock_path = self.effects_dir / ".reclaim.lock"
+        try:
+            with StateFileLock(lock_path, timeout_s=2.0):
+                if not target.exists():
+                    return True
+                try:
+                    data = json.loads(target.read_text(encoding="utf-8"))
+                except Exception:
+                    return False  # Fail-closed on corrupt/unreadable claim file
+                if not isinstance(data, dict):
+                    return False
+                if data.get("status") != "claimed":
+                    return False
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                ac = str(meta.get("action_class") or "").strip().lower()
+                if ac not in RECLAIMABLE_ACTION_CLASSES:
+                    return False
+                claimed_epoch = data.get("claimed_epoch")
+                if not isinstance(claimed_epoch, bool) and isinstance(claimed_epoch, (int, float)):
+                    age_s = time.time() - float(claimed_epoch)
+                else:
+                    try:
+                        age_s = time.time() - target.stat().st_mtime
+                    except OSError:
+                        return False
+                if age_s < self.reclaim_after_s:
+                    return False
+                pid = data.get("pid")
+                if pid is not None:
+                    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or _is_pid_alive(pid):
+                        return False
+                target.unlink()
+                self.append_event("effect_reclaimed", {
+                    "key": idempotency_key,
+                    "action_class": ac,
+                    "dead_pid": pid,
+                    "age_s": round(age_s, 1),
+                })
+                return True
+        except Exception:
+            return False
 
     def claim_effect(self, idempotency_key: str, meta: dict[str, Any] | None = None) -> bool:
         """Atomically claim an idempotency key (O_CREAT|O_EXCL). Returns False if already claimed/done."""
         self.effects_dir.mkdir(parents=True, exist_ok=True)
         target = self._target(idempotency_key)
         payload = json.dumps(
-            {"key": idempotency_key, "status": "claimed", "claimed_at": now_iso(), "meta": meta or {}},
+            {
+                "key": idempotency_key,
+                "status": "claimed",
+                "claimed_at": now_iso(),
+                "claimed_epoch": time.time(),
+                "pid": os.getpid(),
+                "meta": meta or {},
+            },
             ensure_ascii=False,
         ) + "\n"
-        try:
-            fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            return False
+        for attempt in range(2):
+            try:
+                fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                break
+            except FileExistsError:
+                if attempt == 0 and self._try_reclaim_stale_claim(target, idempotency_key):
+                    continue
+                return False
         try:
             os.write(fd, payload.encode("utf-8"))
         finally:
@@ -345,7 +426,7 @@ def execute_effect(
     if dec.mode == "CARD" and not owner_approved:
         ledger.append_event("effect_requires_card", {"job_key": job_key, "key": idempotency_key, "reason": dec.reason})
         return "CARD", dec.reason
-    if not ledger.claim_effect(idempotency_key, {"job_key": job_key, "action_class": action_class, **(meta or {})}):
+    if not ledger.claim_effect(idempotency_key, {**(meta or {}), "job_key": job_key, "action_class": action_class}):
         return "DUPLICATE", "already_executed"
     try:
         res = fn()

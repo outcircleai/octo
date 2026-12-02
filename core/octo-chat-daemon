@@ -943,7 +943,7 @@ def build_prompt(
         "- Wenn der Nutzer im Chat einen Karten-Plan ablehnt, korrigiert oder vorgibt, wie ähnliche Fälle künftig behandelt werden sollen, "
         "hänge ganz am Ende deiner Antwort genau einen Tag an: "
         "`<LEARN>{\"job\":\"<job_key oder general>\",\"when\":\"<Auslöser/Situation>\",\"then\":\"<Gewünschte Behandlung>\",\"correction\":true}</LEARN>`.\n"
-        "- Der Daemon speichert die Regel automatisch dauerhaft in `learned_rules`, `golden_tests` & `autonomy` (und bestätigt es im Chat).\n"
+        "- Der Daemon legt daraus eine 1-Klick-Freigabekarte (`learn_rule`) im Board an — erst nach Owner-Klick wird die Regel aktiv (Prompt-Injection-Schutz).\n"
     )
     meeting_hint = ""
     if "meeting" in ENABLED_MODULES:
@@ -1016,60 +1016,91 @@ def _append_golden_record(rec: dict) -> None:
 
 
 def record_chat_learning(db: firestore.Client, learn_obj: dict, card_id: str, card_thema: str, frage: str) -> str:
-    """Persist a rule/correction learned from card chat into learned_rules, golden_tests & autonomy."""
+    """Propose a rule/correction from chat as a 1-click `learn_rule` approval card (never mutates learned_rules directly).
+
+    Closes the LLM prompt-injection -> learned_rules.json vector: the rule is only persisted
+    once the owner clicks `Ja` on the card (handled by core/octo-queue-worker `learn_rule`).
+    """
     _core_dir = str(pathlib.Path(__file__).resolve().parent)
     if _core_dir not in sys.path:
         sys.path.insert(0, _core_dir)
+    import hashlib
     import octo_kernel
 
     raw_w = str(learn_obj.get("when") or card_thema or "").strip()
     raw_t = str(learn_obj.get("then") or "").strip()
     if not raw_w or not raw_t:
         return ""
+    w = octo_kernel.truncate_at_word(raw_w, max_len=600)
+    t = octo_kernel.truncate_at_word(raw_t, max_len=600)
+    if not w or not t:
+        return ""
     jk = _infer_job_key_for_chat(card_id, str(learn_obj.get("job") or ""))
     is_corr = bool(learn_obj.get("correction", True))
     ts = now_iso()
 
-    existing, w, t = octo_kernel.save_learned_rule_locked(
-        LEARNED_RULES_JSON,
-        LEARNED_RULES_FILE,
-        jk,
-        raw_w,
-        raw_t,
-        org_name=ORG_NAME,
-        source="card_chat",
-        lock_path=LEARNED_RULES_JSON.parent / "state.lock",
-    )
-    if not existing:
+    sig = hashlib.sha256(f"{jk}|{w.lower()}|{t.lower()}".encode("utf-8")).hexdigest()[:10]
+    cid = f"learn-rule-{sig}"
+    doc_ref = db.collection("meldungen").document(cid)
+    try:
+        prev_snap = doc_ref.get()
+        if getattr(prev_snap, "exists", False):
+            prev_data = prev_snap.to_dict() or {}
+            if prev_data.get("status") == "erledigt":
+                return f"🧠 **Regel-Vorschlag (`{cid}`) bereits entschieden** — nicht erneut geöffnet."
+    except Exception:
+        pass
+    card = {
+        "id": cid,
+        "arm": "Regeln",
+        "thema": f"Neue Regel prüfen ({jk}): {w[:80]}",
+        "status": "offen",
+        "braucht": "klick",
+        "erstellt": ts,
+        "quelle": "chat-learn-proposal",
+        "job_key": jk,
+        "source_card_id": card_id,
+        "karte": {
+            "typ": "regel",
+            "vorschlag": f"Regel für `{jk}` per 1-Klick aktivieren?",
+            "text": (
+                f"**Job:** `{jk}`\n"
+                f"**WENN:** {w}\n"
+                f"**DANN:** {t}\n\n"
+                f"Auslöser im Chat: {(frage or card_thema)[:240]}"
+            ),
+            "knoepfe": ["ja", "verwerfen"],
+            "button_actions": {
+                "ja": {
+                    "type": "learn_rule",
+                    "label": "Regel speichern",
+                    "job": jk,
+                    "when": w,
+                    "then": t,
+                },
+                "verwerfen": {
+                    "type": "dismiss",
+                    "label": "Verwerfen",
+                },
+            },
+            "warum": "LLM-Regelvorschlag aus dem Chat erfordert explizite 1-Klick-Freigabe (Prompt-Injection-Schutz).",
+            "haengt_daran": "Ohne Klick bleibt `learned_rules.json` unverändert.",
+        },
+    }
+    try:
+        doc_ref.set(card)
+    except Exception as e:
+        print(f"[octo-chat-daemon] learn_rule card write warn: {e}", file=sys.stderr, flush=True)
         return ""
 
-    try:
-        db.document("system/learned_rules").set({"updated_at": ts, "rules": existing})
-        db.document("system/job_rules").set(octo_kernel.build_job_rules_payload(existing, JOB_POLICY))
-    except Exception as e:
-        print(f"[octo-chat-daemon] firestore learned_rules sync warn: {e}", file=sys.stderr, flush=True)
-
     _append_golden_record({
-        "ts": ts, "kind": "chat_rule_learned", "job_key": jk,
-        "card_id": card_id, "thema": card_thema, "when": w, "then": t,
-        "correction": is_corr, "owner_message": (frage or "")[:300],
+        "ts": ts, "kind": "chat_rule_proposed", "job_key": jk,
+        "card_id": card_id, "proposal_card_id": cid, "thema": card_thema,
+        "when": w, "then": t, "correction": is_corr,
+        "owner_message": (frage or "")[:300],
     })
 
-    try:
-        with octo_kernel.StateFileLock(AUTONOMY_FILE.parent / "state.lock"):
-            st = json.loads(AUTONOMY_FILE.read_text(encoding="utf-8")) if AUTONOMY_FILE.exists() else {}
-            if jk in st or jk in JOB_MAX_STAGE:
-                max_st = int(JOB_MAX_STAGE.get(jk, (st.get(jk) or {}).get("max_stage", 3)))
-                ev = "human_corrected" if is_corr else "new_situation"
-                octo_kernel.update_autonomy_state(st, jk, ev, max_stage=max_st)
-                tmp_a = AUTONOMY_FILE.with_suffix(".json.tmp")
-                tmp_a.write_text(json.dumps(st, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                os.replace(tmp_a, AUTONOMY_FILE)
-                db.document("system/autonomy").set(st)
-    except Exception as e:
-        print(f"[octo-chat-daemon] autonomy update warn: {e}", file=sys.stderr, flush=True)
-
-    return f"🧠 **Regel gelernt (`{jk}`):** WENN *{w}* → DANN *{t}*"
+    return f"🧠 **Regel-Vorschlag als 1-Klick-Karte angelegt (`{cid}`, `{jk}`):** WENN *{w}* → DANN *{t}* — erst nach deinem Klick auf **Ja** aktiv."
 
 
 def _check_not_aus(db: firestore.Client, doc_id: str) -> bool:

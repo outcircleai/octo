@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Octo Verify — mechanical, fail-closed verification gate (`--ci` offline & `--vm` live).
+
+Usage:
+  octo-verify --ci [--history]             # 100% offline: py_compile + unittest + octo-guard
+  octo-verify --vm [--workspace <dir>]     # --ci + live VM systemd units + Firestore smoke
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _is_python_script(path: pathlib.Path) -> bool:
+    if path.suffix == ".py":
+        return True
+    if path.suffix or not path.is_file():
+        return False
+    try:
+        first_line = path.open("rb").readline(128)
+        return first_line.startswith(b"#!") and b"python" in first_line.lower()
+    except OSError:
+        return False
+
+
+def _collect_python_files(roots: list[pathlib.Path]) -> list[pathlib.Path]:
+    files: list[pathlib.Path] = []
+    skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules", "backups", "notes", "looks"}
+    for root in roots:
+        if not root.exists():
+            continue
+        if root.is_file():
+            if _is_python_script(root):
+                files.append(root)
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith("."))
+            for fn in sorted(filenames):
+                p = pathlib.Path(dirpath) / fn
+                if _is_python_script(p):
+                    files.append(p)
+    return files
+
+
+def check_py_compile(label: str, roots: list[pathlib.Path]) -> tuple[bool, str]:
+    files = _collect_python_files(roots)
+    errors: list[str] = []
+    for f in files:
+        try:
+            compile(f.read_text(encoding="utf-8"), str(f), "exec")
+        except Exception as exc:
+            errors.append(f"{f}: {exc}")
+    if errors:
+        return False, f"{label}: {len(errors)}/{len(files)} failed -> {errors[0][:160]}"
+    return True, f"{label}: {len(files)}/{len(files)} compiled OK"
+
+
+def check_cmd(label: str, argv: list[str], cwd: pathlib.Path, timeout: int = 120) -> tuple[bool, str]:
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, timeout=timeout, check=False)
+    except Exception as exc:
+        return False, f"{label}: exec failed ({exc})"
+    dur = time.monotonic() - t0
+    out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+    tail = [ln.strip() for ln in out.splitlines() if ln.strip()][-3:]
+    summary = " | ".join(tail)[:200] if tail else f"rc={r.returncode}"
+    if r.returncode != 0:
+        return False, f"{label}: FAIL (rc={r.returncode}, {dur:.1f}s) -> {summary}"
+    return True, f"{label}: OK ({dur:.1f}s) -> {summary}"
+
+
+def check_vm_units(units: list[str]) -> tuple[bool, str]:
+    if not shutil.which("systemctl"):
+        return False, "systemd: systemctl not found"
+    bad: list[str] = []
+    for u in units:
+        r = subprocess.run(["systemctl", "--user", "is-active", u], capture_output=True, text=True, timeout=10, check=False)
+        state = (r.stdout or r.stderr or "").strip()
+        if r.returncode != 0 or state != "active":
+            bad.append(f"{u}={state or r.returncode}")
+    if bad:
+        return False, f"systemd units: FAIL ({', '.join(bad)})"
+    return True, f"systemd units: {len(units)}/{len(units)} active"
+
+
+def check_firestore_smoke() -> tuple[bool, str]:
+    store = shutil.which("octo-store") or str(pathlib.Path.home() / ".local/bin/octo-store")
+    if not pathlib.Path(store).is_file():
+        return False, "firestore smoke: octo-store binary not found"
+    r = subprocess.run([store, "list", "stopps"], capture_output=True, text=True, timeout=20, check=False)
+    if r.returncode != 0:
+        return False, f"firestore smoke: FAIL rc={r.returncode} ({(r.stderr or r.stdout)[:120]})"
+    lines = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
+    return True, f"firestore smoke: OK (stopps readable, {len(lines)} doc(s))"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Octo mechanical verification gate (--ci offline / --vm live)")
+    ap.add_argument("--ci", action="store_true", help="Run 100%% offline CI checks (py_compile, unittest, octo-guard)")
+    ap.add_argument("--vm", action="store_true", help="Run --ci plus live VM systemd & Firestore smoke checks")
+    ap.add_argument("--history", action="store_true", help="Pass --history to octo-guard")
+    ap.add_argument("--workspace", default="", help="Optional workspace directory to also py_compile & test")
+    args = ap.parse_args(argv)
+
+    run_vm = args.vm
+    run_ci = args.ci or args.vm or (not args.ci and not args.vm)
+
+    results: list[tuple[bool, str]] = []
+    if run_ci:
+        results.append(check_py_compile(
+            "py_compile(oss)",
+            [REPO_ROOT / "core", REPO_ROOT / "board", REPO_ROOT / "modules", REPO_ROOT / "tests"],
+        ))
+        results.append(check_cmd(
+            "unittest(oss)",
+            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+            cwd=REPO_ROOT,
+            timeout=180,
+        ))
+        guard_argv = [sys.executable, str(REPO_ROOT / "core/octo-guard")]
+        guard_timeout = 60
+        if args.history:
+            guard_argv.append("--history")
+            guard_timeout = 240
+        results.append(check_cmd("octo-guard", guard_argv, cwd=REPO_ROOT, timeout=guard_timeout))
+
+    if args.workspace:
+        ws = pathlib.Path(args.workspace).expanduser().resolve()
+        if not ws.is_dir():
+            results.append((False, f"workspace({args.workspace}): directory does not exist"))
+        else:
+            ws_roots = [p for p in (ws / "goals", ws / "bin", ws / "jobs") if p.exists()]
+            if ws_roots:
+                results.append(check_py_compile(f"py_compile({ws.name})", ws_roots))
+            else:
+                results.append((False, f"workspace({ws.name}): no goals/, bin/, or jobs/ directory found"))
+            ws_tests = ws / "tests"
+            if ws_tests.is_dir():
+                results.append(check_cmd(
+                    f"unittest({ws.name})",
+                    [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+                    cwd=ws,
+                    timeout=180,
+                ))
+
+    if run_vm:
+        results.append(check_vm_units([
+            "octo-queue-worker.timer",
+            "octo-chat-daemon.service",
+            "octo-browser-daemon.service",
+        ]))
+        results.append(check_firestore_smoke())
+
+    failed = 0
+    for ok, msg in results:
+        icon = "PASS" if ok else "FAIL"
+        print(f"[octo-verify] {icon}: {msg}", flush=True)
+        if not ok:
+            failed += 1
+
+    total = len(results)
+    print(f"[octo-verify] SUMMARY: {total - failed}/{total} passed", flush=True)
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

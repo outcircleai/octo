@@ -267,6 +267,7 @@ class TestOctoKernel(unittest.TestCase):
             mod.AUTONOMY_FILE.write_text(json.dumps({"mail-triage": {"stage": 2, "streak": 3, "max_stage": 3}}), encoding="utf-8")
 
             fake_db = mock.MagicMock()
+            fake_db.collection.return_value.document.return_value.get.return_value = mock.Mock(exists=False)
             msg = mod.record_chat_learning(
                 fake_db,
                 {"when": "Provider policy update > 30d deadline", "then": "Propose snooze 4 weeks prior", "correction": True},
@@ -275,16 +276,40 @@ class TestOctoKernel(unittest.TestCase):
                 frage="Mach bei sowas immer Wiedervorlage",
             )
             self.assertIn("mail-triage", msg)
-            rules = json.loads(mod.LEARNED_RULES_JSON.read_text(encoding="utf-8"))
-            self.assertEqual(len(rules), 1)
-            self.assertEqual(rules[0]["job"], "mail-triage")
-            self.assertEqual(rules[0]["source"], "card_chat")
-            self.assertIn("WENN:", mod.LEARNED_RULES_FILE.read_text(encoding="utf-8"))
-            golden = [json.loads(ln) for ln in mod.GOLDEN_FILE.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(golden[0]["kind"], "chat_rule_learned")
+            self.assertIn("1-Klick-Karte", msg)
+            # Prompt-injection protection: <LEARN> MUST NOT silently mutate learned_rules.json or autonomy.json!
+            self.assertFalse(mod.LEARNED_RULES_JSON.exists())
+            self.assertFalse(mod.LEARNED_RULES_FILE.exists())
             aut = json.loads(mod.AUTONOMY_FILE.read_text(encoding="utf-8"))
-            self.assertNotIn("streak", aut["mail-triage"])
-            self.assertEqual(aut["mail-triage"]["mode"], "one_click")
+            self.assertEqual(aut["mail-triage"]["streak"], 3)
+            # Must have proposed a 1-click `learn_rule` card in `meldungen`
+            fake_db.collection.assert_called_with("meldungen")
+            card_set_call = fake_db.collection.return_value.document.return_value.set
+            self.assertEqual(card_set_call.call_count, 1)
+            proposed_card = card_set_call.call_args[0][0]
+            self.assertEqual(proposed_card["status"], "offen")
+            self.assertEqual(proposed_card["quelle"], "chat-learn-proposal")
+            ja_act = proposed_card["karte"]["button_actions"]["ja"]
+            self.assertEqual(ja_act["type"], "learn_rule")
+            self.assertEqual(ja_act["job"], "mail-triage")
+            self.assertIn("Provider policy update", ja_act["when"])
+            self.assertIn("Propose snooze", ja_act["then"])
+            golden = [json.loads(ln) for ln in mod.GOLDEN_FILE.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(golden[0]["kind"], "chat_rule_proposed")
+
+            # Dismissed/decided rule proposal MUST NOT be resurrected on repeat <LEARN>
+            fake_db.collection.return_value.document.return_value.get.return_value = mock.Mock(
+                exists=True, to_dict=lambda: {"status": "erledigt"}
+            )
+            msg2 = mod.record_chat_learning(
+                fake_db,
+                {"when": "Provider policy update > 30d deadline", "then": "Propose snooze 4 weeks prior", "correction": True},
+                card_id="mail-train-123",
+                card_thema="Policy Update",
+                frage="repeat",
+            )
+            self.assertIn("bereits entschieden", msg2)
+            self.assertEqual(card_set_call.call_count, 1)
 
     def test_chat_daemon_turn_queue_and_thread_history(self):
         import importlib.machinery
