@@ -144,6 +144,11 @@ html[data-theme="cyberpunk"] .badge-solid{color:#040710}
 .new-job-box[hidden]{display:none}
 .card h2{margin:0;font-size:19px;font-weight:800;line-height:1.25;letter-spacing:-.01em;color:var(--fg)}
 .preview-box{border-left:4px solid var(--ink);background:var(--bg);padding:12px 14px;font-size:13.5px;color:var(--fg);white-space:pre-wrap;max-height:240px;overflow-y:auto;line-height:1.5}
+.preview-box.chat-md{white-space:normal;max-height:360px;min-width:0}
+.card-md{font-size:13.5px;color:var(--fg);min-width:0}
+.card-md-muted{font-size:13px;color:var(--muted);min-width:0}
+.card-md-vorschlag{font-size:13.5px;font-weight:700;color:var(--fg);min-width:0}
+.card-md a,.card-md-muted a,.card-md-vorschlag a,.preview-box.chat-md a{color:var(--red);text-decoration:underline;font-weight:600;word-break:break-word}
 .preview-label{font-family:var(--mono);font-size:11px;font-weight:800;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:.04em}
 .check-line{font-family:var(--mono);font-size:12px;color:var(--green);font-weight:600}
 .actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding-top:4px}
@@ -1171,7 +1176,7 @@ async function loadAll(){
           </div>
           <h2>${esc(m.thema || m.id)}</h2>
           ${senderLine ? `<div style="font-family:var(--mono);font-size:12px;color:var(--muted)">✉️ ${esc(senderLine)}</div>` : ""}
-          ${summaryLine ? `<div style="font-size:13.5px;color:var(--fg)">${esc(summaryLine)}</div>` : ""}
+          ${summaryLine ? `<div class="chat-md card-md">${renderChatMd(summaryLine)}</div>` : ""}
           <div class="rule-box">
             <div class="rule-row"><span class="rule-tag">WENN</span><span style="font-weight:700">${esc(defaultWhen)}</span></div>
             <div class="rule-row" style="align-items:flex-start">
@@ -1209,7 +1214,7 @@ async function loadAll(){
           </div>
           <h2>${esc(m.thema || m.id)}</h2>
           ${mediaPreviewHtml}
-          ${txt ? `<div style="font-size:13px;color:var(--muted)">${linkify(txt)}</div>` : ""}
+          ${txt ? `<div class="chat-md card-md-muted">${renderChatMd(txt)}</div>` : ""}
           ${proofHtml}
           ${criticHtml}
           <div class="preview-box" style="border-color:var(--fg)"><div class="preview-label" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>${draftLabel}</span>${copyDraftBtn}</div><textarea id="draft-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" rows="7" style="width:100%;box-sizing:border-box;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:10px;font-family:inherit;font-size:13.5px;line-height:1.5;resize:vertical">${esc(draftTxt)}</textarea></div>
@@ -1257,9 +1262,9 @@ async function loadAll(){
             <span class="zone ${needsPasskey?'gelb':(isAlarm?'rot':'gruen')}">${needsPasskey?'🔒 Passkey':(isAlarm?'Alarm':'Entscheidung')}</span>
           </div>
           <h2>${esc(m.thema || m.id)}</h2>
-          ${vorschlag ? `<div style="font-size:13.5px;font-weight:700;color:var(--fg)">${esc(vorschlag)}</div>` : ""}
+          ${vorschlag ? `<div class="chat-md card-md-vorschlag">${renderChatMd(vorschlag)}</div>` : ""}
           ${mediaPreviewHtml}
-          ${txt ? `<div class="preview-box">${linkify(txt)}</div>` : ""}
+          ${txt ? `<div class="preview-box chat-md">${renderChatMd(txt)}</div>` : ""}
           ${proofHtml}
           ${criticHtml}
           ${ruleBoxHtml}
@@ -2120,10 +2125,10 @@ document.addEventListener("click", (ev) => {
     }
     return;
   }
-  const lb = ev.target.closest("img[data-lightbox-src]");
-  if(lb){ openLightbox(lb.dataset.lightboxSrc); return; }
+  const lb = ev.target.closest("img[data-lightbox],img[data-lightbox-src]");
+  if(lb){ openLightbox(lb.getAttribute("data-lightbox") || lb.getAttribute("data-lightbox-src")); return; }
   const ctx = ev.target.closest("[data-ctx-id][data-ctx-thema]");
-  if(ctx && !ev.target.closest("button,a,input,textarea")){
+  if(ctx && !ev.target.closest("button,a,input,textarea,summary,label")){
     selectChatCtx(ctx.dataset.ctxId, ctx.dataset.ctxThema, ctx.dataset.ctxDetails || "", ctx);
   }
 });
@@ -2410,7 +2415,7 @@ function renderChatLog(forceScroll){
       if(m.card_suggestion && m.card_suggestion.thema){
         const csid = m.id || ("cs-" + Math.random().toString(36).slice(2));
         window.__chatCardSugs[csid] = m.card_suggestion;
-        sugHtml += `<div style="margin-top:8px;padding:8px;background:var(--surface);border:1.5px solid var(--ink);font-size:12.5px"><b>📌 Karten-Vorschlag: ${esc(m.card_suggestion.thema)}</b><div style="color:var(--muted);margin-top:3px">${esc((m.card_suggestion.text||"").slice(0,220))}</div><div style="margin-top:6px"><button type="button" class="btn small primary" data-create-card="${esc(csid)}">📌 Auf 1. AKTIONEN legen</button></div></div>`;
+        sugHtml += `<div style="margin-top:8px;padding:8px;background:var(--surface);border:1.5px solid var(--ink);font-size:12.5px"><b>📌 Karten-Vorschlag: ${esc(m.card_suggestion.thema)}</b><div class="chat-md card-md-muted" style="margin-top:4px">${renderChatMd((m.card_suggestion.text||"").slice(0,320))}</div><div style="margin-top:6px"><button type="button" class="btn small primary" data-create-card="${esc(csid)}">📌 Auf 1. AKTIONEN legen</button></div></div>`;
       }
       const traceHtml = renderTraceBar(m.trace, m.checks, false);
       const footHtml = renderMsgFooter(m, false);
@@ -2589,84 +2594,93 @@ async function clearChatFlag(cid){
 function renderChatMd(raw){
   if(!raw) return "";
   const blocks = [];
-  const copyLbl = (typeof curLang !== "undefined" && curLang === "en") ? "📋 Copy" : "📋 Kopieren";
-  let s = String(raw).replace(/\r\n?/g, "\n").replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+  const blockLevel = new Set();
+  const pushBlock = (html, isBlock = false) => {
     const idx = blocks.length;
+    blocks.push(html);
+    if(isBlock) blockLevel.add(idx);
+    return `\u0000BLOCK${idx}\u0000`;
+  };
+  const copyLbl = (typeof curLang !== "undefined" && curLang === "en") ? "📋 Copy" : "📋 Kopieren";
+  let s = String(raw).replace(/\u0000/g, "").replace(/\r\n?/g, "\n").replace(/```([a-zA-Z0-9_-]*)[ \t]*\n([\s\S]*?)```/g, (_, lang, code) => {
     const cleanLang = (lang || "").trim().toLowerCase();
     const isText = !cleanLang || ["text", "txt", "copy", "plain", "md", "markdown"].includes(cleanLang);
-    const barLbl = cleanLang && !["text", "txt", "copy", "plain"].includes(cleanLang) ? esc(cleanLang) : (curLang === "en" ? "Copy & paste" : "Zum Kopieren");
-    blocks.push(
+    const barLbl = cleanLang && !["text", "txt", "copy", "plain"].includes(cleanLang) ? esc(cleanLang) : ((typeof curLang !== "undefined" && curLang === "en") ? "Copy & paste" : "Zum Kopieren");
+    return `\n\n${pushBlock(
       `<div class="chat-code-wrap${isText ? " is-text" : ""}">` +
       `<div class="chat-code-bar"><span>${barLbl}</span><button type="button" class="chat-copy-btn">${copyLbl}</button></div>` +
-      `<pre><code>${esc(code.trimEnd())}</code></pre></div>`
-    );
-    return `@@BLOCK${idx}@@`;
+      `<pre><code>${esc(code.trimEnd())}</code></pre></div>`,
+      true
+    )}\n\n`;
   });
   s = esc(s);
-  // Inline Markdown images ![alt](url) -> placeholder so bare-URL pass can never inject into attributes
-  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
-    const cleanUrl = url.replace(/&amp;/g, "&");
-    if(!/^(https?:\/\/|\/api\/blob\/|data:image\/)/.test(cleanUrl)) return alt;
-    const idx = blocks.length;
-    blocks.push(`<img class="chat-img" src="${cleanUrl}" alt="${alt||'Visual'}" data-lightbox="${cleanUrl}">`);
-    return `@@BLOCK${idx}@@`;
+  // Inline code -> placeholder first so URLs, pipes, and asterisks inside `...` are never corrupted
+  s = s.replace(/`([^`\n]+)`/g, (_, code) => pushBlock(`<code>${code}</code>`));
+  // Inline Markdown images ![alt](url) -> keep &amp; escaped, disallow SVG data URIs & placeholder tokens in URL
+  s = s.replace(/!\[([^\]]*)\]\(([^)\s\u0000]+)\)/g, (_, alt, url) => {
+    if(!/^(https?:\/\/|\/api\/blob\/|data:image\/(?:png|jpe?g|gif|webp|bmp|ico);)/i.test(url)) return alt;
+    return pushBlock(`<img class="chat-img" src="${url}" alt="${alt||'Visual'}" data-lightbox="${url}">`);
   });
   // Local file:// Markdown links [label](file:///path) -> clean file chip instead of raw Markdown
-  s = s.replace(/\[([^\]]+)\]\(file:\/\/\/([^)\s]+)\)/g, (_, lbl, fpath) => {
-    const idx = blocks.length;
-    blocks.push(`<code class="chat-file-ref" title="/${fpath}">📄 ${lbl}</code>`);
-    return `@@BLOCK${idx}@@`;
-  });
+  s = s.replace(/\[([^\]]+)\]\(file:\/\/\/([^)\s\u0000]+)\)/g, (_, lbl, fpath) =>
+    pushBlock(`<code class="chat-file-ref" title="/${fpath}">📄 ${lbl}</code>`)
+  );
   // Markdown links [label](url) -> placeholder so bare-URL pass never corrupts href/label
-  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, lbl, url) => {
-    const idx = blocks.length;
-    blocks.push(`<a href="${url}" target="_blank" rel="noopener">${lbl}</a>`);
-    return `@@BLOCK${idx}@@`;
-  });
-  // Inline code
-  s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s\u0000]+)\)/g, (_, lbl, url) =>
+    pushBlock(`<a href="${url}" target="_blank" rel="noopener noreferrer">${lbl}</a>`)
+  );
   // Bold & italic
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
   s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
   // Markdown tables (supports alignment, escaped pipes \| and <br> inside cells)
   s = s.replace(/(?:^|\n)(\|[^\n]+\|\n\|[\s:|-]+\|\n(?:\|[^\n]+\|(?:\n|$))+)/g, (_, tbl) => {
-    const splitRow = (line) => line.replace(/^\||\|$/g, "").replace(/\\\|/g, "@@PIPE@@").split("|").map(c =>
-      c.trim().replace(/@@PIPE@@/g, "|").replace(/&lt;br\s*\/?&gt;/gi, "<br>")
+    const splitRow = (line) => line.replace(/^\||\|$/g, "").replace(/\\\|/g, "\u0000PIPE\u0000").split("|").map(c =>
+      c.trim().replace(/\u0000PIPE\u0000/g, "|").replace(/&lt;br\s*\/?&gt;/gi, "<br>")
     );
     const lines = tbl.trim().split("\n");
     if(lines.length < 3) return tbl;
     const aligns = splitRow(lines[1]).map(c => (c.startsWith(":") && c.endsWith(":")) ? "center" : (c.endsWith(":") ? "right" : "left"));
     const head = "<tr>" + splitRow(lines[0]).map((c, i) => `<th style="text-align:${aligns[i]||'left'}">${c}</th>`).join("") + "</tr>";
     const body = lines.slice(2).map(r => "<tr>" + splitRow(r).map((c, i) => `<td style="text-align:${aligns[i]||'left'}">${c}</td>`).join("") + "</tr>").join("");
-    const idx = blocks.length;
-    blocks.push(`<div class="chat-tbl-wrap"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>`);
-    return `\n@@BLOCK${idx}@@\n`;
+    return `\n\n${pushBlock(`<div class="chat-tbl-wrap"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>`, true)}\n\n`;
   });
   // Horizontal rules
-  s = s.replace(/^\s*---+\s*$/gm, "<hr>");
+  s = s.replace(/^\s*---+\s*$/gm, "\n\n<hr>\n\n");
   // Headings
-  s = s.replace(/^###\s+(.+)$/gm, "<h4>$1</h4>").replace(/^##\s+(.+)$/gm, "<h3>$1</h3>").replace(/^#\s+(.+)$/gm, "<h3>$1</h3>");
+  s = s.replace(/^###\s+(.+)$/gm, "\n\n<h4>$1</h4>\n\n").replace(/^##\s+(.+)$/gm, "\n\n<h3>$1</h3>\n\n").replace(/^#\s+(.+)$/gm, "\n\n<h3>$1</h3>\n\n");
   // Blockquotes (escaped &gt;)
   s = s.replace(/(?:^|\n)((?:&gt;\s?.*(?:\n|$))+)/g, (_, q) => {
     const inner = q.trim().split("\n").map(l => l.replace(/^&gt;\s?/, "")).join("<br>");
-    return `\n<blockquote>${inner}</blockquote>\n`;
+    return `\n\n<blockquote>${inner}</blockquote>\n\n`;
   });
-  // Bullet lists
-  s = s.replace(/(?:^|\n)((?:[-*]\s+.+(?:\n|$))+)/g, (_, list) => {
-    const items = list.trim().split("\n").map(l => `<li>${l.replace(/^[-*]\s+/, "")}</li>`).join("");
-    return `\n<ul>${items}</ul>\n`;
+  // Bullet lists (supports -, *, • with optional leading spaces)
+  s = s.replace(/(?:^|\n)((?:[ \t]*[-*•]\s+.+(?:\n|$))+)/g, (_, list) => {
+    const items = list.trim().split("\n").map(l => `<li>${l.replace(/^[ \t]*[-*•]\s+/, "")}</li>`).join("");
+    return `\n\n<ul>${items}</ul>\n\n`;
   });
   // Numbered lists
-  s = s.replace(/(?:^|\n)((?:\d+\.\s+.+(?:\n|$))+)/g, (_, list) => {
-    const items = list.trim().split("\n").map(l => `<li>${l.replace(/^\d+\.\s+/, "")}</li>`).join("");
-    return `\n<ol>${items}</ol>\n`;
+  s = s.replace(/(?:^|\n)((?:[ \t]*\d+\.\s+.+(?:\n|$))+)/g, (_, list) => {
+    const items = list.trim().split("\n").map(l => `<li>${l.replace(/^[ \t]*\d+\.\s+/, "")}</li>`).join("");
+    return `\n\n<ol>${items}</ol>\n\n`;
   });
-  // Bare URLs (not already inside href/src)
-  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
-  s = s.replace(/\n{2,}/g, "</p><p>").replace(/\n/g, "<br>");
-  s = `<p>${s}</p>`.replace(/<p>\s*<(ul|ol|h3|h4|pre|blockquote|hr|div)/g, "<$1").replace(/<\/(ul|ol|h3|h4|pre|blockquote|div)>\s*<\/p>/g, "</$1>").replace(/<p>\s*<hr>\s*<\/p>/g, "<hr>");
-  for(let idx = blocks.length - 1; idx >= 0; idx--){
-    s = s.replace(`@@BLOCK${idx}@@`, () => blocks[idx]);
+  // Bare URLs (not already inside href/src; trim trailing punctuation without breaking HTML entities)
+  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)\u0000]+)/g, (_, pre, rawUrl) => {
+    let url = rawUrl, tail = "";
+    while(/[.,;:!?]$/.test(url)){
+      if(url.endsWith(";") && /&(amp|lt|gt|quot|#39);$/.test(url)) break;
+      tail = url.slice(-1) + tail;
+      url = url.slice(0, -1);
+    }
+    return `${pre}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>${tail}`;
+  });
+  s = s.trim().replace(/\n{2,}/g, "</p><p>").replace(/\n/g, "<br>");
+  s = `<p>${s}</p>`
+    .replace(/<p>(?:\s|<br>)*(<(?:ul|ol|h3|h4|pre|blockquote|div)\b[^>]*>[\s\S]*?<\/(?:ul|ol|h3|h4|pre|blockquote|div)>)(?:\s|<br>)*<\/p>/g, "$1")
+    .replace(/<p>(?:\s|<br>)*<hr>(?:\s|<br>)*<\/p>/g, "<hr>")
+    .replace(/<p>(?:\s|<br>)*\u0000BLOCK(\d+)\u0000(?:\s|<br>)*<\/p>/g, (m, n) => blockLevel.has(Number(n)) ? `\u0000BLOCK${n}\u0000` : m)
+    .replace(/<p>(?:\s|<br>)*<\/p>/g, "");
+  for(let guard = 0; guard < 16 && /\u0000BLOCK\d+\u0000/.test(s); guard++){
+    s = s.replace(/\u0000BLOCK(\d+)\u0000/g, (_, i) => blocks[Number(i)] ?? "");
   }
   return s;
 }
@@ -2898,7 +2912,7 @@ $("#chat-form").addEventListener("submit", async e => {
 
 // Universal click-to-discuss across ALL tabs (1. AKTIONEN, 2. BUSINESS, 4. RADAR)
 document.querySelector("main").addEventListener("click", ev => {
-  if(ev.target.closest("#tab-chat, button, a, input, textarea, select, label")) return;
+  if(ev.target.closest("#tab-chat, button, a, input, textarea, select, label, summary, img[data-lightbox], img[data-lightbox-src]")) return;
   const item = ev.target.closest("article.card, #register-list > details, #campaigns-wrap > .role-card, #done-list > div, #feedback-wrap, .kpi-box, #radar-health, #radar-autonomy > details, #sched-list > div, #radar-connectors");
   if(!item) return;
   const cid = item.dataset.ctxId || ("ctx-" + Math.abs(Array.from(item.textContent||"").reduce((a,c)=>((a<<5)-a)+c.charCodeAt(0)|0,0)));
@@ -2929,8 +2943,6 @@ function renderLiveToast(doc){
   } catch(e) {}
 }
 document.addEventListener("click", (ev) => {
-  const img = ev.target.closest("img[data-lightbox],img[data-lightbox-src]");
-  if(img){ openLightbox(img.getAttribute("data-lightbox") || img.getAttribute("data-lightbox-src")); return; }
   const closeTh = ev.target.closest("button[data-close-thread]");
   if(closeTh){ ev.stopPropagation(); closeTaskThread(closeTh.dataset.closeThread); return; }
   const thTab = ev.target.closest("[data-switch-thread]");
