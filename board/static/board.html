@@ -546,7 +546,7 @@ const I18N = {
     approve: "✓ Freigeben", done: "✓ Erledigt", reject: "✕ Ablehnen", skip: "✕ Überspringen",
     passkeyBtn: "🔑 Mit Passkey freigeben", openCard: "Offene Karte", details: "Details öffnen",
     chatPlaceholder: "Nachricht an Octo…", send: "Senden", logout: "Abmelden",
-    rev: "Umsatz", replies: "Gespräch / Mo", repliesPl: "Gespräche / Mo", costMo: "Fixkosten / Mo", agentCost7d: "Agenten-Kosten (7d)",
+    rev: "Umsatz (Monat)", revPrev: "Vorm.", noData: "Keine Daten", replies: "Gespräch / Mo", repliesPl: "Gespräche / Mo", costMo: "Fixkosten / Mo", agentCost7d: "Agenten-Kosten (7d)",
     savedMo: "Ersparnis / Monat", trackedJobs: "Bereiche",
     secAutonomy: "Laufende Goals & Bereiche (live von VM)",
     secBiz: "Projekte & Kennzahlen",
@@ -563,7 +563,7 @@ const I18N = {
     approve: "✓ Approve", done: "✓ Done", reject: "✕ Reject", skip: "✕ Skip",
     passkeyBtn: "🔑 Approve with Passkey", openCard: "Open card", details: "Open details",
     chatPlaceholder: "Message to Octo…", send: "Send", logout: "Sign out",
-    rev: "Revenue", replies: "Reply / mo", repliesPl: "Replies / mo", costMo: "Fixed / mo", agentCost7d: "Agent spend (7d)",
+    rev: "Revenue (MTD)", revPrev: "Prev.", noData: "No data", replies: "Reply / mo", repliesPl: "Replies / mo", costMo: "Fixed / mo", agentCost7d: "Agent spend (7d)",
     savedMo: "Saved / month", trackedJobs: "Areas",
     secAutonomy: "Running Goals & Areas (live from VM)",
     secBiz: "Projects & Metrics",
@@ -944,6 +944,33 @@ function renderRegister(){
 }
 function setRegFilter(k){ regStageFilter = k; renderRegister(); }
 
+function computeBizKpis(kamp, t){
+  const allNums = [];
+  (Array.isArray(kamp) ? kamp : []).forEach(c => (c.zahlen||[]).forEach(z => allNums.push({camp: c.name, ...z})));
+  const isNum = v => typeof v === "number" && Number.isFinite(v);
+  const fmtEur = v => `€${Number(v).toFixed(2).replace(".", ",")}`;
+  const revItems = allNums.filter(z => /revenue|umsatz/i.test(z.key||z.label||""));
+  const revValid = revItems.filter(z => isNum(z.wert));
+  const rev = revValid.length ? fmtEur(revValid.reduce((s, z) => s + z.wert, 0)) : "—";
+  const revPrevValid = revItems.filter(z => isNum(z.wert_vormonat));
+  const revSub = revPrevValid.length
+    ? `${t.rev} · ${t.revPrev || "Vorm."} ${fmtEur(revPrevValid.reduce((s, z) => s + z.wert_vormonat, 0))}`
+    : t.rev;
+  const revTitle = revValid.length
+    ? revValid.map(z => `${z.camp}: ${fmtEur(z.wert)}${z.stand ? ` (${z.stand.slice(0,10)})` : ""}`).join(" · ")
+    : (revItems.map(z => z.grund).filter(Boolean).join(" · ") || t.noData || "Keine Daten");
+  const convAll = allNums.filter(z => /conversation|repl|gespr/i.test(z.key||z.label||""));
+  const convMonthly = convAll.filter(z => /month|monat/i.test(z.zeitraum||""));
+  const convPool = convMonthly.length ? convMonthly : convAll;
+  const convValid = convPool.filter(z => isNum(z.wert));
+  const replies = convValid.length ? String(convValid.reduce((s, z) => s + z.wert, 0)) : "—";
+  const repLabel = replies === "1" ? t.replies : t.repliesPl;
+  const repTitle = convValid.length
+    ? convValid.map(z => `${z.camp}: ${z.wert}${z.stand ? ` (${z.stand.slice(0,10)})` : ""}`).join(" · ")
+    : (convPool.map(z => z.grund).filter(Boolean).join(" · ") || t.noData || "Keine Daten");
+  return { rev, revSub, revTitle, replies, repLabel, repTitle };
+}
+
 async function toggleOctoApp(appId, enable){
   try{
     const r = await fetch("/api/apps/toggle", {
@@ -1299,13 +1326,7 @@ async function loadAll(){
   // TAB 2: GOALS & OPTIONAL MODULES (opt-in via enabled_modules — default empty on fresh OSS instances)
   const enabledMods = new Set(Array.isArray(boardCfg?.enabled_modules) ? boardCfg.enabled_modules : []);
   const kamp = gesch?.kampagnen || [];
-  let rev = "€0,00", replies = "0";
-  const allNums = [];
-  kamp.forEach(c => (c.zahlen||[]).forEach(z => allNums.push({camp: c.name, ...z})));
-  const rItem = allNums.find(z => /revenue|umsatz/i.test(z.key||z.label));
-  if(rItem && rItem.wert != null) rev = `€${Number(rItem.wert).toFixed(2).replace(".", ",")}`;
-  const convItem = allNums.find(z => /conversation|repl|gespr/i.test(z.key||z.label));
-  if(convItem && convItem.wert != null) replies = String(convItem.wert);
+  const { rev, revSub, revTitle, replies, repLabel, repTitle } = computeBizKpis(kamp, t);
   const fixMatch = svcDoc && typeof svcDoc.total_net_mo === "string" ? svcDoc.total_net_mo.match(/€[\d.,]+(?:\/Mo)?/) : null;
   const realFixMo = (svcDoc && svcDoc.total_monthly_net != null)
     ? `€${Number(svcDoc.total_monthly_net).toFixed(2).replace(".", ",")}/Mo`
@@ -1318,25 +1339,28 @@ async function loadAll(){
     ? `${t.agentCost7d} · $${agentEquiv7.toFixed(0)} Abo-Äq.`
     : `${t.agentCost7d}`;
 
-  const repLabel = String(replies) === "1" ? t.replies : t.repliesPl;
   const hasAnyBizData = enabledMods.has("kpis") && Boolean(kamp.length || (svcDoc && svcDoc.services && svcDoc.services.length) || u7);
   if($("#biz-kpis")){
     $("#biz-kpis").hidden = !hasAnyBizData;
     $("#biz-kpis").innerHTML = hasAnyBizData ? `
-      <div class="kpi-box"><b>${esc(rev)}</b><small>${esc(t.rev)}</small></div>
+      <div class="kpi-box" title="${esc(revTitle)}"><b>${esc(rev)}</b><small>${esc(revSub)}</small></div>
       <div class="kpi-box" onclick="openUsageRadar()" title="Klick für Modell-Aufschlüsselung & Token-Vorausrechnung"><b>${esc(agentCostTxt)}</b><small>${esc(agentCostSub)}</small></div>
       <div class="kpi-box"><b>${esc(realFixMo)}</b><small>${esc(t.costMo)}</small></div>
-      <div class="kpi-box"><b>${esc(replies)}</b><small>${esc(repLabel)}</small></div>
+      <div class="kpi-box" title="${esc(repTitle)}"><b>${esc(replies)}</b><small>${esc(repLabel)}</small></div>
     ` : "";
   }
 
   const bizCards = enabledMods.has("campaigns") ? kamp.map((c, ci) => {
-    const metrics = (c.zahlen||[]).map(z => `${z.kurz||z.label}: ${z.wert}${z.ziel!=null?'/'+z.ziel:''}`).join(", ");
+    const metrics = (c.zahlen||[]).map(z => `${z.kurz||z.label}: ${z.wert!=null?z.wert:"—"}${z.ziel!=null?'/'+z.ziel:''}`).join(", ");
     return `
     <div class="role-card ctx-clickable" data-ctx-id="camp-${ci}" onclick="selectChatCtx('camp-${ci}','Projekt: ${esc((c.name||"").replace(/'/g,""))}','Owner: ${esc((c.owner||"").replace(/'/g,""))} | Zahlen: ${esc(metrics.replace(/'/g,""))}',this)">
       <div class="role-top"><b>${esc(c.name)}</b><span class="role-meta">${esc(c.owner||"")}</span></div>
       <div class="jobs-list">
-        ${(c.zahlen||[]).map(z => `<span class="job-chip">${esc(z.kurz||z.label)}: <b>${esc(z.wert)}</b>${z.ziel!=null?`/${esc(z.ziel)}`:""}</span>`).join("")}
+        ${(c.zahlen||[]).map(z => {
+          const valTxt = z.wert != null ? String(z.wert) : "—";
+          const tip = z.grund || (z.stand ? `Stand: ${z.stand.slice(0,10)}` : "");
+          return `<span class="job-chip" title="${esc(tip)}">${esc(z.kurz||z.label)}: <b>${esc(valTxt)}</b>${z.ziel!=null?`/${esc(z.ziel)}`:""}</span>`;
+        }).join("")}
       </div>
     </div>`;
   }) : [];
