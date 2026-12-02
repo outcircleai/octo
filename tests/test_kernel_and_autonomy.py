@@ -962,12 +962,11 @@ class TestOctoKernel(unittest.TestCase):
             self.assertIn("inbox-triage", payload["jobs"], "Dynamic job keys must be preserved in system/job_rules")
 
     def test_issue9_board_app_blocks_case_bypass_and_promotion_verified(self):
-        # Verify static + runtime guard in board/app.py for signed cards and promotion_verified
+        # Verify static guard in board/app.py blocks promotion_verified and ALL status/ergebnis/karte mutations on signed cards
         app_src = (REPO / "board/app.py").read_text(encoding="utf-8")
         self.assertIn('"promotion_verified" in body', app_src)
-        self.assertIn('str(body.get("ergebnis") or "").strip().lower()', app_src)
-        for code in ('"approve"', '"ja"', '"done"', '"now"', '"queue"', '"draft"'):
-            self.assertIn(code, app_src)
+        self.assertIn('"signiert" in body', app_src)
+        self.assertIn('request.method == "PUT" or not is_explicit_reject', app_src)
 
     def test_issue8_octo_mail_cli_capabilities_and_hard_boundaries(self):
         import os
@@ -1132,7 +1131,8 @@ class TestOctoKernel(unittest.TestCase):
                 ]), stderr="")
             return mock.Mock(returncode=0, stdout="{}", stderr="")
 
-        with mock.patch.object(qw.subprocess, "run", side_effect=fake_mail_sub):
+        with mock.patch.object(qw, "active_stopps", return_value=set()), \
+             mock.patch.object(qw.subprocess, "run", side_effect=fake_mail_sub):
             res_arch = qw.archive_mail_thread("m1", label="Agent/FYI", thread_id="t1")
         self.assertEqual(res_arch, "archived_thread(1)+Agent/FYI")
         self.assertEqual(sub_cmds[0][1:3], ["thread", "t1"])

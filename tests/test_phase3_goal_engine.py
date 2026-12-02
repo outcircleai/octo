@@ -226,8 +226,8 @@ class TestPhase3QueueWorkerLoop(unittest.TestCase):
             "state": "NEEDS_OWNER", "blocking": False, "reason_code": "export_stale",
             "summary": "Export is 8d old",
         })
-        # Owner clicked skip -> must suppress re-posting and persist nonblocking_ack_until
-        meld = {"goal-ask-goal-demo": {"status": "erledigt", "ergebnis": "skip", "erledigt_zeit": now_s}}
+        # Owner clicked skip -> board.html writes `entschieden` (never `erledigt_zeit`)
+        meld = {"goal-ask-goal-demo": {"status": "erledigt", "ergebnis": "skip", "entschieden": now_s}}
         ok, calls, cards = self._run_goal(q, meld, 2, nb_out)
         self.assertTrue(ok)
         self.assertEqual(len(cards), 0)

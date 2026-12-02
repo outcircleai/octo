@@ -1106,7 +1106,7 @@ def record_chat_learning(db: firestore.Client, learn_obj: dict, card_id: str, ca
 def _check_not_aus(db: firestore.Client, doc_id: str) -> bool:
     """Enforce global Not-Aus (stopps/*) fail-closed. Returns True if blocked (response already written)."""
     try:
-        stop_docs = [d.to_dict() or {} for d in db.collection("stopps").stream()]
+        stop_docs = [{**(d.to_dict() or {}), "id": d.id} for d in db.collection("stopps").stream()]
         _core_dir = str(pathlib.Path(__file__).resolve().parent)
         if _core_dir not in sys.path:
             sys.path.insert(0, _core_dir)

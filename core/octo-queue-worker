@@ -392,37 +392,68 @@ def check_dead_mans_switch(meldungen: list[dict] | None = None) -> int:
     if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "check_private_dead_mans_switch"):
         active_issues.update(PRIVATE_HOOKS.check_private_dead_mans_switch(existing, retries, load_json))
 
+    now_utc = datetime.now(timezone.utc)
+    ack_map = retries.get("dead_man_ack_until")
+    if not isinstance(ack_map, dict):
+        ack_map = {}
+        retries["dead_man_ack_until"] = ack_map
+
+    def _parse_utc(ts_raw: str) -> datetime | None:
+        if not ts_raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            return None
+
     for aid, (arm, thema, reason, unit) in active_issues.items():
-        if aid not in existing or existing[aid].get("status") != "offen":
-            extra_fields = (
-                PRIVATE_HOOKS.dead_man_extra_fields(aid, retries)
-                if (PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "dead_man_extra_fields"))
-                else {}
-            )
-            card = {
-                "arm": arm, "thema": thema[:110], "status": "offen", "braucht": "klick",
-                "erstellt": now_iso(), "quelle": "dead-mans-switch", "unit": unit or "",
-                **(extra_fields or {}),
-                "karte": {
-                    "typ": "text",
-                    "text": (
-                        f"{reason}\n\nAktion: 'retry' startet den Job neu, 'ignore' quittiert die Meldung."
-                        if unit else reason
-                    ),
-                    "knoepfe": ["retry", "ignore"] if unit else ["ok"],
-                    "warum": "Dead-Man's Switch: kein stilles Versagen im Hintergrund",
-                    "haengt_daran": f"Zuverlässigkeit von {arm}",
-                },
-            }
-            tafel("set", f"meldungen/{aid}", json.dumps(card, ensure_ascii=False))
-            log_feedback(f"DEAD-MAN-ALERT [{aid}]: {reason}")
-            actions += 1
+        prev = existing.get(aid)
+        if prev and prev.get("status") == "offen":
+            continue
+        if prev and prev.get("status") == "erledigt":
+            prev_erg = str(prev.get("ergebnis") or "").strip().lower()
+            if prev_erg in ("ok", "ignore", "ja", "skip", "dismiss", "verwerfen"):
+                prev_dt = _parse_utc(str(prev.get("entschieden") or prev.get("erledigt_zeit") or "").strip())
+                if prev_dt is not None:
+                    until_dt = prev_dt + timedelta(hours=24)
+                    ack_map[aid] = until_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if now_utc < until_dt:
+                        continue
+        # Also honor persisted 24h snooze after the card ages out of the 6h _recent_m window
+        persisted_until = _parse_utc(str(ack_map.get(aid) or "").strip())
+        if persisted_until is not None and now_utc < persisted_until:
+            continue
+        extra_fields = (
+            PRIVATE_HOOKS.dead_man_extra_fields(aid, retries)
+            if (PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "dead_man_extra_fields"))
+            else {}
+        )
+        card = {
+            "arm": arm, "thema": thema[:110], "status": "offen", "braucht": "klick",
+            "erstellt": now_iso(), "quelle": "dead-mans-switch", "unit": unit or "",
+            **(extra_fields or {}),
+            "karte": {
+                "typ": "text",
+                "text": (
+                    f"{reason}\n\nAktion: 'retry' startet den Job neu, 'ignore' quittiert die Meldung."
+                    if unit else reason
+                ),
+                "knoepfe": ["retry", "ignore"] if unit else ["ok"],
+                "warum": "Dead-Man's Switch: kein stilles Versagen im Hintergrund",
+                "haengt_daran": f"Zuverlässigkeit von {arm}",
+            },
+        }
+        tafel("set", f"meldungen/{aid}", json.dumps(card, ensure_ascii=False))
+        log_feedback(f"DEAD-MAN-ALERT [{aid}]: {reason}")
+        actions += 1
 
     for cid, m in existing.items():
         if m.get("quelle") == "dead-mans-switch" and cid.startswith("alert-") and not cid.startswith("alert-demote-"):
             if m.get("status") == "offen" and cid not in active_issues:
+                ts_res = now_iso()
                 tafel("update", f"meldungen/{cid}", json.dumps({
-                    "status": "erledigt", "ergebnis": "auto_resolved", "resolved_at": now_iso(),
+                    "status": "erledigt", "ergebnis": "auto_resolved", "entschieden": ts_res, "resolved_at": ts_res,
                 }, ensure_ascii=False))
                 log_feedback(f"DEAD-MAN-RESOLVED [{cid}]")
                 actions += 1
@@ -535,8 +566,39 @@ def run_e2e_role_step(
     return f"e2e_card->{res_id}"
 
 
+def _execute_effect_helper(
+    job_key: str,
+    action_class: str,
+    effect_key: str,
+    fn,
+    *,
+    scope: str = "all",
+    extra_scopes: tuple[str, ...] = (),
+    owner_approved: bool = False,
+    meta: dict | None = None,
+) -> tuple[str, object]:
+    reset_stopps_cache()
+    stops = active_stopps()
+    for sc in extra_scopes:
+        if octo_kernel.is_stopped(stops, sc):
+            return "DENY", f"emergency_stop:{sc}"
+    return octo_kernel.execute_effect(
+        LEDGER, job_key, action_class, effect_key,
+        load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, fn,
+        scope=scope, owner_approved=owner_approved, meta=meta,
+    )
+
+
 def _helpers() -> dict:
-    return {"tafel": tafel, "now_iso": now_iso, "log_feedback": log_feedback, "run_e2e_role_step": run_e2e_role_step}
+    return {
+        "tafel": tafel,
+        "now_iso": now_iso,
+        "log_feedback": log_feedback,
+        "run_e2e_role_step": run_e2e_role_step,
+        "execute_effect": _execute_effect_helper,
+        "active_stopps": active_stopps,
+        "is_emergency_stopped": is_emergency_stopped,
+    }
 
 
 def _normalize_due_iso(due_raw: str) -> str:
@@ -550,6 +612,10 @@ def _normalize_due_iso(due_raw: str) -> str:
 
 def archive_mail_thread(msg_id: str, label: str = "Agent/FYI", thread_id: str = "") -> str:
     """Archive ALL inbox copies belonging to the same Gmail thread (never leaves duplicate copies behind)."""
+    reset_stopps_cache()
+    stops = active_stopps()
+    if any(octo_kernel.is_stopped(stops, sc) for sc in ("mail-triage", "mail", "inbox")):
+        return "blocked_by_stopp:mail"
     tid = (thread_id or "").strip()
     if not tid and msg_id:
         rr = subprocess.run([OCTO_MAIL, "read", msg_id], capture_output=True, text=True, timeout=25, check=False)
@@ -599,7 +665,7 @@ def archive_mail_thread(msg_id: str, label: str = "Agent/FYI", thread_id: str = 
     return f"label_err:{last_rc}"
 
 
-REJECT_CHOICES = {"nein", "skip", "ignore", "ablehnen", "cancel", "no"}
+REJECT_CHOICES = {"nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss"}
 
 
 def _apply_learn_rule_flag(m: dict, spec: dict, choice: str) -> str:
@@ -658,6 +724,12 @@ def execute_button_action(m: dict, choice: str) -> str | None:
         return ", ".join(parts)
 
     if atype in ("run_check", "execute_plan"):
+        reset_stopps_cache()
+        stops = active_stopps()
+        check_scopes = [sc for sc in (job_key.lower(), arm.lower(), "all") if sc]
+        for sc in check_scopes:
+            if octo_kernel.is_stopped(stops, sc):
+                return f"blocked_by_stopp:{sc}"
         task_txt = str(spec.get("task") or (m.get("karte") or {}).get("text") or thema).strip()
         qref = enqueue_bus_task(
             arm, task_txt, card_id=cid, card_thema=thema,
@@ -729,8 +801,7 @@ def execute_button_action(m: dict, choice: str) -> str | None:
         return rl or "rule_empty"
 
     if atype in ("dismiss", "noop"):
-        out = _with_rule(["dismissed"])
-        return out
+        return "dismissed"
 
     return None
 
@@ -982,7 +1053,7 @@ def push_buffer_if_requested(m: dict) -> str:
         raise RuntimeError(f"buffer_mutation_error:{err[:80]}")
 
     try:
-        stopp_key = str(m.get("stopp_key") or "all")
+        reset_stopps_cache()
         st, out = octo_kernel.execute_effect(
             LEDGER, autonomy_key_for_card(m), "external", f"buffer_push:{m.get('id','')}:{mode}",
             load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, active_stopps(), _do_buffer,
@@ -1037,7 +1108,7 @@ def process_other_card(m: dict) -> str:
     card_thread_id = str(m.get("thread_id") or (m.get("karte") or {}).get("thread_id") or "").strip()
     card_job_key = str(m.get("job_key") or (m.get("karte") or {}).get("job_key") or "").strip()
 
-    if notiz and ergebnis.lower() != "auto_resolved":
+    if notiz and not notiz.startswith("REGEL:") and ergebnis.lower() != "auto_resolved":
         qref = enqueue_bus_task(
             arm, f"Board-Kommentar zu '{thema}' ({ergebnis}): {notiz}",
             card_id=cid, card_thema=thema,
@@ -1046,7 +1117,7 @@ def process_other_card(m: dict) -> str:
         log_feedback(f"CARD NOTE [{cid}] -> {qref}: {notiz}")
         actions.append(qref)
 
-    if m.get("quelle") == "chat-task-proposal" and ergebnis.lower() in ("ja", "approve", "done"):
+    if ba_res is None and m.get("quelle") == "chat-task-proposal" and ergebnis.lower() in ("ja", "approve", "done"):
         prop_txt = str((m.get("karte") or {}).get("text") or thema).strip()
         qref = enqueue_bus_task(
             arm, prop_txt, card_id=cid, card_thema=thema,
@@ -1074,7 +1145,8 @@ def process_other_card(m: dict) -> str:
                 already_saved_rule = True
         if job_key in JOB_MAX_STAGE and not cid.startswith("goal-ask-"):
             is_new_sit = bool(already_saved_rule or notiz.startswith("REGEL:"))
-            update_autonomy(job_key, approved=is_approve, has_correction=bool(notiz or ("style_learned" in actions)), is_new_situation=is_new_sit)
+            has_real_note = bool(notiz and not notiz.startswith("REGEL:"))
+            update_autonomy(job_key, approved=is_approve, has_correction=bool(has_real_note or ("style_learned" in actions)), is_new_situation=is_new_sit)
             actions.append(f"autonomy->{job_key}")
 
     for cm in list_col("chat", f"card_id={cid}"):
@@ -1194,12 +1266,25 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         esc_id = str(q.get("escalation_card_id") or "")
         card = meld_by_id.get(esc_id)
         if esc_id and card is None:
-            g_rc, g_out, _ = tafel("get", f"meldungen/{esc_id}")
-            if g_rc == 0 and g_out.strip().startswith("{"):
+            g_rc, g_out, g_err = tafel("get", f"meldungen/{esc_id}")
+            if g_rc == 0:
+                if not g_out.strip().startswith("{"):
+                    log_feedback(f"WARN waiting_for_owner[{qid}]: non-object response for meldungen/{esc_id} (fail-closed)")
+                    return False
                 try:
-                    card = json.loads(g_out)
+                    parsed_card = json.loads(g_out)
                 except Exception:
-                    card = None
+                    log_feedback(f"WARN waiting_for_owner[{qid}]: invalid JSON for meldungen/{esc_id} (fail-closed)")
+                    return False
+                if not isinstance(parsed_card, dict):
+                    log_feedback(f"WARN waiting_for_owner[{qid}]: non-dict JSON for meldungen/{esc_id} (fail-closed)")
+                    return False
+                card = parsed_card
+            else:
+                err_low = ((g_err or "") + " " + (g_out or "")).lower()
+                if "not found" not in err_low and not re.search(r"\b404\b", err_low):
+                    log_feedback(f"WARN waiting_for_owner[{qid}]: transient read error for meldungen/{esc_id} rc={g_rc} (fail-closed)")
+                    return False
         if not esc_id or card is None or card.get("status") == "erledigt":
             decision = str((card or {}).get("ergebnis") or "deleted").lower()
             owner_note = str((card or {}).get("notiz") or (card or {}).get("text_neu") or "").strip()[:500]
@@ -1324,7 +1409,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                 if state_w in ("DONE", "RUNNING") and work_errs_live == 0 and not stagnant_w and w_rc_w != 4:
                     if esc_id:
                         tafel("update", f"meldungen/{esc_id}", json.dumps({
-                            "status": "erledigt", "ergebnis": "auto_resolved", "erledigt_zeit": now,
+                            "status": "erledigt", "ergebnis": "auto_resolved", "entschieden": now, "erledigt_zeit": now,
                             "applied": True, "applied_at": now, "applied_result": "auto_resolved_by_verifier",
                             "notiz": f"Automatisch behoben: {sum_w}",
                         }, ensure_ascii=False))
@@ -1490,9 +1575,10 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                     return f"ASYNC:{out_h or 'background_processor_active'}"
                 raise RuntimeError(f"heal.py rc={hr.returncode}: {out_h[:140]}")
             try:
+                reset_stopps_cache()
                 hst, hout = octo_kernel.execute_effect(
                     LEDGER, job_key, "self_heal", f"heal:{qid}:{today_utc}:{next_heal}:{prev_iter}:{errs_now}:{async_waits}",
-                    load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, _do_heal,
+                    load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, active_stopps(), _do_heal,
                     scope=arm.lower(), owner_approved=False, meta={"goal_id": qid},
                 )
                 if hst == "EXECUTED" or heal_ran:
@@ -1537,9 +1623,10 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
                     return f"ASYNC:{out_w or 'async_work_running'}"
                 raise RuntimeError(f"work.py rc={wr.returncode}: {out_w[:140]}")
             try:
+                reset_stopps_cache()
                 wst, wout = octo_kernel.execute_effect(
                     LEDGER, job_key, "reversible", f"work:{qid}:{prev_iter}:{now[:13]}",
-                    load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, _do_work,
+                    load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, active_stopps(), _do_work,
                     scope=arm.lower(), owner_approved=False, has_explicit_rule=True, meta={"goal_id": qid},
                 )
                 prev_trace = (prev_trace + [{"ts": now, "phase": "working", "msg": f"work({wst}): {str(wout)[:110]}"}])[-19:]
@@ -1576,7 +1663,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         if not isinstance(old_card, dict) or old_card.get("status") != "offen":
             return
         tafel("update", f"meldungen/{old_esc}", json.dumps({
-            "status": "erledigt", "ergebnis": "auto_resolved", "erledigt_zeit": now,
+            "status": "erledigt", "ergebnis": "auto_resolved", "entschieden": now, "erledigt_zeit": now,
             "applied": True, "applied_at": now, "applied_result": "auto_resolved_by_verifier",
             "notiz": f"Automatisch erledigt: {reason_msg[:180]}",
         }, ensure_ascii=False))
@@ -1693,7 +1780,7 @@ def process_until_done_goal(q: dict, meld_by_id: dict) -> bool:
         ):
             dec_nb = str(existing_card.get("ergebnis") or "ok").lower()
             snooze_min = 240 if dec_nb in REJECT_CHOICES else 1440
-            base_ts = str(existing_card.get("erledigt_zeit") or now)
+            base_ts = str(existing_card.get("entschieden") or existing_card.get("erledigt_zeit") or now)
             try:
                 base_dt = datetime.fromisoformat(base_ts.replace("Z", "+00:00"))
             except ValueError:
@@ -1949,11 +2036,16 @@ def _main_locked() -> int:
         cid = m.get("id", "")
         if m.get("quelle") == "kern" or cid.startswith("goal-ask-"):
             continue
-        if m.get("quelle") == "dead-mans-switch" and (m.get("ergebnis") or "").lower() == "retry" and m.get("unit"):
+        if m.get("quelle") == "dead-mans-switch" and (m.get("ergebnis") or "").lower() in ("retry", "ignore") and m.get("unit"):
             u = str(m["unit"]).strip()
+            erg_dm = (m.get("ergebnis") or "").lower()
             if u.startswith("octo-") or u in RESTART_ALLOWLIST:
-                subprocess.run(["systemctl", "--user", "start", "--no-block", u], timeout=15, check=False)
-                res_txt = f"restarted:{u}"
+                if erg_dm == "retry":
+                    subprocess.run(["systemctl", "--user", "start", "--no-block", u], timeout=15, check=False)
+                    res_txt = f"restarted:{u}"
+                else:
+                    subprocess.run(["systemctl", "--user", "reset-failed", u], timeout=15, check=False)
+                    res_txt = f"ignored_reset_failed:{u}"
             else:
                 res_txt = f"rejected_unit:{u}"
             tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": res_txt}, ensure_ascii=False))
@@ -2091,9 +2183,23 @@ def _main_locked() -> int:
                     lease_until = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
                     tafel("update", f"queue/{qid}", json.dumps({"status": "running", "started_at": now_iso(), "lease_until": lease_until}, ensure_ascii=False))
                     tafel("set", "system/live_toast", json.dumps({"job": f"queue/{qid}", "status": "running", "summary": f"App {app_id} {'aktivieren' if enable else 'deaktivieren'}…", "ts": now_iso()}, ensure_ascii=False))
-                    ar = subprocess.run([str(setup_bin), subcmd, app_id], env=ENV, capture_output=True, text=True, timeout=480, check=False)
-                    if ar.returncode == 0:
-                        tafel("update", f"queue/{qid}", json.dumps({"status": "done", "done_at": now_iso(), "result": f"{subcmd}:{app_id}:ok"}, ensure_ascii=False))
+
+                    def _do_app_toggle() -> str:
+                        ar = subprocess.run([str(setup_bin), subcmd, app_id], env=ENV, capture_output=True, text=True, timeout=480, check=False)
+                        if ar.returncode == 0:
+                            return f"{subcmd}:{app_id}:ok"
+                        raw_err = ((ar.stderr or "") + ("\n" + ar.stdout if ar.stdout else "")).strip()
+                        tail_err = raw_err[-400:].strip() if raw_err else ""
+                        raise RuntimeError(f"rc={ar.returncode}: {tail_err}" if tail_err else f"rc={ar.returncode}")
+
+                    reset_stopps_cache()
+                    ast, aout = octo_kernel.execute_effect(
+                        LEDGER, "ops", "external", f"app_toggle:{qid}:{app_id}:{subcmd}",
+                        load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, active_stopps(), _do_app_toggle,
+                        scope="ops", owner_approved=True, meta={"queue_id": qid, "app": app_id, "subcmd": subcmd},
+                    )
+                    if ast in ("EXECUTED", "DUPLICATE"):
+                        tafel("update", f"queue/{qid}", json.dumps({"status": "done", "done_at": now_iso(), "result": str(aout)[:200]}, ensure_ascii=False))
                         tafel("set", f"chat/done-{qid}", json.dumps({
                             "arm": "System", "status": "erledigt", "antwort_zeit": now_iso(),
                             "antwort": (
@@ -2101,14 +2207,10 @@ def _main_locked() -> int:
                                 if enable else f"✓ App **{app_id}** wurde deaktiviert und deployed."
                             ),
                         }, ensure_ascii=False))
-                        log_feedback(f"APP TOGGLE [{qid}] {subcmd} {app_id} -> ok")
+                        log_feedback(f"APP TOGGLE [{qid}] {subcmd} {app_id} -> {ast}")
                     else:
-                        raw_err = ((ar.stderr or "") + ("\n" + ar.stdout if ar.stdout else "")).strip()
-                        tail_err = raw_err[-400:].strip() if raw_err else ""
-                        err_txt = f"rc={ar.returncode}: {tail_err}" if tail_err else f"rc={ar.returncode}"
-                        tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": err_txt}, ensure_ascii=False))
-                        log_feedback(f"ERROR app_toggle [{qid}] {subcmd} {app_id}: {err_txt}")
-                        errors += 1
+                        tafel("update", f"queue/{qid}", json.dumps({"status": "failed", "error": f"blocked:{ast}:{aout}"}, ensure_ascii=False))
+                        log_feedback(f"APP TOGGLE BLOCKED [{qid}] {subcmd} {app_id}: {ast}:{aout}")
                     processed += 1
                 except Exception as e:
                     errors += 1

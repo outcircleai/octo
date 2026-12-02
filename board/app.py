@@ -288,12 +288,19 @@ def api_doc(doc):
     if not isinstance(body, dict):
         abort(400)
     if parts[0] == "meldungen" and len(parts) == 2:
-        # Promotion verification may ONLY be written by /api/autonomy/promote (never generic PATCH/PUT).
-        if "promotion_verified" in body or "promoted_by" in body:
+        # Promotion verification & signiert flag may NEVER be written via generic PATCH/PUT.
+        if "promotion_verified" in body or "promoted_by" in body or "signiert" in body:
             abort(403)
         erg_norm = str(body.get("ergebnis") or "").strip().lower()
-        if request.method == "PUT" or erg_norm in ("approve", "ja", "done", "now", "queue", "draft") or "karte" in body:
-            # a signed card (karte.freigabe or signiert:true) is approved only through /api/freigabe; here it cannot be approved, replaced or re-carded
+        is_explicit_reject = (
+            request.method == "PATCH"
+            and set(body.keys()) <= {"status", "ergebnis", "entschieden", "notiz"}
+            and body.get("status") in (None, "erledigt")
+            and erg_norm in ("nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss")
+        )
+        if request.method == "PUT" or not is_explicit_reject:
+            # a signed card (karte.freigabe or signiert:true) cannot be approved, replaced, or mutated via generic PATCH/PUT
+            # (only a strict explicit reject payload with allowlisted fields is permitted)
             old = ref.get()
             od = old.to_dict() or {} if old.exists else {}
             k = od.get("karte")

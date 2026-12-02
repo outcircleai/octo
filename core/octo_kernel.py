@@ -73,17 +73,28 @@ def active_stopps_from_docs(docs: Iterable[dict]) -> set[str]:
         if (
             s.get("aufgehoben")
             or s.get("aktiv") is False
+            or s.get("active") is False
             or str(s.get("status") or "").lower() in ("aufgehoben", "inactive", "done")
         ):
             continue
         name = str(s.get("name") or "").strip().lower()
         if name:
             names.add(name)
+        for extra_k in ("scope", "arm"):
+            val = str(s.get(extra_k) or "").strip().lower()
+            if val:
+                names.add(val)
+        raw_id = str(s.get("id") or "").strip().lower()
+        if raw_id:
+            names.add(raw_id)
+            base_id = re.sub(r"-\d{4}-\d{2}-\d{2}.*$", "", raw_id).strip()
+            if base_id:
+                names.add(base_id)
     return names
 
 
 def is_stopped(stops: set[str], scope: str = "all") -> bool:
-    if {"all", "global", "octo"} & stops:
+    if {"all", "alle", "global", "octo"} & stops:
         return True
     sc = (scope or "").strip().lower()
     return bool(sc and sc != "all" and sc in stops)

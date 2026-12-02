@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -62,7 +63,7 @@ def check_py_compile(label: str, roots: list[pathlib.Path]) -> tuple[bool, str]:
     return True, f"{label}: {len(files)}/{len(files)} compiled OK"
 
 
-def check_cmd(label: str, argv: list[str], cwd: pathlib.Path, timeout: int = 120) -> tuple[bool, str]:
+def check_cmd(label: str, argv: list[str], cwd: pathlib.Path, timeout: int = 120, *, forbid_skips: bool = False) -> tuple[bool, str]:
     t0 = time.monotonic()
     try:
         r = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, timeout=timeout, check=False)
@@ -74,6 +75,8 @@ def check_cmd(label: str, argv: list[str], cwd: pathlib.Path, timeout: int = 120
     summary = " | ".join(tail)[:200] if tail else f"rc={r.returncode}"
     if r.returncode != 0:
         return False, f"{label}: FAIL (rc={r.returncode}, {dur:.1f}s) -> {summary}"
+    if forbid_skips and re.search(r"^OK\s*\([^)]*skipped=", out, re.M):
+        return False, f"{label}: FAIL (skipped tests forbidden, {dur:.1f}s) -> {summary}"
     return True, f"{label}: OK ({dur:.1f}s) -> {summary}"
 
 
@@ -113,6 +116,13 @@ def main(argv: list[str] | None = None) -> int:
     run_vm = args.vm
     run_ci = args.ci or args.vm or (not args.ci and not args.vm)
 
+    venv_candidates = [
+        pathlib.Path.home() / ".local/share/octo/test-venv/bin/python",
+        REPO_ROOT / ".venv/bin/python",
+    ]
+    venv_py = next((p for p in venv_candidates if p.is_file()), None)
+    test_py = str(venv_py) if venv_py is not None else sys.executable
+
     results: list[tuple[bool, str]] = []
     if run_ci:
         results.append(check_py_compile(
@@ -121,9 +131,10 @@ def main(argv: list[str] | None = None) -> int:
         ))
         results.append(check_cmd(
             "unittest(oss)",
-            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+            [test_py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
             cwd=REPO_ROOT,
             timeout=180,
+            forbid_skips=venv_py is not None,
         ))
         guard_argv = [sys.executable, str(REPO_ROOT / "core/octo-guard")]
         guard_timeout = 60
@@ -146,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
             if ws_tests.is_dir():
                 results.append(check_cmd(
                     f"unittest({ws.name})",
-                    [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+                    [test_py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
                     cwd=ws,
                     timeout=180,
                 ))

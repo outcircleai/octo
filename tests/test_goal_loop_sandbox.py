@@ -51,8 +51,10 @@ class TestGoalLoopSandbox(unittest.TestCase):
         cls.qw = _load_script("octo_queue_worker_sandbox", QW_PATH)
         cls.pc = _load_script("octo_post_card_sandbox", PC_PATH)
 
-    def _run_tick(self, q_doc: dict, meld_by_id: dict, *, work_rc=None, check_rc=3, check_out="Goal healthy", heal_rc=None, post_results=None, exec_override=None):
+    def _run_tick(self, q_doc: dict, meld_by_id: dict, *, work_rc=None, check_rc=3, check_out=None, heal_rc=None, post_results=None, exec_override=None):
         """Run one isolated tick of process_until_done_goal with mocked side effects."""
+        if check_out is None:
+            check_out = json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "Goal healthy"})
         updates = {}
         posted_cards = []
         post_queue = list(post_results if post_results is not None else [(0, "PASS")])
@@ -93,7 +95,7 @@ class TestGoalLoopSandbox(unittest.TestCase):
             with mock.patch.object(self.qw, "OCTO_HOME", td_p), \
                  mock.patch.object(self.qw, "tafel", side_effect=fake_tafel), \
                  mock.patch.object(self.qw, "post_board_card", side_effect=fake_post_card), \
-                 mock.patch.object(self.qw, "active_stopps", return_value=[]), \
+                 mock.patch.object(self.qw, "active_stopps", return_value=set()), \
                  mock.patch.object(self.qw, "load_json", return_value={}), \
                  mock.patch.object(self.qw, "append_golden", return_value=None), \
                  mock.patch.object(self.qw, "update_autonomy", return_value=None), \
@@ -115,11 +117,15 @@ class TestGoalLoopSandbox(unittest.TestCase):
             "next_check_at": "2020-01-01T00:00:00Z",
             "consecutive_work_errors": 1, "consecutive_errors": 0, "max_auto_retries": 2,
         }
-        updates, cards = self._run_tick(q, {}, work_rc=1, check_rc=3, check_out="stale green")
+        updates, cards = self._run_tick(
+            q, {}, work_rc=1, check_rc=3,
+            check_out=json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "stale green"}),
+        )
         u = updates["queue/goal-demo-ops"]
         self.assertEqual(u["status"], "waiting_for_owner")
         self.assertEqual(u["phase"], "escalated")
         self.assertEqual(u["consecutive_work_errors"], 2)
+        self.assertNotEqual(u.get("last_reason_code"), "invalid_check_contract")
         self.assertEqual(len(cards), 1)
 
     def test_work_fails_twice_blocks_false_done_on_rc0(self):
@@ -131,10 +137,14 @@ class TestGoalLoopSandbox(unittest.TestCase):
             "next_check_at": "2020-01-01T00:00:00Z",
             "consecutive_work_errors": 1, "max_auto_retries": 2,
         }
-        updates, cards = self._run_tick(q, {}, work_rc=1, check_rc=0, check_out="done")
+        updates, cards = self._run_tick(
+            q, {}, work_rc=1, check_rc=0,
+            check_out=json.dumps({"state": "DONE", "reason_code": "goal_done", "summary": "done"}),
+        )
         u = updates["queue/goal-demo-ops"]
         self.assertEqual(u["status"], "waiting_for_owner")
         self.assertEqual(u["phase"], "escalated")
+        self.assertNotEqual(u.get("last_reason_code"), "invalid_check_contract")
         self.assertEqual(len(cards), 1)
 
     def test_waiting_escalated_check_only_does_not_auto_resolve(self):
@@ -148,9 +158,13 @@ class TestGoalLoopSandbox(unittest.TestCase):
             "consecutive_work_errors": 2, "max_auto_retries": 2,
         }
         meld = {"goal-ask-goal-demo-ops": {"id": "goal-ask-goal-demo-ops", "status": "offen"}}
-        updates, _ = self._run_tick(q, meld, work_rc=0, check_rc=3, check_out="stale green")
+        updates, _ = self._run_tick(
+            q, meld, work_rc=0, check_rc=3,
+            check_out=json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "stale green"}),
+        )
         self.assertNotIn("meldungen/goal-ask-goal-demo-ops", updates)
         self.assertNotEqual(updates["queue/goal-demo-ops"].get("phase"), "idle_green")
+        self.assertNotEqual(updates["queue/goal-demo-ops"].get("last_reason_code"), "invalid_check_contract")
 
     def test_waiting_escalated_async_work_rc4_does_not_auto_resolve(self):
         q = {
@@ -191,10 +205,15 @@ class TestGoalLoopSandbox(unittest.TestCase):
             "next_check_at": "2020-01-01T00:00:00Z",
             "consecutive_work_errors": 1, "consecutive_errors": 0, "max_auto_retries": 2,
         }
-        updates, cards = self._run_tick(q, {}, work_rc=1, check_rc=1, check_out="broken", heal_rc=4)
+        updates, cards = self._run_tick(
+            q, {}, work_rc=1, check_rc=1,
+            check_out=json.dumps({"state": "STUCK", "reason_code": "broken_check", "summary": "broken"}),
+            heal_rc=4,
+        )
         u = updates["queue/goal-demo-ops"]
         self.assertEqual(u["status"], "waiting_for_owner")
         self.assertEqual(u["phase"], "escalated")
+        self.assertNotEqual(u.get("last_reason_code"), "invalid_check_contract")
         self.assertEqual(len(cards), 1)
 
     def test_gate_blocked_rc2_falls_back_to_alarm_card(self):
@@ -256,8 +275,12 @@ class TestGoalLoopSandbox(unittest.TestCase):
             "consecutive_work_errors": 0, "last_work_rc": 4, "max_auto_retries": 2,
         }
         meld = {"goal-ask-goal-demo-async": {"id": "goal-ask-goal-demo-async", "status": "offen"}}
-        updates, _ = self._run_tick(q, meld, work_rc=0, check_rc=3, check_out="stale green")
+        updates, _ = self._run_tick(
+            q, meld, work_rc=0, check_rc=3,
+            check_out=json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "stale green"}),
+        )
         self.assertNotIn("meldungen/goal-ask-goal-demo-async", updates)
+        self.assertNotEqual(updates["queue/goal-demo-async"].get("last_reason_code"), "invalid_check_contract")
 
     def test_scheduled_work_denied_by_stopp_does_not_clear_errors(self):
         q = {
@@ -269,10 +292,12 @@ class TestGoalLoopSandbox(unittest.TestCase):
             "consecutive_work_errors": 1, "max_auto_retries": 2,
         }
         updates, _ = self._run_tick(
-            q, {}, work_rc=0, check_rc=3, check_out="stale green",
+            q, {}, work_rc=0, check_rc=3,
+            check_out=json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "stale green"}),
             exec_override=lambda *a, **kw: ("DENY", "emergency_stop"),
         )
         self.assertEqual(updates["queue/goal-demo-stopp"]["consecutive_work_errors"], 2)
+        self.assertNotEqual(updates["queue/goal-demo-stopp"].get("last_reason_code"), "invalid_check_contract")
 
     def test_chrome_ctl_close_and_switch_preserve_tab_flag(self):
         """Ratchet (2026-12-01): octo-chrome-ctl close/switch --tab <id> must preserve tab_id (not overwrite with '')."""

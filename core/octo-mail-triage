@@ -324,11 +324,12 @@ def _resolve_bin(name: str) -> str:
 
 
 def _is_emergency_stopped(store_bin: str) -> bool:
-    """Fail-closed: respect Octo NOT-AUS (stopps/*) before touching Gmail or invoking models."""
+    """Fail-closed: respect Octo NOT-AUS (stopps/*) via canonical octo_kernel before touching Gmail or invoking models."""
     try:
         r = subprocess.run([store_bin, "list", "stopps"], capture_output=True, text=True, timeout=15, check=False)
         if r.returncode != 0:
             return True
+        docs: list[dict] = []
         for line in (r.stdout or "").splitlines():
             line = line.strip()
             if not line:
@@ -336,19 +337,18 @@ def _is_emergency_stopped(store_bin: str) -> bool:
             try:
                 doc = json.loads(line)
             except Exception:
-                continue
+                return True
             if not isinstance(doc, dict):
-                continue
-            if doc.get("aktiv") or doc.get("active") or str(doc.get("status") or "").lower() == "aktiv":
-                arm = str(doc.get("arm") or "").strip().lower()
-                scope = str(doc.get("scope") or "").strip().lower()
-                doc_id = str(doc.get("id") or "").strip().lower()
-                targets = {t for t in (arm, scope, doc_id) if t}
-                if (not arm and not scope) or (targets & {"all", "alle", "global", "mail", "mail-triage", "inbox"}):
-                    return True
+                return True
+            docs.append(doc)
+        _core_dir = str(SCRIPT_DIR)
+        if _core_dir not in sys.path:
+            sys.path.insert(0, _core_dir)
+        import octo_kernel
+        stops = octo_kernel.active_stopps_from_docs(docs)
+        return any(octo_kernel.is_stopped(stops, sc) for sc in ("mail-triage", "mail", "inbox"))
     except Exception:
         return True
-    return False
 
 
 def ensure_sandbox_settings(settings_path: pathlib.Path, octo_mail: str = "") -> pathlib.Path:
