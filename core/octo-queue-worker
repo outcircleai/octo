@@ -178,8 +178,10 @@ class QueueProcessor:
             for r in docs
         )
 
-    def enqueue_job(self, job: dict[str, Any]) -> str:
+    def enqueue_job(self, job: dict[str, Any], *, overwrite: bool = True) -> str:
         key = str(job.get("idempotency_key") or job.get("id") or f"q-{int(time.time() * 1000)}")
+        if not overwrite and self.store.get_doc(f"queue/{key}") is not None:
+            return key
         doc = {
             "idempotency_key": key, "status": "queued", "lane": str(job.get("lane") or "fast"),
             "priority": int(job.get("priority", 2)), "run_at": str(job.get("run_at") or self._now_iso()),
@@ -192,6 +194,8 @@ class QueueProcessor:
         }
         if job.get("deadline_at"):
             doc["deadline_at"] = str(job["deadline_at"])
+        if job.get("timeout_s"):
+            doc["timeout_s"] = int(job["timeout_s"])
         self.store.set_doc(f"queue/{key}", doc)
         return key
 
@@ -385,7 +389,7 @@ class QueueProcessor:
             else:
                 for fup in (parsed.get("follow_ups") or []):
                     if isinstance(fup, dict):
-                        self.enqueue_job({**fup, "owner_approved": False, "scope": str(fup.get("scope") or scope)})
+                        self.enqueue_job({**fup, "owner_approved": False, "scope": str(fup.get("scope") or scope)}, overwrite=False)
             if outcome == "NEEDS_OWNER":
                 self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": summary, "in_flight": False, "updated_at": self._now_iso()})
                 self._post_needs_owner(job, summary, parsed.get("card") if isinstance(parsed.get("card"), dict) else None)

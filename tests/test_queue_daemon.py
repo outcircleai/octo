@@ -399,6 +399,16 @@ class TestQueueDaemonPhase1(unittest.TestCase):
             self.assertFalse(fup_doc["owner_approved"])
             self.assertEqual(fup_doc["scope"], "social-posting")
 
+            # 5a) Idempotent follow_up MUST NOT overwrite an existing GREEN queue doc with same idempotency_key
+            store3.update_doc("queue/fup-ext", {"status": "GREEN", "summary": "already_done"})
+            proc3.enqueue_job({
+                "idempotency_key": "j-fup-src-2", "lane": "fast", "priority": 1, "scope": "social-posting",
+                "action_class": "self_heal", "retry_mode": "safe_auto", "timeout_s": 42, "cmd": [str(fup_script)],
+            })
+            self.assertEqual(store3.get_doc("queue/j-fup-src-2")["timeout_s"], 42)
+            self.assertEqual(proc3.step_lane("fast"), "GREEN")
+            self.assertEqual(store3.get_doc("queue/fup-ext")["status"], "GREEN")
+
             proc3.enqueue_job({
                 "idempotency_key": "j-rec-src", "lane": "slow", "priority": 1, "scope": "sales-outreach",
                 "action_class": "self_heal", "retry_mode": "safe_auto", "cmd": [str(red_script)],
