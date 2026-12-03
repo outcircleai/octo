@@ -132,15 +132,10 @@ def _write_systemd_units(venv_py: pathlib.Path, out_cfg: pathlib.Path) -> pathli
         encoding="utf-8",
     )
     (unit_dir / "octo-queue-worker.service").write_text(
-        "[Unit]\nDescription=Octo Queue & Goal Worker\n\n"
-        f"[Service]\nType=oneshot\n{path_env}\nEnvironment=OCTO_CONFIG={out_cfg}\n"
-        f"ExecStart={venv_py} {BIN_DIR / 'octo-queue-worker'}\n",
-        encoding="utf-8",
-    )
-    (unit_dir / "octo-queue-worker.timer").write_text(
-        "[Unit]\nDescription=Run Octo Queue & Goal Worker every 2 minutes\n\n"
-        "[Timer]\nOnBootSec=1min\nOnUnitActiveSec=2min\nUnit=octo-queue-worker.service\n\n"
-        "[Install]\nWantedBy=timers.target\n",
+        "[Unit]\nDescription=Octo v3: continuous 2-lane queue processor daemon\nAfter=network-online.target\n\n"
+        f"[Service]\nType=simple\n{path_env}\nEnvironment=OCTO_CONFIG={out_cfg}\n"
+        f"ExecStart={venv_py} {BIN_DIR / 'octo-queue-worker'}\nRestart=always\nRestartSec=5\n\n"
+        "[Install]\nWantedBy=default.target\n",
         encoding="utf-8",
     )
     return unit_dir
@@ -204,7 +199,7 @@ def cmd_init(args) -> int:
     print("\nNext steps:")
     print(f"  1. Grant GCP IAM:  {REPO}/board/grant-roles.sh {inst} --apply")
     print(f"  2. Deploy board:   {REPO}/board/deploy.sh {inst}")
-    print(f"  3. Enable daemons: systemctl --user daemon-reload && systemctl --user enable --now octo-chat-daemon.service octo-queue-worker.timer")
+    print(f"  3. Enable daemons: systemctl --user daemon-reload && systemctl --user enable --now octo-chat-daemon.service octo-queue-worker.service")
     print(f"  4. Add 1st goal:   Open board URL -> 2. BUSINESS -> '🎯 + Neues Goal starten' (or run: octo-setup add-goal)")
     return 0
 
@@ -529,7 +524,7 @@ def cmd_doctor(args) -> int:
     has_persona = persona.is_file() and persona.stat().st_size > 10
     _chk("persona.md", has_persona, str(persona) if has_persona else f"missing at {persona} (run: octo-setup doctor --fix)")
 
-    for unit in ("octo-chat-daemon.service", "octo-queue-worker.timer"):
+    for unit in ("octo-chat-daemon.service", "octo-queue-worker.service"):
         r = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True, check=False)
         st = r.stdout.strip() or "inactive"
         _chk(unit, st == "active", st)

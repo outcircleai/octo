@@ -2,7 +2,7 @@
 """octo-queue-worker: dumb 2-lane (fast/slow) Firestore queue processor daemon (ARCHITECTURE.md)."""
 from __future__ import annotations
 
-import argparse, json, os, pathlib, signal, subprocess, sys, threading, time
+import argparse, json, os, pathlib, re, signal, subprocess, sys, threading, time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -259,6 +259,7 @@ class QueueProcessor:
                 self.store.update_doc(f"queue/{jid}", {"status": "RED", "reason": "lease_expired", "updated_at": now_s})
                 if int(job.get("priority", 2)) == 0:
                     self.store.notify(f"RED: {jid}", "Lease abgelaufen nach Retry-Limit")
+                self._enqueue_brain_incident(job, "lease_expired")
         return reaped
 
     def claim_next(self, lane: str) -> dict[str, Any] | None:
@@ -308,6 +309,7 @@ class QueueProcessor:
         if target and str(target.get("status") or "") == "NEEDS_OWNER":
             self.store.update_doc(f"queue/{tid}", {"status": "RED", "reason": "deadline_imminent", "updated_at": self._now_iso()})
             self.store.notify(f"Deadline-Alarm: {tid}", f"Deadline naht ({ctx.get('deadline_at')}) für offenen Job {tid}")
+            self._enqueue_brain_incident(target, "deadline_imminent", force_prio0=True)
             return {"outcome": "GREEN", "summary": f"escalated:{tid}"}
         return {"outcome": "GREEN", "summary": "already_resolved"}
 
@@ -403,19 +405,42 @@ class QueueProcessor:
                 return "NEEDS_OWNER"
             if outcome == "RED":
                 self.store.update_doc(f"queue/{jid}", {"status": "RED", "summary": summary, "in_flight": False, "updated_at": self._now_iso()})
-                if int(job.get("priority", 2)) == 0:
+                prio = int(job.get("priority", 2))
+                if prio == 0:
                     self.store.notify(f"RED: {job_key}", summary)
-                rec = (job.get("ctx") or {}).get("recovery")
+                rec, rec_enqueued = (job.get("ctx") or {}).get("recovery"), False
                 if isinstance(rec, dict):
                     rec_mode = str(rec.get("retry_mode") or "no_auto_retry").lower()
                     if (rec_mode == "safe_auto" and attempt < MAX_SAFE_RETRIES) or (rec_mode != "safe_auto" and attempt == 0):
                         backoff_at = iso_utc(self.clock() + timedelta(seconds=60 * (attempt + 1))) if rec_mode == "safe_auto" else self._now_iso()
                         self.enqueue_job({**rec, "idempotency_key": f"rec-{jid}-{attempt + 1}", "attempt": attempt + 1, "retry_mode": rec_mode, "owner_approved": False, "scope": str(rec.get("scope") or scope), "run_at": backoff_at})
+                        rec_enqueued = True
+                if prio == 0 or not rec_enqueued:
+                    self._enqueue_brain_incident(job, summary)
                 return "RED"
             self.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": summary, "in_flight": False, "updated_at": self._now_iso()})
             return "GREEN"
         finally:
             self._release(jid, res)
+
+    def _enqueue_brain_incident(self, job: dict[str, Any], reason: str, *, force_prio0: bool = False) -> None:
+        if not self.core_cfg.get("brain_oversight_enabled", True):
+            return
+        brain_bin = CORE_DIR / "octo-brain-oversight"
+        jid = str(job.get("id") or job.get("idempotency_key") or "")
+        if not jid or not brain_bin.is_file() or jid.startswith("brain-") or str(job.get("type") or "") == "brain_oversight":
+            return
+        prio, scope, now_dt = (0 if force_prio0 else int(job.get("priority", 2))), str(job.get("scope") or "all"), self.clock()
+        safe_scope = re.sub(r"[^a-z0-9_-]+", "-", scope.lower()).strip("-") or "all"
+        safe_jid = re.sub(r"[^a-z0-9_-]+", "-", jid.lower()).strip("-") or "job"
+        inc_key = f"brain-inc-{safe_jid}" if prio == 0 else f"brain-red-{safe_scope}-{now_dt.strftime('%Y%m%d%H')}"
+        self.enqueue_job({
+            "idempotency_key": inc_key, "job_key": "brain-incident", "type": "brain_oversight",
+            "lane": "fast", "priority": 0 if prio == 0 else 1, "retry_mode": "safe_auto",
+            "action_class": "self_heal", "scope": scope, "owner_approved": False,
+            "cmd": [str(brain_bin), "--mode", "incident", "--job-id", jid, "--scope", scope, "--priority", str(prio), "--reason", str(reason)[:240]],
+            "ctx": {"target_job_id": jid, "target_scope": scope, "reason": str(reason)[:240]},
+        }, overwrite=False)
 
     def ensure_periodic_jobs(self) -> None:
         stops = self._active_stops()

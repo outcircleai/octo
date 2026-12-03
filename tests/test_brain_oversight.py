@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Regression tests for Phase 4: Hybrid Read-Only Brain Oversight (ARCHITECTURE.md Principle 5)."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+BRAIN_PATH = REPO / "core" / "octo-brain-oversight"
+WORKER_PATH = REPO / "core" / "octo-queue-worker"
+
+
+def _load(name: str, path: pathlib.Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class FakeReadOnlyStore:
+    def __init__(self, queue_docs: list[dict] | None):
+        self.queue_docs = None if queue_docs is None else list(queue_docs)
+        self.notifications: list[tuple[str, str]] = []
+
+    def list_col(self, col: str, *filters: str):
+        if col != "queue":
+            return []
+        return None if self.queue_docs is None else list(self.queue_docs)
+
+    def notify(self, title: str, body: str) -> None:
+        self.notifications.append((title, body))
+
+
+class InMemoryWorkerStore:
+    def __init__(self):
+        self.cols: dict[str, dict[str, dict]] = {"queue": {}, "stopps": {}, "rules": {}, "meldungen": {}}
+        self.notifications: list[tuple[str, str]] = []
+
+    def list_col(self, col: str, *filters: str):
+        docs = [dict(v, id=k) for k, v in self.cols.get(col, {}).items()]
+        for flt in filters:
+            if "=" in flt and not any(op in flt for op in (">=", "<=", ">", "<")):
+                k, v = flt.split("=", 1)
+                docs = [d for d in docs if str(d.get(k, "")) == v]
+        return docs
+
+    def get_doc(self, path: str):
+        col, did = path.split("/", 1)
+        d = self.cols.get(col, {}).get(did)
+        return dict(d, id=did) if d is not None else None
+
+    def set_doc(self, path: str, data: dict) -> bool:
+        col, did = path.split("/", 1)
+        self.cols.setdefault(col, {})[did] = dict(data)
+        return True
+
+    def update_doc(self, path: str, data: dict) -> bool:
+        col, did = path.split("/", 1)
+        self.cols.setdefault(col, {}).setdefault(did, {}).update(data)
+        return True
+
+    def notify(self, title: str, body: str) -> None:
+        self.notifications.append((title, body))
+
+    def post_card(self, card_id: str, card: dict, allow_alarm: bool = False) -> bool:
+        self.set_doc(f"meldungen/{card_id}", card)
+        return True
+
+
+class TestBrainOversightPhase4(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.brain = _load("octo_brain_p4", BRAIN_PATH)
+        cls.qw = _load("octo_qw_p4", WORKER_PATH)
+        os.environ["OCTO_BRAIN_NO_LLM"] = "1"
+
+    def test_strictly_read_only_static_gates(self):
+        src = BRAIN_PATH.read_text(encoding="utf-8")
+        self.assertIn('"deny": ["*"]', src)
+        self.assertIn("--disable-slash-commands", src)
+        self.assertIn("--sandbox", src)
+        self.assertIn("<untrusted_queue_data>", src)
+        for banned in ('"set",', '"update",', "set_doc", "update_doc", "write_text"):
+            self.assertNotIn(banned, src, f"Brain oversight must be strictly read-only: found {banned}")
+
+    def test_fail_closed_on_firestore_error(self):
+        now = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+        broken = FakeReadOnlyStore(None)
+        self.assertEqual(self.brain.run_post_batch(broken, now, "brain-pb")["outcome"], "RED")
+        self.assertEqual(
+            self.brain.run_incident(broken, job_id="j1", scope="ops", priority=1, reason="x", self_id="b1", now_dt=now)["outcome"],
+            "RED",
+        )
+
+    def test_post_batch_trigger_and_zero_noise_review(self):
+        early = datetime(2026, 12, 3, 7, 30, tzinfo=timezone.utc)  # 08:30 Berlin
+        res_early = self.brain.run_post_batch_trigger(early, post_batch_hour=10, tz_name="Europe/Berlin")
+        self.assertEqual(res_early["outcome"], "GREEN")
+        self.assertNotIn("follow_ups", res_early)
+
+        late = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)  # 11:00 Berlin
+        res_late = self.brain.run_post_batch_trigger(late, post_batch_hour=10, tz_name="Europe/Berlin")
+        self.assertEqual(res_late["outcome"], "GREEN")
+        self.assertEqual(len(res_late["follow_ups"]), 1)
+        self.assertTrue(res_late["follow_ups"][0]["idempotency_key"].startswith("brain-post-batch-"))
+
+        # Recovered RED (older RED + newer GREEN for same job_key) -> zero noise!
+        store = FakeReadOnlyStore([
+            {"id": "j1", "job_key": "sales-slo", "status": "RED", "scope": "sales-outreach", "updated_at": "2026-12-03T08:00:00Z"},
+            {"id": "j2", "job_key": "sales-slo", "status": "GREEN", "scope": "sales-outreach", "updated_at": "2026-12-03T09:30:00Z"},
+            {"id": "j3", "job_key": "mail-triage", "status": "NEEDS_OWNER", "scope": "mail-triage", "updated_at": "2026-12-03T09:45:00Z"},
+        ])
+        pb = self.brain.run_post_batch(store, late, "brain-post-batch-2026-12-03")
+        self.assertEqual(pb["outcome"], "GREEN")
+        self.assertFalse(pb.get("post_card", False))
+
+        # Unresolved RED with newer queued doc of same job_key MUST NOT be masked!
+        store_red = FakeReadOnlyStore([
+            {"id": "j4", "job_key": "ops-slo", "status": "RED", "scope": "prod-ops", "priority": 1, "summary": "health 503", "updated_at": "2026-12-03T09:00:00Z"},
+            {"id": "j5", "job_key": "ops-slo", "status": "queued", "scope": "prod-ops", "priority": 1, "updated_at": "2026-12-03T09:55:00Z"},
+        ])
+        pb_red = self.brain.run_post_batch(store_red, late, "brain-post-batch-2026-12-03")
+        self.assertEqual(pb_red["outcome"], "NEEDS_OWNER")
+        self.assertTrue(pb_red["post_card"])
+        self.assertEqual(pb_red["card"]["quelle"], "brain-oversight")
+        self.assertEqual(pb_red["card"]["karte"]["knoepfe"], ["quittieren"])
+
+    def test_rate_limits_from_queue_docs_and_prio0_exempt(self):
+        now = datetime(2026, 12, 3, 14, 0, tzinfo=timezone.utc)
+        # 1) Same scope within 6h -> blocked
+        docs_6h = [
+            {"id": "brain-red-ops-20261203-s1", "status": "NEEDS_OWNER", "scope": "prod-ops", "priority": 1,
+             "summary": "incident_diagnosed:x", "updated_at": "2026-12-03T10:00:00Z"},
+        ]
+        res_block = self.brain.run_incident(
+            FakeReadOnlyStore(docs_6h), job_id="j-ops", scope="prod-ops", priority=1, reason="fail", self_id="brain-self", now_dt=now
+        )
+        self.assertEqual(res_block["outcome"], "GREEN")
+        self.assertIn("rate_limited_goal_6h", res_block["summary"])
+
+        # 2) Same scope after >6h -> allowed
+        later = now + timedelta(hours=3)  # 17:00 (>6h after 10:00)
+        res_ok = self.brain.run_incident(
+            FakeReadOnlyStore(docs_6h), job_id="j-ops", scope="prod-ops", priority=1, reason="fail", self_id="brain-self", now_dt=later
+        )
+        self.assertEqual(res_ok["outcome"], "NEEDS_OWNER")
+        self.assertTrue(res_ok["post_card"])
+
+        # 3) 5/day global cap -> 6th routine incident blocked
+        docs_5 = [
+            {"id": f"brain-red-g{i}-20261203-s1", "status": "NEEDS_OWNER", "scope": f"g{i}", "priority": 1,
+             "summary": f"incident_diagnosed:j{i}", "updated_at": f"2026-12-03T0{i+1}:00:00Z"}
+            for i in range(5)
+        ]
+        res_cap = self.brain.run_incident(
+            FakeReadOnlyStore(docs_5), job_id="j-new", scope="fresh-goal", priority=1, reason="fail", self_id="brain-self", now_dt=now
+        )
+        self.assertEqual(res_cap["outcome"], "GREEN")
+        self.assertEqual(res_cap["summary"], "rate_limited_daily_5")
+
+        # 4) prio=0 exempt from BOTH 6h & 5/day caps (worker notifies by default; send_push=True notifies standalone)
+        store_p0 = FakeReadOnlyStore(docs_5 + docs_6h)
+        res_p0 = self.brain.run_incident(
+            store_p0, job_id="p0-outage", scope="prod-ops", priority=0, reason="prod_down", self_id="brain-inc-p0-outage", now_dt=now, send_push=False
+        )
+        self.assertEqual(res_p0["outcome"], "NEEDS_OWNER")
+        self.assertTrue(res_p0["post_card"])
+        self.assertEqual(len(store_p0.notifications), 0)
+        self.brain.run_incident(
+            store_p0, job_id="p0-outage", scope="prod-ops", priority=0, reason="prod_down", self_id="brain-inc-p0-outage", now_dt=now, send_push=True
+        )
+        self.assertEqual(len(store_p0.notifications), 1)
+
+    def test_worker_triggers_brain_on_hard_red_and_no_recursion(self):
+        t0 = datetime(2026, 12, 3, 14, 0, tzinfo=timezone.utc)
+        store = InMemoryWorkerStore()
+        with tempfile.TemporaryDirectory() as td:
+            red_script = pathlib.Path(td) / "red_job.py"
+            red_script.write_text('#!/usr/bin/env python3\nimport json\nprint(json.dumps({"outcome":"RED","summary":"broken"}))\n')
+            red_script.chmod(0o755)
+            proc = self.qw.QueueProcessor(
+                store,
+                {"core": {"allowed_cmd_prefixes": [str(REPO / "core") + os.sep, td + os.sep], "brain_oversight_enabled": True}},
+                clock=lambda: t0,
+            )
+            # Hard RED with unsanitized scope -> sanitized hourly key brain-red-ops-eu-2026120314
+            proc.enqueue_job({
+                "idempotency_key": "ops-check-1", "lane": "fast", "priority": 1,
+                "retry_mode": "safe_auto", "action_class": "self_heal", "scope": "Ops / EU",
+                "cmd": [str(red_script)],
+            })
+            self.assertEqual(proc.step_lane("fast"), "RED")
+            self.assertIn("brain-red-ops-eu-2026120314", store.cols["queue"])
+
+            # Brain job itself returning RED -> MUST NOT recurse!
+            proc.enqueue_job({
+                "idempotency_key": "brain-red-ops-eu-2026120314", "type": "brain_oversight", "lane": "fast", "priority": 1,
+                "retry_mode": "safe_auto", "action_class": "self_heal", "scope": "ops-eu",
+                "cmd": [str(red_script)],
+            })
+            before_keys = set(store.cols["queue"].keys())
+            self.assertEqual(proc.step_lane("fast"), "RED")
+            self.assertEqual(set(store.cols["queue"].keys()), before_keys)
+
+
+if __name__ == "__main__":
+    unittest.main()
