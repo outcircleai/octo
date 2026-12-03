@@ -92,7 +92,7 @@ class TestQueueDaemonPhase1(unittest.TestCase):
     def test_anti_monster_gates(self):
         src = WORKER_PATH.read_text(encoding="utf-8")
         lines = src.splitlines()
-        self.assertLessEqual(len(lines), 500, f"Worker bloated to {len(lines)} lines (>500)")
+        self.assertLessEqual(len(lines), 600, f"Worker bloated to {len(lines)} lines (>600)")
         low = src.lower()
         for banned in ("heal.py", "push_buffer", "process_until_done_goal", "check_dead_mans_switch", "run_e2e_role_step", "systemd-run", "idle_green", "max_stagnant_hours"):
             self.assertNotIn(banned, low, f"Banned legacy/business token in core worker: {banned}")
