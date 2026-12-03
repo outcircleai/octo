@@ -112,7 +112,8 @@ def harden(r):
     r.headers["X-Frame-Options"] = "DENY"
     r.headers["X-Content-Type-Options"] = "nosniff"
     r.headers["Referrer-Policy"] = "no-referrer"
-    r.headers["Cache-Control"] = "no-store"
+    if "max-age=" not in (r.headers.get("Cache-Control") or ""):
+        r.headers["Cache-Control"] = "no-store"
     r.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/client; "
         "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; "
@@ -273,7 +274,16 @@ def api_doc(doc):
             hit = pack({"exists": s.exists, "data": s.to_dict() if s.exists else None})
             CACHE.put(key, hit, readcache.ttl_for("d/" + "/".join(parts)))
         return polled(*hit)
-    if parts[0] in ("karten", "freigaben") or (parts[0] == "system" and len(parts) >= 2 and parts[1] in ("chat_sessions", "autonomy", "ledger")):          # not from the browser: signed core Karten, Freigaben, autonomy state and agent session IDs come from the VM CLI only.
+    # Explicit write-allowlist: only the 5 exact UI write targets may mutate Firestore via /api/d/.
+    # Everything else (system/learned_rules, system/job_rules, system/autonomy, karten, freigaben, etc.) is 403.
+    is_allowed_write = (
+        (parts[0] == "meldungen" and len(parts) == 2 and request.method in ("PATCH", "PUT", "DELETE"))
+        or (parts[0] == "stopps" and len(parts) == 2 and request.method in ("PUT", "PATCH"))
+        or (parts[0] == "chat" and len(parts) == 2 and request.method == "PATCH")
+        or (parts == ["system", "content_calendar"] and request.method == "PATCH")
+        or (parts == ["system", "usage_limits"] and request.method == "PUT")
+    )
+    if not is_allowed_write:
         abort(403)
     if request.method == "DELETE":
         if parts[0] == "meldungen" and len(parts) == 2:          # Security N1 of step 2: a signed card cannot be deleted (and then re-put) either
@@ -287,6 +297,10 @@ def api_doc(doc):
     body = request.get_json(force=True, silent=True)
     if not isinstance(body, dict):
         abort(400)
+    if parts[0] == "chat" and len(parts) == 2:
+        # Browser may only request cancellation of an in-flight chat message via /api/d/chat/<id>
+        if not body or not (set(body.keys()) <= {"cancel_requested"}) or not isinstance(body.get("cancel_requested"), bool):
+            abort(403)
     if parts[0] == "meldungen" and len(parts) == 2:
         # Promotion verification & signiert flag may NEVER be written via generic PATCH/PUT.
         if "promotion_verified" in body or "promoted_by" in body or "signiert" in body:
@@ -1005,7 +1019,9 @@ def manifest():
 
 @app.route("/icon-<int:n>.png")
 def icon(n):
-    return send_from_directory(ROOT, "icon-%d.png" % (192 if n < 300 else 512))
+    r = send_from_directory(ROOT, "icon-%d.png" % (192 if n < 300 else 512))
+    r.headers["Cache-Control"] = "public, max-age=86400"
+    return r
 
 
 @app.route("/")
@@ -1030,6 +1046,7 @@ def architecture():
 def stt_js():
     r = send_from_directory(ROOT, "stt.js")
     r.headers["Content-Type"] = "application/javascript"
+    r.headers["Cache-Control"] = "public, max-age=86400"
     return r
 
 

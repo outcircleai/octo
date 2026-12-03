@@ -108,7 +108,15 @@ main{flex:1;min-height:0;overflow:hidden;padding:18px 16px;display:flex;flex-dir
 .section-title{font-family:var(--mono);font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin-top:4px}
 
 /* SWISS DECISION CARD (1:1 BOARD-DEMO LOOK) */
-.card{background:var(--card);border:1.5px solid var(--ink);padding:18px 20px;display:flex;flex-direction:column;gap:12px;box-shadow:var(--card-shadow);border-radius:var(--radius)}
+.card{background:var(--card);border:1.5px solid var(--ink);padding:18px 20px;display:flex;flex-direction:column;gap:12px;box-shadow:var(--card-shadow);border-radius:var(--radius);transition:transform .16s ease,opacity .18s ease,box-shadow .16s ease}
+.card[hidden]{display:none}
+.card:hover{box-shadow:5px 5px 0 rgba(17,17,17,.14)}
+html[data-theme="dark"] .card:hover,html[data-theme="cyberpunk"] .card:hover{box-shadow:0 4px 20px rgba(0,0,0,.35)}
+.card.card-leaving{opacity:0;transform:translateX(18px) scale(.985);pointer-events:none}
+.card-filter-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:10px}
+.card-filter-pill{font-family:var(--mono);font-size:11px;font-weight:700;padding:4px 10px;border:1px solid var(--line);background:var(--surface);color:var(--muted);cursor:pointer;border-radius:var(--radius);transition:background .14s,color .14s,border-color .14s}
+.card-filter-pill:hover{border-color:var(--ink);color:var(--fg)}
+.card-filter-pill.active{background:var(--ink);color:var(--card);border-color:var(--ink)}
 .card-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
 .card-meta-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .badge-solid{background:var(--ink);color:var(--card);font-family:var(--mono);font-size:11px;font-weight:800;padding:2px 8px;text-transform:uppercase;letter-spacing:.04em}
@@ -118,6 +126,8 @@ html[data-theme="cyberpunk"] .badge-solid{color:#040710}
 .zone.rot{background:#fef2f2;color:#b91c1c;border-color:#fca5a5}
 .zone.gelb{background:#fffbeb;color:#b45309;border-color:#fcd34d}
 .zone.gruen{background:var(--green-bg);color:var(--green);border-color:var(--green-border)}
+html[data-theme="dark"] .zone.rot,html[data-theme="cyberpunk"] .zone.rot{background:rgba(239,68,68,.16);color:#fca5a5;border-color:rgba(239,68,68,.42)}
+html[data-theme="dark"] .zone.gelb,html[data-theme="cyberpunk"] .zone.gelb{background:rgba(245,158,11,.15);color:#fcd34d;border-color:rgba(245,158,11,.42)}
 .card.alarm{border-color:var(--red);border-width:2px}
 .btn.confirm{background:#14532d;border-color:#14532d;color:#fff;font-weight:800}
 .btn.confirm:hover{opacity:.92}
@@ -140,8 +150,6 @@ html[data-theme="cyberpunk"] .badge-solid{color:#040710}
 .step-pill.now{border-color:var(--ink);background:var(--ink);color:var(--card);font-weight:800}
 .kill-drawer{background:var(--card);border:2px solid var(--red);padding:14px 16px;margin:0 16px 12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
 .kill-drawer[hidden]{display:none}
-.new-job-box{background:var(--bg);border:1.5px dashed var(--ink);padding:12px 14px;display:grid;gap:8px;margin-top:4px}
-.new-job-box[hidden]{display:none}
 .card h2{margin:0;font-size:19px;font-weight:800;line-height:1.25;letter-spacing:-.01em;color:var(--fg)}
 .preview-box{border-left:4px solid var(--ink);background:var(--bg);padding:12px 14px;font-size:13.5px;color:var(--fg);white-space:pre-wrap;max-height:240px;overflow-y:auto;line-height:1.5}
 .preview-box.chat-md{white-space:normal;max-height:360px;min-width:0}
@@ -287,8 +295,15 @@ details.box summary{cursor:pointer;font-family:var(--mono);font-weight:700;color
 .img-lightbox{position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.84);display:flex;align-items:center;justify-content:center;padding:24px;cursor:zoom-out}
 .img-lightbox[hidden]{display:none}
 .img-lightbox img{max-width:94vw;max-height:92vh;object-fit:contain;border:2px solid #fff;background:#fff}
-.composer{display:flex;gap:6px;margin-top:2px;align-items:center}
-.composer input[type="text"]{flex:1;min-width:0;background:var(--card);border:1.5px solid var(--ink);color:var(--fg);padding:8px 10px;font-size:14px}
+.composer{display:flex;gap:6px;margin-top:2px;align-items:flex-end}
+.composer textarea#chat-input,.composer input[type="text"]{flex:1;min-width:0;background:var(--card);border:1.5px solid var(--ink);color:var(--fg);padding:8px 10px;font-family:inherit;font-size:14px;line-height:1.4;resize:none;min-height:38px;max-height:160px;overflow-y:auto;border-radius:var(--radius)}
+.composer textarea#chat-input:focus{outline:2px solid var(--accent);outline-offset:-1px}
+.chat-log-wrap{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
+.chat-jump-btn{position:absolute;right:12px;bottom:10px;z-index:10;border:1.5px solid var(--ink);background:var(--ink);color:var(--card);font-family:var(--mono);font-size:11px;font-weight:700;padding:4px 10px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.22);border-radius:var(--radius)}
+.chat-jump-btn[hidden]{display:none}
+#last-sync{cursor:pointer;padding:1px 6px;border:1px solid transparent;transition:border-color .15s,color .15s}
+#last-sync:hover{border-color:var(--line);color:var(--fg)}
+#last-sync.syncing{color:var(--accent);font-weight:700}
 #chat-mic-info:empty{display:none}
 #chat-mic[aria-pressed="true"]{border-color:var(--red);color:var(--red);background:rgba(227,6,19,.10);font-weight:700}
 #chat-mic-info{padding:3px 6px;border-radius:3px;margin-top:3px;line-height:1.35}
@@ -337,7 +352,7 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
       <div class="subbar-pills" id="subbar-pills">
         <span class="sub-chip">Lade Live-Status…</span>
       </div>
-      <span id="last-sync">Sync: —</span>
+      <span id="last-sync" role="button" tabindex="0" title="Klick für sofortigen Sync">Sync: —</span>
     </div>
   </header>
 
@@ -411,7 +426,10 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
         </div>
       </div>
       <div class="chat-threads" id="chat-threads" aria-label="Aufgaben-Threads"></div>
-      <div class="chat-log" id="chat-log"></div>
+      <div class="chat-log-wrap">
+        <div class="chat-log" id="chat-log"></div>
+        <button type="button" class="chat-jump-btn" id="chat-jump-btn" hidden>↓ Neueste</button>
+      </div>
       <div id="chat-ctx-bar" class="chat-ctx-bar" hidden>
         <span id="chat-ctx-label" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
         <div style="display:flex;align-items:center;gap:4px;flex:none">
@@ -423,7 +441,7 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
       <form class="composer" id="chat-form">
         <input id="chat-file" type="file" accept="image/*" hidden>
         <button class="btn" id="chat-att-btn" type="button" title="Bild/Screenshot anhängen (oder Strg+V im Eingabefeld)" style="padding:8px 9px;font-size:14px">📎</button>
-        <input id="chat-input" type="text" placeholder="Nachricht an Brain… (Strg+V für Screenshot)" autocomplete="off">
+        <textarea id="chat-input" rows="1" placeholder="Nachricht an Brain… (Enter senden · Shift+Enter Umbruch · Strg+V Bild)" autocomplete="off"></textarea>
         <button class="btn" id="chat-mic" type="button" title="Live diktieren (Deepgram)" aria-label="Live diktieren" aria-pressed="false" style="padding:8px 9px;font-size:15px">🎤</button>
         <button class="btn primary" id="chat-send-btn" type="submit">Senden</button>
       </form>
@@ -635,9 +653,12 @@ function btnLabel(code, isManual){
 }
 
 let authRedirected = false;
+const _etagCache = new Map();
 async function getJson(url){
   try {
-    const r = await fetch(url);
+    const cached = _etagCache.get(url);
+    const headers = (cached && cached.etag) ? {"If-None-Match": cached.etag} : {};
+    const r = await fetch(url, {headers});
     if(r.status === 401){
       if(!authRedirected){
         authRedirected = true;
@@ -646,8 +667,15 @@ async function getJson(url){
       }
       return null;
     }
+    if(r.status === 304 && cached){
+      const j = cached.data;
+      if(j && typeof j === "object" && "exists" in j && "data" in j) return j.exists ? j.data : null;
+      return j;
+    }
     if(!r.ok) return null;
     const j = await r.json();
+    const etag = r.headers.get("ETag");
+    if(etag) _etagCache.set(url, {etag, data: j});
     if(j && typeof j === "object" && "exists" in j && "data" in j) return j.exists ? j.data : null;
     return j;
   } catch(e) {
@@ -1051,7 +1079,7 @@ async function loadAll(){
     kdAct.hidden = activeStopps.length === 0;
     kdAct.innerHTML = activeStopps.map(s =>
       `<span class="zone rot" style="font-size:11px">⛔ ${esc(s.name || s.id)}</span>` +
-      `<button class="btn small" type="button" style="border-color:var(--green);color:var(--green);font-weight:700" onclick="releaseStop('${esc(String(s.id).replace(/'/g,""))}','${esc(String(s.name||"all").replace(/'/g,""))}')">▶ ${curLang==="en"?"Resume":"Not-Aus aufheben"}</button>`
+      `<button class="btn small" type="button" style="border-color:var(--green);color:var(--green);font-weight:700" data-release-stop-id="${esc(String(s.id || ""))}" data-release-stop-name="${esc(String(s.name || "all"))}">▶ ${curLang==="en"?"Resume":"Not-Aus aufheben"}</button>`
     ).join("");
   }
   syncChatConfig(chatCfg);
@@ -1068,15 +1096,13 @@ async function loadAll(){
   renderUsageSection();
 
   const meld = unwrapList(meldRaw);
-  const karten = unwrapList(kartenRaw);
   const openMeld = meld.filter(m => (m.status || "offen") === "offen" && !pendingDismissed.has(m.id));
-  const openKarten = karten.filter(k => !k.antwort && !pendingDismissed.has(k.id));
   const doneMeld = meld
     .filter(m => (m.status && m.status !== "offen") || pendingDismissed.has(m.id))
     .sort((a, b) => String(b.entschieden || b.erstellt || "").localeCompare(String(a.entschieden || a.erstellt || "")))
     .slice(0, 15);
 
-  const totalOpen = openMeld.length + openKarten.length;
+  const totalOpen = openMeld.length;
   $("#open-count").textContent = totalOpen;
   $("#open-count").hidden = totalOpen === 0;
 
@@ -1223,12 +1249,13 @@ async function loadAll(){
       if(isDraft){
         const draftLabel = curLang==="en" ? "✍️ Editable Draft (edits train your voice)" : "✍️ Entwurf (direkt editierbar — Änderungen trainieren deinen Stil)";
         const copyDraftBtn = `<button type="button" class="btn" style="padding:3px 8px;font-size:11.5px" data-copy-draft="${esc(m.id)}">${curLang==="en"?"📋 Copy":"📋 Kopieren"}</button>`;
-        const isExecPlanCard = Boolean(baObj && baObj.ja && String(baObj.ja.type || "").toLowerCase() === "execute_plan");
+      const isExecPlanCard = Boolean(baObj && baObj.ja && String(baObj.ja.type || "").toLowerCase() === "execute_plan");
       const hasDismissCode = k.some(c => ["verwerfen", "dismiss", "nein", "skip"].includes(String(c || "").toLowerCase()));
       const dismissFallbackBtn = (isExecPlanCard && !hasDismissCode)
         ? `<button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="verwerfen">${curLang==="en" ? "✕ Dismiss / Done" : "✕ Verwerfen / Erledigt"}</button>`
         : "";
-      const actionBtns = k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + dismissFallbackBtn + discussBtn;
+      const effCodes = needsPasskey ? k.filter(c => ["nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss"].includes(String(c || "").toLowerCase())) : k;
+      const actionBtns = effCodes.map((code, idx) => `<button type="button" class="btn ${(!needsPasskey && idx===0)?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + dismissFallbackBtn + discussBtn;
         return `
         <article class="card ctx-clickable" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="draft" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
           <div class="card-head">
@@ -1237,7 +1264,7 @@ async function loadAll(){
               <span class="zone gruen">✍️ ENTWURF</span>
               <span class="role-meta">${esc(ts)}</span>
             </div>
-            <span class="zone ${needsPasskey?'gelb':'gruen'}">${needsPasskey?'🔒 Passkey':'Text prüfen'}</span>
+            <span class="zone ${needsPasskey?'gelb':'gruen'}">${needsPasskey?'🔒 Signiert (CLI)':'Text prüfen'}</span>
           </div>
           <h2>${esc(m.thema || m.id)}</h2>
           ${mediaPreviewHtml}
@@ -1245,7 +1272,7 @@ async function loadAll(){
           ${proofHtml}
           ${criticHtml}
           <div class="preview-box" style="border-color:var(--fg)"><div class="preview-label" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>${draftLabel}</span>${copyDraftBtn}</div><textarea id="draft-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" rows="7" style="width:100%;box-sizing:border-box;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:10px;font-family:inherit;font-size:13.5px;line-height:1.5;resize:vertical">${esc(draftTxt)}</textarea></div>
-          <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--amber)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
+          <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--yellow)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
           <input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: Stil-Feedback (z. B. kürzer, direkter)…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">
           <div class="actions">${actionBtns}</div>
         </article>`;
@@ -1276,9 +1303,10 @@ async function loadAll(){
       const dismissFallbackBtn = (isExecPlanCard && !hasDismissCode)
         ? `<button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="verwerfen">${curLang==="en" ? "✕ Dismiss / Done" : "✕ Verwerfen / Erledigt"}</button>`
         : "";
-      const actionBtns = k.map((code, idx) => `<button type="button" class="btn ${idx===0?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + dismissFallbackBtn + discussBtn;
+      const effCodes = needsPasskey ? k.filter(c => ["nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss"].includes(String(c || "").toLowerCase())) : k;
+      const actionBtns = effCodes.map((code, idx) => `<button type="button" class="btn ${(!needsPasskey && idx===0)?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + dismissFallbackBtn + discussBtn;
       return `
-        <article class="card ctx-clickable ${isAlarm?'alarm':''}" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="decision" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
+        <article class="card ctx-clickable ${isAlarm?'alarm':''}" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="${isAlarm?'alarm':'decision'}" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
           <div class="card-head">
             <div class="card-meta-left">
               <span class="badge-solid">${esc(m.arm || "OCTO")}</span>
@@ -1286,7 +1314,7 @@ async function loadAll(){
               ${hasRuleBox ? `<span class="zone gruen">📘 Ab Klick #1</span>` : ""}
               <span class="role-meta">${esc(ts)}</span>
             </div>
-            <span class="zone ${needsPasskey?'gelb':(isAlarm?'rot':'gruen')}">${needsPasskey?'🔒 Passkey':(isAlarm?'Alarm':'Entscheidung')}</span>
+            <span class="zone ${needsPasskey?'gelb':(isAlarm?'rot':'gruen')}">${needsPasskey?'🔒 Signiert (CLI)':(isAlarm?'Alarm':'Entscheidung')}</span>
           </div>
           <h2>${esc(m.thema || m.id)}</h2>
           ${vorschlag ? `<div class="chat-md card-md-vorschlag">${renderChatMd(vorschlag)}</div>` : ""}
@@ -1295,19 +1323,20 @@ async function loadAll(){
           ${proofHtml}
           ${criticHtml}
           ${ruleBoxHtml}
-          <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--amber)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
+          <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--yellow)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
           ${(hasButtonActions || hasRuleBox) ? "" : `<input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: kurze Notiz…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">`}
           <div class="actions">${actionBtns}</div>
         </article>`;
     });
-    const htmlKarten = [];
     const savedDirty = {};
-  document.querySelectorAll('[data-dirty="1"]').forEach(el => { if(el.id) savedDirty[el.id] = el.value; });
-  $("#cards-wrap").innerHTML = htmlMeld.concat(htmlKarten).join("");
-  Object.entries(savedDirty).forEach(([id, val]) => {
-    const el = document.getElementById(id);
-    if(el){ el.value = val; el.dataset.dirty = "1"; }
-  });
+    document.querySelectorAll('[data-dirty="1"]').forEach(el => { if(el.id) savedDirty[el.id] = el.value; });
+    window.__savedDirtySnapshot = savedDirty;
+    $("#cards-wrap").innerHTML = renderCardFilterBar(htmlMeld.length) + htmlMeld.join("");
+    applyCardKindFilter();
+    Object.entries(savedDirty).forEach(([id, val]) => {
+      const el = document.getElementById(id);
+      if(el){ el.value = val; el.dataset.dirty = "1"; }
+    });
   }
 
   $("#done-count").textContent = doneMeld.length;
@@ -1353,7 +1382,7 @@ async function loadAll(){
   const bizCards = enabledMods.has("campaigns") ? kamp.map((c, ci) => {
     const metrics = (c.zahlen||[]).map(z => `${z.kurz||z.label}: ${z.wert!=null?z.wert:"—"}${z.ziel!=null?'/'+z.ziel:''}`).join(", ");
     return `
-    <div class="role-card ctx-clickable" data-ctx-id="camp-${ci}" onclick="selectChatCtx('camp-${ci}','Projekt: ${esc((c.name||"").replace(/'/g,""))}','Owner: ${esc((c.owner||"").replace(/'/g,""))} | Zahlen: ${esc(metrics.replace(/'/g,""))}',this)">
+    <div class="role-card ctx-clickable" data-ctx-id="camp-${ci}" data-ctx-thema="${esc("Projekt: " + (c.name||""))}" data-ctx-details="${esc("Owner: " + (c.owner||"") + " | Zahlen: " + metrics)}">
       <div class="role-top"><b>${esc(c.name)}</b><span class="role-meta">${esc(c.owner||"")}</span></div>
       <div class="jobs-list">
         ${(c.zahlen||[]).map(z => {
@@ -1377,9 +1406,13 @@ async function loadAll(){
     if(!activePosts.length){
       calWrap.innerHTML = "";
     } else {
+      const openCalKeys = new Set(Array.from(calWrap.querySelectorAll("details[open][data-det-key]")).map(d => d.dataset.detKey));
+      const calDirty = {};
+      calWrap.querySelectorAll('[data-dirty="1"]').forEach(el => { if(el.id) calDirty[el.id] = el.value; });
       const cRows = activePosts.map(p => {
         const cls = p.status==="ready"||p.status==="buffer" ? "gruen" : (p.status==="review" ? "gelb" : "");
-        return `<details style="border-top:1px solid var(--line);padding:8px 2px">
+        const detKey = `cal-${p.id}`;
+        return `<details data-det-key="${esc(detKey)}" ${openCalKeys.has(detKey) ? "open" : ""} style="border-top:1px solid var(--line);padding:8px 2px">
           <summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;list-style:none">
             <span><b style="font-family:var(--mono)">${esc(p.date||"—")}</b> · <span class="badge-solid" style="font-size:10px">${esc((p.channel||"post").toUpperCase())}</span> <b>${esc(p.title||p.id)}</b></span>
             <span class="zone ${cls}" style="font-size:10.5px">${esc(p.status||"review")}</span>
@@ -1388,7 +1421,7 @@ async function loadAll(){
             ${p.image_url ? `<div style="text-align:center;background:var(--bg);border:1px solid var(--line);padding:8px"><img src="${esc(p.image_url)}" alt="Post-Visual" style="max-width:100%;max-height:280px;object-fit:contain;border-radius:4px"></div>` : ""}
             <textarea id="cal-body-${esc(p.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" rows="8" style="width:100%;box-sizing:border-box;border:1px solid var(--ink);background:var(--card);color:var(--fg);padding:9px;font-family:inherit;font-size:13px;line-height:1.45;resize:vertical">${esc(p.body||"")}</textarea>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-              <select id="cal-st-${esc(p.id)}" style="border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:5px 8px;font-size:12px">
+              <select id="cal-st-${esc(p.id)}" data-dirty="0" onchange="this.dataset.dirty='1'" style="border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:5px 8px;font-size:12px">
                 <option value="review" ${p.status==="review"?"selected":""}>review (Entwurf)</option>
                 <option value="ready" ${p.status==="ready"?"selected":""}>ready (Freigegeben)</option>
                 <option value="hold" ${p.status==="hold"?"selected":""}>hold (Pausiert)</option>
@@ -1404,6 +1437,10 @@ async function loadAll(){
       calWrap.innerHTML = `
         <div class="role-top"><b>Geplante Beiträge (${activePosts.length})</b><span class="role-meta">Geplant: ${esc(calDoc.in_buffer ?? 0)} · Klick zum Aufklappen &amp; Bearbeiten</span></div>
         <div>${cRows}</div>`;
+      Object.entries(calDirty).forEach(([id, val]) => {
+        const el = document.getElementById(id);
+        if(el){ el.value = val; el.dataset.dirty = "1"; }
+      });
     }
   }
 
@@ -1578,8 +1615,8 @@ async function loadAll(){
         const toggleBtn = isBusy
           ? `<button type="button" class="btn small" disabled>Läuft…</button>`
           : (isEnabled
-              ? `<button type="button" class="btn small" onclick="event.stopPropagation();toggleOctoApp('${esc(aid)}',false)">Deaktivieren</button>`
-              : `<button type="button" class="btn small primary" onclick="event.stopPropagation();toggleOctoApp('${esc(aid)}',true)">⚡ Aktivieren</button>`);
+              ? `<button type="button" class="btn small" data-toggle-app="${esc(aid)}" data-toggle-enable="0">Deaktivieren</button>`
+              : `<button type="button" class="btn small primary" data-toggle-app="${esc(aid)}" data-toggle-enable="1">⚡ Aktivieren</button>`);
         const detail = stObj.detail ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc(stObj.detail)}</div>` : "";
         return `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;${idx ? "border-top:1px solid var(--line);padding-top:8px" : ""}">
           <div style="min-width:0;flex:1">
@@ -1616,7 +1653,8 @@ async function loadAll(){
         const cls = st === "green" ? "gruen" : (st === "red" ? "rot" : "gelb");
         const dot = st === "green" ? "🟢" : (st === "red" ? "🔴" : "🟡");
         const modeTag = String(c.mode || "api").toUpperCase();
-        const browserDaemonAlive = Array.isArray(schedDoc?.jobs) && schedDoc.jobs.some(j => j.id === "octo-browser-daemon" && j.status === "ok");
+        const schedEntries = Array.isArray(schedDoc?.eintraege) ? schedDoc.eintraege : (Array.isArray(schedDoc?.jobs) ? schedDoc.jobs : []);
+        const browserDaemonAlive = schedEntries.some(j => j.id === "octo-browser-daemon" && j.status === "ok");
         const openBtn = (modeTag === "BROWSER" && browserDaemonAlive)
           ? `<button type="button" class="btn small primary" style="flex:none" data-live-browser-id="${esc(c.id)}" data-live-browser-name="${esc(c.name||c.id)}" onclick="event.stopPropagation();openLiveBrowser(this.dataset.liveBrowserId,this.dataset.liveBrowserName)">🔑 Im Board öffnen</button>`
           : "";
@@ -1640,7 +1678,8 @@ async function loadAll(){
     }
     const addBtn = $("#add-conn-btn");
     if(addBtn){
-      const bdAlive = Array.isArray(schedDoc?.jobs) && schedDoc.jobs.some(j => j.id === "octo-browser-daemon" && j.status === "ok");
+      const schedEntries = Array.isArray(schedDoc?.eintraege) ? schedDoc.eintraege : (Array.isArray(schedDoc?.jobs) ? schedDoc.jobs : []);
+      const bdAlive = schedEntries.some(j => j.id === "octo-browser-daemon" && j.status === "ok");
       addBtn.hidden = !bdAlive;
     }
     connRows.innerHTML = rows.join("");
@@ -1734,7 +1773,7 @@ async function savePoolCalibration(poolId){
     window.__usageLimitsDoc = cur;
     showInstantToast("💾 Stand gespeichert", "Abgleich greift beim nächsten Sync", "ok");
   } else {
-    showInstantToast("⚠️ Fehler", "Stand konnte nicht gespeichert werden", "err");
+    showInstantToast("⚠️ Fehler", "Stand konnte nicht gespeichert werden", "error");
   }
 }
 
@@ -1901,13 +1940,14 @@ async function saveCalPost(postId){
   const posts = window.__calDoc.posts.map(p => p.id === postId
     ? Object.assign({}, p, {body: ta.value, status: st ? st.value : p.status, edited_at: new Date().toISOString()})
     : p);
-  ta.dataset.dirty = "0";
   try {
     const r = await fetch("/api/d/system/content_calendar", {
       method: "PATCH", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({posts, updated_at: new Date().toISOString()})
     });
     if(!r.ok) throw new Error("HTTP " + r.status);
+    ta.dataset.dirty = "0";
+    if(st) st.dataset.dirty = "0";
     window.__calDoc.posts = posts;
     showInstantToast("💾 Beitrag gespeichert", postId + " (" + (st ? st.value : "") + ")", "ok");
   } catch(e){
@@ -1988,6 +2028,36 @@ function showInstantToast(title, summary, st){
 }
 
 const pendingDismissed = new Set();
+let cardKindFilter = "all";
+function renderCardFilterBar(total){
+  if(total <= 2){ cardKindFilter = "all"; return ""; }
+  const en = curLang === "en";
+  const opts = [
+    ["all", en ? "All" : "Alle"],
+    ["triage", "📬 Triage"],
+    ["draft", en ? "✍️ Drafts" : "✍️ Entwürfe"],
+    ["alarm", en ? "⚠️ Alerts" : "⚠️ Alarme"],
+    ["decision", en ? "✓ Decisions" : "✓ Entscheidungen"]
+  ];
+  return `<div class="card-filter-bar" role="group" aria-label="Filter">${opts.map(([k, lbl]) =>
+    `<button type="button" class="card-filter-pill ${cardKindFilter===k?'active':''}" data-card-filter="${k}">${lbl}</button>`
+  ).join("")}</div>`;
+}
+function applyCardKindFilter(){
+  const cards = Array.from(document.querySelectorAll("#cards-wrap > article.card"));
+  if(!cards.length) return;
+  let shown = 0;
+  cards.forEach(c => {
+    const match = cardKindFilter === "all" || (c.dataset.cardKind || "decision") === cardKindFilter;
+    c.hidden = !match;
+    if(match) shown++;
+  });
+  if(shown === 0 && cardKindFilter !== "all"){
+    cardKindFilter = "all";
+    cards.forEach(c => { c.hidden = false; });
+  }
+  document.querySelectorAll(".card-filter-pill").forEach(b => b.classList.toggle("active", b.dataset.cardFilter === cardKindFilter));
+}
 async function decideMeld(id, choice){
   const noteEl = document.getElementById("note-" + id);
   const draftEl = document.getElementById("draft-" + id);
@@ -1998,28 +2068,37 @@ async function decideMeld(id, choice){
   const ruleChanged = Boolean(ruleEl && ruleEl.dataset.dirty === "1");
   const ruleVal = ruleEl ? ruleEl.value.trim() : "";
   const ruleWhenVal = ruleEl && ruleEl.dataset.ruleWhen ? ruleEl.dataset.ruleWhen.trim() : "";
-  const isApprove = !["nein", "skip", "ignore", "ablehnen", "cancel", "no"].includes(String(choice || "").toLowerCase());
+  const isApprove = !["nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss"].includes(String(choice || "").toLowerCase());
   const notiz = (isApprove && ruleVal)
     ? ("REGEL: " + ruleVal)
     : (ruleChanged ? ("REGEL: " + ruleVal) : (noteEl ? noteEl.value.trim() : ""));
   const edited = Boolean((draftEl && draftEl.dataset.dirty === "1") || ruleChanged || (noteEl && noteEl.value.trim()));
   const payload = {status:"erledigt", ergebnis:choice, entschieden:new Date().toISOString()};
   if(notiz) payload.notiz = notiz;
-  if(ruleVal) payload.rule_then = ruleVal;
-  if(ruleWhenVal) payload.rule_when = ruleWhenVal;
-  if(isApprove && ruleVal) payload.save_rule = true;
-  if(draftEl) payload.text_neu = draftEl.value;
+  if(isApprove){
+    if(ruleVal) payload.rule_then = ruleVal;
+    if(ruleWhenVal) payload.rule_when = ruleWhenVal;
+    if(ruleVal) payload.save_rule = true;
+    if(draftEl) payload.text_neu = draftEl.value;
+  }
 
-  // Instant optimistic UI: Karte sofort entfernen (<10ms) + Zähler & Autonomie-Feedback
+  // Instant optimistic UI: Karte smooth ausblenden + Zähler & Autonomie-Feedback
   pendingDismissed.add(id);
-  if(cardEl) cardEl.remove();
+  if(cardEl){
+    cardEl.classList.add("card-leaving");
+    setTimeout(() => { cardEl.remove(); }, 150);
+  }
   if(activeChatCtx && activeChatCtx.card_id === id) clearChatCtx();
-  const rem = document.querySelectorAll("#cards-wrap > article.card").length;
+  const rem = Math.max(0, document.querySelectorAll("#cards-wrap > article.card:not(.card-leaving)").length);
   const oc = $("#open-count");
   if(oc){ oc.textContent = rem; oc.hidden = rem === 0; }
   if(rem === 0){
-    const t = T();
-    $("#cards-wrap").innerHTML = `<div class="empty"><div><b>${esc(t.inboxTitle)}</b><span>${esc(t.inboxSub(liveAreas().length))}</span></div><span class="zone gruen">${esc(t.zeroBadge)}</span></div>`;
+    setTimeout(() => {
+      if(document.querySelectorAll("#cards-wrap > article.card").length === 0){
+        const t = T();
+        $("#cards-wrap").innerHTML = `<div class="empty"><div><b>${esc(t.inboxTitle)}</b><span>${esc(t.inboxSub(liveAreas().length))}</span></div><span class="zone gruen">${esc(t.zeroBadge)}</span></div>`;
+      }
+    }, 160);
   }
 
   // Honest instant feedback (single writer: backend octo-queue-worker updates system/autonomy)
@@ -2151,10 +2230,6 @@ document.addEventListener("click", (ev) => {
   }
   const lb = ev.target.closest("img[data-lightbox],img[data-lightbox-src]");
   if(lb){ openLightbox(lb.getAttribute("data-lightbox") || lb.getAttribute("data-lightbox-src")); return; }
-  const ctx = ev.target.closest("[data-ctx-id][data-ctx-thema]");
-  if(ctx && !ev.target.closest("button,a,input,textarea,summary,label")){
-    selectChatCtx(ctx.dataset.ctxId, ctx.dataset.ctxThema, ctx.dataset.ctxDetails || "", ctx);
-  }
 });
 let activeThreadId = localStorage.getItem("octo_thread_id") || ("t-" + Date.now());
 localStorage.setItem("octo_thread_id", activeThreadId);
@@ -2466,6 +2541,7 @@ function renderChatLog(forceScroll){
   chatLogEl.innerHTML = activeBubbles.join("");
   if(prevLen === 0 || wasAtBottom) chatLogEl.scrollTop = chatLogEl.scrollHeight;
   else chatLogEl.scrollTop = prevTop;
+  updateChatJumpBtn();
 }
 renderThreadBar();
 
@@ -2858,66 +2934,142 @@ async function sendChat(text){
       method:"POST", headers:{"Content-Type":"application/json"},
       body: JSON.stringify(body)
     });
+    if(!res.ok){
+      const inpEl = $("#chat-input");
+      if(inpEl && !inpEl.value.trim()){ inpEl.value = text; autoGrowChatInput(); }
+      showInstantToast("⚠️ Senden fehlgeschlagen", `HTTP ${res.status} — Text wiederhergestellt`, "error");
+      return;
+    }
     const j = await res.json().catch(()=>null);
     const cid = j && j.id;
-    if(cid){
-      inFlightByThread[targetThreadId].cid = cid;
-      // Live 1.2s streaming poll up to 2h (7200s) — isolated per thread!
-      for(let i = 0; i < 6000; i++){
-        await new Promise(r => setTimeout(r, 1200));
-        const pr = await fetch(`/api/d/chat/${encodeURIComponent(cid)}`, {cache:"no-store"});
-        const pj = await pr.json().catch(()=>null);
-        const m = pj && pj.data;
-        if(m && (m.status === "streaming" || m.status === "offen")){
-          const allMsgs = window.__lastChatMsgs || [];
-          const ahead = m.status === "offen"
-            ? allMsgs.find(x => !x.archived && x.id !== cid && (x.thread_id || "default") === targetThreadId && x.status === "streaming" && !x.antwort) || null
-            : null;
-          const liveHtml = renderLiveBubble(m, {cid, threadId: targetThreadId, model, fallbackStartMs: sendT0, aheadStreaming: ahead});
-          if(inFlightByThread[targetThreadId]) inFlightByThread[targetThreadId].liveHtml = liveHtml;
-          if(activeThreadId === targetThreadId){
-            const log = $("#chat-log");
-            const th = log && log.querySelector(`[data-live-id="${CSS.escape(cid)}"], [data-live-thread="${CSS.escape(targetThreadId)}"]`);
-            if(th){
-              const wasAtBottom = isNearBottom(log);
-              th.outerHTML = liveHtml;
-              if(wasAtBottom) log.scrollTop = log.scrollHeight;
-            } else {
-              renderChatLog(false);
-            }
-          }
-          continue;
+    if(!cid){
+      showInstantToast("⚠️ Senden fehlgeschlagen", "Keine Antwort-ID vom Server erhalten", "error");
+      return;
+    }
+    if(inFlightByThread[targetThreadId]) inFlightByThread[targetThreadId].cid = cid;
+    // Live 1.2s streaming poll up to 2h (7200s) — isolated per thread, resilient to transient network blips!
+    let pollErrs = 0;
+    for(let i = 0; i < 6000; i++){
+      await new Promise(r => setTimeout(r, 1200));
+      if(!inFlightByThread[targetThreadId]) return;
+      let pr, pj;
+      try {
+        pr = await fetch(`/api/d/chat/${encodeURIComponent(cid)}`, {cache:"no-store"});
+        if(!pr.ok){ pollErrs++; if(pollErrs >= 5){ showInstantToast("⚠️ Verbindung unterbrochen", `Chat-Poll HTTP ${pr.status}`, "error"); break; } continue; }
+        pj = await pr.json().catch(()=>null);
+        pollErrs = 0;
+      } catch(_netErr) {
+        pollErrs++;
+        if(pollErrs >= 5){
+          showInstantToast("⚠️ Netzwerkfehler", "Live-Stream unterbrochen — bitte Sync klicken", "error");
+          break;
         }
-        if(m && (m.antwort || m.status === "erledigt" || m.status === "abgebrochen")){
-          delete inFlightByThread[targetThreadId];
-          if(activeThreadId !== targetThreadId){
-            unreadThreads.add(targetThreadId);
-            showInstantToast("✓ Aufgabe fertig", `„${getThreadTitle(targetThreadId)}“ hat geantwortet`, "ok");
+        continue;
+      }
+      const m = pj && pj.data;
+      if(m && (m.status === "streaming" || m.status === "offen")){
+        const allMsgs = window.__lastChatMsgs || [];
+        const ahead = m.status === "offen"
+          ? allMsgs.find(x => !x.archived && x.id !== cid && (x.thread_id || "default") === targetThreadId && x.status === "streaming" && !x.antwort) || null
+          : null;
+        const liveHtml = renderLiveBubble(m, {cid, threadId: targetThreadId, model, fallbackStartMs: sendT0, aheadStreaming: ahead});
+        if(inFlightByThread[targetThreadId]) inFlightByThread[targetThreadId].liveHtml = liveHtml;
+        if(activeThreadId === targetThreadId){
+          const log = $("#chat-log");
+          const th = log && log.querySelector(`[data-live-id="${CSS.escape(cid)}"], [data-live-thread="${CSS.escape(targetThreadId)}"]`);
+          if(th){
+            const wasAtBottom = isNearBottom(log);
+            th.outerHTML = liveHtml;
+            if(wasAtBottom) log.scrollTop = log.scrollHeight;
+            updateChatJumpBtn();
+          } else {
+            renderChatLog(false);
           }
-          renderThreadBar();
-          await loadAll();
-          return;
         }
+        continue;
+      }
+      if(m && (m.antwort || m.status === "erledigt" || m.status === "abgebrochen")){
+        delete inFlightByThread[targetThreadId];
+        if(activeThreadId !== targetThreadId){
+          unreadThreads.add(targetThreadId);
+          showInstantToast("✓ Aufgabe fertig", `„${getThreadTitle(targetThreadId)}“ hat geantwortet`, "ok");
+        }
+        renderThreadBar();
+        await loadAll();
+        return;
       }
     }
-  } catch(e){} finally {
+  } catch(e){
+    const inpEl = $("#chat-input");
+    if(inpEl && !inpEl.value.trim()){ inpEl.value = text; autoGrowChatInput(); }
+    showInstantToast("⚠️ Chat-Fehler", String(e && e.message || "Netzwerkfehler"), "error");
+  } finally {
     delete inFlightByThread[targetThreadId];
     renderThreadBar();
+    if(activeThreadId === targetThreadId) renderChatLog(false);
   }
   await loadAll();
 }
 
-async function submitNewJob(){
-  const area = $("#nj-area").value;
-  const when = $("#nj-when").value.trim() || "Täglich";
-  const what = $("#nj-what").value.trim();
-  if(!what){ alert("Bitte kurz beschreiben, was der Job tun soll."); return; }
-  $("#nj-what").value = "";
-  $("#nj-when").value = "";
-  $("#new-job-box").hidden = true;
-  await sendChat(`[NEUER JOB · ${area} · Training 1-Klick] Zeitplan: ${when} | Aufgabe: ${what}`);
-  alert("✓ Neuer Job in Queue eingereiht (startet sicher im 1-Klick-Training).");
+function autoGrowChatInput(){
+  const inp = $("#chat-input");
+  if(!inp || inp.tagName !== "TEXTAREA") return;
+  inp.style.height = "auto";
+  inp.style.height = Math.min(160, Math.max(38, inp.scrollHeight)) + "px";
 }
+function updateChatJumpBtn(){
+  const log = $("#chat-log"), btn = $("#chat-jump-btn");
+  if(!log || !btn) return;
+  btn.hidden = isNearBottom(log);
+}
+$("#chat-log")?.addEventListener("scroll", updateChatJumpBtn, {passive: true});
+$("#chat-jump-btn")?.addEventListener("click", () => {
+  const log = $("#chat-log");
+  if(log){ log.scrollTop = log.scrollHeight; updateChatJumpBtn(); }
+});
+$("#chat-input")?.addEventListener("input", autoGrowChatInput);
+$("#chat-input")?.addEventListener("keydown", (e) => {
+  if(e.key === "Enter" && !e.shiftKey && !e.isComposing){
+    e.preventDefault();
+    $("#chat-form")?.requestSubmit();
+  }
+});
+const _triggerManualSync = async () => {
+  const el = $("#last-sync");
+  if(el){ el.classList.add("syncing"); el.textContent = "Sync…"; }
+  try { await loadAll(); } finally { if(el) el.classList.remove("syncing"); }
+};
+$("#last-sync")?.addEventListener("click", _triggerManualSync);
+$("#last-sync")?.addEventListener("keydown", (e) => { if(e.key === "Enter" || e.key === " "){ e.preventDefault(); _triggerManualSync(); } });
+document.addEventListener("keydown", (e) => {
+  if((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k"){
+    e.preventDefault();
+    if(window.innerWidth < 1024){ document.querySelector('nav.tabs button[data-tab="chat"]')?.click(); }
+    $("#chat-input")?.focus();
+    return;
+  }
+  if(e.key === "Escape"){
+    const lb = $("#img-lightbox");
+    if(lb && !lb.hidden){ lb.hidden = true; return; }
+    const kd = $("#kill-drawer");
+    if(kd && !kd.hidden){ kd.hidden = true; return; }
+    if(activeChatCtx){ clearChatCtx(); return; }
+  }
+  const tag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
+  if(tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable) return;
+  if(e.metaKey || e.ctrlKey || e.altKey) return;
+  if(e.key === "/"){
+    e.preventDefault();
+    if(window.innerWidth < 1024){ document.querySelector('nav.tabs button[data-tab="chat"]')?.click(); }
+    $("#chat-input")?.focus();
+    return;
+  }
+  const tabMap = {"1":"heute", "2":"business", "3":"chat", "4":"radar"};
+  if(tabMap[e.key]){
+    const btn = document.querySelector(`nav.tabs button[data-tab="${tabMap[e.key]}"]`);
+    if(btn && btn.offsetParent !== null) btn.click();
+  }
+});
 $("#stop-btn").addEventListener("click", () => { $("#kill-drawer").hidden = !$("#kill-drawer").hidden; });
 document.querySelectorAll("nav.tabs button").forEach(btn => {
   btn.addEventListener("click", () => {
@@ -2931,6 +3083,7 @@ $("#chat-form").addEventListener("submit", async e => {
   const v = $("#chat-input").value.trim();
   if(!v) return;
   $("#chat-input").value = "";
+  autoGrowChatInput();
   await sendChat(v);
 });
 
@@ -2941,8 +3094,8 @@ document.querySelector("main").addEventListener("click", ev => {
   if(!item) return;
   const cid = item.dataset.ctxId || ("ctx-" + Math.abs(Array.from(item.textContent||"").reduce((a,c)=>((a<<5)-a)+c.charCodeAt(0)|0,0)));
   const h = item.querySelector("h2, b, .role-top b, .preview-label");
-  const title = (h ? h.textContent : item.textContent || cid).replace(/\s+/g, " ").trim().slice(0, 90);
-  const details = (item.textContent || "").replace(/\s+/g, " ").trim().slice(0, 1200);
+  const title = (item.dataset.ctxThema || (h ? h.textContent : item.textContent || cid)).replace(/\s+/g, " ").trim().slice(0, 90);
+  const details = (item.dataset.ctxDetails || (item.textContent || "")).replace(/\s+/g, " ").trim().slice(0, 1200);
   selectChatCtx(cid, title, details, item, false);
 });
 
@@ -2974,6 +3127,9 @@ document.addEventListener("click", (ev) => {
   const btn = ev.target.closest("button");
   if(!btn) return;
   if(btn.dataset.stopName){ triggerStop(btn.dataset.stopName, btn.dataset.stopLabel || btn.dataset.stopName); return; }
+  if(btn.dataset.releaseStopId){ releaseStop(btn.dataset.releaseStopId, btn.dataset.releaseStopName || "all"); return; }
+  if(btn.dataset.toggleApp){ ev.stopPropagation(); toggleOctoApp(btn.dataset.toggleApp, btn.dataset.toggleEnable === "1"); return; }
+  if(btn.dataset.cardFilter){ cardKindFilter = btn.dataset.cardFilter; applyCardKindFilter(); return; }
   if(btn.dataset.closeKill){ const kd = $("#kill-drawer"); if(kd) kd.hidden = true; return; }
   if(btn.dataset.discussId){ discussCard(btn.dataset.discussId); return; }
   if(btn.dataset.decideId){ decideMeld(btn.dataset.decideId, btn.dataset.decideCode || "ja"); return; }
@@ -2993,26 +3149,31 @@ document.addEventListener("dblclick", (ev) => {
 });
 document.addEventListener("input", (ev) => {
   const el = ev.target;
-  if(el && el.classList && el.classList.contains("rule-input") && el.dataset.okBtn){
+  if(el && el.classList && el.classList.contains("rule-input")){
     el.dataset.dirty = (el.value.trim() !== (el.dataset.orig || "")) ? "1" : "0";
-    const b = document.getElementById(el.dataset.okBtn);
-    if(b) b.textContent = el.dataset.dirty === "1" ? "✓ Geänderte Regel speichern" : "✓ So machen & Regel merken";
+    if(el.dataset.okBtn){
+      const b = document.getElementById(el.dataset.okBtn);
+      if(b) b.textContent = el.dataset.dirty === "1" ? "✓ Geänderte Regel speichern" : "✓ So machen & Regel merken";
+    }
   }
 });
+function hasActiveUserEdit(){
+  const active = document.activeElement;
+  const editingCard = active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.tagName === "SELECT") && active.id !== "chat-input";
+  const dirty = document.querySelector('[data-dirty="1"]');
+  return Boolean(editingCard || dirty);
+}
 loadAll();
 setInterval(() => {
   if (document.hidden) return;
-  const active = document.activeElement;
-  const editingCard = active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT") && active.id !== "chat-input";
-  const dirty = document.querySelector('[data-dirty="1"]');
-  if (!editingCard && !dirty) loadAll();
+  if (!hasActiveUserEdit()) loadAll();
 }, 60000);
 setInterval(async () => {
   if (document.hidden) return;
   renderLiveToast(await getJson("/api/d/system/live_toast"));
 }, 15000);
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) loadAll();
+  if (!document.hidden && !hasActiveUserEdit()) loadAll();
 });
 
 // Live dictation via shared Octo-OSS STT engine (/stt.js -> Deepgram Nova-3)
@@ -3056,7 +3217,7 @@ document.addEventListener("visibilitychange", () => {
     updatingInput = true;
     try {
       inp.value = hitLimit ? full.slice(0, MAX_CHARS) : full;
-      try { inp.scrollLeft = inp.scrollWidth; } catch(_){}
+      try { if(typeof autoGrowChatInput === "function") autoGrowChatInput(); inp.scrollTop = inp.scrollHeight; } catch(_){}
     } finally {
       updatingInput = false;
     }

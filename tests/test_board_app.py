@@ -209,6 +209,74 @@ class TestBoardAppSmoke(unittest.TestCase):
         self.assertEqual(len(body["archived"]), 1)
         self.assertEqual(body["archived"][0]["antwort"], "Volle Brain-Antwort im Archiv")
 
+    def test_api_doc_write_allowlist_and_static_cache_headers(self):
+        """F2/F5: /api/d/ only allows the 5 exact UI write targets; static assets keep public Cache-Control."""
+        tok = self.mod.sign("owner@example.com")
+        self.client.set_cookie(self.mod.COOKIE, tok)
+        hdrs = {"Origin": "http://localhost"}
+
+        # Disallowed writes must return 403
+        for method, path, payload in (
+            ("PUT", "/api/d/system/learned_rules", {"rules": []}),
+            ("PATCH", "/api/d/system/job_rules", {"jobs": {}}),
+            ("PUT", "/api/d/system/connectors", {"connectors": []}),
+            ("PATCH", "/api/d/system/apps", {"apps": []}),
+            ("PUT", "/api/d/meeting_live_control/s1", {"cmd": "x"}),
+            ("PATCH", "/api/d/chat/c1", {"antwort": "spoofed"}),
+            ("DELETE", "/api/d/stopps/s1", None),
+        ):
+            fn = getattr(self.client, method.lower())
+            r = fn(path, json=payload, headers=hdrs) if payload is not None else fn(path, headers=hdrs)
+            self.assertEqual(r.status_code, 403, f"Expected 403 for {method} {path}")
+
+        # Allowed UI writes must return 200
+        self.mod.db.document.return_value.get.return_value.exists = False
+        for method, path, payload in (
+            ("PATCH", "/api/d/meldungen/m1", {"status": "erledigt", "ergebnis": "verwerfen"}),
+            ("PUT", "/api/d/stopps/all-1", {"name": "all", "aktiv": True}),
+            ("PATCH", "/api/d/chat/c1", {"cancel_requested": True}),
+            ("PATCH", "/api/d/system/content_calendar", {"posts": []}),
+            ("PUT", "/api/d/system/usage_limits", {"pools": {}}),
+        ):
+            fn = getattr(self.client, method.lower())
+            r = fn(path, json=payload, headers=hdrs)
+            self.assertEqual(r.status_code, 200, f"Expected 200 for {method} {path}")
+
+        # Static assets preserve public Cache-Control while API & authenticated HTML stay no-store
+        r_stt = self.client.get("/stt.js")
+        self.assertEqual(r_stt.status_code, 200)
+        self.assertIn("max-age=86400", r_stt.headers.get("Cache-Control", ""))
+        r_index = self.client.get("/")
+        self.assertEqual(r_index.status_code, 200)
+        self.assertEqual(r_index.headers.get("Cache-Control"), "no-store")
+        r_api = self.client.get("/api/health")
+        self.assertEqual(r_api.headers.get("Cache-Control"), "no-store")
+
+
+class TestFrontendHardeningInvariants(unittest.TestCase):
+    """Static regression checks for board.html & meeting.html security and bug fixes."""
+
+    def test_frontend_xss_and_broken_handler_invariants(self):
+        board_html = (REPO / "board" / "static" / "board.html").read_text(encoding="utf-8")
+        meeting_html = (REPO / "board" / "static" / "meeting.html").read_text(encoding="utf-8")
+
+        # F1: No inline onclick string interpolation for releaseStop / selectChatCtx / toggleOctoApp
+        self.assertNotIn("onclick=\"releaseStop(", board_html)
+        self.assertNotIn("onclick=\"selectChatCtx(", board_html)
+        self.assertNotIn("toggleOctoApp('", board_html)
+
+        # F3: Fixed broken handlers & reject codes
+        self.assertNotIn("toggleSketch(true)", meeting_html)
+        self.assertIn("toggleSketchFlag(true)", meeting_html)
+        self.assertIn('"verwerfen"', board_html)
+        self.assertIn('"dismiss"', board_html)
+        self.assertNotIn("var(--amber)", board_html)
+
+        # F5: Lazy mermaid loader & ETag If-None-Match
+        self.assertNotIn('<script src="/mermaid.min.js"></script>', meeting_html)
+        self.assertIn("ensureMermaid", meeting_html)
+        self.assertIn("If-None-Match", board_html)
+
 
 if __name__ == "__main__":
     unittest.main()
