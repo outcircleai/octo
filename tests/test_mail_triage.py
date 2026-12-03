@@ -218,7 +218,7 @@ class TestMailTriage(unittest.TestCase):
     def test_e2e_card_passes_post_card_gate_and_persists_rule_on_click1(self):
         """End-to-end: card built from octo-mail-triage schema passes octo-post-card AND saves rule in octo-queue-worker."""
         post_card = _load("core/octo-post-card", "octo_post_card_t")
-        worker = _load("core/octo-queue-worker", "octo_queue_worker_t")
+        worker = _load("core/octo-card-actions", "octo_card_actions_t")
 
         card = {
             "id": "mail-train-m42",
@@ -521,22 +521,6 @@ class TestMailTriage(unittest.TestCase):
             card_doc = json.loads((pend_dir / "mail-train-m_card.json").read_text(encoding="utf-8"))
             self.assertEqual(card_doc["thread_id"], "t2")
             self.assertEqual(card_doc["covered_message_ids"], ["m_card", "m_card_dup"])
-
-    def test_queue_worker_route_ignores_urls_emails_and_snake_case(self):
-        worker = _load("core/octo-queue-worker", "octo_queue_worker_r")
-        orig_routes = worker.ROLE_ROUTES
-        try:
-            worker.ROLE_ROUTES = [
-                {"keywords": ["content", "post"], "dir": "goals/content", "name": "goal-content"},
-                "malformed_non_dict",
-                {"keywords": "not_a_list", "dir": "goals/bad", "name": "goal-bad"},
-            ]
-            self.assertEqual(worker._route_queue_role("https://x.test/?response-content-disposition=1")[1], "Brain")
-            self.assertEqual(worker._route_queue_role("email content@example.com postponing")[1], "Brain")
-            self.assertEqual(worker._route_queue_role("fix octo_content_worker bug")[1], "Brain")
-            self.assertEqual(worker._route_queue_role("write a new post today")[1], "goal-content")
-        finally:
-            worker.ROLE_ROUTES = orig_routes
 
     def test_octo_mail_draft_attach_mime_size_and_path_guard(self):
         mail_mod = _load("core/octo-mail", "octo_mail_attach_test")

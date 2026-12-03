@@ -89,7 +89,7 @@ class _FakeDB:
 class TestInterfaceContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.qw = _load_script("octo_queue_worker_contracts", CORE_DIR / "octo-queue-worker")
+        cls.qw = _load_script("octo_queue_worker_contracts", CORE_DIR / "octo-card-actions")
         cls.mt = _load_script("octo_mail_triage_contracts", CORE_DIR / "octo-mail-triage")
 
     @unittest.skipUnless(HAS_FLASK, "flask not installed in local CLI venv")
@@ -150,37 +150,6 @@ class TestInterfaceContracts(unittest.TestCase):
         finally:
             board_app.db = orig_db
 
-    def test_dead_mans_switch_respects_24h_snooze_with_board_entschieden(self):
-        """B10/F4: Clicking ok/ignore on a dead-mans-switch alert suppresses re-posting for 24h."""
-        now_s = octo_kernel.now_iso()
-        existing_cards = [{
-            "id": "alert-demo-stale",
-            "status": "erledigt",
-            "ergebnis": "ok",
-            "entschieden": now_s,
-            "quelle": "dead-mans-switch",
-        }]
-        posted = []
-
-        class _FakeHooks:
-            @staticmethod
-            def check_private_dead_mans_switch(existing, retries, load_json):
-                return {"alert-demo-stale": ("Ops", "DEMO STALE", "Stale metric", None)}
-
-        with tempfile.TemporaryDirectory() as td:
-            retry_p = pathlib.Path(td) / "retries.json"
-            with mock.patch.object(self.qw, "PRIVATE_HOOKS", _FakeHooks()), \
-                 mock.patch.object(self.qw, "RETRY_FILE", retry_p), \
-                 mock.patch.object(self.qw.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
-                 mock.patch.object(self.qw, "tafel", side_effect=lambda op, p, d=None: (posted.append((op, p, d)), (0, "", ""))[1]), \
-                 mock.patch.object(self.qw, "log_feedback", return_value=None):
-                n = self.qw.check_dead_mans_switch(existing_cards)
-                # Tick 2: card has aged out of the 6h _recent_m window (existing_cards=[]),
-                # persisted 24h snooze in retries.json must STILL suppress re-posting!
-                n2 = self.qw.check_dead_mans_switch([])
-        self.assertEqual(n, 0)
-        self.assertEqual(n2, 0)
-        self.assertEqual(posted, [])
 
     def test_b01_b04_b05_decision_contracts(self):
         """B01 verwerfen/dismiss never saves rules; B04 no double-execution; B05 REGEL: note doesn't enqueue bus task."""
@@ -274,71 +243,6 @@ class TestInterfaceContracts(unittest.TestCase):
         with mock.patch.object(self.qw, "active_stopps", return_value={"mail-triage"}):
             self.assertEqual(self.qw.archive_mail_thread("m1"), "blocked_by_stopp:mail")
 
-    def test_waiting_for_owner_fail_closed_and_fresh_heal_stops(self):
-        """F6/F7: Transient 503 on waiting_for_owner stays blocked; fresh active_stopps() before heal.py."""
-        q_wait = {
-            "id": "goal-demo", "job_key": "demo", "arm": "Ops", "goal": "Demo",
-            "status": "waiting_for_owner", "phase": "needs_owner",
-            "escalation_card_id": "goal-ask-goal-demo",
-            "check_cmd": "octo-goal-check demo", "check_every_min": 60,
-        }
-        updates = {}
-
-        def fake_tafel_503(op, path, data=None):
-            if op == "get":
-                return 1, "", "503 Service Unavailable"
-            if op in ("update", "set") and data:
-                updates[path] = json.loads(data)
-            return 0, "", ""
-
-        with mock.patch.object(self.qw, "tafel", side_effect=fake_tafel_503), \
-             mock.patch.object(self.qw, "active_stopps", return_value=set()), \
-             mock.patch.object(self.qw, "load_json", return_value={}), \
-             mock.patch.object(self.qw, "log_feedback", return_value=None):
-            ran = self.qw.process_until_done_goal(q_wait, {})
-        self.assertFalse(ran)
-        self.assertNotIn("queue/goal-demo", updates)
-
-        # g_rc == 0 with empty/non-JSON output must ALSO fail closed (not treat as deleted)
-        with mock.patch.object(self.qw, "tafel", return_value=(0, "", "")), \
-             mock.patch.object(self.qw, "active_stopps", return_value=set()), \
-             mock.patch.object(self.qw, "load_json", return_value={}), \
-             mock.patch.object(self.qw, "log_feedback", return_value=None):
-            ran_empty = self.qw.process_until_done_goal(q_wait, {})
-        self.assertFalse(ran_empty)
-
-        # Fresh active_stopps() before heal.py: 1st call (tick start) returns empty, 2nd call (before heal) returns {"all"}
-        q_heal = {
-            "id": "goal-heal", "job_key": "demo-heal", "arm": "Ops", "goal": "Demo Heal",
-            "status": "watching", "phase": "idle_green",
-            "check_cmd": "octo-goal-check demo", "check_every_min": 60,
-            "next_check_at": "2020-01-01T00:00:00Z", "max_auto_retries": 2, "max_heals_per_day": 2,
-        }
-        stop_seq = [set(), {"all"}]
-        heal_called = []
-
-        def fake_run(cmd, **kw):
-            s = " ".join(str(x) for x in cmd)
-            if "heal.py" in s:
-                heal_called.append(cmd)
-                return subprocess.CompletedProcess(cmd, 0, "healed", "")
-            return subprocess.CompletedProcess(cmd, 1, json.dumps({"state": "STUCK", "reason_code": "err", "summary": "broken"}), "")
-
-        with tempfile.TemporaryDirectory() as td:
-            td_p = pathlib.Path(td)
-            gdir = td_p / "goals" / "demo-heal"
-            gdir.mkdir(parents=True)
-            (gdir / "heal.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-            with mock.patch.object(self.qw, "OCTO_HOME", td_p), \
-                 mock.patch.object(self.qw, "LEDGER", octo_kernel.EffectLedger(td_p / "ledger")), \
-                 mock.patch.object(self.qw, "tafel", return_value=(0, "", "")), \
-                 mock.patch.object(self.qw, "active_stopps", side_effect=lambda: stop_seq.pop(0) if stop_seq else {"all"}), \
-                 mock.patch.object(self.qw, "load_json", return_value={}), \
-                 mock.patch.object(self.qw, "log_feedback", return_value=None), \
-                 mock.patch.object(self.qw, "_whitelisted_goal_argv", return_value=["/bin/true"]), \
-                 mock.patch.object(self.qw.subprocess, "run", side_effect=fake_run):
-                self.qw.process_until_done_goal(q_heal, {})
-        self.assertEqual(heal_called, [])
 
 
 if __name__ == "__main__":

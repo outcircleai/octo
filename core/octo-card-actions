@@ -1,0 +1,1088 @@
+#!/usr/bin/env python3
+"""octo-card-actions: handles decided 1-click board cards (meldungen/*) & [TRAINING] chat msgs.
+
+Separated from core/octo-queue-worker so the queue processor daemon stays 100% business-logic-free.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+CORE_DIR = pathlib.Path(__file__).resolve().parent
+if str(CORE_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR))
+import octo_kernel
+
+HOME = pathlib.Path.home()
+TAFEL = str(CORE_DIR / "octo-store")
+POST_CARD = str(HOME / ".local/bin/octo-post-card")
+OCTO_MAIL = str(CORE_DIR / "octo-mail") if (CORE_DIR / "octo-mail").is_file() else (shutil.which("octo-mail") or str(HOME / ".local/bin/octo-mail"))
+CONFIG = os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))
+ENV = dict(os.environ, OCTO_CONFIG=CONFIG)
+ROUTINE_TARGET = 5
+
+
+def _load_instance_cfg() -> dict:
+    try:
+        p = pathlib.Path(CONFIG).expanduser()
+        if p.exists():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+INSTANCE_CFG = _load_instance_cfg()
+CORE_CFG = INSTANCE_CFG.get("core") or {}
+OCTO_HOME = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("workspace_dir") or ""))) if CORE_CFG.get("workspace_dir") else (
+    pathlib.Path(os.path.expanduser(os.environ["OCTO_HOME"])) if os.environ.get("OCTO_HOME") else HOME / ".local/share/octo/workspace"
+)
+GOLDEN_FILE = OCTO_HOME / "golden_tests.jsonl"
+STYLE_MEMORY_FILE = OCTO_HOME / "style_memory.jsonl"
+STYLE_GUIDE_FILE = OCTO_HOME / "style_guide_learned.md"
+FEEDBACK_LOG = OCTO_HOME / "queue_feedback.log"
+AUTONOMY_FILE = OCTO_HOME / "autonomy.json"
+LEARNED_RULES_JSON = OCTO_HOME / "learned_rules.json"
+LEARNED_RULES_FILE = OCTO_HOME / "learned_rules.md"
+LEDGER = octo_kernel.EffectLedger(OCTO_HOME / "ledger")
+ORG_NAME = str(CORE_CFG.get("org_name") or INSTANCE_CFG.get("title") or "Octo")
+OWNER_NAME = str(CORE_CFG.get("owner_name") or "Owner")
+BOARD_URL = str(INSTANCE_CFG.get("url") or "Octo Board")
+
+
+def _load_private_hooks():
+    mod_path = CORE_CFG.get("private_hooks_module")
+    if not mod_path:
+        return None
+    p = pathlib.Path(os.path.expanduser(str(mod_path)))
+    if not p.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("octo_private_hooks", str(p))
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    except Exception as e:
+        print(f"[octo-card-actions] private_hooks load warn: {e}", file=sys.stderr)
+    return None
+
+
+PRIVATE_HOOKS = _load_private_hooks()
+
+JOB_POLICY = dict(CORE_CFG.get("job_policy") or {})
+JOB_MAX_STAGE = dict(CORE_CFG.get("job_max_stage") or {})
+AUTONOMY_KEY_MAP = dict(CORE_CFG.get("autonomy_key_map") or {})
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def tafel(*args) -> tuple[int, str, str]:
+    try:
+        r = subprocess.run([TAFEL, *args], env=ENV, capture_output=True, text=True, timeout=30, check=False)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "tafel timed out after 30s"
+
+
+def post_board_card(cid: str, card: dict, allow_alarm: bool = False) -> tuple[int, str]:
+    """Post a new card to 1. AKTIONEN through the optional quality gate."""
+    cmd = [POST_CARD, cid, "-"]
+    if allow_alarm:
+        cmd.append("--allow-alarm")
+    if pathlib.Path(POST_CARD).exists():
+        r = subprocess.run(cmd, input=json.dumps(card, ensure_ascii=False), env=ENV, capture_output=True, text=True, timeout=75, check=False)
+        return r.returncode, (r.stdout or r.stderr or "").strip()
+    rc, out, err = tafel("set", f"meldungen/{cid}", json.dumps(card, ensure_ascii=False))
+    return rc, (out or err).strip()
+
+
+def list_col(col: str, *filters: str, fail_none: bool = False):
+    rc, out, _ = tafel("list", col, *filters)
+    if rc != 0:
+        return None if fail_none else []
+    docs = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            docs.append(json.loads(line))
+        except Exception:
+            pass
+    return docs
+
+
+def enqueue_bus_task(
+    arm: str,
+    task_txt: str,
+    card_id: str = "",
+    card_thema: str = "",
+    msg_id: str = "",
+    thread_id: str = "",
+    job_key: str = "",
+) -> str:
+    """Single central Bus Queue (`Firestore queue/*`)."""
+    qid = f"q-{int(time.time() * 1000)}"
+    payload = {"arm": arm, "task": task_txt, "card_id": card_id, "card_thema": card_thema}
+    if msg_id:
+        payload["msg_id"] = msg_id
+    if thread_id:
+        payload["thread_id"] = thread_id
+    if job_key:
+        payload["job_key"] = job_key
+    rc_b, _, err_b = tafel("set", f"queue/{qid}", json.dumps({
+        "id": qid, "idempotency_key": qid, "type": "board_note_task", "status": "queued",
+        "lane": "fast", "priority": 1, "run_at": now_iso(), "retry_mode": "safe_auto",
+        "action_class": "self_heal", "scope": arm, "cmd": [str(CORE_DIR / "octo-card-actions"), "--fire-note", qid],
+        "created_at": now_iso(), "payload": payload,
+    }, ensure_ascii=False))
+    if rc_b != 0:
+        raise RuntimeError(f"tafel set queue/{qid} failed (rc={rc_b}): {err_b[:120]}")
+    return f"queue->{qid}"
+
+
+def append_golden(record: dict) -> None:
+    GOLDEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(GOLDEN_FILE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def log_feedback(msg: str) -> None:
+    FEEDBACK_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(FEEDBACK_LOG, "a", encoding="utf-8") as fh:
+        fh.write(f"{now_iso()} | {msg}\n")
+
+
+def load_json(path: pathlib.Path, default):
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return default
+
+
+def save_json(path: pathlib.Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def parse_learned_rules() -> list[dict]:
+    if LEARNED_RULES_JSON.exists():
+        data = load_json(LEARNED_RULES_JSON, [])
+        if isinstance(data, list):
+            return [r for r in data if isinstance(r, dict) and r.get("when") and r.get("then")]
+    out: list[dict] = []
+    if not LEARNED_RULES_FILE.exists():
+        return out
+    for ln in LEARNED_RULES_FILE.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^- \*\*(?:\[([a-z0-9-]+)\]\s*)?WENN:\*\*\s*(.+?)\s*→\s*\*\*DANN:\*\*\s*(.+)$", ln.strip())
+        if m:
+            out.append({"job": (m.group(1) or "general").strip(), "when": m.group(2).strip(), "then": m.group(3).strip()})
+    return out
+
+
+def sync_job_rules() -> None:
+    rules = parse_learned_rules()
+    payload = octo_kernel.build_job_rules_payload(rules, JOB_POLICY)
+    try:
+        tafel("set", "system/job_rules", json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def record_learned_rule(when_txt: str, then_txt: str, job_key: str = "general") -> str:
+    jk = (job_key or "general").strip() or "general"
+    existing, w, t = octo_kernel.save_learned_rule_locked(
+        LEARNED_RULES_JSON,
+        LEARNED_RULES_FILE,
+        jk,
+        when_txt,
+        then_txt,
+        org_name=ORG_NAME,
+        lock_path=OCTO_HOME / "state.lock",
+    )
+    if not existing:
+        return ""
+    try:
+        tafel("set", "system/learned_rules", json.dumps({"updated_at": now_iso(), "rules": existing}, ensure_ascii=False))
+        rule_slug = re.sub(r"[^a-z0-9._-]+", "-", jk.lower()).strip("-") or "general"
+        tafel("set", f"rules/{rule_slug}", json.dumps({
+            "job_key": jk, "when": w, "then": t, "owner_confirmed": True, "active": True, "updated_at": now_iso(),
+        }, ensure_ascii=False))
+    except Exception:
+        pass
+    sync_job_rules()
+    LEDGER.append_event("rule_learned", {"job_key": jk, "when": w, "then": t})
+    return f"rule_saved({len(existing)})"
+
+
+def autonomy_key_for_card(m: dict) -> str:
+    if m.get("job_key"):
+        return str(m["job_key"]).strip()
+    cid = str(m.get("id") or "").lower()
+    arm = str(m.get("arm") or "").lower()
+    if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "autonomy_key_override"):
+        ov = PRIVATE_HOOKS.autonomy_key_override(cid, arm)
+        if ov:
+            return ov
+    for prefix, key in (AUTONOMY_KEY_MAP.get("id_prefixes") or {}).items():
+        if cid.startswith(str(prefix).lower()):
+            return str(key)
+    arm_map = AUTONOMY_KEY_MAP.get("arms") or {}
+    if arm in arm_map:
+        return str(arm_map[arm])
+    clean = re.sub(r"[^a-z0-9]+", "-", arm).strip("-")
+    return clean or "ops"
+
+
+def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_situation: bool = False, verifier_only: bool = False) -> dict:
+    """Rule-based autonomy tracker powered by octo_kernel.
+
+    Tracks clean streaks, resets on human corrections, and offers a single
+    explicit 1-click On-the-Loop (`learn_rule`) card once a reversible job
+    reaches `ROUTINE_TARGET` clean approvals (when `JOB_MAX_STAGE[job_key] >= 3`).
+    """
+    if verifier_only:
+        ev = "verifier_green"
+    elif is_new_situation and approved:
+        ev = "new_situation"
+    elif approved and not has_correction:
+        ev = "human_approved"
+    else:
+        ev = "human_corrected"
+
+    max_st = int(JOB_MAX_STAGE.get(job_key, 2))
+    should_offer = False
+    with octo_kernel.StateFileLock(OCTO_HOME / "state.lock"):
+        state = load_json(AUTONOMY_FILE, {})
+        entry, _, _ = octo_kernel.update_autonomy_state(
+            state, job_key, ev, max_stage=max_st, routine_target=ROUTINE_TARGET,
+        )
+        if entry.get("eligible_for_autopilot") and not entry.get("autopilot_proposed"):
+            entry["autopilot_proposed"] = now_iso()
+            state[job_key] = entry
+            should_offer = True
+        save_json(AUTONOMY_FILE, state)
+    tafel("set", "system/autonomy", json.dumps(state, ensure_ascii=False))
+    LEDGER.append_event("autonomy_update", {"job_key": job_key, "event": ev, "mode": entry.get("mode", "one_click")})
+    if should_offer:
+        offer_id = f"autopilot-offer-{job_key}"
+        streak = int(entry.get("clean_streak") or ROUTINE_TARGET)
+        post_board_card(offer_id, {
+            "arm": "System", "job_key": job_key,
+            "thema": f"On-the-Loop vorschlagen: {job_key} ({streak}/{ROUTINE_TARGET} ohne Korrektur)",
+            "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "autonomy-promotion",
+            "karte": {
+                "typ": "text",
+                "text": (
+                    f"**Job:** `{job_key}`\n"
+                    f"**Nachweis:** {streak}× in Folge fehlerfrei bestätigt (0 Korrekturen).\n"
+                    f"**Vorschlag:** Reversible Routine-Schritte künftig **On-the-Loop** automatisch ausführen.\n\n"
+                    "**Harte Grenze bleibt:** Externe Nachrichten, Postings, Zahlungen & Löschen bleiben **immer 1-Klick**."
+                ),
+                "knoepfe": ["ja", "nein"],
+                "button_labels": {"ja": "✓ On-the-Loop aktivieren", "nein": "In-the-Loop bleiben"},
+                "warum": f"{streak}/{ROUTINE_TARGET} fehlerfreie Freigaben für reversiblen Routine-Job",
+                "haengt_daran": f"Speichert explizite Regel für `{job_key}` (ab sofort aktiv)",
+                "button_actions": {
+                    "ja": {
+                        "type": "learn_rule",
+                        "job": job_key,
+                        "when": f"Reversible Routine-Aktion in {job_key}",
+                        "then": f"Nach {streak}/{ROUTINE_TARGET} fehlerfreien Freigaben On-the-Loop automatisch ausführen (external/destructive bleiben 1-Klick)",
+                    },
+                    "nein": {"type": "dismiss"},
+                },
+            },
+        }, allow_alarm=False)
+    return entry
+
+
+def _execute_effect_helper(
+    job_key: str,
+    action_class: str,
+    effect_key: str,
+    fn,
+    *,
+    scope: str = "all",
+    extra_scopes: tuple[str, ...] = (),
+    owner_approved: bool = False,
+    meta: dict | None = None,
+) -> tuple[str, object]:
+    reset_stopps_cache()
+    stops = active_stopps()
+    for sc in extra_scopes:
+        if octo_kernel.is_stopped(stops, sc):
+            return "DENY", f"emergency_stop:{sc}"
+    return octo_kernel.execute_effect(
+        LEDGER, job_key, action_class, effect_key,
+        load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, fn,
+        scope=scope, owner_approved=owner_approved, meta=meta,
+    )
+
+
+def _helpers() -> dict:
+    return {
+        "tafel": tafel,
+        "now_iso": now_iso,
+        "log_feedback": log_feedback,
+        "execute_effect": _execute_effect_helper,
+        "active_stopps": active_stopps,
+        "is_emergency_stopped": is_emergency_stopped,
+    }
+
+
+def _normalize_due_iso(due_raw: str) -> str:
+    s = (due_raw or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return f"{s}T07:00:00Z"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z", s):
+        return s if len(s) == 20 else s[:-1] + ":00Z"
+    return (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%Y-%m-%dT07:00:00Z")
+
+
+def archive_mail_thread(msg_id: str, label: str = "Agent/FYI", thread_id: str = "") -> str:
+    """Archive ALL inbox copies belonging to the same Gmail thread (never leaves duplicate copies behind)."""
+    reset_stopps_cache()
+    stops = active_stopps()
+    if any(octo_kernel.is_stopped(stops, sc) for sc in ("mail-triage", "mail", "inbox")):
+        return "blocked_by_stopp:mail"
+    tid = (thread_id or "").strip()
+    if not tid and msg_id:
+        rr = subprocess.run([OCTO_MAIL, "read", msg_id], capture_output=True, text=True, timeout=25, check=False)
+        if rr.returncode == 0:
+            try:
+                tid = str(json.loads(rr.stdout or "{}").get("threadId") or "").strip()
+            except Exception:
+                pass
+    target_ids: list[str] = []
+    if tid:
+        tr = subprocess.run([OCTO_MAIL, "thread", tid], capture_output=True, text=True, timeout=25, check=False)
+        if tr.returncode == 0:
+            try:
+                for item in json.loads(tr.stdout or "[]"):
+                    lbls = item.get("labelIds") or []
+                    if item.get("id") and (not lbls or "INBOX" in lbls):
+                        target_ids.append(str(item["id"]))
+            except Exception:
+                pass
+        if not target_ids and tr.returncode != 0:
+            # Legacy fallback only if an older external octo-mail lacks the `thread` subcommand
+            lr = subprocess.run([OCTO_MAIL, "list", "-q", "in:inbox", "-n", "50"], capture_output=True, text=True, timeout=25, check=False)
+            if lr.returncode == 0:
+                try:
+                    for item in json.loads(lr.stdout or "[]"):
+                        if str(item.get("threadId") or "").strip() == tid and item.get("id"):
+                            target_ids.append(str(item["id"]))
+                except Exception:
+                    pass
+    if msg_id and msg_id not in target_ids:
+        target_ids.append(msg_id)
+    if not target_ids:
+        return "archive_no_msg_id"
+    ok_cnt = 0
+    last_rc = 0
+    for mid in target_ids:
+        r = subprocess.run(
+            [OCTO_MAIL, "label", mid, "--add", label, "--add", "Agent/Seen", "--remove", "INBOX"],
+            capture_output=True, text=True, timeout=25, check=False,
+        )
+        if r.returncode == 0:
+            ok_cnt += 1
+        else:
+            last_rc = r.returncode
+    if ok_cnt > 0:
+        return f"archived_thread({ok_cnt})+{label}"
+    return f"label_err:{last_rc}"
+
+
+REJECT_CHOICES = {"nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss"}
+
+
+def _apply_learn_rule_flag(m: dict, spec: dict, choice: str) -> str:
+    """Persist an explicit owner-confirmed rule immediately (click #1) if `learn_rule` or card rule fields apply."""
+    lr = spec.get("learn_rule")
+    k = m.get("karte") or {}
+    is_approve = str(choice or "").strip().lower() not in REJECT_CHOICES
+    has_card_rule_save = bool(is_approve and (m.get("save_rule") or m.get("rule_then")))
+    if not lr and not has_card_rule_save:
+        return ""
+    lr_dict = lr if isinstance(lr, dict) else {}
+    thema = str(m.get("thema") or m.get("id") or "").strip()
+    notiz = str(m.get("notiz") or "").strip()
+    rule_from_note = notiz.removeprefix("REGEL:").strip() if notiz.startswith("REGEL:") else ""
+    job_key = str(lr_dict.get("job") or lr_dict.get("job_key") or autonomy_key_for_card(m)).strip()
+    when_txt = str(m.get("rule_when") or k.get("rule_when") or lr_dict.get("when") or thema).strip()
+    then_txt = str(m.get("rule_then") or rule_from_note or lr_dict.get("then") or k.get("rule_then") or "").strip()
+    if not when_txt or not then_txt:
+        return ""
+    return record_learned_rule(when_txt, then_txt, job_key=job_key)
+
+
+def execute_button_action(m: dict, choice: str) -> str | None:
+    """Generic executable click-action dispatcher for ALL cards (`button_actions[choice]`).
+
+    Supported action types:
+    - `run_check` / `execute_plan`: enqueue real agent execution in `queue/*` -> posts result card
+    - `snooze`: schedule reminder (`status="scheduled"`, `run_at`) in `queue/*` + archive mail thread
+    - `archive`: archive entire mail thread (or mark done)
+    - `learn_rule`: save explicit rule immediately (effective click #1)
+    - `dismiss` / `noop`: close without side effects
+
+    Any action spec may also carry `learn_rule: true | {"when": ..., "then": ..., "job": ...}`
+    to execute the action AND persist the rule atomically in a single click.
+    """
+    ba = (m.get("karte") or {}).get("button_actions") or m.get("button_actions")
+    if not isinstance(ba, dict):
+        return None
+    spec = ba.get(choice) or (ba.get("ja") if choice in ("approve", "done") and "ja" in ba else None)
+    if not isinstance(spec, dict):
+        if choice in ("verwerfen", "dismiss"):
+            return "dismissed"
+        return None
+    atype = str(spec.get("type") or "").strip().lower()
+    cid = str(m.get("id") or "")
+    thema = str(m.get("thema") or cid)
+    arm = str(spec.get("arm") or m.get("arm") or "Ops").strip()
+    msg_id = cid.removeprefix("mail-train-") if cid.startswith("mail-train-") else str(m.get("msg_id") or (m.get("karte") or {}).get("msg_id") or "").strip()
+    thread_id = str(m.get("thread_id") or (m.get("karte") or {}).get("thread_id") or "").strip()
+    job_key = str(m.get("job_key") or (m.get("karte") or {}).get("job_key") or spec.get("job_key") or "").strip()
+
+    def _with_rule(parts: list[str]) -> str:
+        rl = _apply_learn_rule_flag(m, spec, choice)
+        if rl:
+            parts.append(rl)
+        return ", ".join(parts)
+
+    if atype in ("run_check", "execute_plan"):
+        reset_stopps_cache()
+        stops = active_stopps()
+        check_scopes = [sc for sc in (job_key.lower(), arm.lower(), "all") if sc]
+        for sc in check_scopes:
+            if octo_kernel.is_stopped(stops, sc):
+                return f"blocked_by_stopp:{sc}"
+        task_txt = str(spec.get("task") or (m.get("karte") or {}).get("text") or thema).strip()
+        qref = enqueue_bus_task(
+            arm, task_txt, card_id=cid, card_thema=thema,
+            msg_id=msg_id, thread_id=thread_id, job_key=job_key,
+        )
+        parts = [f"{atype}->{qref}"]
+        if msg_id and spec.get("archive_mail"):
+            parts.append(archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/Admin"), thread_id=thread_id))
+        out = _with_rule(parts)
+        log_feedback(f"CARD ACTION [{cid}] ({choice}/{atype}) -> {out}")
+        return out
+
+    if atype == "snooze":
+        run_at = _normalize_due_iso(str(spec.get("due") or spec.get("run_at") or ""))
+        on_due = str(spec.get("on_due") or "card").strip().lower()
+        task_txt = str(spec.get("task") or f"Wiedervorlage: {thema}").strip()
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", cid).strip("-")[:36] or "card"
+        qid = f"snooze-{slug}-{int(time.time())}"
+        orig_txt = str((m.get("karte") or {}).get("text") or "")[:1800]
+        follow_act = spec.get("follow_action") if isinstance(spec.get("follow_action"), dict) else {
+            "type": "run_check", "arm": arm, "task": task_txt,
+        }
+        snooze_payload = {
+            "arm": arm, "task": task_txt, "card_id": cid, "card_thema": thema,
+            "on_due": on_due, "original_text": orig_txt, "follow_action": follow_act,
+        }
+        if msg_id:
+            snooze_payload["msg_id"] = msg_id
+        if thread_id:
+            snooze_payload["thread_id"] = thread_id
+        if job_key:
+            snooze_payload["job_key"] = job_key
+        rc_s, _, err_s = tafel("set", f"queue/{qid}", json.dumps({
+            "id": qid, "idempotency_key": qid, "type": "snooze_reminder", "status": "queued",
+            "lane": "fast", "priority": 1, "run_at": run_at, "retry_mode": "safe_auto",
+            "action_class": "self_heal", "scope": arm, "cmd": [str(CORE_DIR / "octo-card-actions"), "--fire-snooze", qid],
+            "created_at": now_iso(), "payload": snooze_payload,
+        }, ensure_ascii=False))
+        if rc_s != 0:
+            raise RuntimeError(f"tafel set queue/{qid} failed (rc={rc_s}): {err_s[:120]}")
+        parts = [f"snoozed->{run_at[:10]}({qid})"]
+        if spec.get("archive_mail", True):
+            if msg_id:
+                parts.append(archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/Admin"), thread_id=thread_id))
+            else:
+                parts.append("card_only_snoozed")
+        out = _with_rule(parts)
+        log_feedback(f"CARD SNOOZED [{cid}] -> {out}")
+        return out
+
+    if atype == "archive":
+        parts = [
+            archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/FYI"), thread_id=thread_id)
+            if msg_id else "card_only_archived"
+        ]
+        out = _with_rule(parts)
+        log_feedback(f"CARD ARCHIVED [{cid}] -> {out}")
+        return out
+
+    if atype == "learn_rule":
+        spec_forced = dict(spec)
+        if not spec_forced.get("learn_rule"):
+            spec_forced["learn_rule"] = {
+                "when": spec.get("when", ""),
+                "then": spec.get("then", ""),
+                "job": spec.get("job") or spec.get("job_key") or "",
+            }
+        rl = _apply_learn_rule_flag(m, spec_forced, choice)
+        log_feedback(f"CARD RULE [{cid}] -> {rl or 'rule_empty'}")
+        return rl or "rule_empty"
+
+    if atype in ("dismiss", "noop"):
+        return "dismissed"
+
+    return None
+
+
+def process_mail_card(m: dict) -> str:
+    cid = m["id"]
+    msg_id = cid.removeprefix("mail-train-")
+    thread_id = str(m.get("thread_id") or (m.get("karte") or {}).get("thread_id") or "").strip()
+    ergebnis = (m.get("ergebnis") or "").lower()
+    notiz = (m.get("notiz") or "").strip()
+    thema = m.get("thema") or cid
+    text = ((m.get("karte") or {}).get("text") or "")
+    rule_then = (m.get("rule_then") or "").strip()
+    actions_taken = []
+
+    ba_res = execute_button_action(m, ergebnis)
+    if ba_res is not None:
+        actions_taken.append(ba_res)
+    elif ergebnis in ("ja", "approve", "done"):
+        # True Inbox-Zero default: clicking Done/Approve archives the mail out of INBOX
+        # unless the owner explicitly requested keeping it in INBOX.
+        effective = (rule_then + " " + notiz).lower().strip()
+        low_t = (thema + " " + text).lower()
+        keep_in_inbox = any(k in effective for k in (
+            "in inbox", "inbox lassen", "behalten", "nicht archivieren", "kein archivieren", "nicht aus inbox",
+        ))
+        if keep_in_inbox:
+            actions_taken.append("confirmed_in_inbox")
+        elif "linkedin" in low_t:
+            actions_taken.append(archive_mail_thread(msg_id, label="Agent/Sales", thread_id=thread_id))
+        else:
+            extra_lbl = PRIVATE_HOOKS.extra_archive_label(low_t) if (PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "extra_archive_label")) else None
+            if not extra_lbl:
+                extra_lbl = "Agent/Admin" if any(k in low_t for k in ("google", "security", "alert", "invoice")) else "Agent/FYI"
+            actions_taken.append(archive_mail_thread(msg_id, label=extra_lbl, thread_id=thread_id))
+
+    append_golden({
+        "ts": now_iso(), "card_id": cid, "msg_id": msg_id, "thema": thema,
+        "owner_decision": ergebnis, "owner_note": notiz, "proposal": text[:600], "actions_taken": actions_taken,
+    })
+    st = record_style_correction(m)
+    if st:
+        actions_taken.append(st)
+    gd = save_gmail_draft_if_requested(m)
+    if gd:
+        actions_taken.append(gd)
+    k_obj = m.get("karte") or {}
+    warum_txt = str(k_obj.get("warum") or "").lower()
+    job_key = autonomy_key_for_card(m)
+    if job_key in ("ops", "mail") and not m.get("job_key") and cid.startswith("mail-train-"):
+        job_key = "mail-triage"
+    already_saved_rule = any("rule_saved(" in str(a) for a in actions_taken)
+    rule_when = str(m.get("rule_when") or k_obj.get("rule_when") or thema).strip()
+    # Opt-in rule learning: save when owner edited rule_then, wrote REGEL:, or card proposed a recurring rule (unless save_rule=False)
+    explicit_rule_opt_in = (m.get("save_rule") is not False) and bool(
+        rule_then or notiz.startswith("REGEL:") or m.get("save_rule") or k_obj.get("rule_then")
+    )
+    rule_then_eff = str(
+        rule_then
+        or (notiz.removeprefix("REGEL:").strip() if notiz.startswith("REGEL:") else "")
+        or (k_obj.get("rule_then") if explicit_rule_opt_in else "")
+        or ""
+    ).strip()
+    if ergebnis in ("ja", "approve", "done") and not already_saved_rule and explicit_rule_opt_in and rule_then_eff:
+        rl = record_learned_rule(rule_when, rule_then_eff, job_key=job_key)
+        if rl:
+            actions_taken.append(rl)
+            already_saved_rule = True
+    is_new_situation = bool(already_saved_rule or notiz.startswith("REGEL:"))
+    update_autonomy(job_key, approved=(ergebnis in ("ja", "approve", "done")), has_correction=bool(notiz or st), is_new_situation=is_new_situation)
+    if notiz:
+        log_feedback(f"MAIL NOTE [{cid}] ({ergebnis}): {notiz}")
+    return ", ".join(actions_taken) or f"recorded({ergebnis})"
+
+
+def record_style_correction(m: dict) -> str:
+    k = m.get("karte") or {}
+    ai_draft = (k.get("draft") or "").strip()
+    owner_final = (m.get("text_neu") or "").strip()
+    notiz = (m.get("notiz") or "").strip()
+    if not ai_draft or (not owner_final and not notiz):
+        return ""
+    changed = bool(owner_final and owner_final != ai_draft)
+    if not changed and not notiz:
+        return ""
+
+    STYLE_MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "ts": now_iso(), "card_id": m.get("id", ""), "arm": m.get("arm", ""),
+        "category": m.get("style_category") or m.get("quelle") or "general",
+        "thema": m.get("thema", ""), "decision": m.get("ergebnis", ""),
+        "changed": changed, "note": notiz,
+        "ai_draft": ai_draft[:1800], "owner_final": (owner_final or ai_draft)[:1800],
+    }
+    with STYLE_MEMORY_FILE.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    rows = []
+    for line in STYLE_MEMORY_FILE.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            pass
+    md = [
+        f"# Learned Voice & Style Guide — {OWNER_NAME} ({ORG_NAME})", "",
+        f"Model- & harness-neutral few-shot corrections from real edits on `{BOARD_URL}`.",
+        "Avoid generic AI clichés. Match the exact brevity and tone below.", "",
+    ]
+    for idx, r in enumerate(reversed(rows[-8:]), 1):
+        md.append(f"## Example {idx} ({r.get('category','general')} · {r.get('ts','')[:10]})")
+        if r.get("note"):
+            md.append(f"- **Rule/Note:** {r['note']}")
+        if r.get("changed"):
+            final_txt = r.get("owner_final") or next((v for k, v in r.items() if k.endswith("_final") and v), "")
+            md.append(f"- **AI Draft (avoid):** {r['ai_draft'][:400].replace(chr(10), ' / ')}")
+            md.append(f"- **Final (target):** {final_txt[:400].replace(chr(10), ' / ')}")
+        md.append("")
+    STYLE_GUIDE_FILE.write_text("\n".join(md), encoding="utf-8")
+    log_feedback(f"STYLE LEARNED [{m.get('id','')}] changed={changed} note={notiz[:80]}")
+    return "style_learned"
+
+
+def save_gmail_draft_if_requested(m: dict) -> str:
+    to_addr = (m.get("draft_to") or "").strip()
+    ergebnis = (m.get("ergebnis") or "").lower()
+    if not to_addr or ergebnis not in ("ja", "draft", "approve"):
+        return ""
+    body = (m.get("text_neu") or (m.get("karte") or {}).get("draft") or "").strip()
+    if not body:
+        return ""
+    subj = (m.get("draft_subject") or m.get("thema") or "Re:").strip()
+    def _do_draft() -> str:
+        cmd = [OCTO_MAIL, "draft", "--to", to_addr, "--subject", subj, "--body", body]
+        if m.get("draft_thread_id"):
+            cmd.extend(["--thread-id", str(m["draft_thread_id"])])
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            raise RuntimeError(f"octo-mail draft rc={r.returncode}: {(r.stderr or '')[:120]}")
+        log_feedback(f"GMAIL DRAFT SAVED [{m.get('id','')}] -> {to_addr}")
+        if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "sync_crm"):
+            PRIVATE_HOOKS.sync_crm(email=to_addr, event="email_drafted", status="Drafted", direction="outbound", note=f"Gmail-Entwurf: {subj[:80]}")
+        return f"gmail_draft->{to_addr}"
+
+    ev_ts = str(m.get("entschieden") or m.get("erstellt") or "").strip()[:19]
+    idem_key = f"gmail_draft:{m.get('id','')}:{to_addr}:{ev_ts}" if ev_ts else f"gmail_draft:{m.get('id','')}:{to_addr}"
+    try:
+        st, out = octo_kernel.execute_effect(
+            LEDGER, autonomy_key_for_card(m), "external", idem_key,
+            load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, active_stopps(), _do_draft,
+            scope="mail", owner_approved=True, meta={"card_id": m.get("id", ""), "to": to_addr, "ev_ts": ev_ts},
+        )
+        if st == "EXECUTED":
+            return str(out)
+        if st == "DUPLICATE":
+            return "gmail_draft_already_created"
+        return f"gmail_draft_blocked:{out}"
+    except Exception as exc:
+        log_feedback(f"ERROR gmail_draft [{m.get('id','')}]: {exc}")
+        return f"gmail_draft_err:{str(exc)[:80]}"
+
+
+def push_buffer_if_requested(m: dict) -> str:
+    ergebnis = (m.get("ergebnis") or "").lower()
+    if ergebnis not in ("now", "queue", "ja", "approve", "done", "draft"):
+        return ""
+    arm = (m.get("arm") or "").lower()
+    thema = (m.get("thema") or "").lower()
+    quelle = (m.get("quelle") or "").lower()
+    k = m.get("karte") or {}
+    is_social_post_card = (
+        (quelle in ("marketing-draft", "chat-suggestion") or quelle.endswith("-content"))
+        and ("linkedin" in arm or "linkedin" in thema)
+        and bool((m.get("text_neu") or k.get("draft") or "").strip())
+    )
+    if not m.get("buffer_push") and not is_social_post_card:
+        return ""
+    stopp_key = str(m.get("stopp_key") or "linkedin-posting")
+    if is_emergency_stopped(stopp_key):
+        return f"blocked_by_stopp:{stopp_key}"
+    body = (m.get("text_neu") or k.get("draft") or "").strip()
+    if not body:
+        return ""
+    raw_vid = (m.get("buffer_video_url") or k.get("buffer_video_url") or k.get("video_url") or "").strip()
+    raw_doc = (m.get("buffer_document_url") or k.get("buffer_document_url") or "").strip()
+    raw_img = (m.get("buffer_image_url") or k.get("buffer_image_url") or k.get("bild_url") or k.get("bild") or "").strip()
+    video_url = raw_vid if raw_vid.startswith("https://") else ""
+    doc_url = raw_doc if raw_doc.startswith("https://") else ""
+    img_url = raw_img if raw_img.startswith("https://") else ""
+    due_at = (m.get("buffer_due_at") or k.get("buffer_due_at") or "").strip()
+    min_gap_days = int(CORE_CFG.get("content_min_gap_days") or 3)
+    if ergebnis == "now":
+        mode, save_draft = "shareNow", False
+    elif ergebnis == "draft":
+        mode, save_draft = "addToQueue", True
+    else:
+        mode, save_draft = "customScheduled", False
+    tools_dir = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("buffer_tools_dir") or (OCTO_HOME / "goals/content/tools"))))
+    if not tools_dir.is_dir():
+        return "buffer_tools_missing"
+
+    def _do_buffer() -> str:
+        sys.path.insert(0, str(tools_dir))
+        if (tools_dir / "buffer_schedule.py").is_file():
+            import buffer_schedule as bs
+            out = bs.schedule_post(
+                text=body,
+                due_at=due_at,
+                video_url=video_url,
+                image_url=img_url,
+                document_url=doc_url,
+                min_gap_days=min_gap_days,
+                skip_weekends=True,
+                mode=mode,
+                save_draft=save_draft,
+                trigger_sync=True,
+            )
+            pid = out["id"]
+            shifted_n = len(out.get("shifted") or [])
+            log_feedback(
+                f"BUFFER {mode.upper()} [{m.get('id','')}] -> post={pid} "
+                f"(due={out.get('dueAt')} shifted={shifted_n} vid={bool(video_url)} img={bool(img_url)})"
+            )
+            return f"buffer_{mode}->{pid}(shifted={shifted_n})"
+        import buffer_push as bp
+        c = bp.config()
+        key = bp.read_key(c)
+        due_part = f",dueAt:{bp.gq(due_at)}" if (mode == "customScheduled" and due_at) else ""
+        assets_list = []
+        if video_url:
+            assets_list.append(f"{{video:{{url:{bp.gq(video_url)}}}}}")
+        elif doc_url:
+            assets_list.append(f"{{document:{{url:{bp.gq(doc_url)}}}}}")
+        elif img_url:
+            assets_list.append(f"{{image:{{url:{bp.gq(img_url)}}}}}")
+        assets_part = f",assets:[{','.join(assets_list)}]"
+        save_draft_str = "true" if save_draft else "false"
+        q = (
+            f"mutation{{createPost(input:{{text:{bp.gq(body)},channelId:{bp.gq(c['channel_id'])},"
+            f"schedulingType:automatic,mode:{mode}{due_part},needsApproval:false,saveToDraft:{save_draft_str}{assets_part}}})"
+            "{... on PostActionSuccess{post{id status dueAt}} ... on MutationError{message}}}"
+        )
+        res = bp.call(key, q)
+        cp = (res.get("data") or {}).get("createPost") or {}
+        pid = (cp.get("post") or {}).get("id")
+        if pid:
+            log_feedback(f"BUFFER {mode.upper()} [{m.get('id','')}] -> post={pid} (vid={bool(video_url)} img={bool(img_url)})")
+            return f"buffer_{mode}->{pid}"
+        err = cp.get("message") or str(res)[:120]
+        raise RuntimeError(f"buffer_mutation_error:{err[:80]}")
+
+    try:
+        reset_stopps_cache()
+        st, out = octo_kernel.execute_effect(
+            LEDGER, autonomy_key_for_card(m), "external", f"buffer_push:{m.get('id','')}:{mode}",
+            load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, active_stopps(), _do_buffer,
+            scope=stopp_key, owner_approved=True, meta={"card_id": m.get("id", ""), "mode": mode},
+        )
+        if st == "EXECUTED":
+            return str(out)
+        if st == "DUPLICATE":
+            return "buffer_already_pushed"
+        return f"buffer_blocked:{out}"
+    except Exception as e:
+        log_feedback(f"ERROR buffer_push [{m.get('id','')}]: {e}")
+        return f"buffer_err:{str(e)[:80]}"
+
+
+def process_other_card(m: dict) -> str:
+    cid = m["id"]
+    arm = (m.get("arm") or "ceo").lower()
+    ergebnis = m.get("ergebnis") or ""
+    notiz = (m.get("notiz") or "").strip()
+    thema = m.get("thema") or cid
+    actions = []
+
+    if m.get("queue_job_id"):
+        qjid = str(m["queue_job_id"]).strip()
+        rc_q, out_q, err_q = tafel("get", f"queue/{qjid}")
+        if rc_q != 0 or not out_q.strip():
+            raise RuntimeError(f"tafel get queue/{qjid} failed (rc={rc_q}): {err_q[:120]}")
+        qjob = json.loads(out_q)
+        qjob.setdefault("id", qjid)
+        erg_l = ergebnis.strip().lower()
+        oc = "approve" if erg_l in ("ja", "ok", "approve", "freigeben", "done") else (
+            "revise" if erg_l in ("revise", "ueberarbeiten", "überarbeiten") else "reject"
+        )
+        qw_loader = importlib.machinery.SourceFileLoader("octo_qw_outcome", str(CORE_DIR / "octo-queue-worker"))
+        qw_spec = importlib.util.spec_from_loader("octo_qw_outcome", qw_loader)
+        qw_mod = importlib.util.module_from_spec(qw_spec)
+        qw_loader.exec_module(qw_mod)
+        res_q = qw_mod.apply_card_outcome(qw_mod.StoreClient(ENV), qjob, oc, feedback=notiz)
+        actions.append(f"queue_outcome:{oc}->{res_q}")
+        return ", ".join(actions)
+
+    for fn in (record_style_correction, save_gmail_draft_if_requested, push_buffer_if_requested):
+        res = fn(m)
+        if res:
+            actions.append(res)
+
+    ba_res = execute_button_action(m, ergebnis.lower())
+    if ba_res is not None:
+        actions.append(ba_res)
+
+    if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "handle_private_other_card"):
+        actions.extend(PRIVATE_HOOKS.handle_private_other_card(m, ergebnis, _helpers()))
+
+    is_mkt_chat = (
+        m.get("quelle") == "chat-suggestion"
+        and (arm in ("marketing", "content") or "linkedin" in thema.lower())
+    )
+    if (m.get("quelle") == "marketing-draft" or is_mkt_chat) and ergebnis.lower() in ("done", "ja", "approve"):
+        pq_dir = OCTO_HOME / "goals/content/publish_queue"
+        pq_dir.mkdir(parents=True, exist_ok=True)
+        final_post = (m.get("text_neu") or (m.get("karte") or {}).get("draft") or (m.get("karte") or {}).get("text") or "").strip()
+        if final_post:
+            out_md = pq_dir / f"{cid}.md"
+            out_md.write_text(f"# {thema}\n\nStatus: approved ({now_iso()})\n\n{final_post}\n", encoding="utf-8")
+            log_feedback(f"PUBLISH QUEUE SAVED [{cid}] -> {out_md}")
+            actions.append(f"publish_queue->{out_md.name}")
+            # Single Source of Truth: system/content_calendar is ONLY synced from live Buffer (no fake 'ready' calendar rows).
+
+    card_msg_id = cid.removeprefix("mail-train-") if cid.startswith("mail-train-") else str(m.get("msg_id") or (m.get("karte") or {}).get("msg_id") or "").strip()
+    card_thread_id = str(m.get("thread_id") or (m.get("karte") or {}).get("thread_id") or "").strip()
+    card_job_key = str(m.get("job_key") or (m.get("karte") or {}).get("job_key") or "").strip()
+
+    if notiz and not notiz.startswith("REGEL:") and ergebnis.lower() != "auto_resolved":
+        qref = enqueue_bus_task(
+            arm, f"Board-Kommentar zu '{thema}' ({ergebnis}): {notiz}",
+            card_id=cid, card_thema=thema,
+            msg_id=card_msg_id, thread_id=card_thread_id, job_key=card_job_key,
+        )
+        log_feedback(f"CARD NOTE [{cid}] -> {qref}: {notiz}")
+        actions.append(qref)
+
+    if ba_res is None and m.get("quelle") == "chat-task-proposal" and ergebnis.lower() in ("ja", "approve", "done"):
+        prop_txt = str((m.get("karte") or {}).get("text") or thema).strip()
+        qref = enqueue_bus_task(
+            arm, prop_txt, card_id=cid, card_thema=thema,
+            msg_id=card_msg_id, thread_id=card_thread_id, job_key=card_job_key,
+        )
+        log_feedback(f"CHAT TASK APPROVED [{cid}] -> {qref}")
+        actions.append(qref)
+
+    if m.get("quelle") != "dead-mans-switch":
+        job_key = autonomy_key_for_card(m)
+        k_obj = m.get("karte") or {}
+        is_approve = ergebnis.lower() not in REJECT_CHOICES
+        already_saved_rule = any("rule_saved(" in str(a) for a in actions)
+        rule_when = str(m.get("rule_when") or k_obj.get("rule_when") or thema).strip()
+        rule_then_eff = str(
+            m.get("rule_then")
+            or (notiz.removeprefix("REGEL:").strip() if notiz.startswith("REGEL:") else "")
+            or (k_obj.get("rule_then") if m.get("save_rule") else "")
+            or ""
+        ).strip()
+        if is_approve and not already_saved_rule and rule_then_eff:
+            rl = record_learned_rule(rule_when, rule_then_eff, job_key=job_key)
+            if rl:
+                actions.append(rl)
+                already_saved_rule = True
+        if job_key in JOB_MAX_STAGE and not cid.startswith("goal-ask-"):
+            is_new_sit = bool(already_saved_rule or notiz.startswith("REGEL:"))
+            has_real_note = bool(notiz and not notiz.startswith("REGEL:"))
+            update_autonomy(job_key, approved=is_approve, has_correction=bool(has_real_note or ("style_learned" in actions)), is_new_situation=is_new_sit)
+            actions.append(f"autonomy->{job_key}")
+
+    for cm in list_col("chat", f"card_id={cid}"):
+        if cm.get("card_id") == cid and not cm.get("archived"):
+            tafel("update", f"chat/{cm['id']}", json.dumps({"archived": True, "archived_at": now_iso()}))
+    if actions:
+        real_actions = [a for a in actions if not a.startswith("autonomy->")]
+        if ergebnis.lower() in ("ja", "approve", "done") and not real_actions:
+            actions.append("noop_no_action")
+        return ", ".join(actions)
+    log_feedback(f"CARD DECIDED [{cid}] ({arm}): {ergebnis}")
+    return "noop_no_action" if ergebnis.lower() in ("ja", "approve", "done") else "logged"
+
+
+def process_training_msg(c: dict) -> str:
+    cid = c["id"]
+    frage = (c.get("frage") or "").strip()
+    log_feedback(f"JOB TRAINING [{cid}]: {frage}")
+    append_golden({"ts": now_iso(), "chat_id": cid, "type": "job_training", "feedback": frage})
+    ans = "✓ Trainings-Feedback gespeichert (Golden-Test-Log + Regel-Queue). Wird beim nächsten Lauf berücksichtigt."
+    tafel("update", f"chat/{cid}", json.dumps({"status": "erledigt", "arm": "Brain", "antwort": ans, "antwort_zeit": now_iso()}, ensure_ascii=False))
+    return "training_saved"
+
+
+
+
+_STOPPS_CACHE: tuple[float, set[str]] | None = None
+_STOPPS_CACHE_TTL_S: float = 5.0
+
+
+def reset_stopps_cache() -> None:
+    """Clear NOT-AUS cache immediately (also expires automatically after _STOPPS_CACHE_TTL_S)."""
+    global _STOPPS_CACHE
+    _STOPPS_CACHE = None
+
+
+def active_stopps(force_refresh: bool = False) -> set[str]:
+    """Fail-closed NOT-AUS check: if Firestore stopps cannot be read, treat global stop as active.
+    Cached for at most _STOPPS_CACHE_TTL_S (5s) so mid-tick emergency stops take effect promptly."""
+    global _STOPPS_CACHE
+    now_m = time.monotonic()
+    if not force_refresh and _STOPPS_CACHE is not None and (now_m - _STOPPS_CACHE[0]) < _STOPPS_CACHE_TTL_S:
+        return set(_STOPPS_CACHE[1])
+    rc, out, err = tafel("list", "stopps")
+    if rc != 0:
+        _STOPPS_CACHE = None
+        log_feedback(f"FAIL-CLOSED NOT-AUS: tafel list stopps failed (rc={rc}): {(err or '')[:120]}")
+        return {"all"}
+    docs = []
+    for ln in out.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            docs.append(json.loads(ln))
+        except Exception as exc:
+            _STOPPS_CACHE = None
+            log_feedback(f"FAIL-CLOSED NOT-AUS: stopps parse error: {exc}")
+            return {"all"}
+    res = octo_kernel.active_stopps_from_docs(docs)
+    _STOPPS_CACHE = (time.monotonic(), set(res))
+    return res
+
+
+def is_emergency_stopped(scope: str = "all") -> bool:
+    return octo_kernel.is_stopped(active_stopps(), scope)
+
+
+
+def run_card_actions_once() -> dict:
+    """Process decided board cards (meldungen/*) and [TRAINING] chat messages once."""
+    reset_stopps_cache()
+    if is_emergency_stopped():
+        return {"outcome": "GREEN", "summary": "NOT-AUS active, card actions paused", "processed": 0, "errors": 0}
+    processed = 0
+    errors = 0
+    cutoff_iso = str(CORE_CFG.get("history_cutoff_iso") or (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    _since_iso = max(cutoff_iso, (datetime.now(timezone.utc) - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    recent_m = list_col("meldungen", f"entschieden>={_since_iso}", fail_none=True)
+    if recent_m is None:
+        return {"outcome": "RED", "summary": "Firestore meldungen read failed", "processed": 0, "errors": 1}
+
+    if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "run_private_pre_cycle"):
+        try:
+            p_add, e_add = PRIVATE_HOOKS.run_private_pre_cycle(_helpers())
+            processed += p_add
+            errors += e_add
+        except Exception as e:
+            errors += 1
+            log_feedback(f"ERROR private_pre_cycle: {e}")
+
+    for m in recent_m:
+        if m.get("status") != "erledigt" or m.get("applied"):
+            continue
+        card_ts = str(m.get("entschieden") or m.get("erstellt") or "")
+        if card_ts and card_ts < cutoff_iso:
+            continue
+        cid = str(m.get("id") or "")
+        if not cid or m.get("quelle") == "kern" or cid.startswith("goal-ask-"):
+            continue
+        if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "handle_private_decided_card"):
+            try:
+                priv_res = PRIVATE_HOOKS.handle_private_decided_card(m, _helpers())
+                if priv_res is not None:
+                    tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": priv_res}, ensure_ascii=False))
+                    processed += 1
+                    continue
+            except Exception as e:
+                errors += 1
+                log_feedback(f"ERROR private_card/{cid}: {e}")
+                continue
+        try:
+            res = process_mail_card(m) if cid.startswith("mail-train-") else process_other_card(m)
+            u_rc, _, u_err = tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": res}, ensure_ascii=False))
+            if u_rc != 0:
+                raise RuntimeError(f"tafel update meldungen/{cid} failed (rc={u_rc}): {u_err[:120]}")
+            processed += 1
+        except Exception as e:
+            errors += 1
+            log_feedback(f"ERROR meldungen/{cid}: {e}")
+
+    for c in list_col("chat", "status=offen"):
+        if c.get("status") != "offen" or c.get("antwort") or not (c.get("frage") or "").strip().startswith("[TRAINING"):
+            continue
+        try:
+            process_training_msg(c)
+            processed += 1
+        except Exception as e:
+            errors += 1
+            log_feedback(f"ERROR chat/{c.get('id')}: {e}")
+
+    outcome = "RED" if errors > 0 else "GREEN"
+    return {"outcome": outcome, "summary": f"card-actions processed={processed} errors={errors}", "processed": processed, "errors": errors}
+
+
+def fire_queued_card(mode: str, qid: str) -> dict:
+    """Handler for `--fire-snooze <qid>` and `--fire-note <qid>` queue jobs (internal board card only)."""
+    rc_q, out_q, err_q = tafel("get", f"queue/{qid}")
+    if rc_q != 0 or not out_q.strip():
+        return {"outcome": "RED", "summary": f"queue_read_failed:{qid}:{err_q[:120]}"}
+    qdoc = json.loads(out_q)
+    pl = dict(qdoc.get("payload") or {})
+    arm = str(pl.get("arm") or "Octo")
+    thema = str(pl.get("card_thema") or qid)
+    task = str(pl.get("task") or "").strip()
+    orig = str(pl.get("original_text") or "").strip()
+    prefix = "Wiedervorlage" if mode == "snooze" else "Notiz-Aufgabe"
+    cid = f"{mode}-{qid}"
+    body = "\n\n".join(p for p in (task, orig) if p) or f"Fälliger Queue-Eintrag `{qid}`."
+    card = {
+        "arm": arm, "thema": f"{prefix}: {thema}"[:110], "status": "offen", "braucht": "klick",
+        "erstellt": now_iso(), "quelle": f"queue-{mode}",
+        "karte": {
+            "typ": "text", "text": body[:2000], "knoepfe": ["done", "snooze"],
+            "warum": f"{prefix} aus Karte {pl.get('card_id') or qid}"[:160], "haengt_daran": f"Queue-Job {qid}",
+        },
+    }
+    rc_p, msg_p = post_board_card(cid, card, allow_alarm=True)
+    if rc_p != 0:
+        return {"outcome": "RED", "summary": f"post_card_failed:{cid}:{msg_p[:120]}"}
+    return {"outcome": "GREEN", "summary": f"{mode}_fired:{cid}"}
+
+
+def main() -> int:
+    if len(sys.argv) >= 3 and sys.argv[1] in ("--fire-snooze", "--fire-note"):
+        mode = "snooze" if sys.argv[1] == "--fire-snooze" else "note"
+        res = fire_queued_card(mode, sys.argv[2])
+    else:
+        res = run_card_actions_once()
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res.get("outcome") != "RED" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

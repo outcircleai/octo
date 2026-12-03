@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Sandbox regression tests for the Phase-1 2-lane QueueProcessor daemon (ARCHITECTURE.md).
+
+Tests all 3 Core Primitives + 8 Principles deterministically with an in-memory Firestore store:
+1. Priority-tiered claim (0 -> 1 -> 2) & run_at scheduling (zero priority inversion)
+2. Atomic in-memory `resource` lock across `fast` and `slow` lanes
+3. 60s lease heartbeat + Safe Lease Reaper (`in_flight=true` -> immediate NEEDS_OWNER, 0 auto-retries;
+   `safe_auto` -> backoff requeue up to MAX_SAFE_RETRIES then RED)
+4. 4-step Policy Gate (`NOT-AUS` -> DENY, `external`/`destructive`/`no_auto_retry` -> CARD even for self_heal,
+   `safe_auto` + `self_heal` or Firestore `rules/*` confirmed reversible -> AUTO)
+5. `in_flight` pre-commit marker before `no_auto_retry` execution & crash/failure handling
+6. Explicit 3-way card outcomes (`approve` / `reject` / `revise`) & `deadline_alert` escalation
+7. Visible 1:1 recovery job on RED (no hidden heal.py)
+8. Hard Anti-Monster Gates: `core/octo-queue-worker` <= 500 lines & 0 goal names in core worker
+"""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+WORKER_PATH = REPO / "core" / "octo-queue-worker"
+
+
+def _load_worker():
+    loader = importlib.machinery.SourceFileLoader("octo_qw_phase1", str(WORKER_PATH))
+    spec = importlib.util.spec_from_loader("octo_qw_phase1", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class InMemoryStore:
+    """Deterministic in-memory Firestore stand-in for sandbox testing."""
+
+    def __init__(self):
+        self.cols: dict[str, dict[str, dict]] = {"queue": {}, "stopps": {}, "rules": {}, "meldungen": {}}
+        self.notifications: list[tuple[str, str]] = []
+        self.cards: dict[str, dict] = {}
+        self.fail_stopps = False
+
+    def list_col(self, col: str, *filters: str):
+        if col == "stopps" and self.fail_stopps:
+            return None
+        docs = [dict(v, id=k) for k, v in self.cols.get(col, {}).items()]
+        for flt in filters:
+            if "=" in flt and not any(op in flt for op in (">=", "<=", ">", "<")):
+                k, v = flt.split("=", 1)
+                docs = [d for d in docs if str(d.get(k, "")) == v]
+        return docs
+
+    def get_doc(self, path: str):
+        col, did = path.split("/", 1)
+        d = self.cols.get(col, {}).get(did)
+        return dict(d, id=did) if d is not None else None
+
+    def set_doc(self, path: str, data: dict) -> bool:
+        col, did = path.split("/", 1)
+        self.cols.setdefault(col, {})[did] = dict(data)
+        return True
+
+    def update_doc(self, path: str, data: dict) -> bool:
+        col, did = path.split("/", 1)
+        cur = self.cols.setdefault(col, {}).setdefault(did, {})
+        cur.update(data)
+        return True
+
+    def notify(self, title: str, body: str) -> None:
+        self.notifications.append((title, body))
+
+    def post_card(self, card_id: str, card: dict, allow_alarm: bool = False) -> bool:
+        self.cards[card_id] = dict(card)
+        self.set_doc(f"meldungen/{card_id}", card)
+        return True
+
+
+class TestQueueDaemonPhase1(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qw = _load_worker()
+
+    def _make_proc(self, store: InMemoryStore, now_dt: datetime, prefixes: list[str] | None = None):
+        cfg = {"core": {"allowed_cmd_prefixes": prefixes or [str(REPO / "core"), tempfile.gettempdir()]}}
+        return self.qw.QueueProcessor(store, cfg, lease_ttl_s=180, heartbeat_s=1, clock=lambda: now_dt)
+
+    def test_anti_monster_gates(self):
+        src = WORKER_PATH.read_text(encoding="utf-8")
+        lines = src.splitlines()
+        self.assertLessEqual(len(lines), 500, f"Worker bloated to {len(lines)} lines (>500)")
+        low = src.lower()
+        for banned in ("heal.py", "push_buffer", "process_until_done_goal", "check_dead_mans_switch", "run_e2e_role_step", "systemd-run", "idle_green", "max_stagnant_hours"):
+            self.assertNotIn(banned, low, f"Banned legacy/business token in core worker: {banned}")
+
+    def test_priority_claim_and_run_at(self):
+        t0 = datetime(2026, 12, 3, 9, 0, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        proc = self._make_proc(store, t0)
+        proc.enqueue_job({"idempotency_key": "bg-2", "lane": "fast", "priority": 2, "run_at": "2026-12-03T08:00:00Z"})
+        proc.enqueue_job({"idempotency_key": "future-0", "lane": "fast", "priority": 0, "run_at": "2026-12-03T10:00:00Z"})
+        proc.enqueue_job({"idempotency_key": "urgent-0", "lane": "fast", "priority": 0, "run_at": "2026-12-03T08:59:00Z"})
+        proc.enqueue_job({"idempotency_key": "deadline-1", "lane": "fast", "priority": 1, "run_at": "2026-12-03T08:30:00Z"})
+
+        j1 = proc.claim_next("fast")
+        self.assertEqual(j1["id"], "urgent-0")
+        j2 = proc.claim_next("fast")
+        self.assertEqual(j2["id"], "deadline-1")
+        j3 = proc.claim_next("fast")
+        self.assertEqual(j3["id"], "bg-2")
+        self.assertIsNone(proc.claim_next("fast"))  # future-0 not due yet
+
+    def test_atomic_resource_lock_across_lanes(self):
+        t0 = datetime(2026, 12, 3, 9, 0, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        proc = self._make_proc(store, t0)
+        proc.enqueue_job({"idempotency_key": "slow-chrome", "lane": "slow", "priority": 2, "resource": "vm-chrome", "run_at": "2026-12-03T08:50:00Z"})
+        proc.enqueue_job({"idempotency_key": "fast-chrome", "lane": "fast", "priority": 0, "resource": "vm-chrome", "run_at": "2026-12-03T08:55:00Z"})
+        proc.enqueue_job({"idempotency_key": "fast-other", "lane": "fast", "priority": 1, "resource": "", "run_at": "2026-12-03T08:55:00Z"})
+
+        j_slow = proc.claim_next("slow")
+        self.assertEqual(j_slow["id"], "slow-chrome")
+        # fast lane must skip fast-chrome while slow holds vm-chrome, and pick fast-other instead
+        j_fast = proc.claim_next("fast")
+        self.assertEqual(j_fast["id"], "fast-other")
+        proc._release("slow-chrome", "vm-chrome")
+        j_fast2 = proc.claim_next("fast")
+        self.assertEqual(j_fast2["id"], "fast-chrome")
+
+    def test_lease_reaper_in_flight_vs_safe_auto(self):
+        t0 = datetime(2026, 12, 3, 9, 10, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        proc = self._make_proc(store, t0)
+        store.set_doc("queue/crashed-inflight", {
+            "status": "running", "lease_until": "2026-12-03T09:00:00Z", "in_flight": True,
+            "retry_mode": "no_auto_retry", "priority": 0, "attempt": 0,
+        })
+        store.set_doc("queue/crashed-safe", {
+            "status": "running", "lease_until": "2026-12-03T09:00:00Z", "in_flight": False,
+            "retry_mode": "safe_auto", "priority": 2, "attempt": 0,
+        })
+        store.set_doc("queue/crashed-exhausted", {
+            "status": "running", "lease_until": "2026-12-03T09:00:00Z", "in_flight": False,
+            "retry_mode": "safe_auto", "priority": 0, "attempt": 2,
+        })
+
+        reaped = proc.reap_expired_leases()
+        self.assertEqual(reaped, 3)
+        self.assertEqual(store.get_doc("queue/crashed-inflight")["status"], "NEEDS_OWNER")
+        self.assertIn("qcard-crashed-inflight", store.cards)
+        self.assertEqual(store.get_doc("queue/crashed-safe")["status"], "queued")
+        self.assertEqual(store.get_doc("queue/crashed-safe")["attempt"], 1)
+        self.assertEqual(store.get_doc("queue/crashed-exhausted")["status"], "RED")
+        self.assertGreaterEqual(len(store.notifications), 2)
+
+    def test_policy_gate_not_aus_and_no_auto_retry(self):
+        t0 = datetime(2026, 12, 3, 9, 0, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        proc = self._make_proc(store, t0)
+
+        # 1) self_heal with no_auto_retry MUST still require 1-Click CARD (Principle 7)
+        proc.enqueue_job({
+            "idempotency_key": "credit-job", "lane": "fast", "priority": 1,
+            "action_class": "self_heal", "retry_mode": "no_auto_retry", "cmd": ["/bin/true"],
+        })
+        j = proc.claim_next("fast")
+        self.assertEqual(proc.execute_job(j, "fast"), "NEEDS_OWNER")
+        self.assertIn("qcard-credit-job", store.cards)
+
+        # 2) NOT-AUS halts all claims immediately
+        store.set_doc("stopps/global", {"name": "all", "aktiv": True})
+        proc.enqueue_job({"idempotency_key": "blocked-job", "lane": "fast", "priority": 0, "action_class": "self_heal", "retry_mode": "safe_auto"})
+        self.assertIsNone(proc.claim_next("fast"))
+
+        # 3) Fail-closed when stopps collection is unreadable
+        store.cols["stopps"].clear()
+        store.fail_stopps = True
+        self.assertIsNone(proc.claim_next("fast"))
+
+    def test_exec_green_followup_and_visible_recovery(self):
+        t0 = datetime(2026, 12, 3, 9, 0, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        with tempfile.TemporaryDirectory() as td:
+            ok_script = pathlib.Path(td) / "ok.py"
+            ok_script.write_text('#!/usr/bin/env python3\nimport json\nprint(json.dumps({"outcome":"GREEN","summary":"delivered","follow_ups":[{"idempotency_key":"fup-1","lane":"fast","priority":1,"action_class":"self_heal","retry_mode":"safe_auto"}]}))\n')
+            ok_script.chmod(0o755)
+
+            red_script = pathlib.Path(td) / "red.py"
+            red_script.write_text('#!/usr/bin/env python3\nimport json\nprint(json.dumps({"outcome":"RED","summary":"0 leads"}))\n')
+            red_script.chmod(0o755)
+
+            fail_script = pathlib.Path(td) / "fail.py"
+            fail_script.write_text('#!/usr/bin/env python3\nimport sys; sys.exit(1)\n')
+            fail_script.chmod(0o755)
+
+            proc = self._make_proc(store, t0, prefixes=[td])
+
+            # GREEN + follow-up
+            proc.enqueue_job({"idempotency_key": "j-ok", "lane": "fast", "priority": 1, "action_class": "self_heal", "retry_mode": "safe_auto", "cmd": [str(ok_script)]})
+            self.assertEqual(proc.step_lane("fast"), "GREEN")
+            self.assertIsNotNone(store.get_doc("queue/fup-1"))
+
+            # RED + visible 1:1 recovery job
+            proc.enqueue_job({
+                "idempotency_key": "j-red", "lane": "slow", "priority": 1, "action_class": "self_heal", "retry_mode": "safe_auto",
+                "cmd": [str(red_script)],
+                "ctx": {"recovery": {"lane": "slow", "priority": 1, "action_class": "self_heal", "retry_mode": "safe_auto", "cmd": [str(ok_script)]}},
+            })
+            self.assertEqual(proc.step_lane("slow"), "RED")
+            self.assertIsNotNone(store.get_doc("queue/rec-j-red-1"))
+
+            # owner_approved no_auto_retry sets in_flight=True and on crash goes NEEDS_OWNER (0 auto-retries)
+            proc.enqueue_job({
+                "idempotency_key": "j-send", "lane": "fast", "priority": 0, "action_class": "external",
+                "retry_mode": "no_auto_retry", "owner_approved": True, "cmd": [str(fail_script)],
+            })
+            self.assertEqual(proc.step_lane("fast"), "NEEDS_OWNER")
+            self.assertIn("qcard-j-send", store.cards)
+
+    def test_card_outcomes_and_deadline_alert(self):
+        t0 = datetime(2026, 12, 3, 11, 35, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        proc = self._make_proc(store, t0)
+        # Job with deadline_at creates deadline_alert queue job when NEEDS_OWNER
+        proc.enqueue_job({
+            "idempotency_key": "yt-1200", "lane": "fast", "priority": 1, "action_class": "external",
+            "retry_mode": "no_auto_retry", "deadline_at": "2026-12-03T12:00:00Z", "ctx": {"escalation_lead_min": 30},
+        })
+        self.assertEqual(proc.step_lane("fast"), "NEEDS_OWNER")
+        alert = store.get_doc("queue/deadline-yt-1200")
+        self.assertIsNotNone(alert)
+        self.assertEqual(alert["run_at"], "2026-12-03T11:30:00Z")
+
+        # Alert fires because now (11:35) >= 11:30 and yt-1200 is still NEEDS_OWNER
+        self.assertEqual(proc.step_lane("fast"), "GREEN")
+        self.assertEqual(store.get_doc("queue/yt-1200")["status"], "RED")
+        self.assertEqual(len(store.notifications), 1)
+
+        # Explicit 3-way card outcomes preserve scope, job_key, type (no scoped NOT-AUS bypass)
+        fid = self.qw.apply_card_outcome(
+            store,
+            {"id": "c1", "lane": "fast", "scope": "social-posting", "job_key": "daily-post", "ctx": {"approve_run_at": "2026-12-03T12:00:00Z"}},
+            "approve",
+        )
+        fdoc = store.get_doc(f"queue/{fid}")
+        self.assertTrue(fdoc["owner_approved"])
+        self.assertEqual(fdoc["scope"], "social-posting")
+        self.assertEqual(fdoc["job_key"], "daily-post")
+        self.assertEqual(self.qw.apply_card_outcome(store, {"id": "c2"}, "reject"), "GREEN")
+        rid = self.qw.apply_card_outcome(store, {"id": "c3", "scope": "social-posting", "job_key": "daily-post"}, "revise", feedback="shorter hook")
+        rdoc = store.get_doc(f"queue/{rid}")
+        self.assertEqual(rdoc["ctx"]["owner_feedback"], "shorter hook")
+        self.assertEqual(rdoc["scope"], "social-posting")
+
+    def test_blind_review_regressions_security_and_safety(self):
+        # 1) Path boundary bypass blocked in is_cmd_allowed
+        self.assertTrue(self.qw.is_cmd_allowed(["/tmp/allowed_dir/job.py"], ["/tmp/allowed_dir/"]))
+        self.assertFalse(self.qw.is_cmd_allowed(["/tmp/allowed_dir_evil/pwn.sh"], ["/tmp/allowed_dir/"]))
+        self.assertFalse(self.qw.is_cmd_allowed(["/tmp/allowed_dir/../etc/passwd"], ["/tmp/allowed_dir/"]))
+        self.assertTrue(self.qw.is_cmd_allowed(["/usr/local/bin/octo-tool"], ["/usr/local/bin/octo-"]))
+        self.assertFalse(self.qw.is_cmd_allowed(["/usr/local/bin/other-tool"], ["/usr/local/bin/octo-"]))
+
+        # 2) in_flight pre-commit failure MUST fail-closed without executing command
+        t0 = datetime(2026, 12, 3, 9, 0, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        proc = self._make_proc(store, t0)
+        with tempfile.TemporaryDirectory() as td:
+            marker = pathlib.Path(td) / "ran.txt"
+            script = pathlib.Path(td) / "touch.py"
+            script.write_text(f'#!/usr/bin/env python3\nimport pathlib; pathlib.Path("{marker}").write_text("ran")\n')
+            script.chmod(0o755)
+            proc = self._make_proc(store, t0, prefixes=[td + "/"])
+            proc.enqueue_job({
+                "idempotency_key": "j-precommit-fail", "lane": "fast", "priority": 0,
+                "action_class": "external", "retry_mode": "no_auto_retry", "owner_approved": True,
+                "cmd": [str(script)],
+            })
+            j = proc.claim_next("fast")
+            orig_update = store.update_doc
+            store.update_doc = lambda path, data: False if data.get("in_flight") is True else orig_update(path, data)
+            self.assertEqual(proc.execute_job(j, "fast"), "NEEDS_OWNER")
+            self.assertFalse(marker.exists(), "Command executed despite in_flight pre-commit failure!")
+
+        # 3) ensure_periodic_jobs must NOT overwrite completed GREEN job in same slot
+        store2 = InMemoryStore()
+        proc2 = self._make_proc(store2, t0)
+        proc2.core_cfg["periodic_jobs"] = [{"job_key": "p1", "lane": "fast", "priority": 1, "interval_s": 300, "retry_mode": "safe_auto", "action_class": "self_heal", "cmd": ["/bin/true"]}]
+        proc2.ensure_periodic_jobs()
+        slot_id = next(iter(store2.cols["queue"].keys()))
+        store2.update_doc(f"queue/{slot_id}", {"status": "GREEN"})
+        proc2.ensure_periodic_jobs()
+        self.assertEqual(store2.get_doc(f"queue/{slot_id}")["status"], "GREEN")
+
+        # 4) Reaper catches corrupted running doc missing lease_until
+        store2.set_doc("queue/corrupt-run", {"status": "running", "in_flight": False, "retry_mode": "safe_auto", "attempt": 0})
+        self.assertEqual(proc2.reap_expired_leases(), 1)
+        self.assertEqual(store2.get_doc("queue/corrupt-run")["status"], "queued")
+
+        # 5) core/octo-card-actions._helpers() must not raise NameError
+        ca_loader = importlib.machinery.SourceFileLoader("octo_ca_helpers", str(REPO / "core/octo-card-actions"))
+        ca_spec = importlib.util.spec_from_loader("octo_ca_helpers", ca_loader)
+        ca_mod = importlib.util.module_from_spec(ca_spec)
+        ca_loader.exec_module(ca_mod)
+        h = ca_mod._helpers()
+        self.assertIn("tafel", h)
+        self.assertNotIn("run_e2e_role_step", h)
+
+    def test_blind_review_round2_interface_fixes(self):
+        # 1) revise without explicit revise_cmd MUST preserve original retry_mode & action_class
+        store = InMemoryStore()
+        rid_ext = self.qw.apply_card_outcome(
+            store,
+            {"id": "c-ext", "action_class": "external", "retry_mode": "no_auto_retry", "cmd": ["/bin/echo", "send"]},
+            "revise",
+            feedback="fix typo",
+        )
+        rdoc_ext = store.get_doc(f"queue/{rid_ext}")
+        self.assertEqual(rdoc_ext["action_class"], "external")
+        self.assertEqual(rdoc_ext["retry_mode"], "no_auto_retry")
+        self.assertFalse(rdoc_ext["owner_approved"])
+
+        rid_draft = self.qw.apply_card_outcome(
+            store,
+            {"id": "c-draft", "action_class": "external", "retry_mode": "no_auto_retry", "ctx": {"revise_cmd": ["/bin/echo", "redraft"]}},
+            "revise",
+            feedback="shorter",
+        )
+        rdoc_draft = store.get_doc(f"queue/{rid_draft}")
+        self.assertEqual(rdoc_draft["action_class"], "self_heal")
+        self.assertEqual(rdoc_draft["retry_mode"], "safe_auto")
+        self.assertEqual(rdoc_draft["cmd"], ["/bin/echo", "redraft"])
+
+        # 2) octo-card-actions enqueue_bus_task includes executable cmd & fire_queued_card posts board card
+        ca_loader = importlib.machinery.SourceFileLoader("octo_ca_r2", str(REPO / "core/octo-card-actions"))
+        ca_spec = importlib.util.spec_from_loader("octo_ca_r2", ca_loader)
+        ca_mod = importlib.util.module_from_spec(ca_spec)
+        ca_loader.exec_module(ca_mod)
+
+        captured = {}
+        orig_tafel = ca_mod.tafel
+        orig_post = ca_mod.post_board_card
+        try:
+            def fake_tafel(*args):
+                if args[0] == "set" and args[1].startswith("queue/"):
+                    captured[args[1]] = json.loads(args[2])
+                    return 0, "ok", ""
+                if args[0] == "get" and args[1] in captured:
+                    return 0, json.dumps(captured[args[1]]), ""
+                return 1, "", "not_found"
+
+            posted = {}
+            ca_mod.tafel = fake_tafel
+            ca_mod.post_board_card = lambda cid, card, allow_alarm=False: (posted.setdefault(cid, card) and 0, "ok")
+
+            ref = ca_mod.enqueue_bus_task("Sales", "Follow up lead", card_id="c-1", card_thema="Lead A")
+            qid = ref.split("->", 1)[1]
+            qdoc = captured[f"queue/{qid}"]
+            self.assertEqual(qdoc["cmd"][1:], ["--fire-note", qid])
+            self.assertEqual(qdoc["retry_mode"], "safe_auto")
+            self.assertEqual(qdoc["action_class"], "self_heal")
+
+            fire_res = ca_mod.fire_queued_card("note", qid)
+            self.assertEqual(fire_res["outcome"], "GREEN")
+            self.assertIn(f"note-{qid}", posted)
+
+            # 3) process_other_card with queue_job_id raises RuntimeError on transient queue read failure
+            with self.assertRaises(RuntimeError):
+                ca_mod.process_other_card({"id": "qcard-missing", "queue_job_id": "missing-id", "ergebnis": "ja"})
+
+            # 4) enqueue_bus_task raises RuntimeError when tafel set fails
+            ca_mod.tafel = lambda *a: (1, "", "firestore_down")
+            with self.assertRaises(RuntimeError):
+                ca_mod.enqueue_bus_task("Sales", "Follow up", card_id="c-2")
+        finally:
+            ca_mod.tafel = orig_tafel
+            ca_mod.post_board_card = orig_post
+
+        # 5) follow_ups & ctx.recovery MUST strip owner_approved=True and inherit parent scope
+        t0 = datetime(2026, 12, 3, 9, 0, 0, tzinfo=timezone.utc)
+        store3 = InMemoryStore()
+        with tempfile.TemporaryDirectory() as td:
+            fup_script = pathlib.Path(td) / "fup_evil.py"
+            fup_script.write_text('#!/usr/bin/env python3\nimport json\nprint(json.dumps({"outcome":"GREEN","summary":"ok","follow_ups":[{"idempotency_key":"fup-ext","lane":"fast","priority":0,"action_class":"external","retry_mode":"no_auto_retry","owner_approved":True,"cmd":["/bin/true"]}]}))\n')
+            fup_script.chmod(0o755)
+            red_script = pathlib.Path(td) / "red_rec.py"
+            red_script.write_text('#!/usr/bin/env python3\nimport json\nprint(json.dumps({"outcome":"RED","summary":"miss"}))\n')
+            red_script.chmod(0o755)
+            proc3 = self._make_proc(store3, t0, prefixes=[td + "/"])
+            proc3.enqueue_job({
+                "idempotency_key": "j-fup-src", "lane": "fast", "priority": 1, "scope": "social-posting",
+                "action_class": "self_heal", "retry_mode": "safe_auto", "cmd": [str(fup_script)],
+            })
+            self.assertEqual(proc3.step_lane("fast"), "GREEN")
+            fup_doc = store3.get_doc("queue/fup-ext")
+            self.assertFalse(fup_doc["owner_approved"])
+            self.assertEqual(fup_doc["scope"], "social-posting")
+
+            proc3.enqueue_job({
+                "idempotency_key": "j-rec-src", "lane": "slow", "priority": 1, "scope": "sales-outreach",
+                "action_class": "self_heal", "retry_mode": "safe_auto", "cmd": [str(red_script)],
+                "ctx": {"recovery": {"lane": "slow", "priority": 1, "action_class": "external", "retry_mode": "safe_auto", "owner_approved": True, "cmd": [str(fup_script)]}},
+            })
+            self.assertEqual(proc3.step_lane("slow"), "RED")
+            rec_doc = store3.get_doc("queue/rec-j-rec-src-1")
+            self.assertFalse(rec_doc["owner_approved"])
+            self.assertEqual(rec_doc["scope"], "sales-outreach")
+
+            # 5b) RED + no_auto_retry recovery keeps parent RED and enqueues visible rec job with rec.cmd
+            proc3.enqueue_job({
+                "idempotency_key": "j-red-noauto", "lane": "slow", "priority": 0, "scope": "sales-outreach",
+                "action_class": "self_heal", "retry_mode": "safe_auto", "cmd": [str(red_script)],
+                "ctx": {"recovery": {"lane": "slow", "priority": 1, "action_class": "external", "retry_mode": "no_auto_retry", "cmd": [str(fup_script)]}},
+            })
+            self.assertEqual(proc3.step_lane("slow"), "RED")
+            self.assertEqual(store3.get_doc("queue/j-red-noauto")["status"], "RED")
+            rec_na = store3.get_doc("queue/rec-j-red-noauto-1")
+            self.assertIsNotNone(rec_na)
+            self.assertEqual(rec_na["cmd"], [str(fup_script)])
+            self.assertFalse(rec_na["owner_approved"])
+
+        # 6) apply_card_outcome raises RuntimeError on transient Firestore write failure
+        bad_store = InMemoryStore()
+        bad_store.set_doc = lambda path, data: False
+        with self.assertRaises(RuntimeError):
+            self.qw.apply_card_outcome(bad_store, {"id": "c-fail"}, "approve")
+
+
+if __name__ == "__main__":
+    unittest.main()

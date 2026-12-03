@@ -109,26 +109,32 @@ def decide(
     scope: str | None = None,
     *,
     has_explicit_rule: bool = False,
+    retry_mode: str = "safe_auto",
 ) -> Decision:
     """Canonical 4-step Policy Gate: returns AUTO, CARD, or DENY in strict priority order.
 
     1. Emergency stop active -> DENY
-    2. Hard action class (`external`, `destructive`) -> ALWAYS 1-click CARD
-    3. `self_heal` OR (`reversible` with explicit owner-confirmed rule) -> AUTO from click #1
+    2. Hard action class (`external`, `destructive`) OR `no_auto_retry` -> ALWAYS 1-click CARD
+    3. `safe_auto` AND (`self_heal` OR `reversible` with explicit owner-confirmed rule in Firestore `rules/*`) -> AUTO
     4. Everything else -> 1-click CARD
     """
     if is_stopped(stops or set(), scope or job_key) or is_stopped(stops or set(), job_key):
         return Decision("DENY", f"emergency_stop:{scope or job_key}")
     ac = (action_class or "external").strip().lower()
+    rm = (retry_mode or "no_auto_retry").strip().lower()
     if ac not in VALID_ACTION_CLASSES:
         return Decision("CARD", f"unknown_action_class:{ac}")
     if ac in ("external", "destructive"):
         return Decision("CARD", f"hard_class_limit:{ac}")
+    if rm == "no_auto_retry":
+        return Decision("CARD", "retry_mode:no_auto_retry")
+    if rm != "safe_auto":
+        return Decision("CARD", f"unknown_retry_mode:{rm}")
     if ac == "self_heal":
         return Decision("AUTO", "internal_self_heal")
     if has_explicit_rule and ac == "reversible":
         return Decision("AUTO", "explicit_owner_rule")
-    return Decision("CARD", "human_in_loop:no_explicit_rule")
+    return Decision("CARD", "human_in_loop:no_auto_rule")
 
 
 RECLAIMABLE_ACTION_CLASSES = frozenset({"self_heal", "reversible"})

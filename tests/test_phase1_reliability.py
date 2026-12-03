@@ -114,7 +114,7 @@ class TestEffectLedgerSafeReclaim(unittest.TestCase):
 
 class TestStoppsCacheTTL(unittest.TestCase):
     def test_stopps_cache_expires_after_ttl_and_fails_closed(self):
-        qw = _load_script("octo_qw_stopps_test", "core/octo-queue-worker")
+        qw = _load_script("octo_ca_stopps_test", "core/octo-card-actions")
         qw.reset_stopps_cache()
         qw._STOPPS_CACHE_TTL_S = 5.0
 

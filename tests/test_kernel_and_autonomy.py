@@ -179,7 +179,7 @@ class TestOctoKernel(unittest.TestCase):
         import importlib.util
         import json
         from unittest import mock
-        loader = importlib.machinery.SourceFileLoader("octo_qw_mod", str(REPO / "core/octo-queue-worker"))
+        loader = importlib.machinery.SourceFileLoader("octo_qw_mod", str(REPO / "core/octo-card-actions"))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
@@ -215,7 +215,7 @@ class TestOctoKernel(unittest.TestCase):
             self.assertEqual(tafel_writes[-1][0], "set")
             self.assertTrue(tafel_writes[-1][1].startswith("queue/snooze-"))
             qdoc = json.loads(tafel_writes[-1][2])
-            self.assertEqual(qdoc["status"], "scheduled")
+            self.assertEqual(qdoc["status"], "queued")
             self.assertEqual(qdoc["run_at"], "2027-01-05T07:00:00Z")
 
             # 2) run_check enqueues a real bus task
@@ -466,115 +466,6 @@ class TestOctoKernel(unittest.TestCase):
                 args = argparse.Namespace(instance="myinst", no_deploy=True, skip_pull=False, remote="", branch="")
                 self.assertEqual(mod.cmd_update(args), 1)
 
-    def test_goal_loop_auto_resolves_escalated_goal_and_bounded_async_heal(self):
-        import importlib.machinery
-        import importlib.util
-        import json
-        from unittest import mock
-
-        loader = importlib.machinery.SourceFileLoader("octo_qw_goal_mod", str(REPO / "core/octo-queue-worker"))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
-
-        with tempfile.TemporaryDirectory() as td:
-            tdp = pathlib.Path(td)
-            goal_dir = tdp / "goals" / "demo-goal"
-            goal_dir.mkdir(parents=True)
-            heal_py = goal_dir / "heal.py"
-            heal_py.write_text("#!/usr/bin/env python3\nimport sys; print('bg_job_started'); sys.exit(4)\n", encoding="utf-8")
-            aut_file = tdp / "autonomy.json"
-            aut_file.write_text(json.dumps({"demo-goal": {"stage": 2, "max_stage": 2}}), encoding="utf-8")
-            ledger = octo_kernel.EffectLedger(tdp / "ledger")
-
-            writes = []
-            def fake_tafel(*args):
-                writes.append(args)
-                return (0, "", "")
-
-            # 1) Escalated waiting_for_owner goal auto-resolves & closes card when verifier returns rc=3
-            q_esc = {
-                "id": "goal-demo", "mode": "until_done", "status": "waiting_for_owner", "phase": "escalated",
-                "arm": "Ops", "job_key": "demo-goal", "last_rc": 1, "consecutive_errors": 3,
-                "escalation_card_id": "goal-ask-goal-demo",
-                "check_cmd": "octo-goal-check demo-goal",
-                "next_check_at": "2020-01-01T00:00:00Z",
-            }
-            meld_open = {"goal-ask-goal-demo": {"id": "goal-ask-goal-demo", "status": "offen"}}
-            with mock.patch.object(mod, "OCTO_HOME", tdp), \
-                 mock.patch.object(mod, "AUTONOMY_FILE", aut_file), \
-                 mock.patch.object(mod, "LEDGER", ledger), \
-                 mock.patch.object(mod, "active_stopps", return_value=set()), \
-                 mock.patch.object(mod, "tafel", side_effect=fake_tafel), \
-                 mock.patch.object(mod, "log_feedback"), \
-                 mock.patch.object(mod.subprocess, "run", return_value=mock.Mock(returncode=3, stdout=json.dumps({"state": "RUNNING", "reason_code": "healthy", "summary": "All healthy now"}) + "\n", stderr="")):
-                self.assertTrue(mod.process_until_done_goal(q_esc, meld_open))
-
-            card_upd = [json.loads(w[2]) for w in writes if w[0] == "update" and w[1] == "meldungen/goal-ask-goal-demo"]
-            q_upd = [json.loads(w[2]) for w in writes if w[0] == "update" and w[1] == "queue/goal-demo"]
-            self.assertEqual(card_upd[-1]["status"], "erledigt")
-            self.assertEqual(card_upd[-1]["ergebnis"], "auto_resolved")
-            self.assertEqual(q_upd[-1]["status"], "watching")
-            self.assertEqual(q_upd[-1]["phase"], "idle_green")
-            self.assertEqual(q_upd[-1]["consecutive_errors"], 0)
-
-            # 2) Async self-heal (heal.py exit 4) -> phase=working & consecutive_errors=0 while below cap
-            writes.clear()
-            q_watch = {
-                "id": "goal-demo", "mode": "until_done", "status": "watching", "phase": "idle_green",
-                "arm": "Ops", "job_key": "demo-goal", "consecutive_errors": 0, "async_heal_waits": 0,
-                "max_async_heal_waits": 2, "max_auto_retries": 2,
-                "check_cmd": "octo-goal-check demo-goal",
-                "next_check_at": "2020-01-01T00:00:00Z",
-            }
-            def fake_sub(cmd, *a, **kw):
-                if str(heal_py) in [str(x) for x in cmd]:
-                    return mock.Mock(returncode=4, stdout="supply_started: worker active\n", stderr="")
-                return mock.Mock(returncode=1, stdout="Short supply\n", stderr="")
-
-            with mock.patch.object(mod, "OCTO_HOME", tdp), \
-                 mock.patch.object(mod, "AUTONOMY_FILE", aut_file), \
-                 mock.patch.object(mod, "LEDGER", ledger), \
-                 mock.patch.object(mod, "active_stopps", return_value=set()), \
-                 mock.patch.object(mod, "tafel", side_effect=fake_tafel), \
-                 mock.patch.object(mod, "log_feedback"), \
-                 mock.patch.object(mod.subprocess, "run", side_effect=fake_sub):
-                self.assertTrue(mod.process_until_done_goal(q_watch, {}))
-
-            q_async = [json.loads(w[2]) for w in writes if w[0] == "update" and w[1] == "queue/goal-demo"][-1]
-            self.assertEqual(q_async["phase"], "working")
-            self.assertEqual(q_async["consecutive_errors"], 0)
-            self.assertEqual(q_async["async_heal_waits"], 1)
-
-            # 3) Once max_async_heal_waits is exhausted, exit 4 is treated as a real error (no silent hiding!)
-            writes.clear()
-            q_exhausted = dict(q_watch, async_heal_waits=2, iteration=5)
-            with mock.patch.object(mod, "OCTO_HOME", tdp), \
-                 mock.patch.object(mod, "AUTONOMY_FILE", aut_file), \
-                 mock.patch.object(mod, "LEDGER", ledger), \
-                 mock.patch.object(mod, "active_stopps", return_value=set()), \
-                 mock.patch.object(mod, "tafel", side_effect=fake_tafel), \
-                 mock.patch.object(mod, "log_feedback"), \
-                 mock.patch.object(mod.subprocess, "run", side_effect=fake_sub):
-                self.assertTrue(mod.process_until_done_goal(q_exhausted, {}))
-
-            q_err = [json.loads(w[2]) for w in writes if w[0] == "update" and w[1] == "queue/goal-demo"][-1]
-            self.assertEqual(q_err["phase"], "retrying")
-            self.assertEqual(q_err["consecutive_errors"], 1)
-
-            # 4) Owner clicking 'ok' resumes immediately (next_check_at == resumed_at, not +15 min)
-            writes.clear()
-            meld_ok = {"goal-ask-goal-demo": {"id": "goal-ask-goal-demo", "status": "erledigt", "ergebnis": "ok"}}
-            with mock.patch.object(mod, "OCTO_HOME", tdp), \
-                 mock.patch.object(mod, "AUTONOMY_FILE", aut_file), \
-                 mock.patch.object(mod, "LEDGER", ledger), \
-                 mock.patch.object(mod, "active_stopps", return_value=set()), \
-                 mock.patch.object(mod, "tafel", side_effect=fake_tafel), \
-                 mock.patch.object(mod, "log_feedback"):
-                self.assertTrue(mod.process_until_done_goal(q_esc, meld_ok))
-            q_res = [json.loads(w[2]) for w in writes if w[0] == "update" and w[1] == "queue/goal-demo"][-1]
-            self.assertEqual(q_res["status"], "watching")
-            self.assertEqual(q_res["next_check_at"], q_res["resumed_at"])
 
     def test_schedule_view_never_shows_red_error_without_card(self):
         import importlib.machinery
@@ -626,7 +517,7 @@ class TestOctoKernel(unittest.TestCase):
         import json
         from unittest import mock
 
-        loader = importlib.machinery.SourceFileLoader("octo_qw_i8", str(REPO / "core/octo-queue-worker"))
+        loader = importlib.machinery.SourceFileLoader("octo_qw_i8", str(REPO / "core/octo-card-actions"))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
@@ -770,152 +661,6 @@ class TestOctoKernel(unittest.TestCase):
         self.assertTrue(ok_real)
 
         # 3) goal-ask-* ack NEVER inflates autonomy streak AND rc=2 does NOT bypass gate with allow_alarm=True
-        qw_loader = importlib.machinery.SourceFileLoader("octo_qw_i8b", str(REPO / "core/octo-queue-worker"))
-        qw_spec = importlib.util.spec_from_loader(qw_loader.name, qw_loader)
-        qw = importlib.util.module_from_spec(qw_spec)
-        qw_loader.exec_module(qw)
-
-        with tempfile.TemporaryDirectory() as td:
-            tdp = pathlib.Path(td)
-            aut_file = tdp / "autonomy.json"
-            aut_file.write_text(json.dumps({"inbox-triage": {"stage": 1, "streak": 0, "human_clean": 0, "learned_rules": 0}}), encoding="utf-8")
-            ledger = octo_kernel.EffectLedger(tdp / "ledger")
-            writes: list[tuple[str, str, str]] = []
-
-            def fake_tafel(*args):
-                if args and args[0] in ("set", "update"):
-                    writes.append((args[0], args[1], args[2] if len(args) > 2 else ""))
-                return 0, "", ""
-
-            q_wait = {
-                "id": "goal-inbox-triage", "job_key": "inbox-triage", "arm": "Inbox",
-                "goal": "Inbox Triage", "status": "waiting_for_owner", "phase": "needs_owner",
-                "escalation_card_id": "goal-ask-goal-inbox-triage",
-                "check_cmd": "octo-goal-check inbox-triage",
-            }
-            meld_ok = {"goal-ask-goal-inbox-triage": {"id": "goal-ask-goal-inbox-triage", "status": "erledigt", "ergebnis": "ok"}}
-            with mock.patch.object(qw, "OCTO_HOME", tdp), \
-                 mock.patch.object(qw, "AUTONOMY_FILE", aut_file), \
-                 mock.patch.object(qw, "LEDGER", ledger), \
-                 mock.patch.object(qw, "active_stopps", return_value=set()), \
-                 mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
-                 mock.patch.object(qw, "log_feedback"):
-                self.assertTrue(qw.process_until_done_goal(q_wait, meld_ok))
-            aut_after = json.loads(aut_file.read_text(encoding="utf-8"))["inbox-triage"]
-            self.assertEqual(aut_after["streak"], 0)
-            self.assertEqual(aut_after["human_clean"], 0)
-
-            # rc=2 must call post_board_card with allow_alarm=False and NOT force-write on BLOCK
-            writes.clear()
-            q_rc2 = {
-                "id": "goal-inbox-triage", "job_key": "inbox-triage", "arm": "Inbox",
-                "goal": "Inbox Triage", "status": "watching", "phase": "idle_green",
-                "check_cmd": "octo-goal-check inbox-triage",
-            }
-            post_calls = []
-
-            def fake_post(cid, card, allow_alarm=False):
-                post_calls.append((cid, allow_alarm))
-                return 2, "BLOCK: Generische Sammel-Quittung"
-
-            with mock.patch.object(qw, "OCTO_HOME", tdp), \
-                 mock.patch.object(qw, "AUTONOMY_FILE", aut_file), \
-                 mock.patch.object(qw, "LEDGER", ledger), \
-                 mock.patch.object(qw, "active_stopps", return_value=set()), \
-                 mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
-                 mock.patch.object(qw, "post_board_card", side_effect=fake_post), \
-                 mock.patch.object(qw, "_whitelisted_goal_argv", return_value=["/bin/true"]), \
-                 mock.patch.object(qw.subprocess, "run", return_value=mock.Mock(returncode=2, stdout=json.dumps({"state": "NEEDS_OWNER", "blocking": True, "reason_code": "open_mails", "summary": "3 Mails offen"}), stderr="")), \
-                 mock.patch.object(qw, "log_feedback"):
-                self.assertTrue(qw.process_until_done_goal(q_rc2, {}))
-
-            self.assertEqual(
-                post_calls,
-                [("goal-ask-goal-inbox-triage", False), ("goal-ask-goal-inbox-triage", True)],
-            )
-            fallback_cards = [json.loads(w[2]) for w in writes if w[1] == "meldungen/goal-ask-goal-inbox-triage"]
-            self.assertTrue(fallback_cards, "P0 fallback alarm card must prevent silent gate_blocked trap")
-            self.assertIn("Gate-Fallback", fallback_cards[-1]["thema"])
-            q_after = [json.loads(w[2]) for w in writes if w[1] == "queue/goal-inbox-triage"][-1]
-            self.assertEqual(q_after["phase"], "needs_owner")
-
-    def test_issue9_rc2_goal_and_stall_guard_pass_real_gate(self):
-        import importlib.machinery
-        import importlib.util
-        import json
-        from unittest import mock
-
-        pc_loader = importlib.machinery.SourceFileLoader("octo_pc_i9", str(REPO / "core/octo-post-card"))
-        pc_spec = importlib.util.spec_from_loader(pc_loader.name, pc_loader)
-        pc = importlib.util.module_from_spec(pc_spec)
-        pc_loader.exec_module(pc)
-
-        qw_loader = importlib.machinery.SourceFileLoader("octo_qw_i9", str(REPO / "core/octo-queue-worker"))
-        qw_spec = importlib.util.spec_from_loader(qw_loader.name, qw_loader)
-        qw = importlib.util.module_from_spec(qw_spec)
-        qw_loader.exec_module(qw)
-
-        with tempfile.TemporaryDirectory() as td:
-            tdp = pathlib.Path(td)
-            aut_file = tdp / "autonomy.json"
-            aut_file.write_text("{}", encoding="utf-8")
-            ledger = octo_kernel.EffectLedger(tdp / "ledger")
-            writes: list[tuple[str, str, str]] = []
-
-            def fake_tafel(*args):
-                if args and args[0] in ("set", "update"):
-                    writes.append((args[0], args[1], args[2] if len(args) > 2 else ""))
-                return 0, "", ""
-
-            def real_hard_gate(cid, card, allow_alarm=False):
-                with mock.patch.object(pc, "GATE_LOG", tdp / "card_gate.log"):
-                    verdict, reason, _ = pc.post_card(cid, card, use_ai=False, dry_run=True, allow_alarm=allow_alarm)
-                return (0 if verdict != "BLOCK" else 2), f"{verdict}: {reason}"
-
-            # 1) Regular rc=2 goal MUST pass real octo-post-card gate and enter waiting_for_owner/needs_owner
-            q_rc2 = {
-                "id": "goal-billing-check", "job_key": "billing-check", "arm": "Finance",
-                "goal": "Offene Rechnungen prüfen", "status": "watching", "phase": "idle_green",
-                "check_cmd": "octo-goal-check billing-check",
-            }
-            with mock.patch.object(qw, "OCTO_HOME", tdp), \
-                 mock.patch.object(qw, "AUTONOMY_FILE", aut_file), \
-                 mock.patch.object(qw, "LEDGER", ledger), \
-                 mock.patch.object(qw, "active_stopps", return_value=set()), \
-                 mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
-                 mock.patch.object(qw, "post_board_card", side_effect=real_hard_gate), \
-                 mock.patch.object(qw, "_whitelisted_goal_argv", return_value=["/bin/true"]), \
-                 mock.patch.object(qw.subprocess, "run", return_value=mock.Mock(returncode=2, stdout=json.dumps({"state": "NEEDS_OWNER", "blocking": True, "reason_code": "unpaid_invoice", "summary": "Rechnung #42 unbezahlt"}), stderr="")), \
-                 mock.patch.object(qw, "log_feedback"):
-                self.assertTrue(qw.process_until_done_goal(q_rc2, {}))
-            q_upd = [json.loads(w[2]) for w in writes if w[1] == "queue/goal-billing-check"][-1]
-            self.assertEqual(q_upd["status"], "waiting_for_owner")
-            self.assertEqual(q_upd["phase"], "needs_owner")
-
-            # 2) Anti-Exit-0-Lie Stall Guard (max_stagnant_hours) triggers rc=2 -> MUST pass real gate!
-            writes.clear()
-            q_stall = {
-                "id": "goal-outreach", "job_key": "outreach", "arm": "Sales",
-                "goal": "Outreach Replies", "status": "watching", "phase": "idle_green",
-                "check_cmd": "octo-goal-check outreach",
-                "max_stagnant_hours": 12,
-                "last_outcome_sig": "0 replies sent",
-                "last_outcome_changed_at": "2020-01-01T00:00:00Z",
-            }
-            with mock.patch.object(qw, "OCTO_HOME", tdp), \
-                 mock.patch.object(qw, "AUTONOMY_FILE", aut_file), \
-                 mock.patch.object(qw, "LEDGER", ledger), \
-                 mock.patch.object(qw, "active_stopps", return_value=set()), \
-                 mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
-                 mock.patch.object(qw, "post_board_card", side_effect=real_hard_gate), \
-                 mock.patch.object(qw, "_whitelisted_goal_argv", return_value=["/bin/true"]), \
-                 mock.patch.object(qw.subprocess, "run", return_value=mock.Mock(returncode=3, stdout=json.dumps({"state": "RUNNING", "reason_code": "watching", "summary": "0 replies sent"}), stderr="")), \
-                 mock.patch.object(qw, "log_feedback"):
-                self.assertTrue(qw.process_until_done_goal(q_stall, {}))
-            q_st_upd = [json.loads(w[2]) for w in writes if w[1] == "queue/goal-outreach"][-1]
-            self.assertEqual(q_st_upd["status"], "waiting_for_owner")
-            self.assertEqual(q_st_upd["phase"], "needs_owner")
-
     def test_issue9_gmail_connector_honest_ok_false_and_naive_timestamp(self):
         import importlib.machinery
         import importlib.util
@@ -1116,7 +861,7 @@ class TestOctoKernel(unittest.TestCase):
         self.assertEqual(res_thr["messages"][0]["id"], "m1")
 
         # 4) octo-queue-worker archive_mail_thread uses 1-call `octo-mail thread <tid>` instead of N+1 `list`
-        qw_loader = importlib.machinery.SourceFileLoader("octo_qw_i11", str(REPO / "core/octo-queue-worker"))
+        qw_loader = importlib.machinery.SourceFileLoader("octo_qw_i11", str(REPO / "core/octo-card-actions"))
         qw_spec = importlib.util.spec_from_loader(qw_loader.name, qw_loader)
         qw = importlib.util.module_from_spec(qw_spec)
         qw_loader.exec_module(qw)
@@ -1771,80 +1516,6 @@ function makeReactDom() {
         self.assertEqual(res.returncode, 0, f"Issue #12 fill regression tests failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("ALL_ISSUE12_FILL_TESTS_OK", res.stdout)
 
-    def test_one_truth_goal_work_py_scheduled_and_async(self):
-        import importlib.machinery
-        import importlib.util
-        import json
-        from unittest import mock
-
-        loader = importlib.machinery.SourceFileLoader("octo_qw_work_mod", str(REPO / "core/octo-queue-worker"))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        qw = importlib.util.module_from_spec(spec)
-        loader.exec_module(qw)
-
-        with tempfile.TemporaryDirectory() as td:
-            tdp = pathlib.Path(td)
-            gdir = tdp / "goals" / "demo-work"
-            gdir.mkdir(parents=True)
-            marker = tdp / "work_ran.txt"
-            work_py = gdir / "work.py"
-            work_py.write_text(
-                f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\nprint('work_done_ok')\n",
-                encoding="utf-8",
-            )
-            fake_chk = tdp / "fake-check"
-            fake_chk.write_text("#!/usr/bin/env bash\necho 'Goal green: 10/10'\nexit 3\n", encoding="utf-8")
-            fake_chk.chmod(0o755)
-
-            updates: list[dict] = []
-
-            def fake_tafel(cmd, doc, payload=""):
-                if cmd == "update" and doc == "queue/goal-demo-work":
-                    updates.append(json.loads(payload))
-                return (0, "", "")
-
-            q_doc = {
-                "id": "goal-demo-work",
-                "mode": "until_done",
-                "status": "watching",
-                "arm": "Ops",
-                "job_key": "demo-work",
-                "goal": "Demo One-Truth Work Goal",
-                "check_cmd": "octo-goal-check demo-work",
-                "check_every_min": 60,
-                "work_every_min": 30,
-                "next_check_at": "2099-01-01T00:00:00Z",
-                "next_work_at": "2020-01-01T00:00:00Z",
-            }
-            ledger = octo_kernel.EffectLedger(tdp / "ledger")
-            with mock.patch.object(qw, "OCTO_HOME", tdp), \
-                 mock.patch.object(qw, "AUTONOMY_FILE", tdp / "autonomy.json"), \
-                 mock.patch.object(qw, "LEDGER", ledger), \
-                 mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
-                 mock.patch.object(qw, "active_stopps", return_value=set()), \
-                 mock.patch.object(qw, "_whitelisted_goal_argv", return_value=[str(fake_chk)]), \
-                 mock.patch.object(qw, "log_feedback"):
-                acted = qw.process_until_done_goal(q_doc, {})
-
-            self.assertTrue(acted)
-            self.assertTrue(marker.is_file(), "work.py should execute when work_every_min is due")
-            self.assertTrue(any(u.get("last_work_at") and u.get("next_work_at") for u in updates))
-
-            # Async rc=4 enters bounded `working` phase cleanly
-            work_py.write_text("import sys\nprint('async_hunt_started')\nsys.exit(4)\n", encoding="utf-8")
-            updates.clear()
-            ledger2 = octo_kernel.EffectLedger(tdp / "ledger2")
-            with mock.patch.object(qw, "OCTO_HOME", tdp), \
-                 mock.patch.object(qw, "AUTONOMY_FILE", tdp / "autonomy.json"), \
-                 mock.patch.object(qw, "LEDGER", ledger2), \
-                 mock.patch.object(qw, "tafel", side_effect=fake_tafel), \
-                 mock.patch.object(qw, "active_stopps", return_value=set()), \
-                 mock.patch.object(qw, "_whitelisted_goal_argv", return_value=[str(fake_chk)]), \
-                 mock.patch.object(qw, "log_feedback"):
-                acted2 = qw.process_until_done_goal(q_doc, {})
-
-            self.assertTrue(acted2)
-            self.assertTrue(any(u.get("phase") == "working" and u.get("last_rc") == 4 for u in updates))
 
 
 if __name__ == "__main__":

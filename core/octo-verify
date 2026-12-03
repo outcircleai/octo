@@ -164,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if run_vm:
         results.append(check_vm_units([
-            "octo-queue-worker.timer",
+            "octo-queue-worker.service",
             "octo-chat-daemon.service",
             "octo-browser-daemon.service",
         ]))

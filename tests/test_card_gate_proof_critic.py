@@ -29,7 +29,7 @@ class TestCardGateProofAndCritic(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.gate = _load("core/octo-post-card", "octo_post_card_test")
-        cls.worker = _load("core/octo-queue-worker", "octo_queue_worker_dismiss_test")
+        cls.worker = _load("core/octo-card-actions", "octo_card_actions_dismiss_test")
 
     def _sample_card(self, **extra):
         card = {
