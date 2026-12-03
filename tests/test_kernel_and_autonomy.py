@@ -467,7 +467,7 @@ class TestOctoKernel(unittest.TestCase):
                 self.assertEqual(mod.cmd_update(args), 1)
 
 
-    def test_schedule_view_never_shows_red_error_without_card(self):
+    def test_schedule_view_reads_v3_goals_and_live_queue(self):
         import importlib.machinery
         import importlib.util
         import json
@@ -477,39 +477,87 @@ class TestOctoKernel(unittest.TestCase):
         spec = importlib.util.spec_from_loader(loader.name, loader)
         sv = importlib.util.module_from_spec(spec)
         loader.exec_module(sv)
+        sv.CORE_CFG = {
+            "periodic_jobs": [
+                {"job_key": "retry-slo", "scope": "g-retry", "interval_s": 1800},
+                {"job_key": "work-slo", "scope": "g-work", "interval_s": 1800},
+                {"job_key": "esc-slo", "scope": "g-esc", "interval_s": 1800},
+                {"job_key": "need-slo", "scope": "g-need", "interval_s": 1800},
+                {"job_key": "ok-slo", "scope": "g-ok", "interval_s": 1800},
+                {"job_key": "denied-slo", "scope": "g-denied", "interval_s": 1800},
+                {"job_key": "queued-slo", "scope": "g-queued", "interval_s": 1800},
+            ]
+        }
 
-        fake_rows = [
-            {"id": "g-retry", "mode": "until_done", "status": "watching", "phase": "retrying", "consecutive_errors": 2, "goal": "Retry Goal", "last_summary": "Retry 2/2"},
-            {"id": "g-work", "mode": "until_done", "status": "watching", "phase": "working", "consecutive_errors": 0, "goal": "Async Heal", "last_summary": "Auto-Repair läuft"},
-            {"id": "g-esc", "mode": "until_done", "status": "waiting_for_owner", "phase": "escalated", "consecutive_errors": 3, "goal": "Escalated Goal", "last_summary": "Eskaliert"},
-            {"id": "g-need", "mode": "until_done", "status": "waiting_for_owner", "phase": "needs_owner", "consecutive_errors": 0, "goal": "Needs Owner", "last_summary": "Entscheidung"},
-            {"id": "g-ok", "mode": "until_done", "status": "watching", "phase": "idle_green", "consecutive_errors": 0, "goal": "Green Goal", "last_summary": "Alles grün"},
+        fake_goals = [
+            {"id": "g-retry", "scope": "g-retry", "name": "Retry Goal", "arm": "Ops", "enabled": True},
+            {"id": "g-work", "scope": "g-work", "name": "Working Goal", "arm": "Ops", "enabled": True},
+            {"id": "g-esc", "scope": "g-esc", "name": "Red Goal", "arm": "Ops", "enabled": True},
+            {"id": "g-need", "scope": "g-need", "name": "Needs Owner", "arm": "Ops", "enabled": True},
+            {"id": "g-ok", "scope": "g-ok", "name": "Green Goal", "arm": "Ops", "enabled": True},
+            {"id": "g-denied", "scope": "g-denied", "name": "Denied Goal", "arm": "Ops", "enabled": True},
+            {"id": "g-queued", "scope": "g-queued", "name": "Queued Goal", "arm": "Ops", "enabled": True},
+            {"id": "g-disabled", "scope": "g-disabled", "name": "Disabled", "arm": "Ops", "enabled": False},
         ]
-        stdout = "\n".join(json.dumps(r) for r in fake_rows) + "\n"
-        with mock.patch.object(sv.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=stdout, stderr="")):
+        fake_queue = [
+            # Legacy until_done doc must be ignored completely
+            {"id": "goal-legacy", "mode": "until_done", "scope": "g-ok", "status": "waiting_for_owner", "updated_at": "2026-12-03T19:00:00Z"},
+            {"id": "per-retry-slo", "scope": "g-retry", "status": "RED", "summary": "pipeline low", "updated_at": "2026-12-03T13:30:00Z"},
+            {"id": "rec-per-retry-slo-1", "scope": "g-retry", "status": "queued", "job_key": "retry-heal", "run_at": "2026-12-03T13:35:00Z"},
+            {"id": "per-work-slo", "scope": "g-work", "status": "running", "job_key": "work-slo", "started_at": "2026-12-03T13:40:00Z"},
+            # Hard RED with RUNNING brain-* diagnosis must STILL show RED (never masked as working)
+            {"id": "per-esc-slo", "scope": "g-esc", "status": "RED", "summary": "hard fail", "updated_at": "2026-12-03T13:20:00Z"},
+            {"id": "brain-red-g-esc-2026120313", "scope": "g-esc", "status": "running", "job_key": "brain-oversight", "started_at": "2026-12-03T13:21:00Z"},
+            {"id": "per-need-slo", "scope": "g-need", "status": "NEEDS_OWNER", "summary": "Entscheidung", "updated_at": "2026-12-03T13:25:00Z"},
+            {"id": "per-ok-slo", "scope": "g-ok", "status": "GREEN", "summary": "Alles grün", "updated_at": "2026-12-03T13:50:00Z"},
+            {"id": "per-denied-slo", "scope": "g-denied", "status": "denied", "reason": "emergency_stop:g-denied", "updated_at": "2026-12-03T13:51:00Z"},
+            {"id": "per-queued-slo", "scope": "g-queued", "status": "queued", "reason": "retry_backoff", "run_at": "2026-12-03T13:55:00Z"},
+        ]
+
+        def _fake_run(cmd, **kwargs):
+            col = cmd[-1]
+            rows = fake_goals if col == "goals" else fake_queue
+            return mock.Mock(returncode=0, stdout="\n".join(json.dumps(r) for r in rows) + "\n", stderr="")
+
+        with mock.patch.object(sv.subprocess, "run", side_effect=_fake_run):
             by_id = {g["id"]: g for g in sv.list_goals()}
 
-        # Auto-retrying & async working NEVER show red "fehler" without a card
+        self.assertNotIn("g-disabled", by_id)
+
+        # RED with active/queued rec-* recovery shows 🔵 Auto-Repair aktiv (not red error)
         self.assertEqual(by_id["g-retry"]["status"], "ok")
         self.assertTrue(by_id["g-retry"]["titel"].startswith("🔵 "))
         self.assertIn("Auto-Repair aktiv", by_id["g-retry"]["zweck"])
+        self.assertTrue(by_id["g-retry"]["next"])
 
+        # Currently running job shows 🔵 working (not Auto-Repair)
         self.assertEqual(by_id["g-work"]["status"], "ok")
         self.assertTrue(by_id["g-work"]["titel"].startswith("🔵 "))
+        self.assertNotIn("Auto-Repair", by_id["g-work"]["zweck"])
 
-        # ONLY escalated with open card shows red "fehler" + explicit card pointer
+        # RED with queued brain-* diagnosis (no rec-*) STILL shows 🔴 fehler
         self.assertEqual(by_id["g-esc"]["status"], "fehler")
         self.assertTrue(by_id["g-esc"]["titel"].startswith("🔴 "))
-        self.assertIn("Karte auf 1. AKTIONEN", by_id["g-esc"]["zweck"])
 
-        # Needs-owner shows yellow "wartet" + card pointer
+        # DENIED (NOT-AUS) and QUEUED never fall through to GREEN
+        self.assertEqual(by_id["g-denied"]["status"], "fehler")
+        self.assertTrue(by_id["g-denied"]["titel"].startswith("🔴 "))
+        self.assertIn("emergency_stop", by_id["g-denied"]["zweck"])
+        self.assertEqual(by_id["g-queued"]["status"], "wartet")
+        self.assertTrue(by_id["g-queued"]["titel"].startswith("🔵 "))
+        self.assertIn("retry_backoff", by_id["g-queued"]["zweck"])
+
+        # NEEDS_OWNER shows 🟡 wartet + card pointer
         self.assertEqual(by_id["g-need"]["status"], "wartet")
         self.assertTrue(by_id["g-need"]["titel"].startswith("🟡 "))
         self.assertIn("Karte auf 1. AKTIONEN", by_id["g-need"]["zweck"])
 
-        # Healthy green goal
+        # Healthy GREEN goal ignores legacy until_done doc and computes next from interval_s
         self.assertEqual(by_id["g-ok"]["status"], "ok")
         self.assertTrue(by_id["g-ok"]["titel"].startswith("🎯 "))
+        self.assertEqual(by_id["g-ok"]["last_iso"], "2026-12-03T13:50:00Z")
+        self.assertTrue(by_id["g-ok"]["next"])
+        self.assertEqual(len(by_id["g-ok"]["trace"]), 1)
 
     def test_issue8_button_action_learn_rule_and_unmodified_triage_click(self):
         import importlib.machinery

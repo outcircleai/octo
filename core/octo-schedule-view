@@ -7,7 +7,7 @@ import re
 import pathlib
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HOME = pathlib.Path.home()
 JOBS_DIR = HOME / ".local/share/octo/jobs"
@@ -174,82 +174,171 @@ def fmt_us(us):
     return datetime.fromtimestamp(us / 1_000_000, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
 
 
-def list_goals() -> list:
-    """Read active universal until_done goals from Firestore queue/* and attach each directly to its own area."""
-    env = dict(os.environ, OCTO_CONFIG=CONFIG)
-    r = subprocess.run([str(TAFEL), "list", "queue", "mode=until_done"], env=env, capture_output=True, text=True, check=False)
-    if r.returncode != 0 or not r.stdout.strip():
-        return []
+def _fmt_iso_local(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return None
+
+
+def _parse_jsonl(raw: str) -> list[dict]:
     out = []
-    for line in r.stdout.splitlines():
+    for line in (raw or "").splitlines():
         line = line.strip()
         if not line:
             continue
         try:
-            q = json.loads(line)
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
         except Exception:
             continue
-        st = str(q.get("status") or "")
-        is_waiting = st.startswith("waiting_for_")
-        is_setup = st == "setup_pending"
-        if q.get("mode") != "until_done" or (st != "watching" and not is_waiting and not is_setup):
-            continue
-        gid = q.get("id") or "goal"
-        errs = int(q.get("consecutive_errors") or 0)
-        clean = int(q.get("clean_runs") or 0)
-        ph_raw = str(q.get("phase") or "")
-        # Strict no-error-without-card invariant:
-        # - status="fehler" (🔴) ONLY when actually escalated WITH an open 1-click card (waiting_for_owner + escalated).
-        # - During auto-repair / retries (working/healing/retrying, no card yet), show 🔵 in-progress (never red error without card).
-        is_escalated = is_waiting and (ph_raw == "escalated")
-        is_gate_blocked = (not is_waiting) and (ph_raw == "gate_blocked")
-        is_auto_working = (not is_waiting) and (not is_gate_blocked) and (ph_raw in ("working", "healing", "retrying") or errs > 0)
-        dot = (
-            "🛠️" if is_setup else (
-                "🔴" if is_escalated else (
-                    "🟡" if (is_waiting or is_gate_blocked) else (
-                        "🔵" if is_auto_working else "🎯"
-                    )
-                )
-            )
-        )
-        nxt_fmt = last_fmt = None
-        for raw, attr in ((q.get("next_check_at"), "nxt"), (q.get("last_checked_at"), "last")):
-            if raw:
+    return out
+
+
+def _queue_phase(status: str) -> str:
+    st = str(status or "").upper()
+    if st == "GREEN":
+        return "idle_green"
+    if st == "NEEDS_OWNER":
+        return "needs_owner"
+    if st in ("RED", "DENIED"):
+        return "escalated"
+    if st in ("RUNNING", "QUEUED"):
+        return "working"
+    return "working"
+
+
+def list_goals() -> list:
+    """Read enabled v3 goals from Firestore goals/* and enrich with live status from queue/*."""
+    env = dict(os.environ, OCTO_CONFIG=CONFIG)
+    rg = subprocess.run([str(TAFEL), "list", "goals"], env=env, capture_output=True, text=True, check=False)
+    if rg.returncode != 0 or not rg.stdout.strip():
+        return []
+    goals = [g for g in _parse_jsonl(rg.stdout) if g.get("enabled", True) is not False]
+    if not goals:
+        return []
+
+    rq = subprocess.run([str(TAFEL), "list", "queue"], env=env, capture_output=True, text=True, check=False)
+    queue_docs = [
+        q for q in (_parse_jsonl(rq.stdout) if rq.returncode == 0 else [])
+        if q.get("mode") != "until_done"
+    ]
+
+    periodic_by_scope = {}
+    for sp in (CORE_CFG.get("periodic_jobs") or []):
+        if isinstance(sp, dict) and sp.get("scope"):
+            periodic_by_scope[str(sp["scope"]).strip()] = sp
+
+    out = []
+    for g in sorted(goals, key=lambda x: str(x.get("id") or "")):
+        gid = str(g.get("id") or "").strip() or "goal"
+        scope = str(g.get("scope") or gid).strip()
+        spec = periodic_by_scope.get(scope) or {}
+        primary_id = f"per-{spec['job_key']}" if spec.get("job_key") else ""
+
+        scoped = [q for q in queue_docs if str(q.get("scope") or "").strip() == scope]
+        scoped.sort(key=lambda q: str(q.get("updated_at") or q.get("started_at") or q.get("run_at") or ""), reverse=True)
+
+        primary = next((q for q in scoped if primary_id and q.get("id") == primary_id), None)
+        if primary is None:
+            primary = next((q for q in scoped if str(q.get("id") or "").startswith("per-")), None)
+        if primary is None and scoped:
+            primary = scoped[0]
+
+        running_jobs = [q for q in scoped if str(q.get("status") or "").lower() == "running"]
+        queued_jobs = [q for q in scoped if str(q.get("status") or "").lower() == "queued"]
+        recovery_active = [
+            q for q in (*running_jobs, *queued_jobs)
+            if str(q.get("id") or "").startswith("rec-")
+        ]
+
+        if primary is None:
+            dot, status, phase = "🛠️", "wartet", "setup_pending"
+            zweck = "Einrichtung offen (noch kein Queue-Lauf)"
+            last_iso = ""
+            next_iso = ""
+        else:
+            p_status = str(primary.get("status") or "").upper()
+            p_summary = str(primary.get("summary") or primary.get("reason") or "").strip()
+            if p_status == "DENIED":
+                dot, status, phase = "🔴", "fehler", "escalated"
+                zweck = f"Gestoppt/Blockiert: {p_summary}" if p_summary else "Gestoppt/Blockiert (DENIED)"
+            elif p_status == "RED" and recovery_active:
+                active = recovery_active[0]
+                active_lbl = str(active.get("job_key") or active.get("id") or "rec")
+                dot, status, phase = "🔵", "ok", "working"
+                zweck = f"{p_summary} · Auto-Repair aktiv ({active_lbl})" if p_summary else f"Auto-Repair aktiv ({active_lbl})"
+            elif p_status == "RED":
+                dot, status, phase = "🔴", "fehler", "escalated"
+                zweck = p_summary or "RED · Diagnose auf 1. AKTIONEN"
+            elif p_status == "NEEDS_OWNER":
+                dot, status, phase = "🟡", "wartet", "needs_owner"
+                zweck = (p_summary or "Wartet auf 1-Klick-Entscheidung") + " · Karte auf 1. AKTIONEN"
+            elif running_jobs:
+                active = running_jobs[0]
+                active_lbl = str(active.get("job_key") or active.get("id") or "job")
+                dot, status, phase = "🔵", "ok", "working"
+                zweck = f"{p_summary} · Läuft ({active_lbl})" if p_summary else f"Läuft: {active_lbl}"
+            elif p_status == "GREEN":
+                dot, status, phase = "🎯", "ok", "idle_green"
+                zweck = p_summary or "GRÜN"
+            elif p_status == "QUEUED":
+                dot, status, phase = "🔵", "wartet", "working"
+                zweck = f"Wartet in Queue: {p_summary}" if p_summary else "Wartet in Queue (queued)"
+            else:
+                dot, status, phase = "🟡", "wartet", "needs_owner"
+                zweck = f"Status {p_status or 'unbekannt'}: {p_summary}" if p_summary else f"Unbekannter Status ({p_status or 'leer'})"
+
+            last_iso = str(primary.get("updated_at") or primary.get("started_at") or "")
+            if not last_iso and scoped:
+                last_iso = str(scoped[0].get("updated_at") or scoped[0].get("started_at") or "")
+
+            queued_runs = sorted(str(q.get("run_at") or "") for q in queued_jobs if q.get("run_at"))
+            if queued_runs:
+                next_iso = queued_runs[0]
+            elif last_iso and spec.get("interval_s"):
                 try:
-                    val = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
-                    if attr == "nxt":
-                        nxt_fmt = val
-                    else:
-                        last_fmt = val
+                    dt_last = datetime.fromisoformat(last_iso.replace("Z", "+00:00")).astimezone(timezone.utc)
+                    next_iso = (dt_last + timedelta(seconds=int(spec["interval_s"]))).strftime("%Y-%m-%dT%H:%M:%SZ")
                 except Exception:
-                    pass
-        summary = str(q.get("last_summary") or ("Einrichtung offen (check.py implementieren & aktivieren)" if is_setup else "wartet auf ersten Check"))
-        zweck = (
-            summary if is_setup else (
-                f"{summary} · {clean}× sauber"
-                + (" · Karte auf 1. AKTIONEN" if is_waiting else (" · Auto-Repair aktiv" if is_auto_working else ""))
-            )
-        )
-        area = GOAL_AREA_MAP.get(gid, q.get("arm") or DEFAULT_AREA)
+                    next_iso = ""
+            else:
+                next_iso = ""
+
+        trace = []
+        for q in reversed(scoped[:6]):
+            q_ts = str(q.get("updated_at") or q.get("started_at") or q.get("run_at") or "")
+            q_st = str(q.get("status") or "")
+            q_msg = str(q.get("summary") or q.get("reason") or q_st).strip()
+            trace.append({
+                "ts": q_ts,
+                "phase": _queue_phase(q_st),
+                "msg": f"{q.get('id') or q.get('job_key') or 'job'}: {q_msg}"[:180],
+            })
+
+        legacy_id = str(g.get("migrated_from") or "").removeprefix("queue/")
+        area = GOAL_AREA_MAP.get(gid) or (GOAL_AREA_MAP.get(legacy_id) if legacy_id else None) or g.get("arm") or DEFAULT_AREA
         out.append({
             "id": gid,
-            "job_key": str(q.get("job_key") or gid),
-            "titel": f"{dot} ZIEL: {q.get('goal') or gid}",
+            "job_key": str(g.get("job_key") or scope),
+            "titel": f"{dot} ZIEL: {g.get('name') or g.get('goal') or gid}",
             "zweck": zweck,
             "rolle": area,
             "typ": "goal",
             "next_ts": 1,
-            "next": nxt_fmt,
-            "last": last_fmt,
-            "last_iso": str(q.get("last_checked_at") or ""),
-            "status": "fehler" if is_escalated else ("wartet" if (is_waiting or is_setup or is_gate_blocked) else "ok"),
-            "phase": "setup_pending" if is_setup else str(q.get("phase") or ("needs_owner" if is_waiting else ("retrying" if errs > 0 else "idle_green"))),
-            "iteration": int(q.get("iteration") or 0),
-            "code_changed": bool(q.get("code_changed") or False),
-            "changed_files": list(q.get("changed_files") or [])[:6],
-            "test_status": str(q.get("test_status") or "none"),
-            "trace": list(q.get("trace") or [])[-6:],
+            "next": _fmt_iso_local(next_iso),
+            "last": _fmt_iso_local(last_iso),
+            "last_iso": last_iso,
+            "status": status,
+            "phase": phase,
+            "iteration": 0,
+            "code_changed": False,
+            "changed_files": [],
+            "test_status": "none",
+            "trace": trace,
         })
     return out
 
