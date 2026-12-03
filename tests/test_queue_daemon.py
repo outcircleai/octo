@@ -453,6 +453,61 @@ class TestQueueDaemonPhase1(unittest.TestCase):
             self.assertEqual(store4.get_doc("queue/j-no-dup-card")["status"], "NEEDS_OWNER")
             self.assertNotIn("qcard-j-no-dup-card", store4.cards)
 
+    def test_publish_queue_status_live_and_fail_closed(self):
+        store = InMemoryStore()
+        t0 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+        store.set_doc("system/queue_status", {"golden_tests": 368, "extra_field": "keep", "fehler": 0})
+        store.set_doc("queue/rec-1", {"id": "rec-1", "status": "running", "scope": "sales-outreach", "lane": "slow", "job_key": "sales-hunt", "started_at": "2026-12-03T09:59:00Z"})
+        store.set_doc("queue/q-1", {"id": "q-1", "status": "queued", "scope": "mail-triage", "lane": "fast"})
+        store.set_doc("queue/r-1", {"id": "r-1", "status": "RED", "scope": "sales-outreach", "lane": "fast"})
+        proc = self._make_proc(store, t0)
+        # update_doc must preserve golden_tests & extra_field without relying on get_doc
+        orig_get = store.get_doc
+        store.get_doc = lambda path: None if path == "system/queue_status" else orig_get(path)
+        self.assertTrue(proc.publish_queue_status())
+        store.get_doc = orig_get
+        qs = store.get_doc("system/queue_status")
+        self.assertEqual(qs["golden_tests"], 368)
+        self.assertEqual(qs["extra_field"], "keep")
+        self.assertEqual(qs["queued_count"], 1)
+        self.assertEqual(qs["fehler"], 1)
+        self.assertEqual(qs["failed_ids"], ["r-1"])
+        self.assertEqual(len(qs["running"]), 1)
+        self.assertEqual(qs["running"][0]["id"], "rec-1")
+        self.assertEqual(qs["running"][0]["scope"], "sales-outreach")
+
+        # Fail closed when list_col returns None or raises (never throws)
+        orig_list = store.list_col
+        store.list_col = lambda col, filt=None: None
+        self.assertFalse(proc.publish_queue_status())
+        def _boom(*_a, **_kw):
+            raise RuntimeError("transient")
+        store.list_col = _boom
+        self.assertFalse(proc.publish_queue_status())
+        store.list_col = orig_list
+        self.assertEqual(store.get_doc("system/queue_status")["fehler"], 1)
+
+        # Fault isolation: status publish failure inside step_lane never leaks resource/job locks
+        store2 = InMemoryStore()
+        with tempfile.TemporaryDirectory() as td:
+            ok_script = pathlib.Path(td) / "ok.py"
+            ok_script.write_text('#!/usr/bin/env python3\nimport json; print(json.dumps({"outcome":"GREEN","summary":"ok"}))\n')
+            ok_script.chmod(0o755)
+            proc2 = self._make_proc(store2, t0, prefixes=[td + "/"])
+            proc2.enqueue_job({
+                "idempotency_key": "j-res-safe", "lane": "fast", "priority": 1, "resource": "vm-chrome",
+                "action_class": "self_heal", "retry_mode": "safe_auto", "cmd": [str(ok_script)],
+            })
+            orig_upd = store2.update_doc
+            def _fail_qs(path, fields):
+                if path == "system/queue_status":
+                    raise RuntimeError("status write boom")
+                return orig_upd(path, fields)
+            store2.update_doc = _fail_qs
+            self.assertEqual(proc2.step_lane("fast"), "GREEN")
+            self.assertEqual(proc2._active_jobs, set())
+            self.assertEqual(proc2._active_resources, set())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -156,7 +156,7 @@ class QueueProcessor:
         self.store, self.cfg = store, (cfg or {})
         self.core_cfg = dict(self.cfg.get("core") or {})
         self.lease_ttl_s, self.heartbeat_s, self.clock = lease_ttl_s, heartbeat_s, clock
-        self._lock, self._stop_event = threading.Lock(), threading.Event()
+        self._lock, self._status_lock, self._stop_event = threading.Lock(), threading.Lock(), threading.Event()
         self._active_resources: set[str] = set()
         self._active_jobs: set[str] = set()
         self.allowed_prefixes = list(self.core_cfg.get("allowed_cmd_prefixes") or [
@@ -349,6 +349,7 @@ class QueueProcessor:
     def execute_job(self, job: dict[str, Any], lane: str) -> str:
         jid, res = str(job.get("id") or ""), str(job.get("resource") or "").strip()
         try:
+            self.publish_queue_status()
             stops = self._active_stops()
             if stops is None:
                 self.store.update_doc(f"queue/{jid}", {"status": "queued", "reason": "stopps_unreadable_fail_closed", "updated_at": self._now_iso()})
@@ -466,14 +467,43 @@ class QueueProcessor:
                 continue
             self.enqueue_job({**sp, "idempotency_key": doc_id, "run_at": self._now_iso()})
 
+    def publish_queue_status(self) -> bool:
+        """Publish live running/queued/RED snapshot to system/queue_status (merge-only, thread-safe, non-throwing)."""
+        try:
+            with self._status_lock:
+                running = self.store.list_col("queue", "status=running")
+                queued = self.store.list_col("queue", "status=queued")
+                red = self.store.list_col("queue", "status=RED")
+                if running is None or queued is None or red is None:
+                    return False
+                run_list = [{
+                    "id": str(d.get("id") or d.get("idempotency_key") or ""),
+                    "scope": str(d.get("scope") or ""), "lane": str(d.get("lane") or ""),
+                    "job_key": str(d.get("job_key") or ""),
+                    "started_at": str(d.get("started_at") or d.get("updated_at") or ""),
+                } for d in running[:20]]
+                return self.store.update_doc("system/queue_status", {
+                    "aktualisiert": self._now_iso(), "running": run_list, "queued_count": len(queued),
+                    "fehler": len(red), "failed_queue": len(red),
+                    "failed_ids": [str(d.get("id") or "") for d in red[:20]],
+                })
+        except Exception:
+            return False
+
     def step_lane(self, lane: str) -> str | None:
         job = self.claim_next(lane)
-        return self.execute_job(job, lane) if job else None
+        if not job:
+            return None
+        res = self.execute_job(job, lane)
+        self.publish_queue_status()
+        return res
 
     def run_once(self) -> dict[str, Any]:
         reaped = self.reap_expired_leases()
         self.ensure_periodic_jobs()
-        return {"reaped": reaped, "fast": self.step_lane("fast"), "slow": self.step_lane("slow")}
+        out = {"reaped": reaped, "fast": self.step_lane("fast"), "slow": self.step_lane("slow")}
+        self.publish_queue_status()
+        return out
 
     def run_daemon(self) -> int:
         signal.signal(signal.SIGTERM, lambda *_: self._stop_event.set())
@@ -495,6 +525,7 @@ class QueueProcessor:
             try:
                 self.reap_expired_leases()
                 self.ensure_periodic_jobs()
+                self.publish_queue_status()
             except Exception as e:
                 print(f"[octo-queue-worker/reaper] err: {e}", file=sys.stderr)
             self._stop_event.wait(REAPER_INTERVAL_S)
