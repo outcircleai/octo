@@ -1,5 +1,7 @@
 # Octo Architecture Patterns & Field Learnings
 
+> **Binding Constitution:** [`ARCHITECTURE.md`](ARCHITECTURE.md) is the single source of truth for Octo's 8 principles and 3 core primitives. Whenever a pattern below conflicts with `ARCHITECTURE.md`, `ARCHITECTURE.md` wins.
+
 Battle-tested patterns extracted from real production agent loops. Every pattern here comes from a concrete failure mode or architectural insight in live operation and serves as a reusable blueprint for Octo users and future `core/` helpers.
 
 ---
@@ -21,8 +23,8 @@ Battle-tested patterns extracted from real production agent loops. Every pattern
 
 - **Problem:** Periodic jobs often exit `0` while producing zero real business output (empty queues, upstream API drift, silent skips).
 - **Anti-Pattern:** Checking only `systemctl is-active`, `pgrep`, or process exit codes.
-- **Octo Pattern:** Every goal verifier (`check.py`) must read a real end-state outcome (DB rows, API state, sent count, file count) and pair it with `max_stagnant_hours` in `core/octo-queue-worker` to escalate a **🟡 Silent-Stall** card when outcomes stop moving.
-- **OSS Status:** Implemented in `core/octo-setup` (`activate-goal` lint) and `core/octo-queue-worker`.
+- **Octo Pattern:** Every goal sub-stream measures a real end-state outcome (DB rows, API state, sent count, artifact produced) inside its SLO window (`deadline_at` or `max_age_min`) and reports exactly **3 states**: `GREEN` (real outcome delivered, or before the active SLO window opens), `NEEDS_OWNER` (1-click card open), or `RED` (outcome missing inside/past the window + plain-text reason). Zero-output runs inside an active SLO window can never report `GREEN`.
+- **OSS Status:** Enforced by [`ARCHITECTURE.md`](ARCHITECTURE.md) Principle 3, `core/octo-setup` (`activate-goal` lint), and `core/octo-queue-worker`.
 
 ---
 
@@ -42,8 +44,8 @@ Battle-tested patterns extracted from real production agent loops. Every pattern
 - **Problem:** Multi-stage counters (`Stage 1/2/3`, `5/5` streaks per job bucket) quickly turn into UI theater: approving 5 trivial notifications does not prove safety for a sensitive lead reply, and one-off items never recur.
 - **Anti-Pattern:** Job-wide streak gamification, forced rule creation on one-off cards, truncated prompt files, or dual writers between browser UI and backend.
 - **Octo Pattern:**
-  - **4-step Policy Gate (`core/octo_kernel.py`):** `Emergency Stop` → `external`/`destructive` always 1-Click → `self_heal` or explicit owner-confirmed reversible rule **AUTO from click #1** → everything else 1-Click.
-  - **Opt-in reusable rules:** Save rules only for recurring categories (never one-off names/incidents) and inject the full `learned_rules.md` without truncation.
+  - **4-step Policy Gate (`core/octo_kernel.py`):** (1) `NOT-AUS` (`stopps/*`) → `DENY`; (2) `external`/`destructive` or `no_auto_retry` → **ALWAYS 1-Click**; (3) `safe_auto` AND (`self_heal` or explicit owner-confirmed reversible rule in Firestore `rules/*`) → **AUTO from click #1**; (4) everything else → **1-Click**.
+  - **Opt-in reusable rules:** Save rules only for recurring categories (never one-off names/incidents) in Firestore `rules/*` — never in local `learned_rules.json` files.
   - **Single counter owner:** Only the backend worker mutates state; the UI is strictly read-only.
 - **OSS Status:** Core gate in `core/octo_kernel.py` & `core/octo-queue-worker`.
 
@@ -75,10 +77,10 @@ Battle-tested patterns extracted from real production agent loops. Every pattern
 - **Problem:** Polling external APIs (Gmail, CRM) or streaming full Firestore collections every 2 minutes quickly triggers API quota spikes (`HTTP 403 Total Query Cost`) and millions of unnecessary DB reads per day.
 - **Anti-Pattern:** Full-collection scans or unthrottled API list calls on every fast timer tick.
 - **Octo Pattern:**
-  - Gate external API polls with a local timestamp throttle (e.g., max once per 10 minutes).
-  - Cache slowly changing reference collections locally with a short TTL (e.g., 15 minutes).
-  - Prefer targeted queries and shared caches over repeated full-collection reads.
-- **OSS Candidate:** Lightweight `cache_ttl` / `poll_throttle` helpers in `core/octo_kernel.py`.
+  - Schedule recurring external API polls and retries via `run_at` on Firestore `queue/*` docs (never via hidden local `.last` stamp or cooldown JSON files).
+  - Cache slowly changing read-only reference data in-memory with a short TTL inside the worker daemon (never as durable operational state).
+  - Prefer targeted indexed queries (e.g., priority-tiered `where status==queued && priority==p && run_at<=now`) over repeated full-collection reads.
+- **OSS Status:** Enforced by [`ARCHITECTURE.md`](ARCHITECTURE.md) Principle 1 & Primitive 1.
 
 ---
 
@@ -126,20 +128,18 @@ Battle-tested patterns extracted from real production agent loops. Every pattern
 
 ---
 
-## 12. Closed-Loop Goal Design (Produce → Verify + Proof → Bounded Self-Fix → Escalate)
+## 12. Closed-Loop Goal Design (Queue Job → Verify Outcome in SLO Window → Visible Recovery Job → Escalate)
 
-![Octo OSS Closed-Loop Goal Architecture](docs/closed-loop-goal-architecture.png)
-
-- **Problem:** Multi-agent org charts and fire-and-forget cron jobs produce silent false-greens: a worker crashes or returns stale cached data, the verifier reads yesterday's artifact and reports green, and the owner loses trust. Conversely, unbounded self-fix loops burn tokens forever without escalating.
-- **Anti-Pattern:** Relying on process exit codes alone, letting an LLM judge replace hard deterministic checks, placing quality gates only on escalation cards (blind to autonomous `done`/`idle_green` paths), or shipping new goal loops directly to production without sandbox testing.
-- **Octo Pattern:** Every Goal is designed as a single closed loop driven by `core/octo-queue-worker`:
-  1. **Produce (`work.py`):** Runs the goal's work step strictly through `octo_kernel.execute_effect` (idempotency ledger, emergency-stop gate, process-group `SIGTERM`→`SIGKILL` timeout cleanup). Never runs during a pending owner-approval card (`rc=2`).
-  2. **Deterministic Verify + Fresh Proof (`check.py`):** Inspects the **real end-state outcome** (DB rows, CAD/calculation tolerances, unit tests, API state) with a stable `outcome_sig` and freshness proof — **never** trusts `exit 0` alone.
-  3. **Optional Semantic Judge (LLM-as-a-Judge, read-only):** Only runs *after* deterministic checks pass, for subjective/visual quality (e.g., layout, copy, CAD visual inspection). Must run read-only (`--sandbox`, minimal env, zero file edits) and can trigger a bounded self-fix round, never override a failed deterministic check.
-  4. **Bounded Self-Fix (`heal.py` / Retry Cap):** On failure (`rc=1`), attempts bounded internal repair (max `2–3` iterations, never external/destructive) and immediately re-verifies.
-  5. **Honest Completion or Immediate Escalation:**
-     - **Green (`idle_green` / `done`):** Only allowed when `work_errs == 0`, verifier is clean, and outcome is not stagnant (`max_stagnant_hours`).
-     - **Escalation (`waiting_for_owner`):** Triggered immediately when `work.py` hits `max_retries` or `heal.py` fails. Stale check-only ticks and `rc=4` (`ASYNC`) runs can **never** wipe work errors or auto-resolve an open escalation. If `octo-post-card` blocks an `rc=2` card, a minimal alarm fallback ensures the owner is never left blind.
-  6. **Sandbox-Before-Live Rule:** Every new or modified closed-loop state machine (`work.py`, `check.py`, `heal.py`, `octo-queue-worker`) is verified in an isolated sandbox (mocked DB/mail/emergency-stop, zero production side effects) across failure, escalation, auto-resolve, and emergency-stop paths until 100 % green before going live.
-  7. **Irreversible Ratchet (Judge-Finding → Permanent Deterministic Assertion):** Whenever a blind review or LLM-as-a-Judge uncovers a real P0/P1 bug, never rely on fixing it once in prose — immediately codify it as a permanent deterministic unit/gate test (`0 ERRORS` required). Over time, deterministic safety ratchets strictly upward and the same defect can never regress.
-- **OSS Status:** Core loop hardened in `core/octo-queue-worker` and `core/octo-post-card` (read-only sandbox + minimal env); permanent regression suite in `tests/test_goal_loop_sandbox.py`; verifier-generated structured `proof` tracked in GitHub Issue `#21`.
+- **Problem:** Multi-agent org charts, hidden side-scripts (`heal.py`), and fire-and-forget cron jobs produce silent false-greens: a worker crashes or returns stale cached data, a verifier reports `exit 0` despite zero output, and the owner loses trust. Conversely, unbounded self-fix loops burn tokens or credits forever without escalating.
+- **Anti-Pattern:** Relying on process exit codes alone, custom `heal.py` side-controllers with hidden cooldowns, `rc=4` "running somewhere" signals, local stamp/lock JSONs, or shipping new goal loops directly to production without an end-to-end run.
+- **Octo Pattern:** Every Goal runs on the single Firestore `queue/*` + 2-lane (`fast`/`slow`) dumb processor daemon defined in [`ARCHITECTURE.md`](ARCHITECTURE.md):
+  1. **Produce (Queue Job with `run_at`, `priority`, `resource`, `lease_until`):** Runs strictly through the 4-step Policy Gate and atomic `resource` lock. Long background work (> 15 min) self-continues in 10–15 min chunks (`prio=2`) so urgent work is never starved.
+  2. **Deterministic Outcome Verification in SLO Window:** Measures the **real end-state outcome** (DB rows, API state, sent count, artifact) and reports exactly `GREEN`, `NEEDS_OWNER`, or `RED`. A missed `deadline_at` stays `RED` until delivered or owner-acked.
+  3. **Optional Semantic Judge (Read-Only):** Only runs *after* deterministic checks pass, for subjective/visual quality (e.g., layout, copy). Runs read-only (`--sandbox`, minimal env, zero file edits) and can never override a failed deterministic check.
+  4. **Visible Recovery Job (Never Hidden `heal.py` Magic):** On `RED`, a simple 1:1 recovery rule declared in goal config / job `ctx` enqueues a normal, visible queue job respecting retry class:
+     - `safe_auto`: max 2 retries per job (`attempt < 2` + `run_at` backoff).
+     - `no_auto_retry` + `in_flight` pre-commit marker (credit spend, login-lockout risk, external sends): **0 auto-retries → immediate `NEEDS_OWNER`**.
+  5. **Hybrid Read-Only Brain Oversight:** Brain monitors real outcomes (1× daily post-batch + event-triggered on hard `RED` / `prio=0`, rate-limited via `queue/brain-*` docs) and produces **1 clear decision card** without silently mutating code or queue state.
+  6. **Strict Onboarding & Sandbox-Before-Live:** Every new goal passes the 5-point Definition of Ready in `ARCHITECTURE.md` (including 1 real end-to-end run on standard queue primitives) and every core state-machine change is verified in an isolated sandbox before going live.
+  7. **Irreversible Ratchet (Review Finding → Permanent Deterministic Test):** Whenever a blind review uncovers a real P0/P1 bug, immediately codify it as a permanent deterministic unit/gate test so the defect can never regress.
+- **OSS Status:** Binding rules in [`ARCHITECTURE.md`](ARCHITECTURE.md); permanent regression suites in `tests/`.

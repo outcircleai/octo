@@ -3,7 +3,7 @@
 **Octo** is a lightweight, harness-agnostic control board for solo founders and small teams running autonomous AI agents on a Linux VM.
 
 - **1-Click Action Board (`board/`):** Mobile-friendly web UI (`board/static/board.html`, Cloud Run + Firestore + Google OAuth) with **1. Actions**, **2. Business (Goals)**, **3. Live Brain Chat**, and **4. Radar**.
-- **Work-Driven Goals & Rule-Based Autonomy:** Clear 4-step Policy Gate (`NOT-AUS` → `external`/`destructive` always **1-Click** → `self_heal` or explicit owner-confirmed reversible rules **AUTO from click #1** → everything else **1-Click**). No artificial 5/5 stage-counter theater.
+- **Work-Driven Goals & Rule-Based Autonomy:** Clear 4-step Policy Gate (`NOT-AUS` → `external`/`destructive` or `no_auto_retry` always **1-Click** → `safe_auto` AND (`self_heal` or explicit owner-confirmed reversible rules in Firestore `rules/*`) **AUTO from click #1** → everything else **1-Click**). No artificial 5/5 stage-counter theater. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the binding 8 Principles and 3 Core Primitives.
 - **2-Stage Card Quality Gate (`core/octo-post-card`):** Deterministic hard-check + AI self-review (`PASS / REWRITE / BLOCK`) before any card reaches your screen.
 - **Agentic Goal Wizard:** Click `🎯 + Neues Goal starten` in the board chat (or run `octo-setup add-goal`) to create work-driven goals without manual cron setup.
 - **Opt-In App Modules (`modules/`):** Core stays minimal by default (`enabled_modules: []`). Optional apps like **`modules/meeting/`** (Live Meeting Companion with 3-slide animated Mermaid deck & voice co-pilot) are enabled only when listed in `enabled_modules`.
@@ -18,9 +18,10 @@ octo/
 ├── modules/    # Optional opt-in Octo apps (e.g. modules/meeting/ — off by default)
 ├── config/     # Minimal neutral instance config template (octo.example.json)
 ├── tests/      # OSS cleanliness & anti-leak tests (test_oss_clean.py)
-├── .githooks/  # Pre-commit & pre-push neutrality guards
-├── PATTERNS.md # Battle-tested agent architecture patterns & field learnings
-└── LICENSE     # MIT
+├── .githooks/      # Pre-commit & pre-push neutrality guards
+├── ARCHITECTURE.md # Binding 8 Principles & 3 Core Primitives (single source of truth)
+├── PATTERNS.md     # Battle-tested agent architecture patterns & field learnings
+└── LICENSE         # MIT
 ```
 
 ## 5-Minute Quickstart (Fresh Linux VM + Empty GCP Project)
@@ -55,7 +56,7 @@ git config core.hooksPath .githooks
 ### 4. Start the local daemons
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now octo-chat-daemon.service octo-queue-worker.timer
+systemctl --user enable --now octo-chat-daemon.service octo-queue-worker.service
 ```
 
 ### 5. Verify & create your first Goal
@@ -77,12 +78,12 @@ octo-setup update
 
 Use `--no-deploy` to update only local CLI/daemons without redeploying Cloud Run, or `--instance <name>` if you manage multiple configs.
 
-## Design Principle: Monitor Results, Not Workers (Anti-Exit-0-Lie)
+## Design Principle: Measure Outcome in SLO Window (Anti-Exit-0-Lie)
 
-Long-running agent loops fail silently when monitoring checks *whether a worker ran* (`exit 0`) instead of *whether real output moved*. Octo enforces this in two ways:
+Long-running agent loops fail silently when monitoring checks *whether a worker ran* (`exit 0`) instead of *whether real output moved*. Octo enforces this via [`ARCHITECTURE.md`](ARCHITECTURE.md):
 
-1. **Activation Lint (`octo-setup activate-goal`):** Refuses `check.py` verifiers that only check `systemctl is-active` / `pgrep` without reading a real end-state outcome (DB, API, file count, HTTP status).
-2. **Engine Stall-Guard (`max_stagnant_hours` in `core/octo-queue-worker`):** Set `"max_stagnant_hours": 24` on throughput goals in Firestore `queue/goal-*`. If the verifier keeps returning `rc=3` ("healthy") while the outcome summary stays unchanged past the threshold, Octo automatically escalates a **🟡 Silent-Stall** card to **1. Actions**.
+1. **3-State SLO Outcomes:** Every goal sub-stream in `goals/*` reports strictly `GREEN` (real outcome delivered in the current cycle, or before the active SLO window opens), `NEEDS_OWNER` (1-click card open), or `RED` (outcome missing inside/past the SLO window + plain-text reason). Zero-output runs inside an active SLO window never report `GREEN`.
+2. **Activation Lint (`octo-setup activate-goal`) & Onboarding DoR:** Refuses verifiers that only check `systemctl is-active` / `pgrep`, and requires 1 real end-to-end run on standard `queue/*` primitives before activation.
 
 ## Neutrality & Private Extensions
 
