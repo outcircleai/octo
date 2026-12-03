@@ -210,6 +210,12 @@ class QueueProcessor:
         }
         for k, v in defaults.items():
             card.setdefault(k, v)
+        existing = self.store.get_doc(f"meldungen/{cid}")
+        if isinstance(existing, dict) and (
+            existing.get("status") == "offen"
+            or (card.get("queue_job_id") == "" and str(existing.get("erstellt") or "")[:10] == self._now_iso()[:10])
+        ):
+            return
         self.store.post_card(cid, card, allow_alarm=True)
         deadline_at = parse_iso(job.get("deadline_at"))
         if deadline_at:
@@ -392,7 +398,8 @@ class QueueProcessor:
                         self.enqueue_job({**fup, "owner_approved": False, "scope": str(fup.get("scope") or scope)}, overwrite=False)
             if outcome == "NEEDS_OWNER":
                 self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": summary, "in_flight": False, "updated_at": self._now_iso()})
-                self._post_needs_owner(job, summary, parsed.get("card") if isinstance(parsed.get("card"), dict) else None)
+                if parsed.get("post_card", True):
+                    self._post_needs_owner(job, summary, parsed.get("card") if isinstance(parsed.get("card"), dict) else None)
                 return "NEEDS_OWNER"
             if outcome == "RED":
                 self.store.update_doc(f"queue/{jid}", {"status": "RED", "summary": summary, "in_flight": False, "updated_at": self._now_iso()})

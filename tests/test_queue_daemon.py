@@ -438,6 +438,21 @@ class TestQueueDaemonPhase1(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.qw.apply_card_outcome(bad_store, {"id": "c-fail"}, "approve")
 
+        # 7) NEEDS_OWNER with post_card=False updates queue status without spamming duplicate qcard-*
+        store4 = InMemoryStore()
+        with tempfile.TemporaryDirectory() as td4:
+            no_card_script = pathlib.Path(td4) / "no_card.py"
+            no_card_script.write_text('#!/usr/bin/env python3\nimport json; print(json.dumps({"outcome":"NEEDS_OWNER","post_card":False,"summary":"cards already on board"}))\n')
+            no_card_script.chmod(0o755)
+            proc4 = self._make_proc(store4, t0, prefixes=[td4 + "/"])
+            proc4.enqueue_job({
+                "idempotency_key": "j-no-dup-card", "lane": "fast", "priority": 1, "scope": "mail-triage",
+                "action_class": "self_heal", "retry_mode": "safe_auto", "cmd": [str(no_card_script)],
+            })
+            self.assertEqual(proc4.step_lane("fast"), "NEEDS_OWNER")
+            self.assertEqual(store4.get_doc("queue/j-no-dup-card")["status"], "NEEDS_OWNER")
+            self.assertNotIn("qcard-j-no-dup-card", store4.cards)
+
 
 if __name__ == "__main__":
     unittest.main()
