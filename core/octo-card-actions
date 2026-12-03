@@ -860,7 +860,7 @@ def process_other_card(m: dict) -> str:
         and (arm in ("marketing", "content") or "linkedin" in thema.lower())
     )
     if (m.get("quelle") == "marketing-draft" or is_mkt_chat) and ergebnis.lower() in ("done", "ja", "approve"):
-        pq_dir = OCTO_HOME / "goals/content/publish_queue"
+        pq_dir = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("publish_queue_dir") or (OCTO_HOME / "goals/content/publish_queue"))))
         pq_dir.mkdir(parents=True, exist_ok=True)
         final_post = (m.get("text_neu") or (m.get("karte") or {}).get("draft") or (m.get("karte") or {}).get("text") or "").strip()
         if final_post:
