@@ -3,56 +3,204 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Octo — Architektur &amp; Funktionsweise</title>
+<title>Octo — Architektur &amp; Funktionsweise (v3)</title>
 <style>
-  :root{--bg:#f5f4f0;--card:#fff;--ink:#111;--muted:#52525b;--line:#d4d4d8;--green:#15803d;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
-  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,-apple-system,sans-serif;padding:24px 16px}
-  .wrap{max-width:860px;margin:0 auto;display:grid;gap:16px}
+  :root{
+    --bg:#f5f4f0;--card:#fff;--ink:#111;--muted:#52525b;--line:#d4d4d8;
+    --green:#15803d;--green-bg:#dcfce7;--amber:#b45309;--amber-bg:#fef3c7;
+    --red:#b91c1c;--red-bg:#fee2e2;--blue:#1d4ed8;--blue-bg:#dbeafe;
+    --mono:ui-monospace,SFMono-Regular,Menlo,monospace
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,-apple-system,sans-serif;padding:24px 16px 48px}
+  .wrap{max-width:940px;margin:0 auto;display:grid;gap:16px}
+  .top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
   .card{background:var(--card);border:2px solid var(--ink);padding:18px 20px}
-  h1,h2{margin:0 0 8px;letter-spacing:-.02em}
-  h1{font-size:24px} h2{font-size:17px}
+  h1,h2,h3{margin:0 0 8px;letter-spacing:-.02em}
+  h1{font-size:24px} h2{font-size:17px} h3{font-size:14px}
+  p{margin:0 0 10px} p:last-child{margin-bottom:0}
   .muted{color:var(--muted);font-size:13.5px}
-  code{font-family:var(--mono);font-size:12.5px;background:var(--bg);padding:1px 5px;border:1px solid var(--line)}
+  code{font-family:var(--mono);font-size:12px;background:var(--bg);padding:1px 5px;border:1px solid var(--line)}
   table{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:8px}
-  th,td{text-align:left;padding:8px 6px;border-top:1px solid var(--line)}
-  th{font-family:var(--mono);font-size:11.5px;color:var(--muted);text-transform:uppercase}
+  th,td{text-align:left;padding:8px 8px;border-top:1px solid var(--line);vertical-align:top}
+  th{font-family:var(--mono);font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.03em}
   a.btn{display:inline-block;border:2px solid var(--ink);padding:6px 12px;text-decoration:none;color:var(--ink);font-weight:700;font-size:13px;background:var(--card)}
+  .badge{display:inline-block;font-family:var(--mono);font-size:11px;font-weight:700;padding:2px 6px;border:1px solid var(--ink);vertical-align:middle}
+  .b-green{background:var(--green-bg);color:var(--green);border-color:var(--green)}
+  .b-amber{background:var(--amber-bg);color:var(--amber);border-color:var(--amber)}
+  .b-red{background:var(--red-bg);color:var(--red);border-color:var(--red)}
+  .b-blue{background:var(--blue-bg);color:var(--blue);border-color:var(--blue)}
+  .grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;margin-top:10px}
+  .box{border:1.5px solid var(--ink);padding:12px 14px;background:var(--bg)}
+  .steps{list-style:none;padding:0;margin:10px 0 0;display:grid;gap:8px}
+  .steps li{border:1.5px solid var(--ink);padding:10px 12px;background:var(--bg);font-size:13.5px}
+  .svg-wrap{width:100%;overflow-x:auto;margin-top:10px;border:1.5px solid var(--line);background:#fafaf8;padding:12px}
+  svg{display:block;max-width:100%;height:auto;margin:0 auto}
+  ul.tight{margin:8px 0 0;padding-left:18px;font-size:13.5px}
+  ul.tight li{margin-bottom:5px}
+  @media (max-width:640px){
+    body{padding:14px 10px 32px}
+    .card{padding:14px}
+    th,td{padding:6px 4px;font-size:12.5px}
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-    <h1>📐 Octo — Architektur &amp; Funktionsweise</h1>
+  <div class="top">
+    <div>
+      <h1>📐 Octo v3 — Architektur &amp; Funktionsweise</h1>
+      <div class="muted">Single-Queue Goal Engine · 2-Lane Daemon · 4-Stufen-Policy-Gate · Hybrid Read-Only Brain</div>
+    </div>
     <a class="btn" href="/">← Zurück zum Board</a>
   </div>
 
   <div class="card">
-    <h2>1. Ein einziges Modell: Goals → Earned Autonomy</h2>
-    <p class="muted">Octo simuliert keine fiktiven Abteilungen. Jede Aufgabe ist ein <b>Goal</b> mit objektivem Verifier (<code>check.py</code>), klaren Sicherheitsgrenzen und einer sichtbaren Live-Timeline.</p>
-    <ul>
-      <li><b>Human-in-the-Loop (Stufe 1–2):</b> Der Agent bereitet vor und legt nach Prüfung durch das Card-Gate eine 1-Klick-Karte auf <b>1. AKTIONEN</b>.</li>
-      <li><b>On-the-Loop / Autopilot (Stufe 3):</b> Nur reversible, harmlose Routinen dürfen nach <b>5/5</b> sauberen Durchläufen Autopilot verdienen. Bei einem Fehler fällt der Job sofort zurück auf 1-Klick.</li>
-      <li><b>Harte Grenzen:</b> Externes Senden, Geldüberweisungen und Löschen bleiben dauerhaft 1-Klick (<code>max_stage = 2</code>) und lassen sich jederzeit per <b>NOT-AUS</b> (<code>stopps/</code>) blockieren.</li>
-    </ul>
+    <h2>1. Systembild auf einen Blick</h2>
+    <p class="muted">Octo simuliert keine Abteilungsrollen und versteckt keinen Zustand in lokalen Lock- oder Stamp-Dateien. Alle Arbeitseinheiten laufen sichtbar durch genau <b>eine Firestore-Queue</b> (<code>queue/*</code>), getrennt von Goal-Konfigurationen (<code>goals/*</code>).</p>
+    <div class="svg-wrap" role="img" aria-label="Octo v3 Systemarchitektur">
+      <svg viewBox="0 0 860 390" width="860" height="390" xmlns="http://www.w3.org/2000/svg" font-family="system-ui,-apple-system,sans-serif">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,1 L10,5 L0,9 z" fill="#111"/>
+          </marker>
+        </defs>
+
+        <!-- Layer 1: Firestore Single Source of Truth -->
+        <rect x="20" y="14" width="820" height="84" fill="#fff" stroke="#111" stroke-width="2"/>
+        <text x="36" y="36" font-size="13" font-weight="700" fill="#111">FIRESTORE — SINGLE SOURCE OF TRUTH</text>
+        <rect x="36" y="48" width="300" height="38" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.5"/>
+        <text x="46" y="64" font-size="11.5" font-weight="700" fill="#1d4ed8" font-family="ui-monospace,monospace">queue/*</text>
+        <text x="46" y="79" font-size="10" fill="#111">idempotency_key · lane · prio · run_at · lease_until</text>
+
+        <rect x="348" y="48" width="148" height="38" fill="#f5f4f0" stroke="#111" stroke-width="1.5"/>
+        <text x="358" y="64" font-size="11.5" font-weight="700" fill="#111" font-family="ui-monospace,monospace">goals/*</text>
+        <text x="358" y="79" font-size="10" fill="#52525b">SLO-Fenster · Entrypoint</text>
+
+        <rect x="508" y="48" width="152" height="38" fill="#fee2e2" stroke="#b91c1c" stroke-width="1.5"/>
+        <text x="518" y="64" font-size="11.5" font-weight="700" fill="#b91c1c" font-family="ui-monospace,monospace">stopps/* (NOT-AUS)</text>
+        <text x="518" y="79" font-size="10" fill="#111">Stoppt alle Lanes sofort</text>
+
+        <rect x="672" y="48" width="152" height="38" fill="#dcfce7" stroke="#15803d" stroke-width="1.5"/>
+        <text x="682" y="64" font-size="11.5" font-weight="700" fill="#15803d" font-family="ui-monospace,monospace">rules/* &amp; cards</text>
+        <text x="682" y="79" font-size="10" fill="#111">Owner-Regeln · 1-Klick</text>
+
+        <!-- Arrows down -->
+        <line x1="210" y1="98" x2="210" y2="136" stroke="#111" stroke-width="2" marker-end="url(#arr)"/>
+        <line x1="650" y1="98" x2="650" y2="136" stroke="#111" stroke-width="2" marker-end="url(#arr)"/>
+
+        <!-- Layer 2 Left: Dumb Queue Processor Daemon -->
+        <rect x="20" y="138" width="440" height="126" fill="#fff" stroke="#111" stroke-width="2"/>
+        <text x="36" y="160" font-size="13" font-weight="700" fill="#111">DUMB QUEUE PROCESSOR (octo-queue-worker)</text>
+        <text x="36" y="177" font-size="11" fill="#52525b">Kontinuierlicher Type=simple Daemon · 0 Business-Logik im Worker</text>
+
+        <rect x="36" y="188" width="196" height="32" fill="#dcfce7" stroke="#15803d" stroke-width="1.5"/>
+        <text x="46" y="208" font-size="11.5" font-weight="700" fill="#15803d">Lane fast (&lt; 90s · Karten)</text>
+
+        <rect x="246" y="188" width="198" height="32" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+        <text x="256" y="208" font-size="11.5" font-weight="700" fill="#b45309">Lane slow (1 Slot · Chunks)</text>
+
+        <text x="36" y="238" font-size="11" fill="#111">• Priority Claim (p=0 → 1 → 2) + atomarer resource-Lock</text>
+        <text x="36" y="254" font-size="11" fill="#111">• 60s Lease-Heartbeat + Reaper + 4-Stufen-Policy-Gate</text>
+
+        <!-- Layer 2 Right: Web-Board & Chat -->
+        <rect x="486" y="138" width="354" height="126" fill="#fff" stroke="#111" stroke-width="2"/>
+        <text x="502" y="160" font-size="13" font-weight="700" fill="#111">WEB-BOARD (Cloud Run) &amp; LIVE-CHAT</text>
+        <text x="502" y="177" font-size="11" fill="#52525b">Google-Login · 1-Klick-Entscheidungen · NOT-AUS</text>
+        <text x="502" y="200" font-size="11.5" fill="#111">1. AKTIONEN — approve / reject / revise</text>
+        <text x="502" y="218" font-size="11.5" fill="#111">2. GOALS — Live-Status aus goals/* + queue/*</text>
+        <text x="502" y="236" font-size="11.5" fill="#111">3. CHAT — Echtzeit-Brain + 4-Fragen-Goal-Wizard</text>
+        <text x="502" y="254" font-size="11.5" fill="#111">4. RADAR — Kennzahlen, Verlauf &amp; System</text>
+
+        <!-- Arrows down from worker -->
+        <line x1="150" y1="264" x2="150" y2="298" stroke="#111" stroke-width="2" marker-end="url(#arr)"/>
+        <line x1="430" y1="264" x2="430" y2="298" stroke="#111" stroke-width="2" marker-end="url(#arr)"/>
+
+        <!-- Layer 3: Goals, Brain Oversight, External Monitoring -->
+        <rect x="20" y="300" width="270" height="76" fill="#f5f4f0" stroke="#111" stroke-width="2"/>
+        <text x="34" y="321" font-size="12.5" font-weight="700" fill="#111">GOALS (goals/&lt;name&gt;/job.py)</text>
+        <text x="34" y="339" font-size="11" fill="#111">3-State SLO: GREEN · NEEDS_OWNER · RED</text>
+        <text x="34" y="356" font-size="11" fill="#52525b">Self-Heal nur als sichtbarer Queue-Job</text>
+
+        <rect x="306" y="300" width="268" height="76" fill="#f5f4f0" stroke="#111" stroke-width="2"/>
+        <text x="320" y="321" font-size="12.5" font-weight="700" fill="#111">BRAIN OVERSIGHT (Read-Only)</text>
+        <text x="320" y="339" font-size="11" fill="#111">1× Post-Batch + Event bei hartem RED</text>
+        <text x="320" y="356" font-size="11" fill="#52525b">queue/brain-* → 1 Entscheidungskarte</text>
+
+        <rect x="590" y="300" width="250" height="76" fill="#fff" stroke="#111" stroke-width="2" stroke-dasharray="5,3"/>
+        <text x="604" y="321" font-size="12.5" font-weight="700" fill="#111">EXTERNE SYSTEMGRENZE</text>
+        <text x="604" y="339" font-size="11" fill="#111">Echtzeit-Uptime im Cloud-Monitoring</text>
+        <text x="604" y="356" font-size="10.5" fill="#52525b">Direkter Push + opt. prio=0 Diagnose</text>
+      </svg>
+    </div>
   </div>
 
   <div class="card">
-    <h2>2. Kern-Komponenten (Open-Source Core)</h2>
+    <h2>2. Die 4-Stufen-Policy-Gate &amp; Retry-Sicherheit</h2>
+    <p class="muted">Jeder geclaimte Job durchläuft vor der Ausführung das zentrale Policy-Gate in <code>core/octo_kernel.py</code> — ohne Ausnahmen.</p>
+    <ol class="steps">
+      <li><span class="badge b-red">STUFE 1 · DENY</span> <b>Globaler NOT-AUS</b> (<code>stopps/*</code> aktiv) → sofortiger Abbruch auf beiden Lanes.</li>
+      <li><span class="badge b-amber">STUFE 2 · 1-KLICK</span> <b>External, Destructive oder <code>no_auto_retry</code></b> (Senden, Posten, Zahlen, Löschen, Credit-Verbrauch, Portal-Login) → <b>IMMER 1-Klick-Karte</b>. Vor Ausführung wird <code>in_flight=true</code> gesetzt; bei Absturz erfolgt <b>0× Auto-Retry</b>, sondern sofort <code>NEEDS_OWNER</code>.</li>
+      <li><span class="badge b-green">STUFE 3 · AUTO</span> <b><code>safe_auto</code></b> (idempotente Reads, Drafts, Checks) UND (<code>self_heal</code> oder Owner-bestätigte reversible Regel in Firestore <code>rules/*</code>) → <b>AUTO</b> (max. 2 Retries pro Job via <code>run_at</code>-Backoff).</li>
+      <li><span class="badge b-blue">STUFE 4 · 1-KLICK</span> <b>Alles andere</b> → sichere 1-Klick-Freigabekarte auf <b>1. AKTIONEN</b>.</li>
+    </ol>
+    <div class="grid-2">
+      <div class="box">
+        <h3>3-State SLO-Messung (kein Theater)</h3>
+        <ul class="tight">
+          <li><span class="badge b-green">GREEN</span> Echtes Ergebnis im aktuellen Zyklus geliefert (oder SLO-Fenster noch nicht offen).</li>
+          <li><span class="badge b-amber">NEEDS_OWNER</span> 1-Klick-Entscheidungskarte offen oder <code>in_flight</code>-Klärung nötig.</li>
+          <li><span class="badge b-red">RED</span> Ergebnis fehlt im/nach dem SLO-Fenster + Klartext-Grund. Bleibt <code>RED</code> bis geliefert oder bestätigt.</li>
+        </ul>
+      </div>
+      <div class="box">
+        <h3>Sichtbare 3 Karten-Ergebnisse</h3>
+        <ul class="tight">
+          <li><b>Approve:</b> Stellt Folge-Job in <code>queue/*</code> ein (optional mit exaktem <code>run_at</code>).</li>
+          <li><b>Reject:</b> Schließt sauber als erledigt ab — kein erneutes Nachfragen.</li>
+          <li><b>Revise:</b> Stellt Draft-Job mit Owner-Feedback in <code>ctx</code> erneut ein.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>3. Die 8 verbindlichen Architektur-Prinzipien</h2>
     <table>
-      <thead><tr><th>Komponente</th><th>Pfad</th><th>Aufgabe</th></tr></thead>
+      <thead><tr><th>#</th><th>Prinzip</th><th>Verbindliche Regel</th></tr></thead>
       <tbody>
-        <tr><td><b>Web-Board &amp; API</b></td><td><code>board/app.py</code>, <code>board/static/board.html</code></td><td>Cloud-Run-Oberfläche mit Google-Login, 1-Klick-Karten, Live-Chat &amp; Not-Aus</td></tr>
-        <tr><td><b>Brain-Chat Daemon</b></td><td><code>core/octo-chat-daemon</code></td><td>Echtzeit-Firestore-Listener für Live-Chat &amp; geführten 4-Fragen-Goal-Wizard</td></tr>
-        <tr><td><b>Queue &amp; Goal Worker</b></td><td><code>core/octo-queue-worker</code></td><td>Verarbeitet 1-Klick-Entscheidungen, Goal-Loops, Earned Autonomy &amp; Dead-Man's Switch</td></tr>
-        <tr><td><b>Card Quality Gate</b></td><td><code>core/octo-post-card</code></td><td>2-Stufen-Filter (<code>PASS / REWRITE / BLOCK</code>) vor jeder neuen Board-Karte</td></tr>
-        <tr><td><b>Setup &amp; Schedule</b></td><td><code>core/octo-setup</code>, <code>core/octo-schedule-view</code></td><td>Geführter Instanz-/Goal-Installer &amp; Live-Status-Sync nach <code>system/zeitplan</code></td></tr>
+        <tr><td><b>1</b></td><td><b>One Queue + Deterministic IDs</b></td><td>Jede Arbeitseinheit ist ein sichtbares Dokument in <code>queue/*</code> mit deterministischem <code>idempotency_key</code>. Keine lokalen <code>.last</code>-Stamps, Lockfiles oder versteckten Cooldown-JSONs.</td></tr>
+        <tr><td><b>2</b></td><td><b>Dumb 2-Lane Daemon + Reaper</b></td><td>Ein kontinuierlicher <code>Type=simple</code> Daemon (<code>fast</code> &lt; 90s ‖ <code>slow</code> 1 Slot, 10–15m Chunks), atomarer <code>resource</code>-Lock, 60s-Heartbeat und Lease-Reaper.</td></tr>
+        <tr><td><b>3</b></td><td><b>Outcome im SLO-Fenster</b></td><td>Jeder Goal-Sub-Stream meldet exakt <code>GREEN</code>, <code>NEEDS_OWNER</code> oder <code>RED</code>. Kein stilles <code>rc=0</code> bei 0 Output.</td></tr>
+        <tr><td><b>4</b></td><td><b>Self-Heal = Queue-Job</b></td><td>Kein verstecktes <code>heal.py</code>. Bei <code>RED</code> wird eine explizite Recovery-Regel als normaler, sichtbarer Queue-Job gemäß Retry-Klasse eingereiht.</td></tr>
+        <tr><td><b>5</b></td><td><b>Hybrid Read-Only Brain</b></td><td>Kein stündliches LLM-Polling. Brain läuft 1× täglich Post-Batch + event-getriggert bei hartem <code>RED</code>/<code>prio=0</code>, rein lesend → 1 Entscheidungskarte.</td></tr>
+        <tr><td><b>6</b></td><td><b>Delete Beats Add</b></td><td>Root Cause vereinfachen/löschen statt neue Flag-Layer. Echtzeit-Uptime gehört in natives Cloud-Monitoring, nicht in die VM-Queue.</td></tr>
+        <tr><td><b>7</b></td><td><b>Safety &amp; Idempotenz</b></td><td><code>NOT-AUS</code>, 4-Stufen-Policy-Gate, <code>in_flight</code>-Schutz und Crash-Sicherheit ohne doppelte Nebenwirkungen gelten bedingungslos.</td></tr>
+        <tr><td><b>8</b></td><td><b>Goal Onboarding (DoR)</b></td><td>Kein Goal geht live ohne: (1) objektives <code>GREEN</code> + SLO, (2) getestete Credentials, (3) Input-Quelle, (4) Auto- vs. 1-Klick-Grenze, (5) 1 realer E2E-Lauf.</td></tr>
       </tbody>
     </table>
   </div>
 
   <div class="card">
-    <h2>3. Saubere Trennung: Core vs. Private Instanz</h2>
-    <p class="muted">Das öffentliche Repo enthält ausschließlich den neutralen Core. Alle eigenen Daten, Goals, Persona, gelernten Regeln und optionalen <code>private_hooks</code> liegen außerhalb des Repos in <code>~/.config/octo/&lt;instance&gt;.json</code> und <code>~/.local/share/octo/workspace</code>.</p>
+    <h2>4. Kern-Komponenten (Open-Source Core)</h2>
+    <table>
+      <thead><tr><th>Komponente</th><th>Pfad</th><th>Aufgabe</th></tr></thead>
+      <tbody>
+        <tr><td><b>Web-Board &amp; API</b></td><td><code>board/app.py</code>, <code>board/static/board.html</code></td><td>Cloud-Run-Oberfläche mit Google-Login, 1-Klick-Karten, Goals-Status, Live-Chat &amp; NOT-AUS</td></tr>
+        <tr><td><b>Queue Processor Daemon</b></td><td><code>core/octo-queue-worker</code></td><td>2-Lane-Daemon (<code>fast</code>/<code>slow</code>), Priority-Claim, atomarer <code>resource</code>-Lock, 60s-Heartbeat &amp; Reaper</td></tr>
+        <tr><td><b>Policy &amp; SLO Kernel</b></td><td><code>core/octo_kernel.py</code></td><td>4-Stufen-Policy-Gate, Retry-Klassen (<code>safe_auto</code> / <code>no_auto_retry</code>), 3-State-SLO-Kontrakt</td></tr>
+        <tr><td><b>Brain Oversight</b></td><td><code>core/octo-brain-oversight</code></td><td>Read-Only-Diagnose (1× Post-Batch + Event bei <code>RED</code>) mit Rate-Limit direkt über <code>queue/brain-*</code></td></tr>
+        <tr><td><b>Brain-Chat Daemon</b></td><td><code>core/octo-chat-daemon</code></td><td>Echtzeit-Firestore-Listener für Live-Chat, Karten-Lernregeln &amp; 4-Fragen-Goal-Wizard</td></tr>
+        <tr><td><b>Card Gate &amp; Actions</b></td><td><code>core/octo-post-card</code>, <code>core/octo-card-actions</code></td><td>Qualitäts-Gate vor neuen Board-Karten &amp; Ausführung von <code>approve</code>/<code>reject</code>/<code>revise</code></td></tr>
+        <tr><td><b>Status-Sync &amp; Setup</b></td><td><code>core/octo-schedule-view</code>, <code>core/octo-setup</code></td><td>v3 Live-Status-Sync aus <code>goals/*</code> + <code>queue/*</code> nach <code>system/zeitplan</code> &amp; Goal-Installer</td></tr>
+        <tr><td><b>Verifikation &amp; Guard</b></td><td><code>core/octo-verify</code>, <code>core/octo-guard</code></td><td>Mechanische Test-Suite &amp; OSS-Leak-Schutz vor jedem Commit/Push</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>5. Saubere Trennung: Open-Source Core vs. Private Instanz</h2>
+    <p class="muted">Das öffentliche Core-Repo ist zu 100 % firmenneutral und wird vor jedem Push durch <code>octo-guard</code> geprüft. Alle privaten Goals (<code>goals/&lt;goal&gt;/job.py</code>), Persona, Credentials und optionalen <code>private_hooks</code> liegen strikt getrennt in der privaten Instanz; <code>~/.config/octo/&lt;instance&gt;.json</code> dient ausschließlich als lokale Area-Map, während der gesamte operative Zustand in Firestore lebt.</p>
   </div>
 </div>
 </body>
