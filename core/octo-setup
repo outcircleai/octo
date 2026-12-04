@@ -823,6 +823,7 @@ def cmd_enable_app(args) -> int:
     if not dry:
         sync_apps_status(cfg_path)
     print(f"✓ App '{app_id}' is ready.")
+    print(json.dumps({"outcome": "GREEN", "summary": f"app_enabled:{app_id}"}, ensure_ascii=False))
     return 0
 
 
@@ -861,6 +862,7 @@ def cmd_disable_app(args) -> int:
     if not dry:
         sync_apps_status(cfg_path)
     print(f"✓ App '{app_id}' disabled.")
+    print(json.dumps({"outcome": "GREEN", "summary": f"app_disabled:{app_id}"}, ensure_ascii=False))
     return 0
 
 

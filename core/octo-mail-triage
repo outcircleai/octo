@@ -176,7 +176,7 @@ def collect_active_board_mail_ids(store_bin: str) -> set[str]:
     Fail-closed on `meldungen` store errors so a transient Firestore outage never spawns duplicate cards.
     """
     active: set[str] = set()
-    for col, status_ok in (("meldungen", "offen"), ("queue", "scheduled")):
+    for col, status_ok in (("meldungen", "offen"), ("queue", "queued"), ("queue", "scheduled")):
         r = subprocess.run([store_bin, "list", col, f"status={status_ok}"], capture_output=True, text=True, timeout=15, check=False)
         if r.returncode != 0:
             if col == "meldungen":

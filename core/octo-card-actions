@@ -820,6 +820,17 @@ _SAFE_QID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
 _ACK_CHOICES = {"quittieren", "ok", "erledigt", "done", "archivieren", "dismiss", "verwerfen"}
 
 
+def _parse_iso_dt(val: str) -> datetime | None:
+    s = (val or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 def acknowledge_queue_failures(m: dict, ergebnis: str) -> str | None:
     """When an incident/alert card is acknowledged, transition linked RED/failed queue/* docs to acknowledged."""
     if (ergebnis or "").strip().lower() not in _ACK_CHOICES:
@@ -833,6 +844,7 @@ def acknowledge_queue_failures(m: dict, ergebnis: str) -> str | None:
     qids = [q for q in dict.fromkeys(raw_ids) if q and ".." not in q and _SAFE_QID_RE.match(q)]
     if not qids:
         return None
+    card_created_dt = _parse_iso_dt(str(m.get("erstellt") or ""))
     acked: list[str] = []
     ts = now_iso()
     for qid in qids:
@@ -845,7 +857,12 @@ def acknowledge_queue_failures(m: dict, ergebnis: str) -> str | None:
             continue
         if not isinstance(qdoc, dict):
             continue
-        if str(qdoc.get("status") or "") not in ("RED", "failed"):
+        q_started_dt = _parse_iso_dt(str(qdoc.get("started_at") or ""))
+        if card_created_dt is not None and q_started_dt is not None and q_started_dt > card_created_dt:
+            continue
+        st = str(qdoc.get("status") or "")
+        is_brain_needs_owner = st == "NEEDS_OWNER" and str(qdoc.get("type") or "") == "brain_oversight"
+        if st not in ("RED", "failed") and not is_brain_needs_owner:
             continue
         rc_u, _, _ = tafel("update", f"queue/{qid}", json.dumps({
             "status": "acknowledged",
@@ -868,6 +885,8 @@ def process_other_card(m: dict) -> str:
 
     if m.get("queue_job_id"):
         qjid = str(m["queue_job_id"]).strip()
+        if not _SAFE_QID_RE.match(qjid) or ".." in qjid:
+            raise RuntimeError(f"invalid queue_job_id: {qjid[:60]}")
         rc_q, out_q, err_q = tafel("get", f"queue/{qjid}")
         if rc_q != 0 or not out_q.strip():
             raise RuntimeError(f"tafel get queue/{qjid} failed (rc={rc_q}): {err_q[:120]}")

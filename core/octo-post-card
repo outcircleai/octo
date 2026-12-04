@@ -387,8 +387,8 @@ def critic_review(
         }
 
 
-def _find_open_thread_duplicate(cid: str, thread_id: str) -> str | None:
-    """Return existing open card id if another open card already carries the same thread_id (fail-open)."""
+def _find_open_thread_duplicate(cid: str, thread_id: str) -> dict | None:
+    """Return existing open card doc if another open card already carries the same thread_id (fail-open)."""
     tid = (thread_id or "").strip()
     if not tid:
         return None
@@ -417,8 +417,65 @@ def _find_open_thread_duplicate(cid: str, thread_id: str) -> str | None:
         karte = doc.get("karte") if isinstance(doc.get("karte"), dict) else {}
         other_tid = str(doc.get("thread_id") or karte.get("thread_id") or "").strip()
         if other_tid == tid:
-            return other_id
+            return doc
     return None
+
+
+_SAFE_DOC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
+
+
+def _merge_thread_followup(existing: dict, cid: str, incoming: dict) -> tuple[bool, dict]:
+    """Merge a follow-up message in the same thread into an existing open card.
+    Returns (changed, merged_doc). If already covered and no new text, returns (False, existing).
+    """
+    dup_id = str(existing.get("id") or "").strip()
+    existing_ids: list[str] = []
+    if dup_id.startswith("mail-train-"):
+        existing_ids.append(dup_id.removeprefix("mail-train-"))
+    if existing.get("msg_id"):
+        existing_ids.append(str(existing["msg_id"]).strip())
+    for extra in (existing.get("covered_message_ids") or []):
+        if isinstance(extra, str) and extra.strip():
+            existing_ids.append(extra.strip())
+
+    inc_ids: list[str] = []
+    if cid.startswith("mail-train-"):
+        inc_ids.append(cid.removeprefix("mail-train-"))
+    if incoming.get("msg_id"):
+        inc_ids.append(str(incoming["msg_id"]).strip())
+    for extra in (incoming.get("covered_message_ids") or []):
+        if isinstance(extra, str) and extra.strip():
+            inc_ids.append(extra.strip())
+    inc_ids = [x for x in dict.fromkeys(inc_ids) if x]
+    existing_set = set(existing_ids)
+
+    new_ids = [x for x in inc_ids if x not in existing_set]
+    in_karte = incoming.get("karte") if isinstance(incoming.get("karte"), dict) else {}
+    new_txt = sanitize_card_text(str(in_karte.get("text") or incoming.get("thema") or "").strip())
+    ex_karte_orig = existing.get("karte") if isinstance(existing.get("karte"), dict) else {}
+    cur_txt = str(ex_karte_orig.get("text") or "").strip()
+    text_changed = bool(new_txt and new_txt[:1200] not in cur_txt)
+
+    if not new_ids and not text_changed:
+        return False, existing
+    if inc_ids and not new_ids:
+        return False, existing
+
+    merged = json.loads(json.dumps(existing))
+    covered = list(dict.fromkeys([*(merged.get("covered_message_ids") or []), *new_ids]))
+    if covered:
+        merged["covered_message_ids"] = covered
+    if text_changed:
+        ex_karte = merged.setdefault("karte", {})
+        if not isinstance(ex_karte, dict):
+            ex_karte = {}
+            merged["karte"] = ex_karte
+        stamp = now_iso()[:16].replace("T", " ") + "Z"
+        upd_block = f"\n\n---\n📩 Update ({stamp}):\n{new_txt[:1200]}"
+        head_budget = max(0, 3600 - len(upd_block))
+        ex_karte["text"] = (cur_txt[:head_budget].rstrip() + upd_block)[:3600]
+    merged["erstellt"] = now_iso()
+    return True, merged
 
 
 def post_card(
@@ -444,11 +501,35 @@ def post_card(
     final_card = json.loads(json.dumps(norm_card))
     thread_id = str(final_card.get("thread_id") or (final_card.get("karte") or {}).get("thread_id") or "").strip()
     if thread_id and str(final_card.get("status") or "offen").strip().lower() == "offen":
-        dup_id = _find_open_thread_duplicate(cid, thread_id)
-        if dup_id:
-            dup_reason = f"open card {dup_id} already exists for thread_id={thread_id}"
-            log_gate(cid, "DEDUP", dup_reason, thema)
-            return "DEDUP", dup_reason, final_card
+        dup_doc = _find_open_thread_duplicate(cid, thread_id)
+        if dup_doc:
+            dup_id = str(dup_doc.get("id") or "").strip()
+            if not _SAFE_DOC_ID_RE.match(dup_id) or ".." in dup_id:
+                dup_id = ""
+        if dup_doc and dup_id:
+            changed, merged_doc = _merge_thread_followup(dup_doc, cid, final_card)
+            if not changed:
+                dup_reason = f"open card {dup_id} already covers message in thread_id={thread_id}"
+                log_gate(cid, "DEDUP", dup_reason, thema)
+                return "DEDUP", dup_reason, dup_doc
+            merge_reason = f"merged follow-up into open card {dup_id} (thread_id={thread_id})"
+            if not dry_run:
+                patch_fields = {
+                    "karte": merged_doc.get("karte") or {},
+                    "erstellt": merged_doc["erstellt"],
+                }
+                if merged_doc.get("covered_message_ids"):
+                    patch_fields["covered_message_ids"] = merged_doc["covered_message_ids"]
+                r_m = subprocess.run(
+                    [TAFEL, "update", f"meldungen/{dup_id}", json.dumps(patch_fields, ensure_ascii=False)],
+                    env=ENV, capture_output=True, text=True, check=False,
+                )
+                if r_m.returncode != 0:
+                    err_m = (r_m.stderr or r_m.stdout or "").strip()[:200]
+                    log_gate(cid, "TAFEL_ERR", err_m, thema)
+                    return "ERROR", f"tafel merge update failed: {err_m}", merged_doc
+            log_gate(cid, "MERGED", merge_reason, thema)
+            return "MERGED", merge_reason, merged_doc
 
     verdict = "PASS"
     v_reason = "hard_check_ok"

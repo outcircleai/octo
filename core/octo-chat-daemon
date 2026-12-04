@@ -47,6 +47,88 @@ INSTANCE_CFG = _load_instance_cfg()
 CORE_CFG = INSTANCE_CFG.get("core") or {}
 
 
+_HOME_STR = str(HOME.resolve())
+CARD_NOTE_READONLY_SETTINGS = json.dumps({
+    "allowNonWorkspaceAccess": False,
+    "permissions": {
+        "allow": [
+            "read_file",
+            "command(octo-mail read *)",
+            "command(octo-mail thread *)",
+            "command(octo-mail list *)",
+            "command(octo-mail labels)",
+            "command(octo-store get *)",
+            "command(octo-store list *)",
+        ],
+        "deny": [
+            "write_file",
+            "write_file(*)",
+            "edit_file",
+            "edit_file(*)",
+            "search_web",
+            "read_url_content",
+            f"read_file({_HOME_STR}/.config/octo/*)",
+            f"read_file({_HOME_STR}/.config/gcloud/*)",
+            f"read_file({_HOME_STR}/.ssh/*)",
+            f"read_file({_HOME_STR}/.aws/*)",
+            f"read_file({_HOME_STR}/.gnupg/*)",
+            f"read_file({_HOME_STR}/.gemini/*)",
+            f"read_file({_HOME_STR}/.netrc)",
+            "read_file(*/secrets/*)",
+            "read_file(*/.ssh/*)",
+            "read_file(*/.config/gcloud/*)",
+            "read_file(*/.config/octo/*)",
+            "read_file(*/.env*)",
+            "read_file(*.pem)",
+            "read_file(*.key)",
+            "read_file(/proc/*)",
+            "read_file(/etc/*)",
+            "command(octo-mail attachments *)",
+            "command(git *)",
+            "command(rm *)",
+            "command(mv *)",
+            "command(cp *)",
+            "command(octo-mail draft *)",
+            "command(octo-mail label *)",
+            "command(octo-store set *)",
+            "command(octo-store update *)",
+            "command(octo-store delete *)",
+            "command(systemctl *)",
+        ],
+    },
+})
+
+
+def _format_card_note_notification(frage: str, failed: bool = False) -> tuple[str, str]:
+    """Build concise, privacy-safe push notification (title, body) for a completed card-note Brain check."""
+    first_q = next((ln.strip() for ln in str(frage or "").splitlines() if ln.strip()), "Karten-Check")
+    clean_q = re.sub(r"[#*_`]+", "", first_q).strip() or "Karten-Check"
+    prefix = "Brain-Check fehlgeschlagen" if failed else "Brain-Check fertig"
+    title = f"{prefix}: {clean_q}"[:100]
+    body = (
+        "Fehler/Timeout beim Karten-Check — Details im Octo Board-Chat."
+        if failed
+        else "Analyse & Empfehlung liegen im Octo Board-Chat bereit."
+    )
+    return title, body
+
+
+def _notify_card_note_done(doc_id: str, frage: str, *, failed: bool = False) -> None:
+    """Send fail-open push notification via core/octo-store when a card-triggered Brain check completes."""
+    store_bin = pathlib.Path(__file__).resolve().parent / "octo-store"
+    if not store_bin.is_file():
+        return
+    title, body = _format_card_note_notification(frage, failed=failed)
+    try:
+        subprocess.run(
+            [str(store_bin), "notify", title, body],
+            env=dict(os.environ, OCTO_CONFIG=str(CONFIG_PATH)),
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except Exception as exc:
+        print(f"[octo-chat-daemon] card-note notify warn ({doc_id}): {exc}", file=sys.stderr, flush=True)
+
+
 def create_preloaded_meeting_session(db, m_obj: dict) -> str:
     """Create a preloaded /meeting/<token> session in Firestore from a chat <MEETING> tag."""
     if not isinstance(m_obj, dict) or "meeting" not in ENABLED_MODULES:
@@ -537,6 +619,8 @@ class ChatRunnerAdapter(abc.ABC):
         model: str,
         effort: str,
         on_progress: Callable[[str, list[str], list[dict]], None],
+        *,
+        readonly: bool = False,
     ) -> dict:
         """Execute one agent turn.
         Returns dict: {text, session_id, usage, trace, cancelled, error}."""
@@ -578,24 +662,36 @@ class AgyAdapter(ChatRunnerAdapter):
             return f"{m}-{e_clamped}", e_clamped
         return m, e
 
-    def run_turn(self, doc_id, prompt, session_id, model, effort, on_progress) -> dict:
+    def run_turn(self, doc_id, prompt, session_id, model, effort, on_progress, *, readonly: bool = False) -> dict:
         model, effort = self._resolve_model(model, effort)
         is_fast = self._is_fast(model)
-        settings_path = FAST_SETTINGS if is_fast else (DEEP_SETTINGS if pathlib.Path(DEEP_SETTINGS).exists() else FAST_SETTINGS)
-        exec_mode = "accept-edits"
-        timeout_s = 120 if is_fast else int(os.environ.get("OCTO_CHAT_TIMEOUT_S", "7200"))
-
-        cmd = [
-            AGY, "-p", prompt,
-            "--model", model,
-            "--effort", effort,
-            "--mode", exec_mode,
-            "--settings", settings_path,
-            "--output-format", "stream-json",
-            "--disable-slash-commands",
-            "--print-timeout", f"{timeout_s}s",
-        ]
-        if session_id:
+        if readonly:
+            timeout_s = min(300, int(os.environ.get("OCTO_CHAT_TIMEOUT_S", "7200")))
+            cmd = [
+                AGY, "-p", prompt,
+                "--model", model,
+                "--effort", effort,
+                "--sandbox",
+                "--settings", CARD_NOTE_READONLY_SETTINGS,
+                "--output-format", "stream-json",
+                "--disable-slash-commands",
+                "--print-timeout", f"{timeout_s}s",
+            ]
+        else:
+            settings_path = FAST_SETTINGS if is_fast else (DEEP_SETTINGS if pathlib.Path(DEEP_SETTINGS).exists() else FAST_SETTINGS)
+            exec_mode = "accept-edits"
+            timeout_s = 120 if is_fast else int(os.environ.get("OCTO_CHAT_TIMEOUT_S", "7200"))
+            cmd = [
+                AGY, "-p", prompt,
+                "--model", model,
+                "--effort", effort,
+                "--mode", exec_mode,
+                "--settings", settings_path,
+                "--output-format", "stream-json",
+                "--disable-slash-commands",
+                "--print-timeout", f"{timeout_s}s",
+            ]
+        if session_id and not readonly:
             cmd.extend(["--conversation", session_id])
 
         cfg_cwd = str(CORE_CFG.get("chat_cwd") or "").strip()
@@ -1247,9 +1343,10 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 except Exception:
                     pass
 
-            res = ADAPTER.run_turn(doc_id, prompt, session_id, model, effort, on_progress)
+            is_card_note = str(c.get("quelle") or "").strip().lower() == "card-note"
+            res = ADAPTER.run_turn(doc_id, prompt, session_id, model, effort, on_progress, readonly=is_card_note)
 
-            if res.get("session_id"):
+            if res.get("session_id") and not is_card_note:
                 save_session_id(db, thread_id, res["session_id"])
 
             if res.get("cancelled"):
@@ -1270,7 +1367,7 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
 
             raw_ans = (res.get("text") or "").strip()
             # Fallback: if resuming an old/expired session failed with empty output, retry fresh once
-            if not raw_ans and session_id:
+            if not raw_ans and session_id and not is_card_note:
                 print(f"[octo-chat-daemon] empty output on resumed session {session_id}, retrying fresh...", flush=True)
                 silent_errors = load_recent_silent_errors(db, limit=5)
                 thread_history = load_recent_thread_history(db, thread_id, exclude_doc_id=doc_id, limit=6)
@@ -1278,8 +1375,8 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                     frage, c, has_session=False, att_paths=att_paths,
                     silent_errors=silent_errors, thread_history=thread_history,
                 )
-                res = ADAPTER.run_turn(doc_id, prompt_fresh, None, model, effort, on_progress)
-                if res.get("session_id"):
+                res = ADAPTER.run_turn(doc_id, prompt_fresh, None, model, effort, on_progress, readonly=is_card_note)
+                if res.get("session_id") and not is_card_note:
                     save_session_id(db, thread_id, res["session_id"])
                 raw_ans = (res.get("text") or "").strip()
 
@@ -1301,7 +1398,9 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
             mm = re.search(r"<MEETING>(.*?)</MEETING>", raw_ans, re.S)
             if mm:
                 raw_ans = re.sub(r"<MEETING>.*?</MEETING>", "", raw_ans, flags=re.S).strip()
-                if "meeting" not in ENABLED_MODULES:
+                if is_card_note:
+                    pass
+                elif "meeting" not in ENABLED_MODULES:
                     raw_ans += '\n\nℹ️ Meeting-Modul ist nicht aktiviert (`enabled_modules: ["meeting"]`).'
                 else:
                     try:
@@ -1317,50 +1416,43 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
             if tm:
                 task_txt = tm.group(1).strip()[:300]
                 raw_ans = re.sub(r"<TASK>.*?</TASK>", "", raw_ans, flags=re.S).strip()
-                if task_txt:
-                    if CORE_CFG.get("allow_auto_chat_tasks"):
-                        qid = f"q-{int(time.time() * 1000)}"
-                        db.collection("queue").document(qid).set({
-                            "id": qid, "type": "chat_task", "status": "pending", "created_at": now_iso(),
-                            "payload": {"task": task_txt, "card_id": c.get("card_id", ""), "source_chat_id": doc_id},
-                        })
-                        subprocess.run(["systemctl", "--user", "start", "--no-block", "octo-queue-worker.service"], check=False)
-                    else:
-                        tid = f"task-{int(time.time() * 1000)}"
-                        task_card = {
-                            "id": tid, "arm": "Ops", "thema": f"Auftrag freigeben: {task_txt[:70]}",
-                            "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "chat-task-proposal",
-                            "karte": {
-                                "typ": "text", "text": f"Vorgeschlagener Auftrag aus Chat:\n\n{task_txt}",
-                                "knoepfe": ["ja", "nein"], "warum": "Sicherheitsschranke: Chat-Tasks erst nach 1-Klick ausführen",
-                                "haengt_daran": "Startet den Auftrag nach deiner Freigabe",
-                                "button_actions": {
-                                    "ja": {"type": "execute_plan", "arm": "Ops", "task": task_txt},
-                                    "nein": {"type": "dismiss"},
-                                },
+                if task_txt and not is_card_note:
+                    tid = f"task-{int(time.time() * 1000)}"
+                    task_card = {
+                        "id": tid, "arm": "Ops", "thema": f"Auftrag freigeben: {task_txt[:70]}",
+                        "status": "offen", "braucht": "klick", "erstellt": now_iso(), "quelle": "chat-task-proposal",
+                        "karte": {
+                            "typ": "text", "text": f"Vorgeschlagener Auftrag aus Chat:\n\n{task_txt}",
+                            "knoepfe": ["ja", "nein"], "warum": "Sicherheitsschranke: Chat-Tasks erst nach 1-Klick ausführen",
+                            "haengt_daran": "Startet den Auftrag nach deiner Freigabe",
+                            "button_actions": {
+                                "ja": {"type": "execute_plan", "arm": "Ops", "task": task_txt},
+                                "nein": {"type": "dismiss"},
                             },
-                        }
-                        post_card_bin = pathlib.Path(__file__).resolve().parent / "octo-post-card"
-                        if post_card_bin.is_file():
-                            subprocess.run(
-                                [str(post_card_bin), tid, "-"],
-                                input=json.dumps(task_card, ensure_ascii=False),
-                                env=dict(os.environ, OCTO_CONFIG=str(CONFIG_PATH)),
-                                capture_output=True, text=True, timeout=60, check=False,
-                            )
-                        else:
-                            db.collection("meldungen").document(tid).set(task_card)
+                        },
+                    }
+                    post_card_bin = pathlib.Path(__file__).resolve().parent / "octo-post-card"
+                    if post_card_bin.is_file():
+                        subprocess.run(
+                            [str(post_card_bin), tid, "-"],
+                            input=json.dumps(task_card, ensure_ascii=False),
+                            env=dict(os.environ, OCTO_CONFIG=str(CONFIG_PATH)),
+                            capture_output=True, text=True, timeout=60, check=False,
+                        )
+                    else:
+                        db.collection("meldungen").document(tid).set(task_card)
 
             learned_notes: list[str] = []
-            for lm in re.finditer(r"<LEARN>(.*?)</LEARN>", raw_ans, re.S):
-                try:
-                    l_obj = json.loads(lm.group(1).strip())
-                    if isinstance(l_obj, dict):
-                        l_msg = record_chat_learning(db, l_obj, str(c.get("card_id") or ""), str(c.get("card_thema") or ""), frage)
-                        if l_msg:
-                            learned_notes.append(l_msg)
-                except Exception as le:
-                    print(f"[octo-chat-daemon] LEARN parse warn: {le}", file=sys.stderr, flush=True)
+            if not is_card_note:
+                for lm in re.finditer(r"<LEARN>(.*?)</LEARN>", raw_ans, re.S):
+                    try:
+                        l_obj = json.loads(lm.group(1).strip())
+                        if isinstance(l_obj, dict):
+                            l_msg = record_chat_learning(db, l_obj, str(c.get("card_id") or ""), str(c.get("card_thema") or ""), frage)
+                            if l_msg:
+                                learned_notes.append(l_msg)
+                    except Exception as le:
+                        print(f"[octo-chat-daemon] LEARN parse warn: {le}", file=sys.stderr, flush=True)
             if learned_notes:
                 raw_ans = re.sub(r"<LEARN>.*?</LEARN>", "", raw_ans, flags=re.S).strip()
             else:
@@ -1400,6 +1492,8 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
             if isinstance(card_sug, dict) and card_sug.get("thema"):
                 upd["card_suggestion"] = card_sug
             db.collection("chat").document(doc_id).update(upd)
+            if is_card_note:
+                _notify_card_note_done(doc_id, frage, failed=bool(res.get("error") or not raw_ans))
             u = res.get("usage") or {}
             max_sess_tok = int(CORE_CFG.get("max_session_tokens") or 1_500_000)
             if max_sess_tok > 0 and int(u.get("total_tokens") or 0) >= max_sess_tok and thread_id:

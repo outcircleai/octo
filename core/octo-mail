@@ -189,12 +189,13 @@ def api(path: str, method: str = "GET", payload: dict | None = None) -> dict:
 
 
 def cmd_thread(args) -> int:
-    res = api(f"/threads/{urllib.parse.quote(args.thread_id)}?format=minimal")
+    tid = _validate_gmail_id(args.thread_id, "thread id")
+    res = api(f"/threads/{tid}?format=minimal")
     msgs = res.get("messages") or []
     out = [
         {
             "id": m.get("id", ""),
-            "threadId": m.get("threadId", args.thread_id),
+            "threadId": m.get("threadId", tid),
             "labelIds": m.get("labelIds") or [],
         }
         for m in msgs
@@ -333,17 +334,51 @@ def cmd_read(args) -> int:
     return 0
 
 
+MAX_DOWNLOAD_FILE_BYTES = 20 * 1024 * 1024
+MAX_DOWNLOAD_TOTAL_BYTES = 50 * 1024 * 1024
+
+
+def _validate_save_dir(raw_dir: str) -> pathlib.Path:
+    """Allow attachment downloads only into safe temporary/cache/Downloads directories."""
+    import tempfile as _tf
+    p = pathlib.Path(raw_dir).expanduser().resolve(strict=False)
+    allowed_roots = [
+        pathlib.Path(_tf.gettempdir()).resolve(strict=False),
+        pathlib.Path("/tmp").resolve(strict=False),
+        (pathlib.Path.home() / ".cache" / "octo").resolve(strict=False),
+        (pathlib.Path.home() / "Downloads").resolve(strict=False),
+    ]
+    if not any(p == root or root in p.parents for root in allowed_roots):
+        raise ValueError(
+            f"Sicherheits-Block: Zielordner muss unter /tmp, ~/.cache/octo oder ~/Downloads liegen ({p})"
+        )
+    if any(part.lower() == "secrets" for part in p.parts):
+        raise ValueError(f"Sicherheits-Block: secrets/-Ordner als Ziel gesperrt ({p})")
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _write_file_nofollow(path: pathlib.Path, data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        fh = os.fdopen(fd, "wb")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        fh.write(data)
+
+
 def cmd_attachments(args) -> int:
     """List (and optionally download read-only) attachments of a Gmail message."""
     mid = _validate_gmail_id(args.id, "message id")
     meta = api(f"/messages/{mid}?format=full")
     payload = meta.get("payload") or {}
     atts = _collect_attachments(payload)
-    save_dir = pathlib.Path(args.save_dir).expanduser() if getattr(args, "save_dir", None) else None
-    if save_dir is not None:
-        save_dir.mkdir(parents=True, exist_ok=True)
+    save_dir = _validate_save_dir(args.save_dir) if getattr(args, "save_dir", None) else None
     results: list[dict] = []
-    max_bytes = 20 * 1024 * 1024
+    total_written = 0
     for idx, att in enumerate(atts, start=1):
         entry = {
             "filename": att["filename"],
@@ -354,8 +389,12 @@ def cmd_attachments(args) -> int:
         if save_dir is not None:
             raw_b64 = att.get("_inline_data") or ""
             if att["attachmentId"]:
-                if att["size"] > max_bytes:
-                    entry["error"] = f"exceeds max size ({max_bytes} bytes)"
+                if att["size"] > MAX_DOWNLOAD_FILE_BYTES:
+                    entry["error"] = f"exceeds max file size ({MAX_DOWNLOAD_FILE_BYTES} bytes)"
+                    results.append(entry)
+                    continue
+                if total_written + att["size"] > MAX_DOWNLOAD_TOTAL_BYTES:
+                    entry["error"] = f"exceeds max total size ({MAX_DOWNLOAD_TOTAL_BYTES} bytes)"
                     results.append(entry)
                     continue
                 att_resp = api(f"/messages/{mid}/attachments/{urllib.parse.quote(att['attachmentId'], safe='')}")
@@ -368,13 +407,18 @@ def cmd_attachments(args) -> int:
                     entry["error"] = "invalid base64 payload"
                     results.append(entry)
                     continue
-                if len(data) > max_bytes:
-                    entry["error"] = f"exceeds max size ({max_bytes} bytes)"
+                if len(data) > MAX_DOWNLOAD_FILE_BYTES:
+                    entry["error"] = f"exceeds max file size ({MAX_DOWNLOAD_FILE_BYTES} bytes)"
+                    results.append(entry)
+                    continue
+                if total_written + len(data) > MAX_DOWNLOAD_TOTAL_BYTES:
+                    entry["error"] = f"exceeds max total size ({MAX_DOWNLOAD_TOTAL_BYTES} bytes)"
                     results.append(entry)
                     continue
                 fname = _safe_filename(att["filename"], f"attachment_{idx}.bin")
                 out_path = save_dir / f"{mid[:12]}_{idx}_{fname}"
-                out_path.write_bytes(data)
+                _write_file_nofollow(out_path, data)
+                total_written += len(data)
                 entry["saved_path"] = str(out_path)
                 entry["bytes_written"] = len(data)
         results.append(entry)
@@ -522,7 +566,10 @@ def cmd_draft(args) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Capability-safe Gmail CLI (list, read, label, draft — NEVER send/delete).")
+    ap = argparse.ArgumentParser(
+        description="Capability-safe Gmail CLI (list, read, label, draft — NEVER send/delete).",
+        allow_abbrev=False,
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_labels = sub.add_parser("labels", help="List Gmail labels")

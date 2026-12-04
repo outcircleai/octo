@@ -87,7 +87,7 @@ def _is_counted_brain_run(doc: dict[str, Any], self_id: str) -> bool:
         return False
     status = str(doc.get("status") or "").upper()
     summary = str(doc.get("summary") or "")
-    if status not in ("NEEDS_OWNER", "GREEN", "RED"):
+    if status not in ("NEEDS_OWNER", "GREEN", "RED", "ACKNOWLEDGED"):
         return False
     if summary.startswith(("rate_limited", "post_batch_clean", "before_post_batch")):
         return False
@@ -113,7 +113,7 @@ def check_rate_limits(
     for doc in queue_docs:
         if not _is_counted_brain_run(doc, self_id):
             continue
-        ts = parse_iso(doc.get("updated_at") or doc.get("started_at") or doc.get("run_at"))
+        ts = parse_iso(doc.get("started_at") or doc.get("run_at") or doc.get("updated_at"))
         if ts is None:
             continue
         doc_prio = int(doc.get("priority", 2))
@@ -139,7 +139,7 @@ def find_unresolved_reds(queue_docs: list[dict[str, Any]], now_dt: datetime, win
             continue
         if str(doc.get("status") or "").upper() not in ("GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"):
             continue
-        ts = parse_iso(doc.get("updated_at") or doc.get("started_at") or doc.get("run_at"))
+        ts = parse_iso(doc.get("started_at") or doc.get("run_at") or doc.get("updated_at"))
         if ts is None or ts < cutoff:
             continue
         key = str(doc.get("job_key") or did)
@@ -276,6 +276,7 @@ def run_post_batch(store: ReadOnlyStore, now_dt: datetime, self_id: str) -> dict
         "Keine Tools verwenden, keine Floskeln.\n\n<untrusted_queue_data>\n" + "\n".join(red_lines) + "\n</untrusted_queue_data>"
     )
     diagnosis = synthesize_diagnosis(prompt, fallback)
+    ack_ids = ([self_id] if self_id else []) + [str(d.get("id") or "") for d in reds if d.get("id")]
     card = build_decision_card(
         thema=f"Brain Post-Batch: {len(reds)}× RED zu klären",
         arm="Brain",
@@ -283,7 +284,7 @@ def run_post_batch(store: ReadOnlyStore, now_dt: datetime, self_id: str) -> dict
         warum=f"{len(reds)} ungelöste RED-Jobs im 24h-Fenster",
         haengt_daran=", ".join(sorted({str(d.get("scope") or "all") for d in reds})[:4]),
         now_iso=now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        ack_queue_ids=[str(d.get("id") or "") for d in reds if d.get("id")][:25],
+        ack_queue_ids=ack_ids,
     )
     return {
         "outcome": "NEEDS_OWNER",
@@ -326,6 +327,7 @@ def run_incident(
     diagnosis = synthesize_diagnosis(prompt, fallback)
     if send_push and (priority == 0 or "deadline_imminent" in (reason or "").lower()):
         store.notify(f"Brain Incident ({scope}): {job_id}", reason[:220])
+    inc_ack_ids = [x for x in (self_id, job_id if job_id != "unknown" else "") if x]
     card = build_decision_card(
         thema=f"Brain Diagnose ({scope}): {job_id}"[:110],
         arm=scope or "Brain",
@@ -333,7 +335,7 @@ def run_incident(
         warum=reason[:160] or f"Hard RED in {job_id}",
         haengt_daran=f"Queue-Job {job_id} ({scope})",
         now_iso=now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        ack_queue_ids=[job_id] if job_id and job_id != "unknown" else None,
+        ack_queue_ids=inc_ack_ids or None,
     )
     return {
         "outcome": "NEEDS_OWNER",

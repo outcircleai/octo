@@ -90,6 +90,8 @@ class StoreClient:
             r = subprocess.run(cmd, input=json.dumps(card, ensure_ascii=False), env=self.env, capture_output=True, text=True, timeout=75, check=False)
             if r.returncode == 0:
                 return True
+            if r.returncode in (2, 3) or not allow_alarm:
+                return False
         return self.set_doc(f"meldungen/{card_id}", card)
 
 
@@ -317,9 +319,13 @@ class QueueProcessor:
         jid, argv = str(job.get("id") or ""), list(job.get("cmd") or [])
         if not is_cmd_allowed(argv, self.allowed_prefixes):
             return 126, "", f"disallowed_cmd:{argv[:1]}"
+        argv[0] = str(pathlib.Path(argv[0]).expanduser())
         timeout_s = int(job.get("timeout_s") or LANE_DEFAULT_TIMEOUT.get(lane, 90))
         env = dict(os.environ, OCTO_CONFIG=str(CONFIG_PATH), OCTO_JOB_JSON=json.dumps(job, ensure_ascii=False))
-        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        except OSError as exc:
+            return 127, "", f"exec_error:{exc}"
         hb_stop = threading.Event()
 
         def _hb() -> None:

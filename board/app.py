@@ -633,11 +633,23 @@ def api_apps_toggle():
     enable = bool(body.get("enable"))
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     qid = f"app-{app_id}-{int(time.time() * 1000)}"
+    setup_cmd = ["~/.local/bin/octo-setup", "enable-app" if enable else "disable-app", app_id]
     db.document("queue/" + qid).set({
         "id": qid,
+        "idempotency_key": qid,
+        "job_key": f"app-toggle-{app_id}",
         "type": "app_toggle",
-        "status": "pending",
+        "status": "queued",
+        "lane": "fast",
+        "priority": 1,
+        "run_at": now,
+        "retry_mode": "no_auto_retry",
+        "action_class": "reversible",
+        "owner_approved": True,
+        "scope": "all",
+        "cmd": setup_cmd,
         "created_at": now,
+        "updated_at": now,
         "payload": {"app": app_id, "enable": enable},
     })
     # Optimistic status in system/apps so the UI shows immediate feedback
