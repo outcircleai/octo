@@ -387,6 +387,40 @@ def critic_review(
         }
 
 
+def _find_open_thread_duplicate(cid: str, thread_id: str) -> str | None:
+    """Return existing open card id if another open card already carries the same thread_id (fail-open)."""
+    tid = (thread_id or "").strip()
+    if not tid:
+        return None
+    try:
+        r = subprocess.run(
+            [TAFEL, "list", "meldungen", "status=offen"],
+            env=ENV, capture_output=True, text=True, timeout=15, check=False,
+        )
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            doc = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        other_id = str(doc.get("id") or "").strip()
+        if not other_id or other_id == cid:
+            continue
+        karte = doc.get("karte") if isinstance(doc.get("karte"), dict) else {}
+        other_tid = str(doc.get("thread_id") or karte.get("thread_id") or "").strip()
+        if other_tid == tid:
+            return other_id
+    return None
+
+
 def post_card(
     cid: str,
     card: dict,
@@ -408,6 +442,14 @@ def post_card(
         return "BLOCK", reason, norm_card
 
     final_card = json.loads(json.dumps(norm_card))
+    thread_id = str(final_card.get("thread_id") or (final_card.get("karte") or {}).get("thread_id") or "").strip()
+    if thread_id and str(final_card.get("status") or "offen").strip().lower() == "offen":
+        dup_id = _find_open_thread_duplicate(cid, thread_id)
+        if dup_id:
+            dup_reason = f"open card {dup_id} already exists for thread_id={thread_id}"
+            log_gate(cid, "DEDUP", dup_reason, thema)
+            return "DEDUP", dup_reason, final_card
+
     verdict = "PASS"
     v_reason = "hard_check_ok"
 

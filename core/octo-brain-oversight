@@ -137,7 +137,7 @@ def find_unresolved_reds(queue_docs: list[dict[str, Any]], now_dt: datetime, win
         did = str(doc.get("id") or doc.get("idempotency_key") or "")
         if not did or did.startswith("brain-") or str(doc.get("type") or "") == "brain_oversight":
             continue
-        if str(doc.get("status") or "").upper() not in ("GREEN", "NEEDS_OWNER", "RED"):
+        if str(doc.get("status") or "").upper() not in ("GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"):
             continue
         ts = parse_iso(doc.get("updated_at") or doc.get("started_at") or doc.get("run_at"))
         if ts is None or ts < cutoff:
@@ -202,8 +202,9 @@ def build_decision_card(
     warum: str,
     haengt_daran: str,
     now_iso: str,
+    ack_queue_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    return {
+    card: dict[str, Any] = {
         "arm": arm or "Brain",
         "thema": thema[:110],
         "status": "offen",
@@ -219,6 +220,10 @@ def build_decision_card(
             "haengt_daran": haengt_daran[:140],
         },
     }
+    clean_ids = list(dict.fromkeys(str(x).strip() for x in (ack_queue_ids or []) if str(x).strip()))[:25]
+    if clean_ids:
+        card["ack_queue_ids"] = clean_ids
+    return card
 
 
 def run_post_batch_trigger(now_dt: datetime, post_batch_hour: int, tz_name: str = "Europe/Berlin") -> dict[str, Any]:
@@ -278,6 +283,7 @@ def run_post_batch(store: ReadOnlyStore, now_dt: datetime, self_id: str) -> dict
         warum=f"{len(reds)} ungelöste RED-Jobs im 24h-Fenster",
         haengt_daran=", ".join(sorted({str(d.get("scope") or "all") for d in reds})[:4]),
         now_iso=now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ack_queue_ids=[str(d.get("id") or "") for d in reds if d.get("id")][:25],
     )
     return {
         "outcome": "NEEDS_OWNER",
@@ -327,6 +333,7 @@ def run_incident(
         warum=reason[:160] or f"Hard RED in {job_id}",
         haengt_daran=f"Queue-Job {job_id} ({scope})",
         now_iso=now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ack_queue_ids=[job_id] if job_id and job_id != "unknown" else None,
     )
     return {
         "outcome": "NEEDS_OWNER",

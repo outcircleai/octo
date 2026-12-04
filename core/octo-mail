@@ -2,7 +2,7 @@
 """octo-mail: Capability-safe Gmail CLI for Octo OSS (stdlib-only, zero external deps).
 
 Hard boundary by design:
-- ONLY supports: labels, list, read, label (including archive via --remove INBOX), draft.
+- ONLY supports: labels, list, read, thread, attachments, label (including archive via --remove INBOX), draft.
 - NEVER supports send, reply-send, delete, or trash.
 - Automatically refreshes OAuth2 access tokens from ~/.config/octo/secrets/gmail_token.json
   (or any authorized gmail *token*.json in ~/.config/octo/secrets/ or ~/.config/octo/).
@@ -277,11 +277,47 @@ def _check_label_policy(names: list[str], *, action: str) -> None:
             raise SystemExit(f"FEHLER: Label '{n}' blocked by hard boundary ({action})")
 
 
+def _collect_attachments(payload: dict) -> list[dict]:
+    """Recursively collect attachment metadata from a Gmail message payload."""
+    found: list[dict] = []
+
+    def _walk(part: dict) -> None:
+        if not isinstance(part, dict):
+            return
+        fname = str(part.get("filename") or "").strip()
+        body = part.get("body") or {}
+        att_id = str(body.get("attachmentId") or "").strip()
+        inline_data = body.get("data")
+        if fname and (att_id or inline_data):
+            found.append({
+                "filename": fname,
+                "mimeType": str(part.get("mimeType") or "application/octet-stream"),
+                "size": int(body.get("size") or 0),
+                "attachmentId": att_id,
+                "_inline_data": inline_data if not att_id else "",
+            })
+        for child in part.get("parts") or []:
+            _walk(child)
+
+    _walk(payload)
+    return found
+
+
+def _safe_filename(name: str, fallback: str) -> str:
+    base = pathlib.Path(str(name or "")).name
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    return clean[:120] or fallback
+
+
 def cmd_read(args) -> int:
     mid = _validate_gmail_id(args.id, "message id")
     meta = api(f"/messages/{mid}?format=full")
     payload = meta.get("payload") or {}
     hdrs = {h["name"]: h["value"] for h in payload.get("headers") or []}
+    atts = [
+        {k: v for k, v in a.items() if not k.startswith("_")}
+        for a in _collect_attachments(payload)
+    ]
     print(json.dumps({
         "id": meta["id"],
         "threadId": meta.get("threadId"),
@@ -292,7 +328,57 @@ def cmd_read(args) -> int:
         "date": hdrs.get("Date", ""),
         "snippet": meta.get("snippet", ""),
         "body": _extract_body(payload),
+        "attachments": atts,
     }, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_attachments(args) -> int:
+    """List (and optionally download read-only) attachments of a Gmail message."""
+    mid = _validate_gmail_id(args.id, "message id")
+    meta = api(f"/messages/{mid}?format=full")
+    payload = meta.get("payload") or {}
+    atts = _collect_attachments(payload)
+    save_dir = pathlib.Path(args.save_dir).expanduser() if getattr(args, "save_dir", None) else None
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
+    results: list[dict] = []
+    max_bytes = 20 * 1024 * 1024
+    for idx, att in enumerate(atts, start=1):
+        entry = {
+            "filename": att["filename"],
+            "mimeType": att["mimeType"],
+            "size": att["size"],
+            "attachmentId": att["attachmentId"],
+        }
+        if save_dir is not None:
+            raw_b64 = att.get("_inline_data") or ""
+            if att["attachmentId"]:
+                if att["size"] > max_bytes:
+                    entry["error"] = f"exceeds max size ({max_bytes} bytes)"
+                    results.append(entry)
+                    continue
+                att_resp = api(f"/messages/{mid}/attachments/{urllib.parse.quote(att['attachmentId'], safe='')}")
+                raw_b64 = str(att_resp.get("data") or "")
+            if raw_b64:
+                pad = "=" * (-len(raw_b64) % 4)
+                try:
+                    data = base64.urlsafe_b64decode(raw_b64 + pad)
+                except Exception:
+                    entry["error"] = "invalid base64 payload"
+                    results.append(entry)
+                    continue
+                if len(data) > max_bytes:
+                    entry["error"] = f"exceeds max size ({max_bytes} bytes)"
+                    results.append(entry)
+                    continue
+                fname = _safe_filename(att["filename"], f"attachment_{idx}.bin")
+                out_path = save_dir / f"{mid[:12]}_{idx}_{fname}"
+                out_path.write_bytes(data)
+                entry["saved_path"] = str(out_path)
+                entry["bytes_written"] = len(data)
+        results.append(entry)
+    print(json.dumps({"id": meta["id"], "threadId": meta.get("threadId"), "attachments": results}, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -460,6 +546,11 @@ def main() -> int:
     p_lbl.add_argument("--add", action="append")
     p_lbl.add_argument("--remove", action="append")
     p_lbl.set_defaults(fn=cmd_label)
+
+    p_att = sub.add_parser("attachments", help="List or download message attachments (read-only)")
+    p_att.add_argument("id")
+    p_att.add_argument("--save-dir", help="Optional directory to save downloaded attachment files")
+    p_att.set_defaults(fn=cmd_attachments)
 
     p_dr = sub.add_parser("draft", help="Create a Gmail draft (never sends)")
     p_dr.add_argument("--to", required=True)

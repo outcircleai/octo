@@ -816,6 +816,48 @@ def push_buffer_if_requested(m: dict) -> str:
         return f"buffer_err:{str(e)[:80]}"
 
 
+_SAFE_QID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
+_ACK_CHOICES = {"quittieren", "ok", "erledigt", "done", "archivieren", "dismiss", "verwerfen"}
+
+
+def acknowledge_queue_failures(m: dict, ergebnis: str) -> str | None:
+    """When an incident/alert card is acknowledged, transition linked RED/failed queue/* docs to acknowledged."""
+    if (ergebnis or "").strip().lower() not in _ACK_CHOICES:
+        return None
+    cid = str(m.get("id") or "").strip()
+    raw_ids: list[str] = []
+    if isinstance(m.get("ack_queue_ids"), list):
+        raw_ids.extend(str(x).strip() for x in m["ack_queue_ids"])
+    if cid.startswith("alert-queue-fail-"):
+        raw_ids.append(cid.removeprefix("alert-queue-fail-").strip())
+    qids = [q for q in dict.fromkeys(raw_ids) if q and ".." not in q and _SAFE_QID_RE.match(q)]
+    if not qids:
+        return None
+    acked: list[str] = []
+    ts = now_iso()
+    for qid in qids:
+        rc_g, out_g, _ = tafel("get", f"queue/{qid}")
+        if rc_g != 0 or not out_g.strip():
+            continue
+        try:
+            qdoc = json.loads(out_g)
+        except Exception:
+            continue
+        if not isinstance(qdoc, dict):
+            continue
+        if str(qdoc.get("status") or "") not in ("RED", "failed"):
+            continue
+        rc_u, _, _ = tafel("update", f"queue/{qid}", json.dumps({
+            "status": "acknowledged",
+            "acknowledged_at": ts,
+            "resolved_note": f"acknowledged via board card {cid}",
+            "updated_at": ts,
+        }, ensure_ascii=False))
+        if rc_u == 0:
+            acked.append(qid)
+    return f"ack_queue->{','.join(acked)}" if acked else None
+
+
 def process_other_card(m: dict) -> str:
     cid = m["id"]
     arm = (m.get("arm") or "ceo").lower()
@@ -842,6 +884,10 @@ def process_other_card(m: dict) -> str:
         res_q = qw_mod.apply_card_outcome(qw_mod.StoreClient(ENV), qjob, oc, feedback=notiz)
         actions.append(f"queue_outcome:{oc}->{res_q}")
         return ", ".join(actions)
+
+    ack_res = acknowledge_queue_failures(m, ergebnis)
+    if ack_res:
+        actions.append(ack_res)
 
     for fn in (record_style_correction, save_gmail_draft_if_requested, push_buffer_if_requested):
         res = fn(m)
