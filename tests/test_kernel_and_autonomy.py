@@ -439,7 +439,7 @@ class TestOctoKernel(unittest.TestCase):
                 if cmd[:4] == ["git", "-C", str(mod.REPO), "pull"]:
                     return mock.Mock(returncode=0, stdout="Already up to date.\n", stderr="")
                 if cmd[:3] == ["systemctl", "--user", "is-active"]:
-                    rc = 0 if cmd[3] == "octo-chat-daemon.service" else 3
+                    rc = 0 if cmd[3] in ("octo-chat-daemon.service", "octo-queue-worker.service") else 3
                     return mock.Mock(returncode=rc, stdout="active\n" if rc == 0 else "inactive\n", stderr="")
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
@@ -456,6 +456,7 @@ class TestOctoKernel(unittest.TestCase):
                 m_doc.assert_called_once()
                 self.assertTrue((bin_dir / "octo-setup").is_symlink())
                 self.assertIn([str(mod.REPO / "board/deploy.sh"), "myinst"], calls)
+                self.assertIn(["systemctl", "--user", "restart", "octo-queue-worker.service"], calls)
                 self.assertIn(["systemctl", "--user", "restart", "octo-chat-daemon.service"], calls)
 
             # Dirty working tree must refuse before pulling

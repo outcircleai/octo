@@ -620,6 +620,7 @@ def cmd_update(args) -> int:
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
         restarted = []
         for unit in (
+            "octo-queue-worker.service",
             "octo-chat-daemon.service",
             "octo-browser-daemon.service",
             "octo-vm-chrome.service",
@@ -632,6 +633,12 @@ def cmd_update(args) -> int:
                 if rr.returncode == 0:
                     restarted.append(unit)
         print(f"✓ Restarted active daemons: {', '.join(restarted) or '(none active)'}")
+        tmr = subprocess.run(["systemctl", "--user", "is-active", "octo-queue-worker.timer"], capture_output=True, text=True, check=False)
+        if tmr.returncode == 0:
+            print(
+                "! WARNING: legacy octo-queue-worker.timer is still active; v3 uses continuous octo-queue-worker.service (Type=simple).",
+                file=sys.stderr,
+            )
 
     conn_bin = REPO / "core/octo-connector-check"
     if conn_bin.is_file():
