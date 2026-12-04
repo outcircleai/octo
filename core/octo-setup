@@ -573,20 +573,74 @@ def _resolve_instance_name(explicit: str = "") -> tuple[str, pathlib.Path]:
     return resolved.stem, resolved
 
 
+def _repo_short_sha() -> str:
+    r = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False)
+    return (r.stdout or "").strip() if r.returncode == 0 else ""
+
+
+def sync_update_status(resolved_cfg_path: pathlib.Path, status: str, detail: str, commit: str = "") -> None:
+    """Publish live update progress/result to Firestore system/update_status (best-effort, non-throwing)."""
+    store_bin = REPO / "core/octo-store"
+    if not store_bin.is_file() or not resolved_cfg_path.is_file():
+        return
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    doc: dict[str, object] = {"status": status, "detail": detail[:240], "updated_at": now}
+    if commit:
+        doc["commit"] = commit
+    env = dict(os.environ, OCTO_CONFIG=str(resolved_cfg_path))
+    try:
+        subprocess.run(
+            [str(store_bin), "update", "system/update_status", json.dumps(doc, ensure_ascii=False)],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def _worker_auto_restarts() -> bool:
+    """True only if octo-queue-worker.service is an active Type=simple unit with Restart=always."""
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        r = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "Restart,ActiveState,SubState,Type", "octo-queue-worker.service"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if r.returncode != 0:
+            return False
+        props = dict(ln.split("=", 1) for ln in (r.stdout or "").splitlines() if "=" in ln)
+        return (
+            props.get("Restart", "").strip().lower() == "always"
+            and props.get("ActiveState", "").strip().lower() == "active"
+            and props.get("SubState", "").strip().lower() == "running"
+            and props.get("Type", "").strip().lower() == "simple"
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
 def cmd_update(args) -> int:
     """Pull latest Octo Core, refresh ~/.local/bin symlinks, redeploy Cloud Run board & restart daemons."""
+    in_queue = bool(os.environ.get("OCTO_JOB_JSON"))
+    inst, resolved_cfg_path = _resolve_instance_name(getattr(args, "instance", ""))
     print(f"\n=== Octo Update ({REPO}) ===\n")
+
+    def _fail(msg: str, rc: int = 1) -> int:
+        print(msg, file=sys.stderr)
+        sync_update_status(resolved_cfg_path, "error", msg, commit=_repo_short_sha())
+        if in_queue:
+            print(json.dumps({"outcome": "RED", "summary": msg[:240]}, ensure_ascii=False))
+        return rc
+
+    if in_queue:
+        sync_update_status(resolved_cfg_path, "running", "Update läuft: Core pullen & Board deployen…", commit=_repo_short_sha())
+
     if not getattr(args, "skip_pull", False):
         st = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain"], capture_output=True, text=True, check=False)
         if st.returncode != 0:
-            print(f"ERROR: git status failed in {REPO}: {(st.stderr or st.stdout).strip()}", file=sys.stderr)
-            return 1
+            return _fail(f"ERROR: git status failed in {REPO}: {(st.stderr or st.stdout).strip()}")
         if (st.stdout or "").strip():
-            print(
-                f"Refused: {REPO} has uncommitted local changes. Commit/stash them first or pass --skip-pull.",
-                file=sys.stderr,
-            )
-            return 1
+            return _fail(f"Refused: {REPO} has uncommitted local changes. Commit/stash them first or pass --skip-pull.")
         pull_cmd = ["git", "-C", str(REPO), "pull", "--ff-only"]
         if getattr(args, "remote", "") or getattr(args, "branch", ""):
             pull_cmd.extend([getattr(args, "remote", "") or "origin", getattr(args, "branch", "") or "main"])
@@ -594,39 +648,38 @@ def cmd_update(args) -> int:
         if pr.returncode != 0 and len(pull_cmd) == 5 and "no tracking information" in (pr.stderr or "").lower():
             pr = subprocess.run(["git", "-C", str(REPO), "pull", "--ff-only", "origin", "main"], capture_output=True, text=True, check=False)
         if pr.returncode != 0:
-            print(f"ERROR: git pull failed:\n{(pr.stderr or pr.stdout).strip()}", file=sys.stderr)
-            return 1
+            return _fail(f"ERROR: git pull failed:\n{(pr.stderr or pr.stdout).strip()}")
         print(f"✓ Git updated: {(pr.stdout or 'up to date').strip()}")
 
     linked = link_core_scripts()
     print(f"✓ Refreshed CLI symlinks in {BIN_DIR}: {len(linked)} script(s)")
 
-    inst, resolved_cfg_path = _resolve_instance_name(getattr(args, "instance", ""))
     if not getattr(args, "no_deploy", False):
         if not resolved_cfg_path.is_file():
-            print(f"ERROR: Instance config not found: {resolved_cfg_path} (pass --instance <name> or --no-deploy)", file=sys.stderr)
-            return 1
+            return _fail(f"ERROR: Instance config not found: {resolved_cfg_path} (pass --instance <name> or --no-deploy)")
         deploy_sh = REPO / "board/deploy.sh"
         if not deploy_sh.is_file():
-            print(f"ERROR: Deploy script missing: {deploy_sh}", file=sys.stderr)
-            return 1
+            return _fail(f"ERROR: Deploy script missing: {deploy_sh}")
         print(f"==> Deploying board for instance '{inst}'...")
         dr = subprocess.run([str(deploy_sh), inst], check=False)
         if dr.returncode != 0:
-            print(f"ERROR: board/deploy.sh {inst} failed (exit {dr.returncode})", file=sys.stderr)
-            return dr.returncode
+            return _fail(f"ERROR: board/deploy.sh {inst} failed (exit {dr.returncode})", rc=dr.returncode)
 
     if shutil.which("systemctl"):
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
         restarted = []
-        for unit in (
-            "octo-queue-worker.service",
+        # When running inside octo-queue-worker, skip restarting self mid-job;
+        # the worker triggers a clean post-commit reload via restart_worker=true.
+        units = [
             "octo-chat-daemon.service",
             "octo-browser-daemon.service",
             "octo-vm-chrome.service",
             "octo-vm-chrome-bridge.service",
             "meeting-bot.service",
-        ):
+        ]
+        if not in_queue:
+            units.insert(0, "octo-queue-worker.service")
+        for unit in units:
             chk = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True, check=False)
             if chk.returncode == 0:
                 rr = subprocess.run(["systemctl", "--user", "restart", unit], capture_output=True, text=True, check=False)
@@ -643,14 +696,43 @@ def cmd_update(args) -> int:
     conn_bin = REPO / "core/octo-connector-check"
     if conn_bin.is_file():
         env = dict(os.environ, OCTO_CONFIG=str(resolved_cfg_path))
-        cr = subprocess.run([str(conn_bin)], env=env, capture_output=True, text=True, timeout=45, check=False)
-        if cr.returncode == 0:
-            print("✓ Updated connector traffic-light (system/connectors)")
-        else:
-            print(f"! octo-connector-check warning (non-fatal): {(cr.stderr or cr.stdout).strip()[:120]}")
+        try:
+            cr = subprocess.run([str(conn_bin)], env=env, capture_output=True, text=True, timeout=45, check=False)
+            if cr.returncode == 0:
+                print("✓ Updated connector traffic-light (system/connectors)")
+            else:
+                print(f"! octo-connector-check warning (non-fatal): {(cr.stderr or cr.stdout).strip()[:120]}")
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            print(f"! octo-connector-check warning (non-fatal): {exc}")
 
-    sync_apps_status(resolved_cfg_path)
-    return cmd_doctor(argparse.Namespace(fix=False, instance=getattr(args, "instance", "")))
+    try:
+        sync_apps_status(resolved_cfg_path)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"! sync_apps_status warning (non-fatal): {exc}")
+    try:
+        doc_rc = cmd_doctor(argparse.Namespace(fix=False, instance=getattr(args, "instance", "")))
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"! octo-setup doctor warning (non-fatal): {exc}")
+        doc_rc = 1
+    sha = _repo_short_sha()
+    can_reload = _worker_auto_restarts() if in_queue else False
+    warns: list[str] = []
+    warn_tags: list[str] = []
+    if doc_rc != 0:
+        warns.append("doctor meldet Warnungen")
+        warn_tags.append("doctor_warn")
+    if in_queue and not can_reload:
+        warns.append("octo-queue-worker.service nicht als aktiver Type=simple Restart=always Dienst erkannt (bitte manuell neu starten)")
+        warn_tags.append("manual_worker_restart")
+    if not warns:
+        sync_update_status(resolved_cfg_path, "ok", f"Aktuell ({sha or 'ok'}) — alle Checks bestanden", commit=sha)
+    else:
+        sync_update_status(resolved_cfg_path, "warning", f"Aktualisiert ({sha or 'ok'}), aber: {'; '.join(warns)}", commit=sha)
+    if in_queue:
+        suffix = f" ({'+'.join(warn_tags)})" if warn_tags else ""
+        print(json.dumps({"outcome": "GREEN", "summary": f"updated:{sha or 'ok'}{suffix}", "restart_worker": can_reload}, ensure_ascii=False))
+        return 0
+    return doc_rc
 
 
 KNOWN_APPS = {
@@ -752,10 +834,13 @@ def sync_apps_status(resolved_cfg_path: pathlib.Path, extra_states: dict | None 
     if isinstance(extra_states, dict):
         states.update(extra_states)
     env = dict(os.environ, OCTO_CONFIG=str(resolved_cfg_path))
-    subprocess.run(
-        [str(store_bin), "set", "system/apps", json.dumps({"states": states, "updated_at": now}, ensure_ascii=False)],
-        env=env, capture_output=True, text=True, timeout=20, check=False,
-    )
+    try:
+        subprocess.run(
+            [str(store_bin), "set", "system/apps", json.dumps({"states": states, "updated_at": now}, ensure_ascii=False)],
+            env=env, capture_output=True, text=True, timeout=20, check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
 
 
 def cmd_enable_app(args) -> int:

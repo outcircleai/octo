@@ -252,6 +252,79 @@ class TestBoardAppSmoke(unittest.TestCase):
         r_api = self.client.get("/api/health")
         self.assertEqual(r_api.headers.get("Cache-Control"), "no-store")
 
+    def test_api_system_update_enqueues_v3_job_and_enforces_guards(self):
+        """POST /api/system/update requires auth, blocks on NOT-AUS/running, and enqueues v3 slow job."""
+        hdrs = {"Origin": "http://localhost"}
+        self.client.delete_cookie(self.mod.COOKIE)
+        r_unauth = self.client.post("/api/system/update", json={}, headers=hdrs)
+        self.assertEqual(r_unauth.status_code, 401)
+
+        tok = self.mod.sign("owner@example.com")
+        self.client.set_cookie(self.mod.COOKIE, tok)
+
+        # 1) Normal happy path -> enqueues queue/sys-update-* + updates system/update_status
+        written = {}
+        orig_doc = self.mod.db.document
+        orig_col = self.mod.db.collection
+        try:
+            def fake_col(name):
+                c = mock.MagicMock()
+                c.stream.return_value = []
+                c.where.return_value.stream.return_value = []
+                return c
+
+            def fake_doc(path):
+                d = mock.MagicMock()
+                d.set.side_effect = lambda data, **kw: written.__setitem__(path, data)
+                return d
+
+            self.mod.db.collection = fake_col
+            self.mod.db.document = fake_doc
+            r_ok = self.client.post("/api/system/update", json={}, headers=hdrs)
+            self.assertEqual(r_ok.status_code, 200)
+            body = r_ok.get_json()
+            self.assertTrue(body["ok"])
+            qid = body["queue_id"]
+            self.assertIn(f"queue/{qid}", written)
+            qdoc = written[f"queue/{qid}"]
+            self.assertEqual(qdoc["status"], "queued")
+            self.assertEqual(qdoc["lane"], "slow")
+            self.assertEqual(qdoc["resource"], "system-update")
+            self.assertEqual(qdoc["timeout_s"], 600)
+            self.assertEqual(qdoc["retry_mode"], "no_auto_retry")
+            self.assertTrue(qdoc["owner_approved"])
+            self.assertTrue(qdoc["allow_worker_restart"])
+            self.assertEqual(qdoc["cmd"], ["~/.local/bin/octo-setup", "update"])
+            self.assertEqual(written["system/update_status"]["status"], "queued")
+            self.assertEqual(self.mod.readcache.ttl_for("d/system/update_status"), 5)
+
+            # 2) Duplicate active update -> 409 (single-field status IN query, no .limit truncation)
+            active_q = mock.MagicMock(id="sys-update-1")
+            active_q.to_dict.return_value = {"status": "running", "job_key": "system-update"}
+            def fake_col_busy(name):
+                c = mock.MagicMock()
+                c.stream.return_value = []
+                c.where.return_value.stream.return_value = [active_q] if name == "queue" else []
+                return c
+            self.mod.db.collection = fake_col_busy
+            r_busy = self.client.post("/api/system/update", json={}, headers=hdrs)
+            self.assertEqual(r_busy.status_code, 409)
+
+            # 3) Global NOT-AUS active -> 409 (full stopps stream, no .limit truncation)
+            active_stop = mock.MagicMock(id="all-2026-12-04")
+            active_stop.to_dict.return_value = {"name": "all", "aktiv": True}
+            def fake_col_stop(name):
+                c = mock.MagicMock()
+                c.stream.return_value = [active_stop] if name == "stopps" else []
+                c.where.return_value.stream.return_value = []
+                return c
+            self.mod.db.collection = fake_col_stop
+            r_stop = self.client.post("/api/system/update", json={}, headers=hdrs)
+            self.assertEqual(r_stop.status_code, 409)
+        finally:
+            self.mod.db.document = orig_doc
+            self.mod.db.collection = orig_col
+
 
 class TestFrontendHardeningInvariants(unittest.TestCase):
     """Static regression checks for board.html & meeting.html security and bug fixes."""
@@ -276,6 +349,11 @@ class TestFrontendHardeningInvariants(unittest.TestCase):
         self.assertNotIn('<script src="/mermaid.min.js"></script>', meeting_html)
         self.assertIn("ensureMermaid", meeting_html)
         self.assertIn("If-None-Match", board_html)
+
+        # 1-Click Update button uses delegated handler (no inline onclick)
+        self.assertIn('data-system-update="1"', board_html)
+        self.assertIn("/api/system/update", board_html)
+        self.assertNotIn("onclick=\"triggerSystemUpdate(", board_html)
 
 
 if __name__ == "__main__":

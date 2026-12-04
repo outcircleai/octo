@@ -582,6 +582,53 @@ class TestQueueDaemonPhase1(unittest.TestCase):
             self.assertEqual(proc2._active_jobs, set())
             self.assertEqual(proc2._active_resources, set())
 
+    def test_restart_worker_graceful_reload_requires_owner_approved(self):
+        t0 = datetime(2026, 12, 4, 11, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            upd_script = pathlib.Path(td) / "upd.py"
+            upd_script.write_text('#!/usr/bin/env python3\nimport json; print(json.dumps({"outcome":"GREEN","summary":"updated:abc1234","restart_worker":True}))\n')
+            upd_script.chmod(0o755)
+
+            # 1) Missing allow_worker_restart (even with owner_approved) or wrong lane must NOT trigger reload
+            for jid, lane, approved, allow in (
+                ("j-no-auth", "slow", False, True),
+                ("j-no-cap", "slow", True, False),
+                ("j-fast-lane", "fast", True, True),
+            ):
+                st = InMemoryStore()
+                pr = self._make_proc(st, t0, prefixes=[td + "/"])
+                pr.enqueue_job({
+                    "idempotency_key": jid, "lane": lane, "priority": 1,
+                    "action_class": "self_heal", "retry_mode": "safe_auto",
+                    "owner_approved": approved, "allow_worker_restart": allow,
+                    "cmd": [str(upd_script)],
+                })
+                self.assertEqual(pr.step_lane(lane), "GREEN")
+                self.assertFalse(pr._graceful_reload, f"unexpected reload for {jid}")
+                self.assertFalse(pr._stop_event.is_set(), f"unexpected stop for {jid}")
+
+            # 2) Owner-approved slow-lane job with allow_worker_restart commits GREEN + in_flight=False,
+            # blocks further claim_next(), and signals graceful stop for systemd Restart=always
+            store2 = InMemoryStore()
+            proc2 = self._make_proc(store2, t0, prefixes=[td + "/"])
+            proc2.enqueue_job({
+                "idempotency_key": "sys-update-1", "lane": "slow", "priority": 1, "resource": "system-update",
+                "action_class": "reversible", "retry_mode": "no_auto_retry",
+                "owner_approved": True, "allow_worker_restart": True,
+                "cmd": [str(upd_script)],
+            })
+            proc2.enqueue_job({
+                "idempotency_key": "j-fast-after", "lane": "fast", "priority": 0,
+                "action_class": "self_heal", "retry_mode": "safe_auto",
+                "cmd": [str(upd_script)],
+            })
+            self.assertEqual(proc2.step_lane("slow"), "GREEN")
+            self.assertEqual(store2.get_doc("queue/sys-update-1")["status"], "GREEN")
+            self.assertFalse(store2.get_doc("queue/sys-update-1")["in_flight"])
+            self.assertTrue(proc2._graceful_reload)
+            self.assertTrue(proc2._stop_event.is_set())
+            self.assertIsNone(proc2.claim_next("fast"))
+
 
 if __name__ == "__main__":
     unittest.main()

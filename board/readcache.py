@@ -9,7 +9,7 @@ import time
 
 # seconds, by collection (board cost 2026-11-13 / 2026-11-29: reads follow these lifetimes, not the number of polls)
 LIST_TTL = {"meldungen": 60, "chat": 20, "arms": 120, "kennzahlen": 600, "regeln": 600, "links": 600}
-DOC_TTL = {"system/brain": 30}
+DOC_TTL = {"system/brain": 30, "system/update_status": 5}
 DEFAULT_LIST, DEFAULT_DOC, DEFAULT_SYSTEM = 30, 15, 120
 MAX_ENTRIES = 200
 

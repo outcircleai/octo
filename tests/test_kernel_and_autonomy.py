@@ -467,6 +467,66 @@ class TestOctoKernel(unittest.TestCase):
                 args = argparse.Namespace(instance="myinst", no_deploy=True, skip_pull=False, remote="", branch="")
                 self.assertEqual(mod.cmd_update(args), 1)
 
+            # Queue mode (OCTO_JOB_JSON): must NOT restart octo-queue-worker.service mid-job,
+            # emits restart_worker=true ONLY when Restart=always, survives best-effort timeouts,
+            # and warns if legacy octo-queue-worker.timer is active.
+            import contextlib, io, subprocess
+            q_calls = []
+            restart_props = ["Restart=always\nActiveState=active\nSubState=running\nType=simple\n"]
+            def fake_queue_run(cmd, *a, **kw):
+                q_calls.append(cmd)
+                if cmd[:4] == ["git", "-C", str(mod.REPO), "status"]:
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if cmd[:4] == ["git", "-C", str(mod.REPO), "pull"]:
+                    return mock.Mock(returncode=0, stdout="Already up to date.\n", stderr="")
+                if cmd[:4] == ["git", "-C", str(mod.REPO), "rev-parse"]:
+                    return mock.Mock(returncode=0, stdout="abc1234\n", stderr="")
+                if cmd[:3] == ["systemctl", "--user", "show"]:
+                    return mock.Mock(returncode=0, stdout=restart_props[0], stderr="")
+                if cmd[:3] == ["systemctl", "--user", "is-active"]:
+                    rc = 0 if cmd[3] in ("octo-chat-daemon.service", "octo-queue-worker.service", "octo-queue-worker.timer") else 3
+                    return mock.Mock(returncode=rc, stdout="active\n" if rc == 0 else "inactive\n", stderr="")
+                if str(cmd[0]).endswith("octo-connector-check"):
+                    raise subprocess.TimeoutExpired(cmd, 45)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch.object(mod, "CFG_DIR", cfg_dir), \
+                 mock.patch.object(mod, "BIN_DIR", bin_dir), \
+                 mock.patch.object(mod.subprocess, "run", side_effect=fake_queue_run), \
+                 mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), \
+                 mock.patch.object(mod, "cmd_doctor", return_value=0), \
+                 mock.patch.dict(os.environ, {"OCTO_JOB_JSON": '{"id":"sys-update-1"}'}, clear=False), \
+                 contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                os.environ.pop("OCTO_CONFIG", None)
+                args = argparse.Namespace(instance="", no_deploy=False, skip_pull=False, remote="", branch="")
+                self.assertEqual(mod.cmd_update(args), 0)
+            self.assertNotIn(["systemctl", "--user", "restart", "octo-queue-worker.service"], q_calls)
+            self.assertIn(["systemctl", "--user", "restart", "octo-chat-daemon.service"], q_calls)
+            self.assertIn("legacy octo-queue-worker.timer", err_buf.getvalue())
+            last_json = json.loads([ln for ln in out_buf.getvalue().splitlines() if ln.strip().startswith("{")][-1])
+            self.assertEqual(last_json["outcome"], "GREEN")
+            self.assertTrue(last_json["restart_worker"])
+
+            # Without active Type=simple + Restart=always AND with doctor timeout, must survive,
+            # report both warnings, and emit restart_worker=false so worker never stops permanently
+            restart_props[0] = "Restart=always\nActiveState=inactive\nSubState=dead\nType=simple\n"
+            out_buf2 = io.StringIO()
+            with mock.patch.object(mod, "CFG_DIR", cfg_dir), \
+                 mock.patch.object(mod, "BIN_DIR", bin_dir), \
+                 mock.patch.object(mod.subprocess, "run", side_effect=fake_queue_run), \
+                 mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), \
+                 mock.patch.object(mod, "cmd_doctor", side_effect=subprocess.TimeoutExpired(["octo-store"], 15)), \
+                 mock.patch.dict(os.environ, {"OCTO_JOB_JSON": '{"id":"sys-update-2"}'}, clear=False), \
+                 contextlib.redirect_stdout(out_buf2):
+                os.environ.pop("OCTO_CONFIG", None)
+                args = argparse.Namespace(instance="", no_deploy=False, skip_pull=False, remote="", branch="")
+                self.assertEqual(mod.cmd_update(args), 0)
+            last_json2 = json.loads([ln for ln in out_buf2.getvalue().splitlines() if ln.strip().startswith("{")][-1])
+            self.assertFalse(last_json2["restart_worker"])
+            self.assertIn("doctor_warn", last_json2["summary"])
+            self.assertIn("manual_worker_restart", last_json2["summary"])
+
 
     def test_schedule_view_reads_v3_goals_and_live_queue(self):
         import importlib.machinery

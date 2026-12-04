@@ -667,6 +667,65 @@ def api_apps_toggle():
     return jsonify(ok=True, queue_id=qid, app=app_id, enable=enable, status=states[app_id]["status"])
 
 
+@app.route("/api/system/update", methods=["POST"])
+def api_system_update():
+    need_auth()
+    for sdoc in db.collection("stopps").stream():
+        sd = sdoc.to_dict() or {}
+        if (
+            sd.get("aufgehoben")
+            or sd.get("aktiv") is False
+            or sd.get("active") is False
+            or str(sd.get("status") or "").lower() in ("aufgehoben", "inactive", "done")
+        ):
+            continue
+        raw_id = str(sdoc.id or "").strip().lower()
+        base_id = re.sub(r"-\d{4}-\d{2}-\d{2}.*$", "", raw_id).strip()
+        keys = {
+            raw_id,
+            base_id,
+            str(sd.get("name") or "").strip().lower(),
+            str(sd.get("scope") or "").strip().lower(),
+            str(sd.get("arm") or "").strip().lower(),
+        }
+        if keys & {"all", "alle", "global", "octo", "system-update"}:
+            return jsonify(ok=False, error="NOT-AUS aktiv — Update blockiert"), 409
+    for qdoc in db.collection("queue").where(filter=firestore.FieldFilter("status", "in", ["queued", "running"])).stream():
+        qd = qdoc.to_dict() or {}
+        if str(qd.get("job_key") or "").strip() == "system-update":
+            return jsonify(ok=False, error="Update läuft bereits", queue_id=qdoc.id, status=qd.get("status")), 409
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    qid = f"sys-update-{int(time.time() * 1000)}"
+    db.document("queue/" + qid).set({
+        "id": qid,
+        "idempotency_key": qid,
+        "job_key": "system-update",
+        "type": "system_update",
+        "status": "queued",
+        "lane": "slow",
+        "priority": 1,
+        "run_at": now,
+        "resource": "system-update",
+        "timeout_s": 600,
+        "retry_mode": "no_auto_retry",
+        "action_class": "reversible",
+        "owner_approved": True,
+        "allow_worker_restart": True,
+        "scope": "all",
+        "cmd": ["~/.local/bin/octo-setup", "update"],
+        "created_at": now,
+        "updated_at": now,
+    })
+    db.document("system/update_status").set({
+        "status": "queued",
+        "queue_id": qid,
+        "detail": "Update in Queue — zieht Core, deployed Board & startet Daemons neu (ca. 1–2 Min.)…",
+        "updated_at": now,
+    }, merge=True)
+    CACHE.clear()
+    return jsonify(ok=True, queue_id=qid, status="queued")
+
+
 # Optional App Modules (opt-in via enabled_modules in ~/.config/octo/<instance>.json)
 if "meeting" in ENABLED_MODULES:
     import mod_meeting

@@ -1028,11 +1028,34 @@ async function toggleOctoApp(appId, enable){
   }
 }
 
+async function triggerSystemUpdate(btn){
+  if(btn) btn.disabled = true;
+  try{
+    const r = await fetch("/api/system/update", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({}),
+    });
+    const data = await r.json().catch(() => ({}));
+    if(!r.ok){
+      showInstantToast("⚠️ Octo-Update", data.error || ("HTTP " + r.status), "error");
+      await loadAll();
+      return;
+    }
+    showInstantToast("⬆️ Octo-Update gestartet", curLang==="en" ? "Pulling core, deploying board & restarting daemons (~1–2 min)…" : "Zieht Core, deployed Board & startet Daemons neu (ca. 1–2 Min.)…", "running");
+    await loadAll();
+  }catch(e){
+    if(btn) btn.disabled = false;
+    showInstantToast("⚠️ Netzwerkfehler", String(e), "error");
+  }
+}
+
 async function loadAll(){
   const normMod = s => String(s || "").toLowerCase().replace(/-/g, "_");
   const modKnown = window.__enabledMods instanceof Set;
   const wantMod = m => !modKnown || window.__enabledMods.has(normMod(m));
-  const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg, stoppsRaw, connectorsDoc, appsDoc] = await Promise.all([
+  const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg, stoppsRaw, connectorsDoc, appsDoc, updateDoc] = await Promise.all([
     getJson("/api/c/meldungen?order=erstellt&dir=desc&limit=120"),
     getJson("/api/c/karten?order=erstellt&dir=desc&limit=40"),
     (wantMod("business") || wantMod("kpis") || wantMod("campaigns")) ? getJson("/api/d/system/geschaeft") : Promise.resolve(null),
@@ -1055,6 +1078,7 @@ async function loadAll(){
     getJson("/api/c/stopps"),
     getJson("/api/d/system/connectors"),
     getJson("/api/d/system/apps"),
+    getJson("/api/d/system/update_status"),
   ]);
   if(boardCfg && Array.isArray(boardCfg.enabled_modules)){
     window.__enabledMods = new Set(boardCfg.enabled_modules.map(normMod));
@@ -1595,15 +1619,34 @@ async function loadAll(){
   const qRunChip = qRunList.length
     ? `<span class="job-chip" style="border-color:var(--ink)">⚙️ Läuft: <b>${esc(qRunList.map(j => `${j.id} (${j.lane || "fast"})`).join(", "))}</b></span>`
     : `<span class="job-chip">Queue-Aktiv: <b>leer</b> (${Number(queueDoc?.queued_count || 0)} wartend)</span>`;
+  const updSt = String(updateDoc?.status || "").toLowerCase();
+  const updTsMs = updateDoc?.updated_at ? Date.parse(updateDoc.updated_at) : 0;
+  const updFresh = updTsMs > 0 && (Date.now() - updTsMs) < 15 * 60 * 1000;
+  const updBusy = (updSt === "queued" || updSt === "running") && updFresh;
+  const updStale = (updSt === "queued" || updSt === "running") && !updFresh;
+  const updBtnLabel = updBusy
+    ? (curLang==="en" ? "⏳ Updating…" : "⏳ Update läuft…")
+    : (curLang==="en" ? "⬆️ Update Octo" : "⬆️ Octo updaten");
+  const updIcon = updBusy ? "⏳" : (updSt === "ok" ? "🟢" : (updSt === "error" ? "🔴" : "🟡"));
+  const updDetail = updStale
+    ? (curLang==="en" ? "Last update timed out or did not finish — retry allowed" : "Letztes Update abgebrochen/veraltet — erneuter Start möglich")
+    : (updateDoc?.detail || updSt);
+  const updChip = updateDoc?.status
+    ? `<span class="job-chip" style="${updSt === 'error' ? 'border-color:var(--red)' : ''}">${updIcon} Core${updateDoc.commit ? ` <b>${esc(updateDoc.commit)}</b>` : ""}: <b>${esc(updDetail)}</b>${updateDoc.updated_at ? ` (${esc(fmtCardTime(updateDoc.updated_at))})` : ""}</span>`
+    : "";
   $("#radar-health").innerHTML = `
     <div class="role-top">
       <b>${curLang==="en" ? "Live System Checks" : "Live System-Checks"}</b>
-      <span class="zone ${healthBadgeCls}">${healthBadgeTxt}</span>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn small ${updBusy ? '' : 'primary'}" data-system-update="1" ${updBusy ? "disabled" : ""}>${updBtnLabel}</button>
+        <span class="zone ${healthBadgeCls}">${healthBadgeTxt}</span>
+      </div>
     </div>
     <div class="jobs-list">
       <span class="job-chip">Checks: <b>${evalsDoc?.updated_at ? esc(fmtCardTime(evalsDoc.updated_at)) : "—"}</b></span>
       <span class="job-chip">Queue-Worker: <b>${queueDoc?.aktualisiert ? esc(fmtCardTime(queueDoc.aktualisiert)) : "—"}</b> (${qErr} RED)</span>
       ${qRunChip}
+      ${updChip}
       <span class="job-chip">Zeitplan: <b>${schedDoc?.aktualisiert ? esc(fmtCardTime(schedDoc.aktualisiert)) : "—"}</b></span>
       <span class="job-chip">Runner: <b>${esc(runnerTxt)}</b></span>
     </div>
@@ -3149,6 +3192,7 @@ document.addEventListener("click", (ev) => {
   if(btn.dataset.stopName){ triggerStop(btn.dataset.stopName, btn.dataset.stopLabel || btn.dataset.stopName); return; }
   if(btn.dataset.releaseStopId){ releaseStop(btn.dataset.releaseStopId, btn.dataset.releaseStopName || "all"); return; }
   if(btn.dataset.toggleApp){ ev.stopPropagation(); toggleOctoApp(btn.dataset.toggleApp, btn.dataset.toggleEnable === "1"); return; }
+  if(btn.dataset.systemUpdate){ ev.stopPropagation(); triggerSystemUpdate(btn); return; }
   if(btn.dataset.cardFilter){ cardKindFilter = btn.dataset.cardFilter; applyCardKindFilter(); return; }
   if(btn.dataset.closeKill){ const kd = $("#kill-drawer"); if(kd) kd.hidden = true; return; }
   if(btn.dataset.discussId){ discussCard(btn.dataset.discussId); return; }
