@@ -898,8 +898,12 @@ def process_other_card(m: dict) -> str:
         qjob = json.loads(out_q)
         qjob.setdefault("id", qjid)
         erg_l = ergebnis.strip().lower()
-        oc = "approve" if erg_l in ("ja", "ok", "approve", "freigeben", "done") else (
-            "revise" if erg_l in ("revise", "ueberarbeiten", "überarbeiten") else "reject"
+        knoepfe = [str(k).strip().lower() for k in ((m.get("karte") or {}).get("knoepfe") or [])]
+        no_approve = bool(m.get("no_approve")) or (
+            bool(knoepfe) and not any(k in ("ja", "approve", "freigeben") for k in knoepfe)
+        )
+        oc = "approve" if (not no_approve and erg_l in ("ja", "ok", "approve", "freigeben", "done")) else (
+            "revise" if (not no_approve and erg_l in ("revise", "ueberarbeiten", "überarbeiten")) else "reject"
         )
         qw_loader = importlib.machinery.SourceFileLoader("octo_qw_outcome", str(CORE_DIR / "octo-queue-worker"))
         qw_spec = importlib.util.spec_from_loader("octo_qw_outcome", qw_loader)

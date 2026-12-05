@@ -85,8 +85,8 @@ class TestGoalAutofix(unittest.TestCase):
         # Caps (files, lines, diff_chars) & secret scan
         fake_key = "AIza" + "SyD" + "1234567890" * 3 + "123"
         self.assertFalse(MOD.check_diff_guard([], 0, "", scope="demo-sales")[0])
-        self.assertFalse(MOD.check_diff_guard([f"goals/demo-sales/f{i}.py" for i in range(6)], 10, "", scope="demo-sales")[0])
-        self.assertFalse(MOD.check_diff_guard(["goals/demo-sales/a.py"], 151, "", scope="demo-sales")[0])
+        self.assertFalse(MOD.check_diff_guard([f"goals/demo-sales/f{i}.py" for i in range(MOD.MAX_CHANGED_FILES + 1)], 10, "", scope="demo-sales")[0])
+        self.assertFalse(MOD.check_diff_guard(["goals/demo-sales/a.py"], MOD.MAX_CHANGED_LINES + 1, "", scope="demo-sales")[0])
         self.assertFalse(MOD.check_diff_guard(["goals/demo-sales/a.py"], 5, "x" * 10, scope="demo-sales", diff_chars=MOD.MAX_DIFF_CHARS + 1)[0])
         self.assertFalse(MOD.check_diff_guard(["goals/demo-sales/a.py"], 2, f"KEY = '{fake_key}'", scope="demo-sales")[0])
 
@@ -120,31 +120,58 @@ class TestGoalAutofix(unittest.TestCase):
             self.assertIn("apply", fup["ctx"]["approve_cmd"])
 
     def test_rate_limits_from_queue_docs(self):
-        recent = (self.now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        # 6h per-goal cooldown
+        recent = (self.now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        sha_old = "aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+        sha_new = "ffff6666eeee7777dddd8888cccc9999bbbb0000"
+
+        # Zero arbitrary daily/hourly caps: 5 merged fixes in the last hour -> immediately allowed on new HEAD!
+        merged_5 = [
+            {
+                "id": f"autofix-demo-sales-202612041{i}",
+                "scope": "demo-sales",
+                "status": "GREEN",
+                "summary": f"approved->autofix-apply-demo-sales-202612041{i}",
+                "ctx": {"base_sha": f"{i}" * 40},
+                "started_at": recent,
+            }
+            for i in range(5)
+        ]
         ok, why = MOD.check_autofix_rate_limits(
-            [{"id": "autofix-demo-sales-2026120414", "scope": "demo-sales", "status": "GREEN", "started_at": recent}],
-            scope="demo-sales", self_id="", now_dt=self.now,
+            merged_5, scope="demo-sales", self_id="", now_dt=self.now, current_head_sha=sha_new,
         )
-        self.assertFalse(ok)
-        self.assertIn("6h", why)
+        self.assertTrue(ok, why)
 
         # Open NEEDS_OWNER card blocks duplicate autofix
         ok, why = MOD.check_autofix_rate_limits(
             [{"id": "autofix-demo-sales-2026120401", "scope": "demo-sales", "status": "NEEDS_OWNER", "started_at": "2026-12-03T10:00:00Z"}],
-            scope="demo-sales", self_id="", now_dt=self.now,
+            scope="demo-sales", self_id="", now_dt=self.now, current_head_sha=sha_new,
         )
         self.assertFalse(ok)
         self.assertIn("already_active", why)
 
-        # Daily cap (3/day across other scopes)
-        docs_3 = [
-            {"id": f"autofix-g{i}-202612040{i+1}", "scope": f"g{i}", "status": "GREEN", "started_at": recent}
-            for i in range(3)
+        # 2 stagnant failures on the exact same unchanged HEAD -> blocked until HEAD advances
+        stagnant_2 = [
+            {
+                "id": f"autofix-demo-sales-202612041{i}",
+                "scope": "demo-sales",
+                "status": "GREEN",
+                "summary": "autofix_aborted:blind_review_nogo:still_broken",
+                "ctx": {"base_sha": sha_old},
+                "started_at": recent,
+            }
+            for i in range(MOD.MAX_STAGNANT_FAILURES_PER_HEAD)
         ]
-        ok, why = MOD.check_autofix_rate_limits(docs_3, scope="demo-goal", self_id="", now_dt=self.now)
-        self.assertFalse(ok)
-        self.assertIn("daily_3", why)
+        ok_stag, why_stag = MOD.check_autofix_rate_limits(
+            stagnant_2, scope="demo-sales", self_id="", now_dt=self.now, current_head_sha=sha_old,
+        )
+        self.assertFalse(ok_stag)
+        self.assertIn("stagnant_on_head", why_stag)
+
+        # Advancing HEAD SHA immediately resets stagnation to 0 (no 6h wait!)
+        ok_adv, why_adv = MOD.check_autofix_rate_limits(
+            stagnant_2, scope="demo-sales", self_id="", now_dt=self.now, current_head_sha=sha_new,
+        )
+        self.assertTrue(ok_adv, why_adv)
 
     def test_end_to_end_fix_go_and_apply_in_isolated_worktree(self):
         with tempfile.TemporaryDirectory() as td:
@@ -412,6 +439,23 @@ class TestGoalAutofix(unittest.TestCase):
             )
             self.assertIn("content_mutated_during_tests", r_mut["summary"])
 
+            # 2nd consecutive content_mutated_during_tests on same scope SHA must escalate loudly (never silent dead-end)
+            mut_sha = MOD._head_sha(repo, "demo-goal")
+            prior_mut = {
+                "id": "autofix-demo-goal-2026120427", "scope": "demo-goal", "status": "GREEN",
+                "summary": r_mut["summary"], "ctx": {"base_sha": mut_sha},
+                "started_at": self.now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            r_mut2 = MOD.run_fix(
+                FakeStore([prior_mut]), scope="demo-goal", job_id="j3", branch="autofix/demo-goal-2026120428",
+                reason="r", self_id="s4", now_dt=self.now, repo_dir=repo,
+                fixer_runner=lambda wt, p, a: ((wt / "goals/demo-goal/job.py").write_text("def run():\n    return 2\n", encoding="utf-8"), (0, "ok", ""))[1],
+                reviewer_runner=lambda _: (0, "VERDICT: GO", ""),
+            )
+            self.assertEqual(r_mut2["outcome"], "NEEDS_OWNER")
+            self.assertTrue(r_mut2.get("post_card"))
+            self.assertIn("owner_engineering_required", r_mut2["summary"])
+
     def test_find_hard_red_goals_prefers_concrete_subtask_over_slo_symptom(self):
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td)
@@ -469,7 +513,7 @@ class TestGoalAutofix(unittest.TestCase):
             self.assertTrue(r_rev_to["timeout"])
             self.assertIn("autofix_timeout:blind_review_rc=124", r_rev_to["summary"])
 
-            # 3) Unacknowledged RED timeout blocks spam within 6h; owner-acknowledged timeout unblocks immediately!
+            # 3) Unacknowledged RED timeout blocks retry spam; owner-acknowledged timeout (or new HEAD) unblocks immediately!
             recent = (self.now - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
             unacked_doc = {
                 "id": "autofix-demo-goal-2026120416", "scope": "demo-goal", "status": "RED",
@@ -477,7 +521,7 @@ class TestGoalAutofix(unittest.TestCase):
             }
             ok_unacked, why_unacked = MOD.check_autofix_rate_limits([unacked_doc], scope="demo-goal", self_id="", now_dt=self.now)
             self.assertFalse(ok_unacked)
-            self.assertIn("6h", why_unacked)
+            self.assertIn("unacked_red", why_unacked)
 
             acked_doc = dict(unacked_doc, status="acknowledged")
             ok_acked, _ = MOD.check_autofix_rate_limits([acked_doc], scope="demo-goal", self_id="", now_dt=self.now)
@@ -703,7 +747,7 @@ class TestGoalAutofix(unittest.TestCase):
             )
             self.assertIn("ignored_file_forbidden:", r_hijack["summary"])
 
-            # Acknowledged aborted run unblocks 6h cooldown
+            # Acknowledged aborted run unblocks immediately
             recent = (self.now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
             acked_abort = {
                 "id": "autofix-demo-goal-2026120511",
@@ -713,6 +757,162 @@ class TestGoalAutofix(unittest.TestCase):
                 "started_at": recent,
             }
             self.assertTrue(MOD.check_autofix_rate_limits([acked_abort], scope="demo-goal", self_id="", now_dt=self.now)[0])
+
+    def test_physical_limit_and_stagnation_escalate_to_owner_card(self):
+        """Physical/external limits and repeated stagnation on same HEAD escalate loudly via NEEDS_OWNER card."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_temp_repo(pathlib.Path(td), scope="demo-goal")
+            head_sha = MOD._head_sha(repo)
+            self.assertTrue(len(head_sha) >= 7)
+
+            # 1) run_watch embeds base_sha in follow-up ctx
+            ts = (self.now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            w_res = MOD.run_watch(
+                FakeStore([{"id": "per-demo-slo", "job_key": "demo-slo", "scope": "demo-goal", "status": "RED", "updated_at": ts, "summary": "quota_0"}]),
+                self.now,
+                repo_dir=repo,
+            )
+            self.assertEqual(w_res["follow_ups"][0]["ctx"]["base_sha"], head_sha)
+
+            # 2) Fixer hits physical/external limit (0 edits) -> loud NEEDS_OWNER Decision Card (NEVER silent GREEN!)
+            r_phys = MOD.run_fix(
+                FakeStore([]),
+                scope="demo-goal",
+                job_id="per-demo-slo",
+                branch="autofix/demo-goal-2026120514",
+                reason="api_quota_exhausted",
+                self_id="autofix-demo-goal-2026120514",
+                now_dt=self.now,
+                repo_dir=repo,
+                fixer_runner=lambda wt, p, a: (0, "OWNER_DECISION_REQUIRED: API credits exhausted (0 remaining). Owner must top up or pivot.", ""),
+                reviewer_runner=lambda _: (0, "VERDICT: GO", ""),
+            )
+            self.assertEqual(r_phys["outcome"], "NEEDS_OWNER")
+            self.assertTrue(r_phys.get("post_card"))
+            self.assertIn("owner_decision_required", r_phys["summary"])
+            self.assertEqual(r_phys["card"]["karte"]["knoepfe"], ["quittieren"])
+
+            # 3) 2nd consecutive failure on same unchanged HEAD -> loud NEEDS_OWNER Engineering Card
+            prior_fail = {
+                "id": "autofix-demo-goal-2026120513",
+                "scope": "demo-goal",
+                "status": "GREEN",
+                "summary": "autofix_aborted:blind_review_nogo:first",
+                "ctx": {"base_sha": head_sha},
+                "started_at": ts,
+            }
+            r_stag = MOD.run_fix(
+                FakeStore([prior_fail]),
+                scope="demo-goal",
+                job_id="per-demo-slo",
+                branch="autofix/demo-goal-2026120515",
+                reason="core_change_needed",
+                self_id="autofix-demo-goal-2026120515",
+                now_dt=self.now,
+                repo_dir=repo,
+                fixer_runner=lambda wt, p, a: ((wt / "goals/demo-goal/job.py").write_text("def run():\n    return 0\n", encoding="utf-8"), (0, "tried", ""))[1],
+                reviewer_runner=lambda _: (0, "Needs core change.\nVERDICT: NO-GO", ""),
+            )
+            self.assertEqual(r_stag["outcome"], "NEEDS_OWNER")
+            self.assertTrue(r_stag.get("post_card"))
+            self.assertIn("owner_engineering_required", r_stag["summary"])
+            self.assertEqual(r_stag["card"]["karte"]["knoepfe"], ["quittieren"])
+            self.assertTrue(r_stag["card"].get("no_approve"))
+
+            # 4) Owner clicking quittieren (closed_by_owner_reject) halts immediately on same scope SHA (no 2nd spam!)
+            rejected_doc = {
+                "id": "autofix-demo-goal-2026120514",
+                "scope": "demo-goal",
+                "status": "GREEN",
+                "summary": "closed_by_owner_reject",
+                "ctx": {"base_sha": head_sha},
+                "started_at": ts,
+            }
+            ok_rej, why_rej = MOD.check_autofix_rate_limits(
+                [rejected_doc], scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=head_sha,
+            )
+            self.assertFalse(ok_rej)
+            self.assertIn("owner_rejected_on_head", why_rej)
+
+            # 5) Unrelated commit outside goals/demo-goal & tests/ does NOT reset stagnation!
+            (repo / "unrelated.txt").write_text("docs change\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "unrelated.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "unrelated"], check=True, capture_output=True)
+            self.assertEqual(MOD._head_sha(repo, "demo-goal"), head_sha)
+
+            # Commit inside goals/demo-goal DOES advance scope SHA and unblocks immediately!
+            (repo / "goals/demo-goal/job.py").write_text("def run():\n    return 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "goals/demo-goal/job.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "owner change"], check=True, capture_output=True)
+            new_scope_sha = MOD._head_sha(repo, "demo-goal")
+            self.assertNotEqual(new_scope_sha, head_sha)
+            ok_unb, _ = MOD.check_autofix_rate_limits(
+                [rejected_doc], scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=new_scope_sha,
+            )
+            self.assertTrue(ok_unb)
+
+            # 6) Failed autofix-apply-* (RED) on same SHA blocks infinite retry loops until acked or SHA advances
+            failed_apply = {
+                "id": "autofix-apply-demo-goal-2026120516",
+                "scope": "demo-goal",
+                "status": "RED",
+                "summary": "apply_merge_conflict:conflict",
+                "ctx": {"base_sha": new_scope_sha},
+                "started_at": ts,
+            }
+            ok_app, why_app = MOD.check_autofix_rate_limits(
+                [failed_apply], scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=new_scope_sha,
+            )
+            self.assertFalse(ok_app)
+            self.assertIn("autofix_unacked_red", why_app)
+
+            # 7) Non-timeout blind_review_rc on 2nd failure escalates loudly (no silent dead-end!)
+            prior_fail_new = {
+                "id": "autofix-demo-goal-2026120517",
+                "scope": "demo-goal",
+                "status": "GREEN",
+                "summary": f"autofix_aborted:blind_review_rc=1:err [sha:{new_scope_sha[:8]}]",
+                "ctx": {"base_sha": "stale_old_sha"},
+                "started_at": ts,
+            }
+            r_rc = MOD.run_fix(
+                FakeStore([prior_fail_new]),
+                scope="demo-goal",
+                job_id="per-demo-slo",
+                branch="autofix/demo-goal-2026120518",
+                reason="boom",
+                self_id="autofix-demo-goal-2026120518",
+                now_dt=self.now,
+                repo_dir=repo,
+                fixer_runner=lambda wt, p, a: ((wt / "goals/demo-goal/job.py").write_text("def run():\n    return 3\n", encoding="utf-8"), (0, "ok", ""))[1],
+                reviewer_runner=lambda _: (1, "", "reviewer crashed"),
+            )
+            self.assertEqual(r_rc["outcome"], "NEEDS_OWNER")
+            self.assertTrue(r_rc.get("post_card"))
+            self.assertIn("owner_engineering_required", r_rc["summary"])
+
+            # 8) Structural isolation in octo-card-actions: escalation card (no_approve / knoepfe=['quittieren']) NEVER maps 'ok'/'done' to 'approve'
+            ca_path = SCRIPT_PATH.parent / "octo-card-actions"
+            ca_loader = importlib.machinery.SourceFileLoader("octo_card_actions_test", str(ca_path))
+            ca_spec = importlib.util.spec_from_loader("octo_card_actions_test", ca_loader)
+            ca_mod = importlib.util.module_from_spec(ca_spec)
+            ca_loader.exec_module(ca_mod)
+            outcomes_seen: list[str] = []
+            fake_qjob = {"id": "autofix-demo-goal-2026120514", "status": "NEEDS_OWNER", "ctx": {"approve_cmd": ["/bin/false"]}}
+            with unittest.mock.patch.object(ca_mod, "tafel", return_value=(0, json.dumps(fake_qjob), "")):
+                orig_exec = importlib.machinery.SourceFileLoader.exec_module
+                def _capture_apply(self_loader, module):
+                    orig_exec(self_loader, module)
+                    if hasattr(module, "apply_card_outcome"):
+                        module.apply_card_outcome = lambda store, qj, oc, feedback="": (outcomes_seen.append(oc), f"mocked:{oc}")[1]
+                with unittest.mock.patch.object(importlib.machinery.SourceFileLoader, "exec_module", _capture_apply):
+                    for choice in ("quittieren", "ok", "done"):
+                        ca_mod.process_other_card({
+                            "id": "m-esc", "arm": "demo-goal", "queue_job_id": "autofix-demo-goal-2026120514",
+                            "ergebnis": choice, "no_approve": True,
+                            "karte": {"knoepfe": ["quittieren"]},
+                        })
+            self.assertEqual(outcomes_seen, ["reject", "reject", "reject"])
 
 
 if __name__ == "__main__":
