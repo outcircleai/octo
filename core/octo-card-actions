@@ -1186,6 +1186,9 @@ def fire_queued_card(mode: str, qid: str) -> dict:
             f"{thema} ({arm})",
             "Anweisung (STRICT READ-ONLY): Prüfe den Live-Stand ausschließlich lesend — führe KEINE stillen "
             "Änderungen an Code, Configs, Queue-State oder externen Systemen im Hintergrund aus. "
+            "Erlaubte Read-Only-Tools: read_file, octo-mail (list/search/read/thread/labels), octo-store (get/list), "
+            "octo-calendar, octo-chrome-ctl (status/tabs/snapshot) "
+            "(KEINE Shell-Tools wie ls/find/cat/grep/python3/git, KEINE Schreibbefehle). "
             "Fasse Ursache & konkrete Handlungsoptionen kurz im Chat zusammen und warte auf Owner-Freigabe.",
             "Metadaten: " + " | ".join(meta_bits),
             "Kommentar / Auftrag:\n" + (_sanitize_untrusted_text(task, 1000) or f"Bitte Queue-Auftrag `{qid[:64]}` prüfen."),
@@ -1205,6 +1208,11 @@ def fire_queued_card(mode: str, qid: str) -> dict:
             "archived": False,
             "quelle": "card-note",
             "queue_job_id": qid,
+            "card_id": src_card_id,
+            "card_thema": thema[:140],
+            "arm": arm,
+            "msg_id": msg_id,
+            "mail_thread_id": mail_thread_id,
         }
         rc_c, _, err_c = tafel("set", f"chat/{chat_id}", json.dumps(chat_doc, ensure_ascii=False))
         if rc_c != 0:

@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from google.cloud import firestore, storage
 
@@ -53,12 +53,17 @@ CARD_NOTE_READONLY_SETTINGS = json.dumps({
     "permissions": {
         "allow": [
             "read_file",
-            "command(octo-mail read *)",
-            "command(octo-mail thread *)",
-            "command(octo-mail list *)",
+            "command(octo-mail read)",
+            "command(octo-mail thread)",
+            "command(octo-mail list)",
+            "command(octo-mail search)",
             "command(octo-mail labels)",
-            "command(octo-store get *)",
-            "command(octo-store list *)",
+            "command(octo-store get)",
+            "command(octo-store list)",
+            "command(octo-calendar)",
+            "command(octo-chrome-ctl status)",
+            "command(octo-chrome-ctl tabs)",
+            "command(octo-chrome-ctl snapshot)",
         ],
         "deny": [
             "write_file",
@@ -83,17 +88,34 @@ CARD_NOTE_READONLY_SETTINGS = json.dumps({
             "read_file(*.key)",
             "read_file(/proc/*)",
             "read_file(/etc/*)",
-            "command(octo-mail attachments *)",
-            "command(git *)",
-            "command(rm *)",
-            "command(mv *)",
-            "command(cp *)",
-            "command(octo-mail draft *)",
-            "command(octo-mail label *)",
-            "command(octo-store set *)",
-            "command(octo-store update *)",
-            "command(octo-store delete *)",
-            "command(systemctl *)",
+            "command(octo-mail attachments)",
+            "command(octo-mail draft)",
+            "command(octo-mail label)",
+            "command(octo-store set)",
+            "command(octo-store update)",
+            "command(octo-store delete)",
+            "command(octo-calendar create)",
+            "command(octo-calendar update)",
+            "command(octo-calendar auth-exchange)",
+            "command(octo-chrome-ctl open)",
+            "command(octo-chrome-ctl click)",
+            "command(octo-chrome-ctl fill)",
+            "command(octo-chrome-ctl press)",
+            "command(octo-chrome-ctl native-click)",
+            "command(octo-chrome-ctl native-click-text)",
+            "command(git)",
+            "command(rm)",
+            "command(mv)",
+            "command(cp)",
+            "command(systemctl)",
+            "command(curl)",
+            "command(wget)",
+            "command(ssh)",
+            "command(sudo)",
+            "command(python3)",
+            "command(python)",
+            "command(sh)",
+            "command(bash)",
         ],
     },
 })
@@ -127,6 +149,89 @@ def _notify_card_note_done(doc_id: str, frage: str, *, failed: bool = False) -> 
         )
     except Exception as exc:
         print(f"[octo-chat-daemon] card-note notify warn ({doc_id}): {exc}", file=sys.stderr, flush=True)
+
+
+def _finalize_card_note_outcome(
+    db: Any,
+    doc_id: str,
+    chat_doc: dict[str, Any],
+    raw_ans: str,
+    error_str: str = "",
+) -> None:
+    """Close the loop for card-triggered Brain checks (Issue #29).
+
+    - On failure/empty output: mark linked queue/{queue_job_id} as RED (never leave masked GREEN)
+      and reopen an already-decided mail-train-* card so the mail is not silently orphaned in INBOX.
+    - On success with msg_id: post a deterministic 1-click follow-up card (Archivieren / Erledigt)
+      so checked inbox mails can be archived in 1 click without staying stuck in INBOX.
+    """
+    qid = str(chat_doc.get("queue_job_id") or "").strip()
+    src_card_id = str(chat_doc.get("card_id") or "").strip()
+    msg_id = str(chat_doc.get("msg_id") or "").strip()
+    if not msg_id and src_card_id.startswith("mail-train-"):
+        msg_id = src_card_id.removeprefix("mail-train-").strip()
+    mail_thread_id = str(chat_doc.get("mail_thread_id") or "").strip()
+    arm = str(chat_doc.get("arm") or "Mail").strip() or "Mail"
+    card_thema = str(chat_doc.get("card_thema") or "").strip()
+    failed = bool(error_str or not (raw_ans or "").strip())
+
+    if failed:
+        reason = (error_str or "no_output_produced").strip()[:180]
+        if qid:
+            try:
+                db.collection("queue").document(qid).update({
+                    "status": "RED",
+                    "summary": f"card_note_failed:{reason}",
+                    "updated_at": now_iso(),
+                })
+            except Exception as exc:
+                print(f"[octo-chat-daemon] card-note queue RED warn ({qid}): {exc}", file=sys.stderr, flush=True)
+        if src_card_id.startswith("mail-train-"):
+            try:
+                ref = db.collection("meldungen").document(src_card_id)
+                snap = ref.get()
+                if snap.exists and (snap.to_dict() or {}).get("status") == "erledigt":
+                    ref.update({
+                        "status": "offen",
+                        "last_check_error": reason,
+                        "reopened_at": now_iso(),
+                    })
+            except Exception as exc:
+                print(f"[octo-chat-daemon] card-note reopen warn ({src_card_id}): {exc}", file=sys.stderr, flush=True)
+        return
+
+    if msg_id:
+        follow_id = f"check-{doc_id}"[:80]
+        thema = f"Check fertig: {card_thema or src_card_id or doc_id}"[:110]
+        follow_card = {
+            "id": follow_id,
+            "arm": arm,
+            "thema": thema,
+            "status": "offen",
+            "braucht": "klick",
+            "erstellt": now_iso(),
+            "quelle": "card-note-result",
+            "msg_id": msg_id,
+            "thread_id": mail_thread_id,
+            "queue_job_id": qid,
+            "karte": {
+                "typ": "text",
+                "text": raw_ans.strip()[:2000],
+                "knoepfe": ["archivieren", "erledigt"],
+                "button_actions": {
+                    "archivieren": {"type": "archive", "label": "Agent/Admin"},
+                    "erledigt": {"type": "dismiss"},
+                },
+                "msg_id": msg_id,
+                "thread_id": mail_thread_id,
+                "warum": f"Ergebnis des Brain-Checks ({doc_id})",
+                "haengt_daran": "Archiviert die zugehörige Mail in Gmail oder schließt nur diese Karte.",
+            },
+        }
+        try:
+            db.collection("meldungen").document(follow_id).set(follow_card)
+        except Exception as exc:
+            print(f"[octo-chat-daemon] card-note followup card warn ({follow_id}): {exc}", file=sys.stderr, flush=True)
 
 
 def create_preloaded_meeting_session(db, m_obj: dict) -> str:
@@ -1458,7 +1563,7 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
             else:
                 raw_ans = re.sub(r"<LEARN>.*?</LEARN>", "", raw_ans, flags=re.S).strip()
                 cid_ctx = str(c.get("card_id") or "").strip()
-                if cid_ctx and not cid_ctx.startswith("area-"):
+                if cid_ctx and not cid_ctx.startswith("area-") and not is_card_note:
                     _append_golden_record({
                         "ts": now_iso(), "kind": "card_chat_feedback",
                         "card_id": cid_ctx, "thema": str(c.get("card_thema") or ""),
@@ -1487,13 +1592,15 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 "live_status": firestore.DELETE_FIELD,
                 "antwort_zeit": now_iso(),
             }
-            if draft_sug and c.get("card_id"):
+            if draft_sug and c.get("card_id") and not is_card_note:
                 upd["draft_suggestion"] = draft_sug
-            if isinstance(card_sug, dict) and card_sug.get("thema"):
+            if isinstance(card_sug, dict) and card_sug.get("thema") and not is_card_note:
                 upd["card_suggestion"] = card_sug
             db.collection("chat").document(doc_id).update(upd)
             if is_card_note:
-                _notify_card_note_done(doc_id, frage, failed=bool(res.get("error") or not raw_ans))
+                err_s = str(res.get("error") or "").strip()
+                _notify_card_note_done(doc_id, frage, failed=bool(err_s or not raw_ans))
+                _finalize_card_note_outcome(db, doc_id, c, raw_ans, err_s)
             u = res.get("usage") or {}
             max_sess_tok = int(CORE_CFG.get("max_session_tokens") or 1_500_000)
             if max_sess_tok > 0 and int(u.get("total_tokens") or 0) >= max_sess_tok and thread_id:
@@ -1516,6 +1623,9 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
             })
         except Exception:
             pass
+        if str(c.get("quelle") or "").strip().lower() == "card-note":
+            _notify_card_note_done(doc_id, str(c.get("frage") or ""), failed=True)
+            _finalize_card_note_outcome(db, doc_id, c, "", str(e)[:180])
     finally:
         TURN_QUEUE.leave(doc_id)
         with LOCK:

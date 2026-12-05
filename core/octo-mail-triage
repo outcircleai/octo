@@ -559,14 +559,18 @@ def apply_triage_decisions(
     return archived, cards_written, errors, notes
 
 
-def write_status(status_path: pathlib.Path, ok: bool, note: str) -> None:
+def write_status(status_path: pathlib.Path, ok: bool, note: str, *, stats: dict[str, int] | None = None) -> None:
     status_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
+    payload: dict[str, Any] = {
         "updated_at": now_iso(),
         "ok": bool(ok),
         "executor": "octo-mail-triage",
         "note": note,
     }
+    if isinstance(stats, dict):
+        for k in ("inbox_total", "pending_count", "skipped_replied_count", "skipped_seen_count"):
+            if k in stats and stats[k] is not None:
+                payload[k] = max(0, int(stats[k]))
     tmp = status_path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, status_path)
@@ -1038,15 +1042,28 @@ def main() -> int:
         }, indent=2, ensure_ascii=False))
         return 0
 
+    pending_before_auto = len(pending)
     pending, auto_dl_notes = auto_download_archive_mails(pending, octo_mail, paths["auto_archive_downloads"])
+    auto_archived_cnt = max(0, pending_before_auto - len(pending))
+    skipped_seen_cnt = max(0, len(all_inbox) - len(pending_raw))
 
     if not pending:
         flushed, blocked, failed = flush_pending_cards(paths["pending_dir"], paths["sent_dir"], post_card)
         ok_flag = failed == 0 and blocked == 0
-        inbox_note = f" ({len(all_inbox)} gesamt in INBOX)" if all_inbox else ""
+        remaining_inbox = max(0, len(all_inbox) - auto_archived_cnt)
+        inbox_note = f" ({remaining_inbox} gesamt in INBOX)" if remaining_inbox else ""
         replied_note = f", {len(skipped_replied)} bereits beantwortet übersprungen" if skipped_replied else ""
         auto_note = f", {'; '.join(auto_dl_notes)}" if auto_dl_notes else ""
-        write_status(paths["status_path"], ok_flag, f"0 neue Inbox-Mails{inbox_note}{replied_note}{auto_note} (flushed={flushed}, blocked={blocked}, failed={failed})")
+        write_status(
+            paths["status_path"], ok_flag,
+            f"0 neue Inbox-Mails{inbox_note}{replied_note}{auto_note} (flushed={flushed}, blocked={blocked}, failed={failed})",
+            stats={
+                "inbox_total": remaining_inbox,
+                "pending_count": 0,
+                "skipped_replied_count": len(skipped_replied),
+                "skipped_seen_count": skipped_seen_cnt,
+            },
+        )
         print(f"octo-mail-triage: 0 pending inbox mails{inbox_note}{replied_note}{auto_note} -> flushed={flushed} blocked={blocked} failed={failed}")
         return 0 if ok_flag else 1
 
@@ -1103,16 +1120,25 @@ def main() -> int:
     flushed, blocked, failed = flush_pending_cards(paths["pending_dir"], paths["sent_dir"], post_card, dup_map=dup_map)
     summary_line = str(parsed.get("summary") or f"{archived_cnt} archiviert, {cards_written} Karten").strip()[:200]
     ok_flag = failed == 0 and blocked == 0 and apply_errors == 0
+    remaining_inbox = max(0, len(all_inbox) - auto_archived_cnt - archived_cnt)
+    triage_stats = {
+        "inbox_total": remaining_inbox,
+        "pending_count": max(0, len(pending) - len(batch)),
+        "skipped_replied_count": len(skipped_replied),
+        "skipped_seen_count": skipped_seen_cnt,
+    }
     if not ok_flag:
         note_extra = f" [{'; '.join(apply_notes[:3])}]" if apply_notes else ""
         write_status(
             paths["status_path"], False,
             f"Triage-Fehler ({len(batch)} Mails, archived={archived_cnt}, flushed={flushed}, blocked={blocked}, failed={failed}, apply_err={apply_errors}){note_extra}: {summary_line}",
+            stats=triage_stats,
         )
     else:
         write_status(
             paths["status_path"], True,
             f"geprüft ({len(batch)} Mails, {archived_cnt} archiviert, {flushed} Karten aufs Board): {summary_line}",
+            stats=triage_stats,
         )
 
     if os.path.isfile(schedule_view) and os.access(schedule_view, os.X_OK):
