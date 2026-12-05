@@ -14,7 +14,7 @@
 ```text
 octo/
 ├── board/      # Cloud Run + Firestore web board (app.py, static/board.html, optional module blueprints, deploy.sh)
-├── core/       # Agent engine (octo-setup, octo-chat-daemon, octo-queue-worker, octo-post-card, octo-goal-check, octo-schedule-view, octo-store, octo-guard)
+├── core/       # Agent engine (octo-setup, octo-chat-daemon, octo-queue-worker, octo-goal-autofix, octo-brain-oversight, octo-post-card, octo-goal-check, octo-schedule-view, octo-store, octo-guard)
 ├── modules/    # Optional opt-in Octo apps (e.g. modules/meeting/ — off by default)
 ├── config/     # Minimal neutral instance config template (octo.example.json)
 ├── tests/      # OSS cleanliness & anti-leak tests (test_oss_clean.py)

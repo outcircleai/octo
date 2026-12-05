@@ -18,6 +18,7 @@
     "org_name": "My Workspace",
     "owner_name": "Owner",
     "workspace_dir": "~/.local/share/octo/workspace",
+    "autofix_test_python": "",
     "csp_img_hosts": [],
     "chat_persona_file": "~/.local/share/octo/workspace/persona.md",
     "private_hooks_module": "",
