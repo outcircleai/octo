@@ -738,6 +738,95 @@ class TestQueueDaemonPhase1(unittest.TestCase):
                 self.assertFalse(real_store.post_card("qcard-normal-x", {"thema": "Normal"}, allow_alarm=False))
                 mock_set2.assert_not_called()
 
+    def test_ensure_periodic_jobs_auto_enqueues_goal_autofix_watch(self):
+        import os
+        import unittest.mock as mock
+        t0 = datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc)
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("OCTO_WORKSPACE", "OCTO_HOME")}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, clean_env, clear=True):
+            ws = pathlib.Path(td) / "ws"
+            ws.mkdir()
+
+            # 1) Non-git workspace without goals/ -> no autofix watcher enqueued
+            s1 = InMemoryStore()
+            p1 = self._make_proc(s1, t0)
+            p1.core_cfg["workspace_dir"] = str(ws)
+            p1.ensure_periodic_jobs()
+            self.assertIn("per-card-actions", s1.cols["queue"])
+            self.assertNotIn("per-goal-autofix-watch", s1.cols["queue"])
+
+            # 2) Valid git workspace with goals/ -> auto-enqueues even alongside custom periodic_jobs
+            (ws / ".git").mkdir()
+            (ws / "goals").mkdir()
+            s2 = InMemoryStore()
+            p2 = self._make_proc(s2, t0)
+            p2.core_cfg["workspace_dir"] = str(ws)
+            p2.core_cfg["periodic_jobs"] = [
+                {"job_key": "p-custom", "lane": "fast", "priority": 1, "interval_s": 60, "retry_mode": "safe_auto", "action_class": "self_heal", "cmd": ["/bin/true"]},
+            ]
+            p2.ensure_periodic_jobs()
+            self.assertIn("per-p-custom", s2.cols["queue"])
+            af = s2.get_doc("queue/per-goal-autofix-watch")
+            self.assertIsNotNone(af)
+            self.assertEqual(af["type"], "goal_autofix")
+            self.assertEqual(af["resource"], "git-octo-workspace")
+            self.assertEqual(af["retry_mode"], "safe_auto")
+            self.assertEqual(af["action_class"], "self_heal")
+            self.assertEqual(af["cmd"], [str(REPO / "core/octo-goal-autofix"), "--mode", "watch"])
+
+            # 3) Explicit opt-out via goal_autofix_enabled=False
+            s3 = InMemoryStore()
+            p3 = self._make_proc(s3, t0)
+            p3.core_cfg["workspace_dir"] = str(ws)
+            p3.core_cfg["goal_autofix_enabled"] = False
+            p3.ensure_periodic_jobs()
+            self.assertNotIn("per-goal-autofix-watch", s3.cols["queue"])
+
+            # 4) Explicit user periodic_jobs entry for goal-autofix-watch is preserved (no duplicate)
+            s4 = InMemoryStore()
+            p4 = self._make_proc(s4, t0)
+            p4.core_cfg["workspace_dir"] = str(ws)
+            p4.core_cfg["periodic_jobs"] = [
+                {"job_key": "goal-autofix-watch", "type": "goal_autofix", "lane": "fast", "priority": 2, "interval_s": 900, "retry_mode": "safe_auto", "action_class": "self_heal", "cmd": ["/bin/true"]},
+            ]
+            p4.ensure_periodic_jobs()
+            self.assertEqual(s4.get_doc("queue/per-goal-autofix-watch")["cmd"], ["/bin/true"])
+
+            # 5) Global NOT-AUS blocks periodic enqueue including autofix watcher
+            s5 = InMemoryStore()
+            s5.set_doc("stopps/all", {"aktiv": True})
+            p5 = self._make_proc(s5, t0)
+            p5.core_cfg["workspace_dir"] = str(ws)
+            p5.ensure_periodic_jobs()
+            self.assertEqual(s5.cols["queue"], {})
+
+            # 6) Restrictive allowed_cmd_prefixes excluding core/ skips auto-enqueue (no rc=126 loop)
+            s6 = InMemoryStore()
+            p6 = self._make_proc(s6, t0, prefixes=[str(ws) + "/"])
+            p6.core_cfg["workspace_dir"] = str(ws)
+            p6.ensure_periodic_jobs()
+            self.assertIn("per-card-actions", s6.cols["queue"])
+            self.assertNotIn("per-goal-autofix-watch", s6.cols["queue"])
+
+            # 7) Malformed workspace_dir (~nonexistent_user) never aborts other periodic jobs
+            s7 = InMemoryStore()
+            p7 = self._make_proc(s7, t0)
+            p7.core_cfg["workspace_dir"] = "~no_such_octo_user_xyz987/ws"
+            p7.ensure_periodic_jobs()
+            self.assertIn("per-card-actions", s7.cols["queue"])
+            self.assertNotIn("per-goal-autofix-watch", s7.cols["queue"])
+
+            # 8) Existing periodic spec invoking octo-goal-autofix under another job_key is not duplicated
+            s8 = InMemoryStore()
+            p8 = self._make_proc(s8, t0)
+            p8.core_cfg["workspace_dir"] = str(ws)
+            p8.core_cfg["periodic_jobs"] = [
+                {"job_key": "custom-autofix", "type": "goal_autofix", "lane": "fast", "priority": 2, "interval_s": 600, "retry_mode": "safe_auto", "action_class": "self_heal", "cmd": [str(REPO / "core/octo-goal-autofix"), "--mode", "watch"]},
+            ]
+            p8.ensure_periodic_jobs()
+            self.assertIn("per-custom-autofix", s8.cols["queue"])
+            self.assertNotIn("per-goal-autofix-watch", s8.cols["queue"])
+
 
 if __name__ == "__main__":
     unittest.main()

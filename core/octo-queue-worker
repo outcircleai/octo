@@ -499,6 +499,14 @@ class QueueProcessor:
             "job_key": "card-actions", "lane": "fast", "priority": 1, "interval_s": 30,
             "retry_mode": "safe_auto", "action_class": "self_heal", "cmd": [str(CORE_DIR / "octo-card-actions")],
         }])
+        autofix_bin = CORE_DIR / "octo-goal-autofix"
+        autofix_cmd = [str(autofix_bin), "--mode", "watch"]
+        if self.core_cfg.get("goal_autofix_enabled", True) and autofix_bin.is_file() and os.access(autofix_bin, os.X_OK) and is_cmd_allowed(autofix_cmd, self.allowed_prefixes) and not any(isinstance(s, dict) and (str(s.get("job_key") or "") == "goal-autofix-watch" or any("octo-goal-autofix" in str(a) for a in (s.get("cmd") or []))) for s in specs):
+            try:
+                ws = pathlib.Path(os.environ.get("OCTO_WORKSPACE", "").strip() or str(self.core_cfg.get("workspace_dir") or "").strip() or os.environ.get("OCTO_HOME", "").strip() or str(HOME / ".local/share/octo/workspace")).expanduser()
+                if (ws / ".git").exists() and (ws / "goals").is_dir():
+                    specs.append({"job_key": "goal-autofix-watch", "type": "goal_autofix", "lane": "fast", "priority": 2, "resource": "git-octo-workspace", "interval_s": 300, "retry_mode": "safe_auto", "action_class": "self_heal", "scope": "all", "cmd": autofix_cmd})
+            except (OSError, RuntimeError, ValueError): pass
         live_keys = {str(d.get("job_key") or "") for d in (*queued, *running)}
         now_dt = self.clock()
         for sp in specs:
