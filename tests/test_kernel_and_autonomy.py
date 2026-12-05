@@ -632,9 +632,13 @@ class TestOctoKernel(unittest.TestCase):
             {"id": "per-queued-slo", "scope": "g-queued", "status": "queued", "reason": "retry_backoff", "run_at": "2026-12-03T13:55:00Z"},
         ]
 
+        fake_meldungen = [
+            {"id": "qcard-per-need-slo", "status": "offen", "arm": "g-need", "stuck_goal": "g-need"},
+        ]
+
         def _fake_run(cmd, **kwargs):
-            col = cmd[-1]
-            rows = fake_goals if col == "goals" else fake_queue
+            col = cmd[2] if len(cmd) > 2 else cmd[-1]
+            rows = fake_goals if col == "goals" else (fake_meldungen if col == "meldungen" else fake_queue)
             return mock.Mock(returncode=0, stdout="\n".join(json.dumps(r) for r in rows) + "\n", stderr="")
 
         with mock.patch.object(sv.subprocess, "run", side_effect=_fake_run):
@@ -697,10 +701,22 @@ class TestOctoKernel(unittest.TestCase):
         self.assertTrue(by_id["g-queued"]["titel"].startswith("🔵 "))
         self.assertIn("retry_backoff", by_id["g-queued"]["zweck"])
 
-        # NEEDS_OWNER shows 🟡 wartet + card pointer
+        # NEEDS_OWNER shows 🟡 wartet + card pointer when an open card exists
         self.assertEqual(by_id["g-need"]["status"], "wartet")
         self.assertTrue(by_id["g-need"]["titel"].startswith("🟡 "))
         self.assertIn("Karte auf 1. AKTIONEN", by_id["g-need"]["zweck"])
+
+        # NEEDS_OWNER WITHOUT any open card must NOT fake DU BIST DRAN — reports honest STUCK (Silent Miss)
+        def _fake_run_no_cards(cmd, **kwargs):
+            col = cmd[2] if len(cmd) > 2 else cmd[-1]
+            rows = fake_goals if col == "goals" else ([] if col == "meldungen" else fake_queue)
+            return mock.Mock(returncode=0, stdout="\n".join(json.dumps(r) for r in rows) + "\n", stderr="")
+
+        with mock.patch.object(sv.subprocess, "run", side_effect=_fake_run_no_cards):
+            orphan_by_id = {g["id"]: g for g in sv.list_goals()}
+        self.assertEqual(orphan_by_id["g-need"]["status"], "fehler")
+        self.assertEqual(orphan_by_id["g-need"]["phase"], "stuck")
+        self.assertIn("Silent Miss", orphan_by_id["g-need"]["zweck"])
 
         # Healthy GREEN goal ignores legacy until_done doc and computes next from interval_s
         self.assertEqual(by_id["g-ok"]["status"], "ok")

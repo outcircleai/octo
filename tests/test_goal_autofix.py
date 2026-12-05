@@ -603,6 +603,61 @@ class TestGoalAutofix(unittest.TestCase):
             self.assertEqual(cur_ref, "refs/heads/main")
             self.assertEqual(cur_head, orig_head)
 
+    def test_watch_stuck_guard_ensures_open_card(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _arch, cfg = _init_temp_repo(pathlib.Path(td))
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            ts = "2026-12-05T13:30:00Z"
+            qdocs = [
+                {"id": "per-demo-slo", "job_key": "demo-slo", "scope": "demo-goal", "status": "RED", "summary": "still red", "priority": 1, "started_at": ts},
+                {"id": "autofix-demo-goal-2026120513", "job_key": "goal-autofix", "scope": "demo-goal", "status": "RED", "summary": f"autofix_timeout [sha:{head[:8]}]", "ctx": {"base_sha": head}, "started_at": ts},
+            ]
+
+            class _StoreWithCards:
+                def __init__(self, cards, stops=None, docs=None):
+                    self._cards = cards
+                    self._stops = stops or []
+                    self._docs = qdocs if docs is None else docs
+                def list_col(self, col, *filters):
+                    if col == "queue":
+                        return list(self._docs)
+                    if col == "stopps":
+                        return list(self._stops)
+                    return list(self._cards)
+
+            # 1) No open card -> watch MUST emit non-dismissable STUCK card with deterministic card_id
+            r_missing = MOD.run_watch(_StoreWithCards([]), self.now, repo_dir=repo, cfg_path=cfg)
+            self.assertEqual(r_missing["outcome"], "NEEDS_OWNER")
+            self.assertTrue(r_missing["post_card"])
+            self.assertEqual(r_missing["card"]["card_id"], "stuck-demo-goal")
+            self.assertTrue(r_missing["card"]["no_dismiss"])
+            self.assertEqual(r_missing["card"]["stuck_goal"], "demo-goal")
+
+            # 2) Autofix already NEEDS_OWNER but card missing -> watch MUST still emit STUCK card
+            qdocs_no = [
+                qdocs[0],
+                {"id": "autofix-demo-goal-2026120513", "job_key": "goal-autofix", "scope": "demo-goal", "status": "NEEDS_OWNER", "summary": f"owner_needed [sha:{head[:8]}]", "ctx": {"base_sha": head}, "started_at": ts},
+            ]
+            r_no_missing = MOD.run_watch(_StoreWithCards([], docs=qdocs_no), self.now, repo_dir=repo, cfg_path=cfg)
+            self.assertEqual(r_no_missing["outcome"], "NEEDS_OWNER")
+            self.assertEqual(r_no_missing["card"]["card_id"], "stuck-demo-goal")
+
+            # 3) Paused goal (stopps/demo-goal aktiv=True) -> MUST skip without re-posting STUCK card
+            r_paused = MOD.run_watch(
+                _StoreWithCards([], stops=[{"id": "demo-goal", "scope": "demo-goal", "aktiv": True}]),
+                self.now, repo_dir=repo, cfg_path=cfg,
+            )
+            self.assertEqual(r_paused["outcome"], "GREEN")
+            self.assertIn("watch_paused_waiting_owner", r_paused["summary"])
+
+            # 4) Open STUCK card already exists -> watch pauses cleanly without duplicate card
+            r_exists = MOD.run_watch(
+                _StoreWithCards([{"id": "stuck-demo-goal", "status": "offen", "stuck_goal": "demo-goal"}]),
+                self.now, repo_dir=repo, cfg_path=cfg,
+            )
+            self.assertEqual(r_exists["outcome"], "GREEN")
+            self.assertIn("watch_paused_waiting_owner", r_exists["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

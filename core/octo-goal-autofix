@@ -424,8 +424,10 @@ def check_autofix_rate_limits(
                 if run_at_dt is None or run_at_dt <= now_dt:
                     return False, f"scope_job_in_flight:{scope}:{did}"
             continue
-        if status in ("QUEUED", "RUNNING", "NEEDS_OWNER"):
+        if status in ("QUEUED", "RUNNING"):
             return False, f"autofix_already_active:{scope}:{did}"
+        if status == "NEEDS_OWNER":
+            return False, f"autofix_needs_owner:{scope}:{did}"
         if status == "RED":
             raw_sha = str((doc.get("ctx") or {}).get("base_sha") or "").strip()
             has_tag = bool(SUMMARY_SHA_RE.search(str(doc.get("summary") or "")))
@@ -834,7 +836,9 @@ def _build_owner_escalation_result(
         f"**Vorschlag:** Sag mir hier kurz, wie wir weitergehen sollen (Richtung vorgeben, externe Voraussetzung klären "
         f"oder Goal pausieren). Nach Klärung bzw. neuem Commit unter `goals/{scope}/` (oder `tests/`) läuft der Closed Loop automatisch weiter."
     )
+    safe_scope = re.sub(r"[^a-zA-Z0-9._-]+", "-", (scope or "").strip()).strip("-")[:50] or "goal"
     card = {
+        "card_id": f"stuck-{safe_scope}",
         "arm": scope,
         "thema": f"🔴 STUCK ({scope}): Klärung nötig ({job_id})"[:110],
         "status": "offen",
@@ -882,6 +886,42 @@ def _build_owner_escalation_result(
     }
 
 
+def _has_open_card_for_scope(open_cards: list[dict[str, Any]], scope: str, scoped_job_ids: set[str] | None = None) -> bool:
+    norm = (scope or "").strip().lower()
+    if not norm:
+        return False
+    safe_scope = re.sub(r"[^a-zA-Z0-9._-]+", "-", norm).strip("-")[:50] or "goal"
+    jids = {j.strip().lower() for j in (scoped_job_ids or set()) if j and j.strip()}
+    qcard_ids = {f"qcard-{j}" for j in jids}
+    for c in open_cards:
+        if not isinstance(c, dict):
+            continue
+        if str(c.get("status") or "offen").strip().lower() != "offen":
+            continue
+        sg = str(c.get("stuck_goal") or "").strip().lower()
+        arm = str(c.get("arm") or "").strip().lower()
+        cid = str(c.get("id") or "").strip().lower()
+        qjid = str(c.get("queue_job_id") or "").strip().lower()
+        if sg == norm or arm == norm or cid == f"stuck-{safe_scope}":
+            return True
+        if (qjid and qjid in jids) or (cid and cid in qcard_ids):
+            return True
+    return False
+
+
+def _active_stop_scopes(store: ReadOnlyStore) -> set[str]:
+    docs = store.list_col("stopps")
+    if not docs:
+        return set()
+    out: set[str] = set()
+    for d in docs:
+        if isinstance(d, dict) and d.get("aktiv"):
+            sc = str(d.get("scope") or d.get("id") or "").strip().lower()
+            if sc:
+                out.add(sc)
+    return out
+
+
 def run_watch(
     store: ReadOnlyStore,
     now_dt: datetime,
@@ -897,15 +937,24 @@ def run_watch(
     if not reds:
         return {"outcome": "GREEN", "summary": "watch_clean: 0 hard RED goals"}
 
+    stopped_scopes = _active_stop_scopes(store)
+    if "all" in stopped_scopes:
+        return {"outcome": "GREEN", "summary": "watch_paused_not_aus:all"}
+
     script_path = str(pathlib.Path(__file__).resolve())
     existing_ids = {str(d.get("id") or d.get("idempotency_key") or "") for d in queue_docs}
+    stuck_candidates: list[tuple[dict[str, Any], str, str]] = []
     for doc in reds:
         scope = str(doc.get("scope") or "").strip()
+        if scope.lower() in stopped_scopes:
+            continue
         scope_sha = _head_sha(repo_dir, scope)
-        allowed, _ = check_autofix_rate_limits(
+        allowed, block_reason = check_autofix_rate_limits(
             queue_docs, scope=scope, self_id="", now_dt=now_dt, current_head_sha=scope_sha,
         )
         if not allowed:
+            if block_reason.startswith(("autofix_unacked_red:", "autofix_needs_owner:", "stagnant_on_head:", "owner_rejected_on_head:")):
+                stuck_candidates.append((doc, scope_sha, block_reason))
             continue
         jid = str(doc.get("id") or doc.get("job_key") or "unknown")
         reason = str(doc.get("summary") or doc.get("reason") or "RED")[:240]
@@ -938,6 +987,32 @@ def run_watch(
                 },
             }],
         }
+    # Invariant: no terminal STUCK goal (unless paused via stopps/*) may sit without an open STUCK card.
+    if stuck_candidates:
+        open_cards_cache = store.list_col("meldungen", "status=offen")
+        if open_cards_cache is not None:
+            for doc, scope_sha, block_reason in stuck_candidates:
+                scope = str(doc.get("scope") or "").strip()
+                scoped_jids = {
+                    str(q.get("id") or q.get("idempotency_key") or "")
+                    for q in queue_docs
+                    if str(q.get("scope") or (q.get("ctx") or {}).get("target_scope") or "").strip().lower() == scope.lower()
+                }
+                if not _has_open_card_for_scope(open_cards_cache, scope, scoped_jids):
+                    jid = str(doc.get("id") or doc.get("job_key") or "unknown")
+                    reason = str(doc.get("summary") or doc.get("reason") or "RED")[:240]
+                    return _build_owner_escalation_result(
+                        scope=scope,
+                        job_id=jid,
+                        reason=reason,
+                        detail=(
+                            f"Closed-Loop-Heal angehalten ({block_reason}) und keine offene STUCK-Karte auf 1. AKTIONEN. "
+                            f"Bitte Vorschlag ausführen, im Chat klären oder Goal pausieren."
+                        ),
+                        kind="watch_stuck_guard",
+                        scope_sha=scope_sha,
+                        now_dt=now_dt,
+                    )
     return {"outcome": "GREEN", "summary": f"watch_paused_waiting_owner:{len(reds)}_red_goals"}
 
 

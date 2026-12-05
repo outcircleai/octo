@@ -226,6 +226,31 @@ def list_goals() -> list:
         q for q in (_parse_jsonl(rq.stdout) if rq.returncode == 0 else [])
         if q.get("mode") != "until_done"
     ]
+    rm = subprocess.run([str(TAFEL), "list", "meldungen", "status=offen"], env=env, capture_output=True, text=True, check=False)
+    open_cards = _parse_jsonl(rm.stdout) if rm.returncode == 0 else None
+
+    def _has_open_card(gid_s: str, scope_s: str, goal_arm_s: str, scoped_jobs: list[dict]) -> bool:
+        if open_cards is None:
+            return True  # Fail-open on read error so we do not falsely flip NEEDS_OWNER
+        id_tokens = {t.strip().lower() for t in (gid_s, scope_s) if t and t.strip()}
+        arm_tokens = set(id_tokens)
+        if goal_arm_s and goal_arm_s.strip():
+            arm_tokens.add(goal_arm_s.strip().lower())
+        jids = {str(q.get("id") or "").strip().lower() for q in scoped_jobs if q.get("id")}
+        qcard_ids = {f"qcard-{j}" for j in jids}
+        stuck_ids = {f"stuck-{t}" for t in id_tokens}
+        for c in open_cards:
+            if str(c.get("status") or "offen").strip().lower() != "offen":
+                continue
+            sg = str(c.get("stuck_goal") or "").strip().lower()
+            arm = str(c.get("arm") or "").strip().lower()
+            cid = str(c.get("id") or "").strip().lower()
+            qjid = str(c.get("queue_job_id") or "").strip().lower()
+            if sg in id_tokens or arm in arm_tokens or cid in stuck_ids:
+                return True
+            if (qjid and qjid in jids) or (cid and cid in qcard_ids):
+                return True
+        return False
 
     periodic_by_scope = {}
     for sp in (CORE_CFG.get("periodic_jobs") or []):
@@ -300,8 +325,12 @@ def list_goals() -> list:
                 dot, status, phase = "🔴", "fehler", "stuck"
                 zweck = f"{p_summary} · STUCK · Karte auf 1. AKTIONEN" if p_summary else "RED · STUCK · Karte auf 1. AKTIONEN"
             elif p_status == "NEEDS_OWNER":
-                dot, status, phase = "🟡", "wartet", "needs_owner"
-                zweck = (p_summary or "Wartet auf 1-Klick-Entscheidung") + " · Karte auf 1. AKTIONEN"
+                if _has_open_card(gid, scope, str(g.get("arm") or ""), scoped):
+                    dot, status, phase = "🟡", "wartet", "needs_owner"
+                    zweck = (p_summary or "Wartet auf 1-Klick-Entscheidung") + " · Karte auf 1. AKTIONEN"
+                else:
+                    dot, status, phase = "🔴", "fehler", "stuck"
+                    zweck = (p_summary or "NEEDS_OWNER") + " · ⚠️ Keine offene Karte (Silent Miss)"
             elif work_running:
                 active = work_running[0]
                 active_lbl = str(active.get("job_key") or active.get("id") or "job")

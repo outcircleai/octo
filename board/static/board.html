@@ -698,6 +698,36 @@ let lastAutonomy = null;
 let schedFilter = "all";
 let lastSchedule = null;
 
+function renderInboxEmptyHtml(areaCount){
+  const t = T();
+  const entries = Array.isArray(lastSchedule?.eintraege) ? lastSchedule.eintraege : [];
+  const goals = entries.filter(e => e.typ === "goal");
+  const goalErr = goals.filter(e => e.status === "fehler").length;
+  const goalWait = goals.filter(e => e.status === "wartet").length;
+  const sysErr = entries.filter(e => e.typ !== "goal" && e.status === "fehler").length;
+  const goalNotGreen = goalErr + goalWait;
+  if(goalNotGreen > 0 || sysErr > 0){
+    const isErr = (goalErr + sysErr) > 0;
+    const borderCol = isErr ? "var(--red)" : "var(--amber,#b45309)";
+    const bgCol = isErr ? "var(--red-bg,#fef2f2)" : "var(--amber-bg,#fffbeb)";
+    const title = goalNotGreen > 0
+      ? (curLang === "en"
+          ? `⚠️ 0 OPEN CARDS — ${goalNotGreen} GOAL${goalNotGreen===1?"":"S"} NOT GREEN`
+          : `⚠️ 0 OFFENE KARTEN — ${goalNotGreen} GOAL${goalNotGreen===1?"":"S"} NICHT GRÜN`)
+      : (curLang === "en"
+          ? `⚠️ 0 OPEN CARDS — ${sysErr} SYSTEM ERROR${sysErr===1?"":"S"}`
+          : `⚠️ 0 OFFENE KARTEN — ${sysErr} SYSTEM-FEHLER`);
+    const parts = [];
+    if(goalErr) parts.push(curLang === "en" ? `${goalErr} goal error${goalErr===1?"":"s"}` : `${goalErr} Goal-Fehler`);
+    if(goalWait) parts.push(curLang === "en" ? `${goalWait} waiting` : `${goalWait} wartet`);
+    if(sysErr) parts.push(curLang === "en" ? `${sysErr} system error${sysErr===1?"":"s"}` : `${sysErr} System-Fehler`);
+    const sub = parts.join(" · ") + (curLang === "en" ? " (see status below)." : " (Details direkt unten im Status).");
+    const badgeCls = isErr ? "rot" : "gelb";
+    return `<div class="empty" style="border-color:${borderCol};background:${bgCol}"><div><b style="color:${borderCol}">${esc(title)}</b><span>${esc(sub)}</span></div><span class="zone ${badgeCls}">${esc(t.zeroBadge)}</span></div>`;
+  }
+  return `<div class="empty"><div><b>${esc(t.inboxTitle)}</b><span>${esc(t.inboxSub(areaCount))}</span></div><span class="zone gruen">${esc(t.zeroBadge)}</span></div>`;
+}
+
 function renderSchedule(){
   const sc = lastSchedule;
   if(!sc || !Array.isArray(sc.eintraege)){
@@ -1191,14 +1221,7 @@ async function loadAll(){
 
   // TAB 1: AKTIONEN / ACTIONS
   if(!totalOpen){
-    $("#cards-wrap").innerHTML = `
-      <div class="empty">
-        <div>
-          <b>${esc(t.inboxTitle)}</b>
-          <span>${esc(t.inboxSub(activeJobsCount))}</span>
-        </div>
-        <span class="zone gruen">${esc(t.zeroBadge)}</span>
-      </div>`;
+    $("#cards-wrap").innerHTML = renderInboxEmptyHtml(activeJobsCount);
   } else {
     const htmlMeld = openMeld.map(m => {
       const kObj = m.karte || {};
@@ -2190,8 +2213,7 @@ async function decideMeld(id, choice){
   if(rem === 0){
     setTimeout(() => {
       if(document.querySelectorAll("#cards-wrap > article.card").length === 0){
-        const t = T();
-        $("#cards-wrap").innerHTML = `<div class="empty"><div><b>${esc(t.inboxTitle)}</b><span>${esc(t.inboxSub(liveAreas().length))}</span></div><span class="zone gruen">${esc(t.zeroBadge)}</span></div>`;
+        $("#cards-wrap").innerHTML = renderInboxEmptyHtml(liveAreas().length);
       }
     }, 160);
   }
