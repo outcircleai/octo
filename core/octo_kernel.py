@@ -707,3 +707,126 @@ def is_lease_expired(doc: dict[str, Any], now_epoch: float | None = None) -> boo
         return (now_epoch if now_epoch is not None else time.time()) >= le_ts
     except ValueError:
         return True
+
+
+_DISMISS_ONLY_BUTTONS = frozenset({"quittieren", "verstanden", "ok", "gesehen"})
+
+
+def is_dismiss_only_card(card: dict[str, Any]) -> bool:
+    """Return True if a card has only acknowledge/dismiss buttons (never an actionable 1-click approval)."""
+    karte = card.get("karte") if isinstance(card.get("karte"), dict) else {}
+    if karte.get("button_actions") or card.get("button_actions") or karte.get("draft"):
+        return False
+    btns = karte.get("knoepfe")
+    if not isinstance(btns, list) or not btns:
+        return False
+    norm = [str(b or "").strip().lower() for b in btns if str(b or "").strip()]
+    return bool(norm) and all(b in _DISMISS_ONLY_BUTTONS for b in norm)
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def post_chat_escalation(
+    store: Any,
+    doc_id: str,
+    *,
+    thread_id: str,
+    thema: str,
+    arm: str,
+    body: str,
+    source: str,
+    queue_job_id: str,
+    now_s: str,
+    started_at: str | None = None,
+) -> bool:
+    """Post an idempotent blocker escalation into Firestore `chat/` instead of a dismiss-only board card."""
+    clean_doc_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", doc_id).strip("-")[:100] or "esc"
+    ex = store.get_doc(f"chat/{clean_doc_id}")
+    if isinstance(ex, dict):
+        if not ex.get("archived"):
+            if started_at is not None:
+                return store.update_doc(
+                    f"chat/{clean_doc_id}",
+                    {"antwort": body[:3500], "zeit": now_s, "antwort_zeit": now_s},
+                )
+            return True
+        if started_at is not None:
+            q_dt, ex_dt = _parse_iso_utc(started_at), _parse_iso_utc(ex.get("erstellt") or ex.get("zeit"))
+            if q_dt is not None and ex_dt is not None and q_dt <= ex_dt:
+                return True
+        elif str(ex.get("erstellt") or ex.get("zeit") or "")[:10] == now_s[:10]:
+            return True
+    return store.set_doc(f"chat/{clean_doc_id}", {
+        "thread_id": thread_id[:64],
+        "frage": "",
+        "antwort": body[:3500],
+        "arm": arm or "Brain",
+        "von": "Brain",
+        "card_thema": thema[:110],
+        "status": "erledigt",
+        "zeit": now_s,
+        "antwort_zeit": now_s,
+        "erstellt": now_s,
+        "archived": False,
+        "quelle": source,
+        "queue_job_id": queue_job_id,
+    })
+
+
+def escalate_needs_owner_to_chat(
+    store: Any, job: dict[str, Any], card: dict[str, Any], default_text: str, now_s: str,
+) -> bool:
+    """Route a dismiss-only NEEDS_OWNER escalation into Firestore `chat/` instead of `meldungen/`."""
+    jid = str(job.get("id") or job.get("idempotency_key") or "job")
+    thema = str(card.get("thema") or f"Blocker ({jid})")[:110]
+    text = str((card.get("karte") or {}).get("text") or default_text).strip()
+    clean_key = re.sub(r"[^A-Za-z0-9_.-]+", "-", jid).strip("-")[:70] or "job"
+    return post_chat_escalation(
+        store,
+        f"esc-{clean_key}",
+        thread_id=f"esc_{clean_key[:40]}",
+        thema=thema,
+        arm=str(card.get("arm") or job.get("scope") or "Brain"),
+        body=f"**{thema}**\n\n{text}",
+        source=str(card.get("quelle") or "queue-worker"),
+        queue_job_id=jid,
+        now_s=now_s,
+    )
+
+
+def escalate_timeout_to_chat(store: Any, job: dict[str, Any], reason: str, now_s: str) -> bool:
+    """Route a terminal queue timeout directly into Firestore `chat/` with a concrete next-step suggestion."""
+    jid = str(job.get("id") or job.get("idempotency_key") or "job")
+    clean_jid = re.sub(r"[^A-Za-z0-9_.-]+", "-", jid).strip("-")[:90] or "job"
+    scope, jk = str(job.get("scope") or "Octo"), str(job.get("job_key") or jid)
+    thema = f"Timeout-Eskalation ({scope}): {jk}"[:110]
+    body = (
+        f"**{thema}**\n\n"
+        f"Queue-Job `{jid}` (`{jk}`, Scope: `{scope}`, Lane: `{job.get('lane') or 'fast'}`, "
+        f"Versuch {int(job.get('attempt') or 0) + 1}) ist endgültig ins Timeout gelaufen.\n\n"
+        f"- **Grund:** {reason}\n"
+        f"- **Status:** bleibt ehrlich `RED`\n\n"
+        f"**Vorschlag:** Sag mir hier kurz, ob ich die Ursache direkt prüfen & beheben "
+        f"(z. B. längere `slow`-Lane/Chunking) oder den Job gezielt neu starten soll."
+    )
+    return post_chat_escalation(
+        store,
+        f"esc-timeout-{clean_jid}",
+        thread_id=f"esc_timeout_{clean_jid[:36]}",
+        thema=thema,
+        arm=scope,
+        body=body,
+        source="queue-worker",
+        queue_job_id=jid,
+        now_s=now_s,
+        started_at=str(job.get("started_at") or ""),
+    )

@@ -158,6 +158,7 @@ class QueueProcessor:
     def __init__(self, store: StoreClient, cfg: dict[str, Any] | None = None, *, lease_ttl_s: int = LEASE_TTL_S, heartbeat_s: int = HEARTBEAT_INTERVAL_S, clock=now_utc):
         self.store, self.cfg = store, (cfg or {})
         self.core_cfg = dict(self.cfg.get("core") or {})
+        self.escalate_to_chat = bool(self.core_cfg.get("escalate_to_chat", False))
         self.lease_ttl_s, self.heartbeat_s, self.clock = lease_ttl_s, heartbeat_s, clock
         self._lock, self._status_lock, self._stop_event = threading.Lock(), threading.Lock(), threading.Event()
         self._graceful_reload = False
@@ -203,20 +204,21 @@ class QueueProcessor:
         return key
 
     def _post_needs_owner(self, job: dict[str, Any], reason: str, card_override: dict[str, Any] | None = None) -> None:
-        jid = str(job.get("id") or job.get("idempotency_key") or "job")
-        cid, card = f"qcard-{jid}", dict(card_override or {})
-        ctx = job.get("ctx") if isinstance(job.get("ctx"), dict) else {}
+        jid, now_s = str(job.get("id") or job.get("idempotency_key") or "job"), self._now_iso()
+        cid, card, ctx = f"qcard-{jid}", dict(card_override or {}), (job.get("ctx") if isinstance(job.get("ctx"), dict) else {})
         ctx_thema, ctx_summary = str(ctx.get("thema") or "").strip(), str(ctx.get("summary") or "").strip()
         default_text = f"{ctx_summary}\n\nGrund: {reason}" if ctx_summary else f"Job `{jid}` wartet auf 1-Klick-Freigabe.\nGrund: {reason}"
         for k, v in {
-            "arm": str(job.get("scope") or "Octo"),
-            "thema": (ctx_thema or f"Freigabe nötig: {job.get('job_key') or jid}")[:110],
-            "status": "offen", "braucht": "klick", "erstellt": self._now_iso(), "quelle": "queue-worker", "queue_job_id": jid,
+            "arm": str(job.get("scope") or "Octo"), "thema": (ctx_thema or f"Freigabe nötig: {job.get('job_key') or jid}")[:110],
+            "status": "offen", "braucht": "klick", "erstellt": now_s, "quelle": "queue-worker", "queue_job_id": jid,
             "karte": {"typ": "text", "text": default_text, "knoepfe": ["ja", "nein"], "warum": reason[:160], "haengt_daran": f"Queue-Job {jid}"},
         }.items():
             card.setdefault(k, v)
+        if self.escalate_to_chat and octo_kernel.is_dismiss_only_card(card):
+            octo_kernel.escalate_needs_owner_to_chat(self.store, job, card, default_text, now_s)
+            return
         ex = self.store.get_doc(f"meldungen/{cid}")
-        if isinstance(ex, dict) and (ex.get("status") == "offen" or (card.get("queue_job_id") == "" and str(ex.get("erstellt") or "")[:10] == self._now_iso()[:10])):
+        if isinstance(ex, dict) and (ex.get("status") == "offen" or (card.get("queue_job_id") == "" and str(ex.get("erstellt") or "")[:10] == now_s[:10])):
             return
         self.store.post_card(cid, card, allow_alarm=True)
         deadline_at = parse_iso(job.get("deadline_at"))
@@ -231,14 +233,15 @@ class QueueProcessor:
 
     def _post_timeout_escalation(self, job: dict[str, Any], reason: str) -> bool:
         """Escalate terminal timeouts directly to owner; keeps job RED & queue_job_id='' (never triggers approve_cmd)."""
-        jid = str(job.get("id") or job.get("idempotency_key") or "job")
+        now_s = self._now_iso()
+        if self.escalate_to_chat:
+            return octo_kernel.escalate_timeout_to_chat(self.store, job, reason, now_s)
+        jid, scope, jk = str(job.get("id") or job.get("idempotency_key") or "job"), str(job.get("scope") or "Octo"), str(job.get("job_key") or "job")
         cid = f"qcard-timeout-{re.sub(r'[^A-Za-z0-9_.-]+', '-', jid).strip('-')[:90] or 'job'}"
-        now_s, scope, jk = self._now_iso(), str(job.get("scope") or "Octo"), str(job.get("job_key") or jid)
         body = (f"Queue-Job `{jid}` (`{jk}`, Scope: `{scope}`, Lane: `{job.get('lane') or 'fast'}`, "
                 f"Versuch {int(job.get('attempt') or 0) + 1}) ist endgültig ins Timeout gelaufen.\n\n"
                 f"Grund: {reason}\n\nStatus bleibt ehrlich `RED` bis behoben oder per Klick quittiert.")
-        karte = {"typ": "text", "text": body[:1800], "knoepfe": ["quittieren"],
-                 "warum": reason[:160], "haengt_daran": f"Queue-Job {jid} ({scope})"[:140]}
+        karte = {"typ": "text", "text": body[:1800], "knoepfe": ["quittieren"], "warum": reason[:160], "haengt_daran": f"Queue-Job {jid} ({scope})"[:140]}
         ex = self.store.get_doc(f"meldungen/{cid}")
         if isinstance(ex, dict):
             if ex.get("status") == "offen":
@@ -247,9 +250,8 @@ class QueueProcessor:
             if q_dt is not None and ex_dt is not None and q_dt <= ex_dt:
                 return True
         return self.store.post_card(cid, {
-            "arm": scope, "thema": f"Timeout-Eskalation ({scope}): {jk}"[:110],
-            "status": "offen", "braucht": "klick", "erstellt": now_s,
-            "quelle": "queue-worker", "queue_job_id": "", "ack_queue_ids": [jid], "karte": karte,
+            "arm": scope, "thema": f"Timeout-Eskalation ({scope}): {jk}"[:110], "status": "offen", "braucht": "klick",
+            "erstellt": now_s, "quelle": "queue-worker", "queue_job_id": "", "ack_queue_ids": [jid], "karte": karte,
         }, allow_alarm=True)
 
     def reap_expired_leases(self) -> int:

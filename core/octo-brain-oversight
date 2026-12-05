@@ -273,7 +273,7 @@ def run_post_batch(store: ReadOnlyStore, now_dt: datetime, self_id: str) -> dict
     fallback = (
         f"Tages-Check (Post-Batch): {len(reds)} ungelöste RED-Jobs in den letzten 24h.\n\n"
         + "\n".join(red_lines)
-        + "\n\nEmpfehlung: Ursache je rotem Goal kurz prüfen und gezielt beheben oder quittieren."
+        + "\n\nVorschlag: Ursache je rotem Goal kurz prüfen und hier im Chat sagen, was ich direkt fixen oder pausieren soll."
     )
     prompt = (
         "Du bist Brain (strictly read-only Oversight). Analysiere diese ungelösten RED-Queue-Jobs der letzten 24h "

@@ -831,8 +831,8 @@ def _build_owner_escalation_result(
         f"ist an eine physikalische, externe oder Engineering-Grenze gestoßen:\n\n"
         f"• Auslöser: {reason[:220]}\n"
         f"• Live-Diagnose / Blocker:\n{detail[:1100]}\n\n"
-        f"Bitte Richtung klären, externe Voraussetzung beheben oder gezielten Eingriff vornehmen. "
-        f"Nach Quittieren + neuem Commit unter `goals/{scope}/` (oder `tests/`) läuft der Closed Loop automatisch weiter."
+        f"**Vorschlag:** Sag mir hier kurz, wie wir weitergehen sollen (Richtung vorgeben, externe Voraussetzung klären "
+        f"oder Goal pausieren). Nach Klärung bzw. neuem Commit unter `goals/{scope}/` (oder `tests/`) läuft der Closed Loop automatisch weiter."
     )
     card = {
         "arm": scope,

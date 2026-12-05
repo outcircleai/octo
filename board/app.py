@@ -437,9 +437,10 @@ def api_chat_threads():
             entry["first_ts"] = ts
         if ts and ts > entry["last_ts"]:
             entry["last_ts"] = ts
-        if tid.startswith("card_") and not entry["card_thema"] and d.get("card_thema"):
+        if (tid.startswith("card_") or tid.startswith("esc_")) and not entry["card_thema"] and d.get("card_thema"):
             entry["card_thema"] = str(d.get("card_thema") or "")
-            entry["cardId"] = str(d.get("card_id") or "")
+            if tid.startswith("card_"):
+                entry["cardId"] = str(d.get("card_id") or "")
         if d.get("status") in ("offen", "streaming"):
             entry["running"] = True
 
@@ -453,6 +454,8 @@ def api_chat_threads():
             title = ct[:40]
         elif tid.startswith("card_") and e["card_thema"]:
             title = "📌 " + _trim_title(e["card_thema"], 30)
+        elif tid.startswith("esc_") and e["card_thema"]:
+            title = "🔴 " + _trim_title(e["card_thema"], 30)
         elif tid == "default":
             title = "Hauptchat"
         else:

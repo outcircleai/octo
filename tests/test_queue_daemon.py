@@ -827,6 +827,84 @@ class TestQueueDaemonPhase1(unittest.TestCase):
             self.assertIn("per-custom-autofix", s8.cols["queue"])
             self.assertNotIn("per-goal-autofix-watch", s8.cols["queue"])
 
+    def test_escalate_to_chat_routes_dismiss_only_and_timeouts_to_chat(self):
+        t0 = datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc)
+
+        # 1) escalate_to_chat=True: dismiss-only NEEDS_OWNER card (autofix/oversight) goes to chat/, NOT meldungen/
+        s1 = InMemoryStore()
+        p1 = self.qw.QueueProcessor(s1, cfg={"core": {"escalate_to_chat": True}}, clock=lambda: t0)
+        job_autofix = {"id": "autofix-sales-1", "job_key": "goal-autofix", "scope": "sales-outreach"}
+        dismiss_card = {
+            "arm": "sales-outreach",
+            "thema": "Richtung / Eingriff nötig (sales-outreach): per-sales-slo",
+            "quelle": "goal-autofix",
+            "no_approve": True,
+            "karte": {"typ": "text", "text": "Blocker-Diagnose + Vorschlag", "knoepfe": ["quittieren"]},
+        }
+        p1._post_needs_owner(job_autofix, "dirty_scope", dismiss_card)
+        self.assertEqual(s1.cards, {})
+        chat_doc = s1.get_doc("chat/esc-autofix-sales-1")
+        self.assertIsNotNone(chat_doc)
+        self.assertEqual(chat_doc["status"], "erledigt")
+        self.assertEqual(chat_doc["frage"], "")
+        self.assertIn("Blocker-Diagnose + Vorschlag", chat_doc["antwort"])
+        self.assertTrue(chat_doc["thread_id"].startswith("esc_"))
+        self.assertFalse(chat_doc["archived"])
+
+        # Idempotent: second call while unarchived does not duplicate or overwrite
+        p1._post_needs_owner(job_autofix, "dirty_scope", dismiss_card)
+        self.assertEqual(len(s1.cols.get("chat", {})), 1)
+
+        # 2) escalate_to_chat=True: real 1-click approval card (ja/nein) STILL goes to meldungen/
+        job_action = {"id": "pub-yt-1", "job_key": "youtube-publish", "scope": "youtube-shorts"}
+        action_card = {
+            "arm": "youtube-shorts",
+            "thema": "YouTube Short veröffentlichen",
+            "karte": {"typ": "text", "text": "Bereit zum Upload", "knoepfe": ["ja", "nein"]},
+        }
+        p1._post_needs_owner(job_action, "policy_requires_owner_click", action_card)
+        self.assertIn("qcard-pub-yt-1", s1.cards)
+        self.assertIsNone(s1.get_doc("chat/esc-pub-yt-1"))
+
+        # 2b) Card with knoepfe=["ok"] BUT button_actions/draft is actionable -> MUST stay on meldungen/
+        job_ok_act = {"id": "act-ok-1", "job_key": "custom-act", "scope": "all"}
+        ok_act_card = {
+            "arm": "all",
+            "thema": "Aktion mit OK-Button",
+            "karte": {"typ": "text", "text": "Ausführen", "knoepfe": ["ok"], "button_actions": {"ok": {"cmd": ["echo"]}}},
+        }
+        p1._post_needs_owner(job_ok_act, "actionable_ok", ok_act_card)
+        self.assertIn("qcard-act-ok-1", s1.cards)
+        self.assertIsNone(s1.get_doc("chat/esc-act-ok-1"))
+
+        # 3) escalate_to_chat=True: terminal timeout goes to chat/esc-timeout-*, NOT meldungen/
+        job_to = {
+            "id": "per-card-actions", "job_key": "card-actions", "scope": "all",
+            "lane": "fast", "attempt": 2, "started_at": "2026-12-05T18:58:00Z",
+        }
+        ok = p1._post_timeout_escalation(job_to, "timeout_after_90s")
+        self.assertTrue(ok)
+        self.assertNotIn("qcard-timeout-per-card-actions", s1.cards)
+        to_doc = s1.get_doc("chat/esc-timeout-per-card-actions")
+        self.assertIsNotNone(to_doc)
+        self.assertEqual(to_doc["status"], "erledigt")
+        self.assertEqual(to_doc["frage"], "")
+        self.assertIn("timeout_after_90s", to_doc["antwort"])
+        self.assertIn("Vorschlag:", to_doc["antwort"])
+        self.assertTrue(to_doc["thread_id"].startswith("esc_timeout_"))
+
+        # Archived timeout escalation for same started_at (including naive ISO timestamp) is not re-posted & never crashes
+        s1.update_doc("chat/esc-timeout-per-card-actions", {"archived": True})
+        self.assertTrue(p1._post_timeout_escalation({**job_to, "started_at": "2026-12-05T18:58:00"}, "timeout_after_90s"))
+        self.assertTrue(s1.get_doc("chat/esc-timeout-per-card-actions")["archived"])
+
+        # 4) Default escalate_to_chat=False keeps legacy meldungen/* behavior
+        s2 = InMemoryStore()
+        p2 = self.qw.QueueProcessor(s2, cfg={"core": {}}, clock=lambda: t0)
+        p2._post_needs_owner(job_autofix, "dirty_scope", dismiss_card)
+        self.assertIn("qcard-autofix-sales-1", s2.cards)
+        self.assertIsNone(s2.get_doc("chat/esc-autofix-sales-1"))
+
 
 if __name__ == "__main__":
     unittest.main()

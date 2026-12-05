@@ -182,6 +182,13 @@ class TestBoardAppSmoke(unittest.TestCase):
             "thread_id": "t-legacy", "zeit": "2026-12-01T10:00:00Z",
             "frage": "Legacy Frage ohne archived Feld", "status": "erledigt",
         }
+        s_esc = mock.MagicMock()
+        s_esc.id = "esc-timeout-1"
+        s_esc.to_dict.return_value = {
+            "thread_id": "esc_timeout_per-card-actions", "zeit": "2026-12-05T19:00:00Z",
+            "frage": "", "card_thema": "Timeout-Eskalation (all): card-actions",
+            "status": "erledigt", "archived": False,
+        }
         s_arch_meta = mock.MagicMock()
         s_arch_meta.id = "c-arch"
         s_arch_meta.to_dict.return_value = {
@@ -197,15 +204,18 @@ class TestBoardAppSmoke(unittest.TestCase):
             "antwort": "Volle Brain-Antwort im Archiv", "arm": "Brain",
         }
 
-        self.mod.db.collection.return_value.select.return_value.stream.return_value = [s_legacy, s_arch_meta]
+        self.mod.db.collection.return_value.select.return_value.stream.return_value = [s_legacy, s_esc, s_arch_meta]
         self.mod.db.document.return_value.get.return_value.exists = False
         self.mod.db.get_all.return_value = [s_arch_full]
 
         r = self.client.get("/api/chat/threads")
         self.assertEqual(r.status_code, 200)
         body = r.get_json()
-        thread_ids = [t["id"] for t in body["threads"]]
-        self.assertIn("t-legacy", thread_ids)
+        by_id = {t["id"]: t for t in body["threads"]}
+        self.assertIn("t-legacy", by_id)
+        self.assertIn("esc_timeout_per-card-actions", by_id)
+        self.assertTrue(by_id["esc_timeout_per-card-actions"]["title"].startswith("🔴 "))
+        self.assertEqual(by_id["esc_timeout_per-card-actions"]["cardId"], "")
         self.assertEqual(len(body["archived"]), 1)
         self.assertEqual(body["archived"][0]["antwort"], "Volle Brain-Antwort im Archiv")
 
