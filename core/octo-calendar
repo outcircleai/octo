@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""octo-calendar: Read-only Google Calendar CLI for Octo Core."""
+"""octo-calendar: Google Calendar CLI for Octo Core (read-only by default; least-privilege calendar.events create/update, never delete)."""
 from __future__ import annotations
 
 import argparse
@@ -9,16 +9,26 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 BASE = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+OAUTH_REDIRECT_URI = "http://localhost"
+SCOPE_READONLY = "https://www.googleapis.com/auth/calendar.readonly"
+SCOPE_EVENTS = "https://www.googleapis.com/auth/calendar.events"
+
 MAIL_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "octo-mail")
 CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", str(pathlib.Path.home() / ".config/octo"))).expanduser()
 _MAIL_MOD = None
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SUBCOMMANDS = frozenset({"list", "create", "update", "auth-url", "auth-exchange"})
 
 
 def _mail_mod():
@@ -39,6 +49,12 @@ def _find_calendar_token() -> pathlib.Path:
     for base in (CFG_DIR / "secrets", CFG_DIR):
         if not base.is_dir():
             continue
+        direct = base / "calendar_token.json"
+        if direct.is_file():
+            return direct
+    for base in (CFG_DIR / "secrets", CFG_DIR):
+        if not base.is_dir():
+            continue
         for cand in sorted(base.glob("*token*.json")):
             try:
                 data = json.loads(cand.read_text(encoding="utf-8"))
@@ -55,6 +71,126 @@ def _find_calendar_token() -> pathlib.Path:
     return _mail_mod()._find_token_path()
 
 
+def _find_oauth_client() -> tuple[str, str, str]:
+    """Locate Desktop OAuth client_id, client_secret and token_uri."""
+    cands: list[pathlib.Path] = []
+    env_cli = os.environ.get("OCTO_GOOGLE_CLIENT", "").strip()
+    if env_cli:
+        cands.append(pathlib.Path(env_cli).expanduser())
+    cands.extend([
+        CFG_DIR / "google-oauth-desktop.json",
+        CFG_DIR / "secrets/calendar_client.json",
+        CFG_DIR / "secrets/gmail_client.json",
+    ])
+    for p in cands:
+        if not p.is_file():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            obj = raw.get("installed") or raw.get("web") or raw
+            if isinstance(obj, dict) and obj.get("client_id"):
+                return (
+                    str(obj["client_id"]).strip(),
+                    str(obj.get("client_secret") or "").strip(),
+                    str(obj.get("token_uri") or OAUTH_TOKEN_URL).strip(),
+                )
+        except Exception:
+            continue
+    return _mail_mod()._find_client_creds({})
+
+
+def build_auth_url(*, write: bool = False, client_id: str | None = None) -> str:
+    """Build least-privilege Google OAuth consent URL (calendar.readonly, or calendar.events if write=True)."""
+    cid = (client_id or "").strip()
+    if not cid:
+        cid, _, _ = _find_oauth_client()
+    scopes = [SCOPE_EVENTS] if write else [SCOPE_READONLY]
+    qs = urllib.parse.urlencode({
+        "client_id": cid,
+        "redirect_uri": OAUTH_REDIRECT_URI,
+        "response_type": "code",
+        "scope": " ".join(scopes),
+        "access_type": "offline",
+        "prompt": "consent",
+    })
+    return f"{OAUTH_AUTH_URL}?{qs}"
+
+
+def extract_oauth_code(raw: str) -> str:
+    """Extract OAuth authorization code from a localhost redirect URL or accept a raw code."""
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("Empty redirect URL or authorization code")
+    if "://" in s or "code=" in s or "error=" in s:
+        parsed = urllib.parse.urlparse(s)
+        qs = urllib.parse.parse_qs(parsed.query or (s if "=" in s and "://" not in s else ""))
+        if qs.get("error"):
+            raise ValueError(f"OAuth consent returned error: {qs['error'][0]}")
+        codes = qs.get("code") or []
+        if not codes or not codes[0].strip():
+            raise ValueError("No 'code' parameter found in redirect URL")
+        return codes[0].strip()
+    return s
+
+
+def _save_token_atomic(path: pathlib.Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".calendar-tok-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def exchange_oauth_code(
+    raw_code_or_url: str,
+    *,
+    write: bool = False,
+    token_path: pathlib.Path | None = None,
+) -> pathlib.Path:
+    """Exchange OAuth code for tokens and save atomically (0600) to secrets/calendar_token.json."""
+    code = extract_oauth_code(raw_code_or_url)
+    cid, csec, turi = _find_oauth_client()
+    body = urllib.parse.urlencode({
+        "code": code,
+        "client_id": cid,
+        "client_secret": csec,
+        "redirect_uri": OAUTH_REDIRECT_URI,
+        "grant_type": "authorization_code",
+    }).encode("utf-8")
+    req = urllib.request.Request(turi, data=body, method="POST")
+    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            tok = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace").strip()[:400]
+        raise RuntimeError(f"OAuth token exchange HTTP {e.code}: {err_body}") from e
+    scopes = [SCOPE_EVENTS] if write else [SCOPE_READONLY]
+    if tok.get("scope"):
+        scopes = [s for s in str(tok["scope"]).split() if s]
+    out_tok = {
+        "access_token": str(tok["access_token"]),
+        "refresh_token": str(tok.get("refresh_token") or ""),
+        "expires_at": time.time() + int(tok.get("expires_in", 3600)),
+        "token_uri": turi,
+        "client_id": cid,
+        "client_secret": csec,
+        "scopes": scopes,
+    }
+    dest = token_path or (CFG_DIR / "secrets/calendar_token.json")
+    _save_token_atomic(dest, out_tok)
+    return dest
+
+
 def _auth(*, force_refresh: bool = False) -> str:
     m = _mail_mod()
     tok_path = _find_calendar_token()
@@ -69,8 +205,10 @@ def _auth(*, force_refresh: bool = False) -> str:
         raise RuntimeError(f"Missing refresh_token in {tok_path}")
     cid, csec, turi = m._find_client_creds(tok)
     body = urllib.parse.urlencode({
-        "client_id": cid, "client_secret": csec,
-        "refresh_token": refresh, "grant_type": "refresh_token",
+        "client_id": cid,
+        "client_secret": csec,
+        "refresh_token": refresh,
+        "grant_type": "refresh_token",
     }).encode("utf-8")
     req = urllib.request.Request(turi, data=body, method="POST")
     with urllib.request.urlopen(req, timeout=20) as resp:
@@ -84,61 +222,330 @@ def _auth(*, force_refresh: bool = False) -> str:
     return access
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Read-only Google Calendar CLI.")
-    ap.add_argument("--days", type=int, default=7, help="Number of days ahead (default: 7, must be >= 1)")
-    ap.add_argument("--limit", type=int, default=20, help="Max events (1..2500)")
-    args = ap.parse_args()
+def _open(
+    url: str,
+    *,
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    method: str | None = None,
+    timeout: int = 20,
+):
+    tok = _auth()
+    for attempt in range(2):
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", f"Bearer {tok}")
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                tok = _auth(force_refresh=True)
+                continue
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="replace").strip()[:400]
+            except Exception:
+                pass
+            hint = ""
+            if e.code == 403 and method in ("POST", "PATCH"):
+                hint = (
+                    " (Hint: run 'octo-calendar auth-url --write' and "
+                    "'octo-calendar auth-exchange <url> --write' to grant calendar.events scope.)"
+                )
+            raise RuntimeError(f"Google Calendar API HTTP {e.code}: {body}{hint}") from e
+
+
+def _parse_event_time(raw: str, *, timezone: str = "") -> dict[str, str]:
+    """Parse YYYY-MM-DD (all-day) or ISO-8601 datetime into Google Calendar start/end dict."""
+    val = (raw or "").strip()
+    if not val:
+        raise ValueError("Event start/end time must not be empty")
+    if _DATE_RE.match(val):
+        datetime.date.fromisoformat(val)
+        return {"date": val}
+    iso_check = val[:-1] + "+00:00" if val.endswith(("Z", "z")) else val
+    dt = datetime.datetime.fromisoformat(iso_check)
+    tz = (timezone or "").strip()
+    if dt.tzinfo is None:
+        if tz:
+            return {"dateTime": val, "timeZone": tz}
+        local_tz = datetime.datetime.now().astimezone().tzinfo
+        return {"dateTime": dt.replace(tzinfo=local_tz).isoformat()}
+    out: dict[str, str] = {"dateTime": val}
+    if tz:
+        out["timeZone"] = tz
+    return out
+
+
+def _parse_attendees(raw_items: list[str] | None) -> list[dict[str, str]]:
+    """Parse comma-separated or repeated attendee email strings."""
+    if not raw_items:
+        return []
+    emails: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        for part in str(item).split(","):
+            addr = part.strip()
+            if not addr:
+                continue
+            if "@" not in addr or any(ch.isspace() for ch in addr):
+                raise ValueError(f"Invalid attendee email: {addr!r}")
+            low = addr.lower()
+            if low not in seen:
+                seen.add(low)
+                emails.append(addr)
+    return [{"email": e} for e in emails]
+
+
+def _format_event(e: dict) -> dict:
+    out: dict = {
+        "id": e.get("id", ""),
+        "start": (e.get("start") or {}).get("dateTime") or (e.get("start") or {}).get("date"),
+        "end": (e.get("end") or {}).get("dateTime") or (e.get("end") or {}).get("date"),
+        "summary": e.get("summary", "(kein Titel)"),
+        "location": e.get("location", ""),
+    }
+    if e.get("description"):
+        out["description"] = e["description"]
+    if e.get("attendees"):
+        out["attendees"] = [
+            {"email": a.get("email", ""), "responseStatus": a.get("responseStatus", "")}
+            for a in e["attendees"]
+            if isinstance(a, dict)
+        ]
+    if e.get("htmlLink"):
+        out["htmlLink"] = e["htmlLink"]
+    return out
+
+
+def list_events(*, days: int = 7, limit: int = 20) -> list[dict]:
+    if days < 1 or days > 365:
+        raise ValueError("--days must be between 1 and 365")
+    if limit < 1 or limit > 2500:
+        raise ValueError("--limit must be between 1 and 2500")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    end = now + datetime.timedelta(days=days)
+    qs = urllib.parse.urlencode({
+        "timeMin": now.isoformat().replace("+00:00", "Z"),
+        "timeMax": end.isoformat().replace("+00:00", "Z"),
+        "singleEvents": "true",
+        "orderBy": "startTime",
+        "maxResults": limit,
+    })
+    with _open(f"{BASE}?{qs}", timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return [
+        {
+            "id": e.get("id", ""),
+            "start": (e.get("start") or {}).get("dateTime") or (e.get("start") or {}).get("date"),
+            "end": (e.get("end") or {}).get("dateTime") or (e.get("end") or {}).get("date"),
+            "summary": e.get("summary", "(kein Titel)"),
+            "location": e.get("location", ""),
+        }
+        for e in (data.get("items") or [])
+    ]
+
+
+def create_event(
+    *,
+    summary: str,
+    start: str,
+    end: str,
+    location: str = "",
+    description: str = "",
+    attendees: list[str] | None = None,
+    timezone: str = "",
+    send_updates: str = "none",
+) -> dict:
+    """Create a calendar event (POST only; never deletes)."""
+    title = (summary or "").strip()
+    if not title:
+        raise ValueError("--summary is required")
+    if send_updates not in ("none", "all", "externalOnly"):
+        raise ValueError("--send-updates must be one of: none, all, externalOnly")
+    start_obj = _parse_event_time(start, timezone=timezone)
+    end_obj = _parse_event_time(end, timezone=timezone)
+    if ("date" in start_obj) != ("date" in end_obj):
+        raise ValueError("--start and --end must both be all-day dates (YYYY-MM-DD) or both be ISO datetimes")
+    payload: dict = {
+        "summary": title,
+        "start": start_obj,
+        "end": end_obj,
+    }
+    if location and location.strip():
+        payload["location"] = location.strip()
+    if description and description.strip():
+        payload["description"] = description.strip()
+    att = _parse_attendees(attendees)
+    if att:
+        payload["attendees"] = att
+    qs = urllib.parse.urlencode({"sendUpdates": send_updates})
+    with _open(
+        f"{BASE}?{qs}",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=UTF-8"},
+        method="POST",
+        timeout=20,
+    ) as resp:
+        return _format_event(json.loads(resp.read().decode("utf-8")))
+
+
+def update_event(
+    event_id: str,
+    *,
+    summary: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    location: str | None = None,
+    description: str | None = None,
+    attendees: list[str] | None = None,
+    timezone: str = "",
+    send_updates: str = "none",
+) -> dict:
+    """Partially update an existing calendar event (PATCH only; never deletes)."""
+    eid = (event_id or "").strip()
+    if not eid:
+        raise ValueError("event_id is required")
+    if send_updates not in ("none", "all", "externalOnly"):
+        raise ValueError("--send-updates must be one of: none, all, externalOnly")
+    payload: dict = {}
+    if summary is not None:
+        if not summary.strip():
+            raise ValueError("--summary must not be empty")
+        payload["summary"] = summary.strip()
+    if start is not None:
+        payload["start"] = _parse_event_time(start, timezone=timezone)
+    if end is not None:
+        payload["end"] = _parse_event_time(end, timezone=timezone)
+    if "start" in payload and "end" in payload:
+        if ("date" in payload["start"]) != ("date" in payload["end"]):
+            raise ValueError("--start and --end must both be all-day dates (YYYY-MM-DD) or both be ISO datetimes")
+    if location is not None:
+        payload["location"] = location.strip()
+    if description is not None:
+        payload["description"] = description.strip()
+    if attendees is not None:
+        payload["attendees"] = _parse_attendees(attendees)
+    if not payload:
+        raise ValueError("At least one field (--summary/--start/--end/--location/--description/--attendees) is required")
+    qeid = urllib.parse.quote(eid, safe="")
+    qs = urllib.parse.urlencode({"sendUpdates": send_updates})
+    with _open(
+        f"{BASE}/{qeid}?{qs}",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=UTF-8"},
+        method="PATCH",
+        timeout=20,
+    ) as resp:
+        return _format_event(json.loads(resp.read().decode("utf-8")))
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Google Calendar CLI (read-only by default; least-privilege create/update, no delete)."
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_l = sub.add_parser("list", help="List upcoming events (default when called without subcommand)")
+    p_l.add_argument("--days", type=int, default=7, help="Number of days ahead (default: 7, 1..365)")
+    p_l.add_argument("--limit", type=int, default=20, help="Max events (1..2500)")
+
+    p_c = sub.add_parser("create", help="Create a new calendar event (requires calendar.events scope)")
+    p_c.add_argument("--summary", required=True, help="Event title")
+    p_c.add_argument("--start", required=True, help="Start ISO-8601 datetime or YYYY-MM-DD")
+    p_c.add_argument("--end", required=True, help="End ISO-8601 datetime or YYYY-MM-DD")
+    p_c.add_argument("--location", default="", help="Optional event location")
+    p_c.add_argument("--description", default="", help="Optional event description/notes")
+    p_c.add_argument("--attendees", action="append", default=None, help="Comma-separated or repeated attendee emails")
+    p_c.add_argument("--timezone", default="", help="Optional IANA timezone (e.g. Europe/Berlin)")
+    p_c.add_argument(
+        "--send-updates",
+        choices=("none", "all", "externalOnly"),
+        default="none",
+        help="Whether to send email notifications to attendees (default: none)",
+    )
+
+    p_u = sub.add_parser("update", help="Patch an existing calendar event (requires calendar.events scope)")
+    p_u.add_argument("event_id", help="Google Calendar event ID")
+    p_u.add_argument("--summary", default=None, help="Updated event title")
+    p_u.add_argument("--start", default=None, help="Updated start ISO-8601 datetime or YYYY-MM-DD")
+    p_u.add_argument("--end", default=None, help="Updated end ISO-8601 datetime or YYYY-MM-DD")
+    p_u.add_argument("--location", default=None, help="Updated event location")
+    p_u.add_argument("--description", default=None, help="Updated event description/notes")
+    p_u.add_argument("--attendees", action="append", default=None, help="Replacement attendee emails (comma-separated or repeated)")
+    p_u.add_argument("--timezone", default="", help="Optional IANA timezone (e.g. Europe/Berlin)")
+    p_u.add_argument(
+        "--send-updates",
+        choices=("none", "all", "externalOnly"),
+        default="none",
+        help="Whether to send email notifications to attendees (default: none)",
+    )
+
+    p_au = sub.add_parser("auth-url", help="Print least-privilege Google OAuth consent URL for Calendar")
+    p_au.add_argument("--write", action="store_true", help="Request calendar.events scope (create/update events)")
+
+    p_ae = sub.add_parser("auth-exchange", help="Exchange OAuth redirect URL or code and save secrets/calendar_token.json")
+    p_ae.add_argument("code_or_url")
+    p_ae.add_argument("--write", action="store_true", help="Record calendar.events scope")
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv or (raw_argv[0].startswith("-") and raw_argv[0] not in ("-h", "--help")):
+        raw_argv = ["list", *raw_argv]
+    ap = _build_parser()
+    args = ap.parse_args(raw_argv)
 
     try:
-        if args.days < 1 or args.days > 365:
-            raise ValueError("--days must be between 1 and 365")
-        if args.limit < 1 or args.limit > 2500:
-            raise ValueError("--limit must be between 1 and 2500")
+        if args.cmd == "list":
+            events = list_events(days=args.days, limit=args.limit)
+            print(json.dumps(events, indent=2, ensure_ascii=False))
+            return 0
 
-        now = datetime.datetime.now(datetime.timezone.utc)
-        end = now + datetime.timedelta(days=args.days)
-        qs = urllib.parse.urlencode({
-            "timeMin": now.isoformat().replace("+00:00", "Z"),
-            "timeMax": end.isoformat().replace("+00:00", "Z"),
-            "singleEvents": "true",
-            "orderBy": "startTime",
-            "maxResults": args.limit,
-        })
-        tok = _auth()
-        data = {}
-        for attempt in range(2):
-            req = urllib.request.Request(f"{BASE}?{qs}")
-            req.add_header("Authorization", f"Bearer {tok}")
-            try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                break
-            except urllib.error.HTTPError as e:
-                if e.code == 401 and attempt == 0:
-                    tok = _auth(force_refresh=True)
-                    continue
-                body = ""
-                try:
-                    body = e.read().decode("utf-8", errors="replace").strip()[:400]
-                except Exception:
-                    pass
-                raise RuntimeError(f"Google Calendar API HTTP {e.code}: {body}") from e
+        if args.cmd == "create":
+            res = create_event(
+                summary=args.summary,
+                start=args.start,
+                end=args.end,
+                location=args.location,
+                description=args.description,
+                attendees=args.attendees,
+                timezone=args.timezone,
+                send_updates=args.send_updates,
+            )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
 
-        events = [
-            {
-                "start": (e.get("start") or {}).get("dateTime") or (e.get("start") or {}).get("date"),
-                "end": (e.get("end") or {}).get("dateTime") or (e.get("end") or {}).get("date"),
-                "summary": e.get("summary", "(kein Titel)"),
-                "location": e.get("location", ""),
-            }
-            for e in (data.get("items") or [])
-        ]
-        print(json.dumps(events, indent=2, ensure_ascii=False))
-        return 0
+        if args.cmd == "update":
+            res = update_event(
+                args.event_id,
+                summary=args.summary,
+                start=args.start,
+                end=args.end,
+                location=args.location,
+                description=args.description,
+                attendees=args.attendees,
+                timezone=args.timezone,
+                send_updates=args.send_updates,
+            )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "auth-url":
+            print(build_auth_url(write=bool(args.write)))
+            return 0
+
+        if args.cmd == "auth-exchange":
+            dest = exchange_oauth_code(args.code_or_url, write=bool(args.write))
+            print(f"Saved Calendar token (0600) to {dest}")
+            return 0
     except Exception as exc:
         print(f"octo-calendar: ERROR {exc}", file=sys.stderr)
         return 1
+    return 1
 
 
 if __name__ == "__main__":
