@@ -170,6 +170,64 @@ class TestGoalAutofix(unittest.TestCase):
         ]
         self.assertTrue(MOD.check_autofix_rate_limits(denied, scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=sha_old)[0])
 
+        # Active non-meta work job in same scope blocks blind concurrent autofix
+        running_work = [{"id": "demo-hunt-1", "scope": "demo-goal", "status": "RUNNING", "started_at": ts}]
+        ok, reason = MOD.check_autofix_rate_limits(running_work, scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=sha_new)
+        self.assertFalse(ok)
+        self.assertIn("scope_job_in_flight", reason)
+
+        queued_work = [{"id": "demo-hunt-2", "scope": "demo-goal", "status": "QUEUED", "run_at": ts}]
+        ok, reason = MOD.check_autofix_rate_limits(queued_work, scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=sha_new)
+        self.assertFalse(ok)
+        self.assertIn("scope_job_in_flight", reason)
+
+        # Future periodic slot (per-*) must NOT block autofix
+        future_ts = (self.now + dt.timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        future_per = [{"id": "per-demo-goal-slo", "scope": "demo-goal", "status": "QUEUED", "run_at": future_ts}]
+        self.assertTrue(MOD.check_autofix_rate_limits(future_per, scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=sha_new)[0])
+
+        # Same-scope brain-* / deadline-* docs must NOT fall through into autofix rate-limit checks
+        meta_docs = [
+            {"id": "brain-red-demo-goal-1", "type": "brain_oversight", "scope": "demo-goal", "status": "NEEDS_OWNER", "started_at": ts},
+            {"id": "deadline-demo-goal-1", "type": "deadline_alert", "scope": "demo-goal", "status": "QUEUED", "run_at": ts},
+            {"id": "brain-red-demo-goal-2", "type": "brain_oversight", "scope": "demo-goal", "status": "RED", "started_at": ts},
+        ]
+        self.assertTrue(MOD.check_autofix_rate_limits(meta_docs, scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=sha_old)[0])
+
+        # Deferred scope_job_in_flight runs must NOT count as stagnant failures on the same SHA
+        deferred = [
+            {"id": "autofix-demo-goal-2026120514", "scope": "demo-goal", "status": "GREEN", "summary": "scope_job_in_flight:demo-goal:demo-hunt-1", "ctx": {"base_sha": sha_old}, "started_at": ts},
+            {"id": "autofix-demo-goal-2026120515", "scope": "demo-goal", "status": "GREEN", "summary": "scope_job_in_flight:demo-goal:demo-hunt-2", "ctx": {"base_sha": sha_old}, "started_at": ts},
+        ]
+        self.assertTrue(MOD.check_autofix_rate_limits(deferred, scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=sha_old)[0])
+
+    def test_find_hard_red_goals_skips_prefix_reds_and_cooldown_slo(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = _init_temp_repo(pathlib.Path(td))
+            t_old = (self.now - dt.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            t_fix = (self.now - dt.timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            t_new = (self.now - dt.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            docs = [
+                # Pre-fix RED subtask (older than autofix_applied) -> must be ignored
+                {"id": "demo-hunt-old", "job_key": "demo-hunt", "scope": "demo-goal", "status": "RED", "started_at": t_old, "summary": "timeout"},
+                # Applied autofix
+                {"id": "autofix-demo-goal-1", "scope": "demo-goal", "status": "GREEN", "updated_at": t_fix, "summary": "autofix_applied:demo-goal:abc1234"},
+                # Post-fix SLO waiting out a cooldown -> must be ignored
+                {"id": "recheck-demo-goal-1", "job_key": "demo-slo", "scope": "demo-goal", "status": "RED", "started_at": t_new, "summary": "pipeline_low: 9/15 [hunt_cooldown(streak=4)]"},
+            ]
+            self.assertEqual(MOD.find_hard_red_goals(docs, self.now, repo_dir=repo), [])
+
+            # Crash error mentioning 'cooldown' in SLO must NOT be masked as a cooldown wait
+            docs_crash = list(docs[:-1]) + [
+                {"id": "recheck-demo-goal-2", "job_key": "demo-slo", "scope": "demo-goal", "status": "RED", "started_at": t_new, "summary": "KeyError: 'cooldown_until'"},
+            ]
+            self.assertEqual([r["id"] for r in MOD.find_hard_red_goals(docs_crash, self.now, repo_dir=repo)], ["recheck-demo-goal-2"])
+
+            # A genuine post-fix RED subtask MUST still trigger
+            docs.append({"id": "demo-enrich-new", "job_key": "demo-enrich", "scope": "demo-goal", "status": "RED", "started_at": t_new, "summary": "crash"})
+            reds = MOD.find_hard_red_goals(docs, self.now, repo_dir=repo)
+            self.assertEqual([r["id"] for r in reds], ["demo-enrich-new"])
+
     def test_watch_enqueues_clean_fix_job_without_branch_or_apply(self):
         with tempfile.TemporaryDirectory() as td:
             repo, _, cfg = _init_temp_repo(pathlib.Path(td))

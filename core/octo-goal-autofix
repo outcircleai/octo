@@ -80,6 +80,8 @@ SAFE_SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 VERDICT_GO_RE = re.compile(r"^\s*(?:\*\*|#+)?\s*VERDICT\s*:\s*GO\b", re.IGNORECASE | re.MULTILINE)
 VERDICT_NOGO_RE = re.compile(r"VERDICT\s*:\s*NO-?GO", re.IGNORECASE)
 SUMMARY_SHA_RE = re.compile(r"\[sha:([0-9a-f]{7,40})\]", re.IGNORECASE)
+COOLDOWN_RE = re.compile(r"\b[a-z0-9_]*cooldown(?:_[a-z0-9_]+)?\b", re.IGNORECASE)
+CRASH_RE = re.compile(r"\b(?:traceback|exception|[a-z0-9_]*error)\b", re.IGNORECASE)
 
 SECRET_PATTERNS = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
@@ -260,17 +262,30 @@ def find_hard_red_goals(
     cutoff = now_dt - timedelta(hours=window_h)
     latest_by_key: dict[str, tuple[datetime, dict[str, Any]]] = {}
     rec_by_parent: dict[str, list[dict[str, Any]]] = {}
+    latest_applied_by_scope: dict[str, datetime] = {}
 
     for doc in queue_docs:
         did = str(doc.get("id") or doc.get("idempotency_key") or "")
         if not did:
+            continue
+        if did.startswith("autofix-"):
+            if (
+                str(doc.get("status") or "").upper() == "GREEN"
+                and str(doc.get("summary") or "").startswith("autofix_applied:")
+            ):
+                asc = str(doc.get("scope") or (doc.get("ctx") or {}).get("target_scope") or "").strip().lower()
+                ats = parse_iso(doc.get("updated_at") or doc.get("started_at") or doc.get("run_at"))
+                if asc and ats is not None:
+                    prev_a = latest_applied_by_scope.get(asc)
+                    if prev_a is None or ats > prev_a:
+                        latest_applied_by_scope[asc] = ats
             continue
         if did.startswith("rec-"):
             parts = did.rsplit("-", 1)
             if len(parts) == 2 and parts[0].startswith("rec-"):
                 rec_by_parent.setdefault(parts[0][4:], []).append(doc)
             continue
-        if did.startswith(("brain-", "autofix-", "deadline-")):
+        if did.startswith(("brain-", "deadline-")):
             continue
         if str(doc.get("type") or "") in ("brain_oversight", "goal_autofix", "deadline_alert"):
             continue
@@ -285,13 +300,26 @@ def find_hard_red_goals(
             latest_by_key[key] = (ts, doc)
 
     reds: list[dict[str, Any]] = []
-    for _, doc in latest_by_key.values():
+    for ts, doc in latest_by_key.values():
         if str(doc.get("status") or "").upper() != "RED":
             continue
         scope = str(doc.get("scope") or "").strip()
         if not is_valid_goal_scope(scope, repo_dir=repo_dir):
             continue
+        # Ignore stale pre-fix RED jobs that already happened before the latest applied autofix for this scope.
+        applied_ts = latest_applied_by_scope.get(scope.lower())
+        if applied_ts is not None and ts <= applied_ts:
+            continue
         did = str(doc.get("id") or doc.get("idempotency_key") or "")
+        job_key = str(doc.get("job_key") or "")
+        summary = str(doc.get("summary") or doc.get("reason") or "")
+        # Do not re-trigger code autofix on SLO symptom monitors explicitly waiting out a cooldown (unless crashing).
+        if (
+            (did.startswith(("per-", "recheck-")) or job_key.endswith("-slo"))
+            and COOLDOWN_RE.search(summary)
+            and not CRASH_RE.search(summary)
+        ):
+            continue
         recs = rec_by_parent.get(did) or []
         if any(str(r.get("status") or "").upper() in ("QUEUED", "RUNNING", "GREEN") for r in recs):
             continue
@@ -349,6 +377,7 @@ def _count_stagnant_on_head(
         if summary.startswith((
             "autofix_applied:", "approved->", "rate_limited", "stagnant_on_head:",
             "autofix_already_active:", "autofix_unacked_red:", "owner_rejected_on_head:",
+            "scope_job_in_flight:",
         )):
             continue
         if head:
@@ -378,11 +407,22 @@ def check_autofix_rate_limits(
 
     for doc in queue_docs:
         did = str(doc.get("id") or doc.get("idempotency_key") or "")
-        if not did.startswith("autofix-") or did == self_id:
+        if not did or did == self_id:
+            continue
+        if did.startswith(("brain-", "deadline-")) or str(doc.get("type") or "") in ("brain_oversight", "deadline_alert"):
             continue
         status = str(doc.get("status") or "").upper()
         doc_scope = str(doc.get("scope") or (doc.get("ctx") or {}).get("target_scope") or "").strip().lower()
         if doc_scope != norm_scope:
+            continue
+        # Wait for any active non-meta work/recovery job in this scope before mutating code again.
+        if not did.startswith("autofix-"):
+            if status == "RUNNING":
+                return False, f"scope_job_in_flight:{scope}:{did}"
+            if status == "QUEUED" and not did.startswith("per-"):
+                run_at_dt = parse_iso(doc.get("run_at"))
+                if run_at_dt is None or run_at_dt <= now_dt:
+                    return False, f"scope_job_in_flight:{scope}:{did}"
             continue
         if status in ("QUEUED", "RUNNING", "NEEDS_OWNER"):
             return False, f"autofix_already_active:{scope}:{did}"
