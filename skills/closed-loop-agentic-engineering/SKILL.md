@@ -39,6 +39,13 @@ Battle-tested methodology for autonomous yet auditable engineering projects — 
    - Log every tool invocation, solver run, LLM turn, and human decision via `scripts/flight_recorder.py`.
    - Compute **net active time via interval union** so overlapping wrappers never double-count and idle wall-clock gaps are excluded. See `references/flight_recorder.md`.
 
+7. **v2 Anti-Gaming Verifier Rules (Hardened Closed-Loop Standard)**
+   - **Hash Spec + Test Suite Together & Isolate Writes:** Treat `gates/*.py` as a *second spec*. Compute SHA-256 hashes over both `spec.json` and the deterministic test suite via an external harness, and run the worker with **read-only** access (or a separate verifier sandbox/user) so it cannot weaken or regenerate checks.
+   - **Known-Bad Fixture Proof:** Before accepting any `PASS`, prove the test suite can fail by running it against a known-bad fixture.
+   - **Visible Suite vs. Rotated Hidden Holdout ("Spent" Rule):** Use the visible test suite for worker iteration/learning and a separate **hidden holdout** purely for measurement (returning only coarse property-level failure signals). The moment a hidden check directly shapes a fix, treat it as **spent** — promote it into the visible suite and rotate a fresh check into the holdout.
+   - **Ratchet + Fresh Perturbation (No Knife-Edge Passes):** Every shortcut caught by the blind reviewer becomes permanent deterministic check `N+1`. To prevent knife-edge optimization (e.g., `+0.012 °C` margin), re-test the final candidate under fresh per-run **perturbations** (slightly worse ambient/boundary tolerances) rather than only a static safety band.
+   - **Non-Physics / Business Output Checks:** For fuzzier text/business/ad tasks, keep deterministic scripts strictly on mechanically verifiable **output facts** (required fields, source-traceable numbers/dates, pixel/safe-zone geometry, zero invented names/citations) and leave judgment calls to the read-only blind reviewer.
+
 ## Recommended Project Layout
 
 ```text
