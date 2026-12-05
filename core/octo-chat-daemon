@@ -1203,9 +1203,9 @@ def build_prompt(
         goal_wizard_hint = (
             "\nAGENTIC GOAL-WIZARD (falls der Nutzer ein neues Goal/Ziel anlegen will):\n"
             "- Stelle kurz & nacheinander genau 4 Fragen (kein Takt-Gefrickel!): "
-            "1) Ziel-Name & Bereich, 2) Objektives GRÜN-Kriterium, 3) Was darf automatisch laufen vs. bleibt immer 1-Klick, 4) Max-Stufe (2 = immer 1-Klick, 3 = darf nach 5/5 On-the-Loop verdienen).\n"
+            "1) Ziel-Name & Bereich, 2) Objektives GRÜN-Kriterium + Live-Proof-Quelle (API/URL/Sitemap/DB/Datei), 3) Was darf automatisch laufen vs. bleibt immer 1-Klick, 4) Max-Stufe (2 = immer 1-Klick, 3 = darf nach 5/5 On-the-Loop verdienen).\n"
             "- Zeige eine 4-Zeilen-Zusammenfassung und führe erst nach Bestätigung aus: "
-            "`octo-setup add-goal --non-interactive --name \"...\" --arm \"...\" --green \"...\" --auto \"...\" --click \"...\" --max-stage <2|3>` gefolgt von `octo-schedule-view`.\n"
+            "`octo-setup add-goal --non-interactive --name \"...\" --arm \"...\" --green \"...\" --proof \"...\" --auto \"...\" --click \"...\" --max-stage <2|3>` gefolgt von `octo-schedule-view`.\n"
         )
         learning_hint = (
             "\nLERNEN AUS KARTEN-CHAT (WICHTIG):\n"

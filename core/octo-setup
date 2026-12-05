@@ -7,6 +7,7 @@ Commands:
   octo-setup add-goal   4-question work-driven Goal wizard (no manual cron-takt!) -> goal check + autonomy + Firestore loop
 """
 import argparse
+import ast
 import json
 import os
 import pathlib
@@ -247,7 +248,16 @@ def cmd_add_goal(args) -> int:
         return 1
     slug = slugify(goal_name)
     arm = args.arm or ("Ops" if ni else ask("   Area / Arm label", "Ops"))
-    green_def = args.green or ("0 open items" if ni else ask("2. Objective GREEN criterion (how do we know it's done/healthy?)", "0 open items"))
+    green_def = (args.green or "").strip() if ni else (args.green or ask("2. Objective GREEN criterion (measurable target + deadline/cadence)", "")).strip()
+    if not green_def:
+        print("Aborted: --green (objective measurable GREEN criterion) is required. No goal without measurable outcome.", file=sys.stderr)
+        return 1
+    proof_source = (getattr(args, "proof", "") or "").strip()
+    if not proof_source and not ni:
+        proof_source = ask("   Objective live PROOF source (API/URL/sitemap/DB/file proving the outcome)", "").strip()
+    if not proof_source or proof_source.lower() in ("todo", "tbd", "none", "n/a", "placeholder", "..."):
+        print("Aborted: --proof (objective live proof source, e.g. API/URL/DB/artifact) is required. No goal without measurable proof.", file=sys.stderr)
+        return 1
     auto_scope = args.auto or ("Reversible routine checks & filing" if ni else ask("3. What may run automatically (once earned)?", "Reversible routine checks & filing"))
     click_scope = args.click or ("External sends, payments, destructive actions" if ni else ask("   What ALWAYS stays 1-Click?", "External sends, payments, destructive actions"))
     max_stage_raw = str(args.max_stage) if args.max_stage else ("2" if ni else ask("4. Autonomy mode (2 = always 1-Click, 3 = allow explicit reversible rules AUTO from click #1)", "2"))
@@ -271,9 +281,11 @@ def cmd_add_goal(args) -> int:
             f'#!/usr/bin/env python3\n'
             f'"""Objective verifier for goal: {goal_name}\n'
             f'GREEN criterion: {green_def}\n'
-            f'RULE — MONITOR RESULTS, NOT WORKERS (Anti-Exit-0-Lie):\n'
-            f'  Never check only whether a daemon/timer/script exited 0.\n'
-            f'  Always verify the real end-state outcome (DB count, inbox count, HTTP 200, sent items).\n'
+            f'PROOF source: {proof_source}\n'
+            f'RULE — MONITOR RESULTS, NOT WORKERS (Anti-Green-Theater):\n'
+            f'  Never check only whether a daemon/timer/script exited 0 or whether a static file exists.\n'
+            f'  Always verify the real end-state proof from PROOF_SOURCE (live count, timestamp/freshness, deadline pacing, API/DB state).\n'
+            f'  Prove in test_check.py that missing or stale proof returns STUCK (rc=1).\n'
             f'Contract (4-state JSON on stdout):\n'
             f'  state: "DONE" | "RUNNING" | "STUCK" | "NEEDS_OWNER"\n'
             f'  blocking: bool (True only if owner action must pause work.py)\n'
@@ -282,6 +294,7 @@ def cmd_add_goal(args) -> int:
             f'"""\n'
             f'import json, os, sys\n'
             f'from datetime import datetime, timezone\n\n'
+            f'PROOF_SOURCE = {json.dumps(proof_source, ensure_ascii=False)}\n\n'
             f'def emit(state: str, reason_code: str, summary: str, *, blocking: bool = False, owner_action: dict | None = None) -> int:\n'
             f'    payload = {{\n'
             f'        "state": state,\n'
@@ -295,7 +308,7 @@ def cmd_add_goal(args) -> int:
             f'    print(json.dumps(payload, ensure_ascii=False))\n'
             f'    return {{"DONE": 0, "RUNNING": 3, "NEEDS_OWNER": 2}}.get(state, 1)\n\n'
             f'def main() -> int:\n'
-            f'    # TODO: replace with your real deterministic check (file/API/count)\n'
+            f'    # TODO: replace with your real deterministic check against PROOF_SOURCE\n'
             f'    # Returns STUCK (rc=1) until implemented so an empty scaffold never fakes GREEN.\n'
             f'    owner_dir = os.environ.get("OCTO_OWNER_DIRECTION", "")\n'
             f'    note = f" (note: {{owner_dir}})" if owner_dir else ""\n'
@@ -305,6 +318,22 @@ def cmd_add_goal(args) -> int:
             encoding="utf-8",
         )
         check_py.chmod(0o755)
+    test_py = goal_dir / "test_check.py"
+    if not test_py.exists():
+        test_py.write_text(
+            f'#!/usr/bin/env python3\n'
+            f'"""Anti-Green-Theater negative test for goal: {goal_name}\n'
+            f'Must prove that check.py returns STUCK (rc=1) when live proof from PROOF_SOURCE is missing or stale.\n'
+            f'"""\n'
+            f'import unittest\n\n'
+            f'class TestGoalProof(unittest.TestCase):\n'
+            f'    def test_missing_or_stale_proof_returns_stuck(self):\n'
+            f'        # TODO: mock/simulate missing or stale proof and assert check.py returns STUCK (rc=1)\n'
+            f'        self.fail("NOT IMPLEMENTED YET — prove check.py returns STUCK when proof is missing/stale")\n\n'
+            f'if __name__ == "__main__":\n'
+            f'    unittest.main()\n',
+            encoding="utf-8",
+        )
 
     # 2. Register policy & max_stage in instance config (if present)
     if cfg_path.exists():
@@ -333,11 +362,12 @@ def cmd_add_goal(args) -> int:
         "job_key": slug,
         "goal": goal_name,
         "green_criterion": green_def,
+        "proof_source": proof_source,
         "check_cmd": f"octo-goal-check {slug}",
         "adaptive_cadence": True,
         "check_every_min": 60,
         "phase": "setup_pending",
-        "last_summary": f"Einrichtung offen: {check_py} implementieren, dann 'octo-setup activate-goal {slug}'",
+        "last_summary": f"Einrichtung offen: {check_py} + {test_py} implementieren, dann 'octo-setup activate-goal {slug}'",
         "iteration": 0,
         "code_changed": False,
         "test_status": "none",
@@ -352,9 +382,10 @@ def cmd_add_goal(args) -> int:
         fs_msg = "dry-run (not written to Firestore)"
 
     print(f"\n✓ Goal scaffolded: {check_py}")
+    print(f"✓ Negative test scaffolded: {test_py}")
     print(f"✓ Policy registered in {cfg_path} (start: Stage 1 Training, max_stage={max_stage})")
     print(f"✓ Loop state: {fs_msg}")
-    print(f"\nNext step: implement {check_py}, then activate with:\n  octo-setup activate-goal {slug}")
+    print(f"\nNext step: implement {check_py} and negative proof test in {test_py}, then activate with:\n  octo-setup activate-goal {slug}")
     return 0
 
 
@@ -380,6 +411,23 @@ def _resolve_cfg_path() -> pathlib.Path:
     return cands[0] if cands else default_p
 
 
+def _extract_proof_source(src: str) -> str:
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return ""
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "PROOF_SOURCE":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        return node.value.value.strip()
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "PROOF_SOURCE":
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                return node.value.value.strip()
+    return ""
+
+
 def cmd_activate_goal(args) -> int:
     cfg_path = _resolve_cfg_path()
     slug = slugify(args.slug)
@@ -395,8 +443,9 @@ def cmd_activate_goal(args) -> int:
             pass
         goal_dir = ws_dir / "goals" / slug
         chk_file = goal_dir / "check.py"
-        # 1. In-memory syntax-check check.py / work.py / heal.py if present (no __pycache__ writes)
-        for fname in ("check.py", "work.py", "heal.py"):
+        test_file = goal_dir / "test_check.py"
+        # 1. In-memory syntax-check check.py / work.py / heal.py / test_check.py if present (no __pycache__ writes)
+        for fname in ("check.py", "work.py", "heal.py", "test_check.py"):
             fpath = goal_dir / fname
             if fpath.is_file():
                 try:
@@ -407,7 +456,7 @@ def cmd_activate_goal(args) -> int:
         if chk_file.is_file():
             src = chk_file.read_text(encoding="utf-8", errors="replace")
             has_worker_chk = bool(re.search(r"systemctl\s+.*is-active|pgrep|pidof", src))
-            has_result_chk = bool(re.search(r"firestore|sqlite|json\.load|requests\.|urllib|httpx|stat\(\)|glob\(|count|len\(", src))
+            has_result_chk = bool(re.search(r"firestore|sqlite|json\.load|requests\.|urllib|httpx|stat\(\)|glob\(|count|len\(|xml|etree|read_text|read_bytes|open\(", src))
             if has_worker_chk and not has_result_chk:
                 print(
                     f"Refused: {chk_file} only checks worker/process liveness (Exit-0-Lie risk).\n"
@@ -415,6 +464,61 @@ def cmd_activate_goal(args) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            proof_val = _extract_proof_source(src)
+            if not proof_val or proof_val.lower() in ("todo", "tbd", "none", "n/a", "placeholder", "..."):
+                print(
+                    f"Refused: {chk_file} must define a non-empty PROOF_SOURCE (objective live proof source, e.g. API/URL/DB/artifact).\n"
+                    "Rule: No goal without measurable live proof. Pass --force to override.",
+                    file=sys.stderr,
+                )
+                return 1
+        # 2. Anti-Green-Theater negative test gate: prove missing/stale proof triggers STUCK/RED
+        if not test_file.is_file():
+            print(
+                f"Refused: {test_file} is missing.\n"
+                "Every goal needs a negative test proving missing/stale proof returns STUCK (Anti-Green-Theater). Pass --force to override.",
+                file=sys.stderr,
+            )
+            return 1
+        tsrc = test_file.read_text(encoding="utf-8", errors="replace")
+        if "NOT IMPLEMENTED YET" in tsrc:
+            print(
+                f"Refused: {test_file} still contains the TODO scaffold.\n"
+                "Implement a real negative proof test asserting STUCK on missing/stale proof, or pass --force.",
+                file=sys.stderr,
+            )
+            return 1
+        has_test_fn = bool(re.search(r"def\s+test_\w+\s*\(", tsrc))
+        has_neg_assert = bool(re.search(r'["\'](?:STUCK|RED)["\']|returncode\s*==\s*1|assertEqual\([^)]*,\s*1\s*\)', tsrc))
+        if not has_test_fn or not has_neg_assert:
+            print(
+                f"Refused: {test_file} must define at least one test_* method asserting STUCK/RED (or rc=1) when proof is missing/stale.\n"
+                "Pass --force to override.",
+                file=sys.stderr,
+            )
+            return 1
+        test_env = dict(env, PYTHONDONTWRITEBYTECODE="1")
+        try:
+            tr = subprocess.run(
+                [sys.executable, "-m", "unittest", "discover", "-s", str(goal_dir), "-p", "test_check.py"],
+                cwd=str(goal_dir),
+                env=test_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"Refused: {test_file} timed out (>30s). Fix the test or pass --force.", file=sys.stderr)
+            return 1
+        tout = ((tr.stdout or "") + "\n" + (tr.stderr or "")).strip()
+        if tr.returncode != 0 or re.search(r"\bRan 0 tests\b", tout):
+            print(
+                f"Refused: {test_file} failed (rc={tr.returncode}).\n{tout[-400:]}\n"
+                "Fix the negative proof test before activating, or pass --force.",
+                file=sys.stderr,
+            )
+            return 1
         chk = subprocess.run([str(BIN_DIR / "octo-goal-check"), slug], env=env, capture_output=True, text=True, check=False)
         out = ((chk.stdout or "") + " " + (chk.stderr or "")).strip()
         if str(REPO / "core") not in sys.path:
@@ -1055,6 +1159,7 @@ def main() -> int:
     p_goal.add_argument("--name", default="")
     p_goal.add_argument("--arm", default="")
     p_goal.add_argument("--green", default="")
+    p_goal.add_argument("--proof", default="", help="Objective live proof source (e.g. API endpoint, sitemap URL, DB query, file path)")
     p_goal.add_argument("--auto", default="")
     p_goal.add_argument("--click", default="")
     p_goal.add_argument("--max-stage", type=int, default=0)
