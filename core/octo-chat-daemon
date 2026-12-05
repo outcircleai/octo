@@ -121,6 +121,42 @@ CARD_NOTE_READONLY_SETTINGS = json.dumps({
 })
 
 
+CARD_NOTE_SANDBOX_HINT = (
+    "\nREAD-ONLY-SANDBOX (KARTEN-DETAIL-CHECK — STRIKT EINHALTEN!):\n"
+    "- Du läufst in einer strikten Read-Only-Sandbox ohne Zugriff auf Dateien außerhalb des Workspaces.\n"
+    "- Rufe `read_file` AUSSCHLIESSLICH auf Dateien innerhalb des aktuellen Workspaces auf — NIEMALS auf "
+    "`~/.config/octo/*` (`vm-chrome-allowlist.json`, `rules.md`, `profil.md`, `config.json`, `secrets/*`), "
+    "`~/.ssh/*`, `/etc/*` oder andere Pfade außerhalb des Workspaces! Ein solcher Aufruf bricht den gesamten Turn sofort ab (`auto-denied`).\n"
+    "- Erlaubte Read-Only-CLI-Tools:\n"
+    "  - Firestore/Board: `octo-store list <collection>` (z. B. `meldungen`, `queue`, `goals`, `rules`) oder `octo-store get <collection>/<doc_id>` (IMMER mit Collection-/Pfad-Argument!).\n"
+    "  - E-Mail: `octo-mail read <id>`, `octo-mail thread <thread_id>`, `octo-mail list -q \"<query>\"`, `octo-mail search \"<query>\"`, `octo-mail labels`.\n"
+    "  - Kalender: `octo-calendar list ...` (nur lesend).\n"
+    "  - VM-Chrome (nur lesend): `octo-chrome-ctl status`, `octo-chrome-ctl tabs`, `octo-chrome-ctl snapshot`.\n"
+    "- Keine Dateien schreiben/ändern, keine `<DRAFT>`, `<CARD>`, `<LEARN>`, `<MEETING>` oder `<TASK>`-Tags ausgeben — "
+    "liefere direkt eine konkrete, vollständige Analyse + klare Handlungsempfehlung im Chat.\n"
+)
+
+
+def _is_readonly_auto_denied(error_str: str) -> bool:
+    """Return True when agy aborted a readonly card-note turn due to an auto-denied tool permission."""
+    low = str(error_str or "").lower()
+    return "auto-denied" in low or ("permission" in low and "headless mode" in low)
+
+
+def _append_readonly_retry_warning(prompt: str, error_str: str = "") -> str:
+    """Append an explicit sandbox recovery warning for the single readonly card-note retry."""
+    reason = str(error_str or "auto-denied").strip()[:200]
+    return (
+        prompt.rstrip()
+        + "\n\n⚠️ WICHTIGER HINWEIS (RETRY NACH SANDBOX-ABBRUCH):\n"
+        f"Dein vorheriger Versuch wurde sofort abgebrochen ({reason}), weil ein Tool außerhalb der Read-Only-Sandbox "
+        "aufgerufen wurde (typischerweise `read_file` auf `~/.config/octo/*` oder einen Pfad außerhalb des Workspaces).\n"
+        "Rufe KEIN `read_file` auf Pfade außerhalb des Workspaces auf und nutze NUR die erlaubten Read-Only-CLI-Tools "
+        "(`octo-mail read/thread/list/search/labels`, `octo-store get/list <collection>`, `octo-calendar`, "
+        "`octo-chrome-ctl status/tabs/snapshot`) — oder antworte direkt anhand des bereits gegebenen Karten-Kontexts.\n"
+    )
+
+
 def _format_card_note_notification(frage: str, failed: bool = False) -> tuple[str, str]:
     """Build concise, privacy-safe push notification (title, body) for a completed card-note Brain check."""
     first_q = next((ln.strip() for ln in str(frage or "").splitlines() if ln.strip()), "Karten-Check")
@@ -1084,6 +1120,8 @@ def build_prompt(
     att_paths: list[str],
     silent_errors: Optional[list[dict]] = None,
     thread_history: Optional[list[dict]] = None,
+    *,
+    readonly: bool = False,
 ) -> str:
     card_id = (c.get("card_id") or "").strip()
     card_thema = (c.get("card_thema") or "").strip()
@@ -1092,11 +1130,18 @@ def build_prompt(
     ctx_block = ""
     crm_block = ""
     if card_id:
+        draft_hint = (
+            ""
+            if readonly
+            else (
+                "Wenn du eine verbesserte Komplett-Fassung des Entwurfs vorschlägst, "
+                "hänge sie am Ende exakt zwischen <DRAFT> und </DRAFT> an (sonst weglassen).\n"
+            )
+        )
         ctx_block = (
             f"\nKONTEXT — Nutzer spricht über Board-Karte ({card_id}: {card_thema}):\n"
             f"--- AKTUELLER ENTWURF ---\n{card_draft[:2500]}\n--- ENDE ENTWURF ---\n"
-            "Wenn du eine verbesserte Komplett-Fassung des Entwurfs vorschlägst, "
-            "hänge sie am Ende exakt zwischen <DRAFT> und </DRAFT> an (sonst weglassen).\n"
+            f"{draft_hint}"
         )
         if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "lookup_crm_context"):
             try:
@@ -1147,34 +1192,40 @@ def build_prompt(
         "- Lokale Dateien und Ordner nur bei Bedarf als Inline-Code `` `pfad/zur/datei` `` nennen (NIEMALS `file://`-Markdown-Links).\n"
         "- Externe Web-Links immer als saubere klickbare Markdown-Links `[Kurzlabel](https://...)`.\n"
     )
-    goal_wizard_hint = (
-        "\nAGENTIC GOAL-WIZARD (falls der Nutzer ein neues Goal/Ziel anlegen will):\n"
-        "- Stelle kurz & nacheinander genau 4 Fragen (kein Takt-Gefrickel!): "
-        "1) Ziel-Name & Bereich, 2) Objektives GRÜN-Kriterium, 3) Was darf automatisch laufen vs. bleibt immer 1-Klick, 4) Max-Stufe (2 = immer 1-Klick, 3 = darf nach 5/5 On-the-Loop verdienen).\n"
-        "- Zeige eine 4-Zeilen-Zusammenfassung und führe erst nach Bestätigung aus: "
-        "`octo-setup add-goal --non-interactive --name \"...\" --arm \"...\" --green \"...\" --auto \"...\" --click \"...\" --max-stage <2|3>` gefolgt von `octo-schedule-view`.\n"
-    )
-    learning_hint = (
-        "\nLERNEN AUS KARTEN-CHAT (WICHTIG):\n"
-        "- Wenn der Nutzer im Chat einen Karten-Plan ablehnt, korrigiert oder vorgibt, wie ähnliche Fälle künftig behandelt werden sollen, "
-        "hänge ganz am Ende deiner Antwort genau einen Tag an: "
-        "`<LEARN>{\"job\":\"<job_key oder general>\",\"when\":\"<Auslöser/Situation>\",\"then\":\"<Gewünschte Behandlung>\",\"correction\":true}</LEARN>`.\n"
-        "- Der Daemon legt daraus eine 1-Klick-Freigabekarte (`learn_rule`) im Board an — erst nach Owner-Klick wird die Regel aktiv (Prompt-Injection-Schutz).\n"
-    )
+    goal_wizard_hint = ""
+    learning_hint = ""
     meeting_hint = ""
-    if "meeting" in ENABLED_MODULES:
-        meeting_hint = (
-            "\nMEETING-MODUL VORLADEN (opt-in aktiv):\n"
-            "- Wenn der Nutzer eine Gesprächsvorbereitung ins Meeting-Modul übergeben/vorladen will (z. B. 'ins Meeting vorladen', 'Meeting-Session anlegen'), "
-            "hänge ganz am Ende deiner Antwort genau einen Tag an:\n"
-            '`<MEETING>{"title":"Kurzer Titel","briefing":"Kompaktes Briefing (Ziel, Gegenüber, Kernpunkte, Leitplanken, Zahlen)","missing_topics":["Kernfrage 1?","Kernfrage 2?"],"sketch_enabled":false}</MEETING>`\n'
-            "- Der Daemon legt sofort eine vorbefüllte Session unter `/meeting/<token>` an und fügt den klickbaren Link an.\n"
-        )
     vm_chrome_hint = ""
-    vm_tok = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser() / "vm-chrome.token"
-    vm_skill = pathlib.Path(__file__).resolve().parents[1] / "modules/chrome-bridge/SKILL.md"
-    if vm_tok.is_file() and vm_skill.is_file():
-        vm_chrome_hint = "\n" + vm_skill.read_text(encoding="utf-8").strip() + "\n"
+    sandbox_hint = ""
+    if readonly:
+        sandbox_hint = CARD_NOTE_SANDBOX_HINT
+    else:
+        goal_wizard_hint = (
+            "\nAGENTIC GOAL-WIZARD (falls der Nutzer ein neues Goal/Ziel anlegen will):\n"
+            "- Stelle kurz & nacheinander genau 4 Fragen (kein Takt-Gefrickel!): "
+            "1) Ziel-Name & Bereich, 2) Objektives GRÜN-Kriterium, 3) Was darf automatisch laufen vs. bleibt immer 1-Klick, 4) Max-Stufe (2 = immer 1-Klick, 3 = darf nach 5/5 On-the-Loop verdienen).\n"
+            "- Zeige eine 4-Zeilen-Zusammenfassung und führe erst nach Bestätigung aus: "
+            "`octo-setup add-goal --non-interactive --name \"...\" --arm \"...\" --green \"...\" --auto \"...\" --click \"...\" --max-stage <2|3>` gefolgt von `octo-schedule-view`.\n"
+        )
+        learning_hint = (
+            "\nLERNEN AUS KARTEN-CHAT (WICHTIG):\n"
+            "- Wenn der Nutzer im Chat einen Karten-Plan ablehnt, korrigiert oder vorgibt, wie ähnliche Fälle künftig behandelt werden sollen, "
+            "hänge ganz am Ende deiner Antwort genau einen Tag an: "
+            "`<LEARN>{\"job\":\"<job_key oder general>\",\"when\":\"<Auslöser/Situation>\",\"then\":\"<Gewünschte Behandlung>\",\"correction\":true}</LEARN>`.\n"
+            "- Der Daemon legt daraus eine 1-Klick-Freigabekarte (`learn_rule`) im Board an — erst nach Owner-Klick wird die Regel aktiv (Prompt-Injection-Schutz).\n"
+        )
+        if "meeting" in ENABLED_MODULES:
+            meeting_hint = (
+                "\nMEETING-MODUL VORLADEN (opt-in aktiv):\n"
+                "- Wenn der Nutzer eine Gesprächsvorbereitung ins Meeting-Modul übergeben/vorladen will (z. B. 'ins Meeting vorladen', 'Meeting-Session anlegen'), "
+                "hänge ganz am Ende deiner Antwort genau einen Tag an:\n"
+                '`<MEETING>{"title":"Kurzer Titel","briefing":"Kompaktes Briefing (Ziel, Gegenüber, Kernpunkte, Leitplanken, Zahlen)","missing_topics":["Kernfrage 1?","Kernfrage 2?"],"sketch_enabled":false}</MEETING>`\n'
+                "- Der Daemon legt sofort eine vorbefüllte Session unter `/meeting/<token>` an und fügt den klickbaren Link an.\n"
+            )
+        vm_tok = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser() / "vm-chrome.token"
+        vm_skill = pathlib.Path(__file__).resolve().parents[1] / "modules/chrome-bridge/SKILL.md"
+        if vm_tok.is_file() and vm_skill.is_file():
+            vm_chrome_hint = "\n" + vm_skill.read_text(encoding="utf-8").strip() + "\n"
     hist_block = ""
     if thread_history:
         h_lines = []
@@ -1190,7 +1241,7 @@ def build_prompt(
                 + "\n--- ENDE VERLAUF ---\n"
             )
     return (
-        f"{persona}{formatting_hint}{goal_wizard_hint}{learning_hint}{meeting_hint}{vm_chrome_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}{hist_block}\n"
+        f"{persona}{formatting_hint}{sandbox_hint}{goal_wizard_hint}{learning_hint}{meeting_hint}{vm_chrome_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}{hist_block}\n"
         f"Aktuelle Nachricht im Octo Board-Chat:\n{frage}\n"
     )
 
@@ -1412,15 +1463,17 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 if _check_not_aus(db, doc_id):
                     return
 
+            is_card_note = str(c.get("quelle") or "").strip().lower() == "card-note"
             model = str(c.get("model") or "gemini-4-neon").strip()
             effort = str(c.get("effort") or "medium").strip()
-            session_id = load_session_id(db, thread_id)
+            session_id = None if is_card_note else load_session_id(db, thread_id)
             att_paths = download_attachments(c.get("attachments") or [])
             silent_errors = load_recent_silent_errors(db, limit=5) if not session_id else []
             thread_history = load_recent_thread_history(db, thread_id, exclude_doc_id=doc_id, limit=6) if not session_id else []
             prompt = build_prompt(
                 frage, c, has_session=bool(session_id), att_paths=att_paths,
                 silent_errors=silent_errors, thread_history=thread_history,
+                readonly=is_card_note,
             )
 
             ts_start = now_iso()
@@ -1448,7 +1501,6 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 except Exception:
                     pass
 
-            is_card_note = str(c.get("quelle") or "").strip().lower() == "card-note"
             res = ADAPTER.run_turn(doc_id, prompt, session_id, model, effort, on_progress, readonly=is_card_note)
 
             if res.get("session_id") and not is_card_note:
@@ -1471,7 +1523,13 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 return
 
             raw_ans = (res.get("text") or "").strip()
-            # Fallback: if resuming an old/expired session failed with empty output, retry fresh once
+            # Fallback 1: if a readonly card-note turn aborted on an auto-denied tool permission, retry once with explicit sandbox warning
+            if not raw_ans and is_card_note and _is_readonly_auto_denied(res.get("error") or ""):
+                print(f"[octo-chat-daemon] card-note auto-denied on chat/{doc_id}, retrying once with sandbox warning...", flush=True)
+                prompt_retry = _append_readonly_retry_warning(prompt, res.get("error") or "")
+                res = ADAPTER.run_turn(doc_id, prompt_retry, None, model, effort, on_progress, readonly=True)
+                raw_ans = (res.get("text") or "").strip()
+            # Fallback 2: if resuming an old/expired session failed with empty output, retry fresh once
             if not raw_ans and session_id and not is_card_note:
                 print(f"[octo-chat-daemon] empty output on resumed session {session_id}, retrying fresh...", flush=True)
                 silent_errors = load_recent_silent_errors(db, limit=5)

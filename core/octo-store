@@ -2,15 +2,15 @@
 """Brain's access to the Octo board database (Firestore). Project and bucket come from the configuration
 (OCTO_CONFIG, default ~/.config/octo/config.json).
 
-  tafel list <collection> [field=value ...]   documents as JSON lines (optionally filtered; true/false are booleans). A filter may also be
-                                          field>value, >=, < or <= (compared as text, e.g. erstellt>2026-11-05T06:00:00Z)
-  tafel get <path>                        one document
-  tafel set <path> '<json>'               replace a document
-  tafel update <path> '<json>'            merge fields (creates the document if new)
-  tafel delete <path>
-  tafel notify <title> [text]             push notification to the phone
-  tafel push-bild <file> <object>          upload a card image (png/jpg/webp, up to 3 MB) to the bucket; object: karten/<arm>/<id>-<12 hex>.<ext>
-  tafel pull-aufnahme <object> <target-folder>   fetch a recording or file from storage ("aufnahme" = recording, German name kept)
+  octo-store list <collection> [field=value ...]   documents as JSON lines (optionally filtered; true/false are booleans). A filter may also be
+                                                   field>value, >=, < or <= (compared as text, e.g. erstellt>2026-11-05T06:00:00Z)
+  octo-store get <path>                            one document
+  octo-store set <path> '<json>'                   replace a document
+  octo-store update <path> '<json>'                merge fields (creates the document if new)
+  octo-store delete <path>
+  octo-store notify <title> [text]                 push notification to the phone
+  octo-store push-bild <file> <object>             upload a card image (png/jpg/webp, up to 3 MB) to the bucket; object: karten/<arm>/<id>-<12 hex>.<ext>
+  octo-store pull-aufnahme <object> <target-dir>   fetch a recording or file from storage ("aufnahme" = recording, German name kept)
 Paths: collection/document, e.g. chat/c-123 or system/brain. Collection and field names (chat, aufnahmen, status values) are German for compatibility.
 """
 import json, os, re, subprocess, sys, time, urllib.request, urllib.error
@@ -177,11 +177,20 @@ def doc_out(d):
     return {"id": d["name"].rsplit("/", 1)[1], **{a: from_fv(b) for a, b in d.get("fields", {}).items()}}
 
 
+def _usage_exit(msg: str, code: int = 2):
+    print(f"usage error: {msg}\n\n{__doc__.strip()}", file=sys.stderr)
+    sys.exit(code)
+
+
 def main():
     a = sys.argv[1:]
-    if not a: sys.exit(__doc__)
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if a else 2)
     cmd = a[0]
     if cmd == "list":
+        if len(a) < 2 or not a[1].strip():
+            _usage_exit("octo-store list requires <collection> (e.g. meldungen, queue, goals, rules)")
         col = a[1]; parts = col.split("/")
         sq = {"from": [{"collectionId": parts[-1]}]}
         flt = [parse_filter(f) for f in a[2:]]
@@ -193,8 +202,12 @@ def main():
             if "document" in row: print(json.dumps(doc_out(row["document"]), ensure_ascii=False)); rows += 1
         read_log("list", col + "".join(" " + k + (op if op != "=" else "") for k, op, _ in flt), rows)
     elif cmd == "get":
+        if len(a) < 2 or not a[1].strip():
+            _usage_exit("octo-store get requires <collection>/<doc_id>")
         print(json.dumps(doc_out(call("GET", BASE + "/" + a[1])), ensure_ascii=False)); read_log("get", a[1], 1)
     elif cmd in ("set", "update"):
+        if len(a) < 3:
+            _usage_exit(f"octo-store {cmd} requires <path> '<json>'")
         data = json.loads(a[2])
         if a[1].startswith("meldungen/") and isinstance(data.get("ausfuehren"), dict): data["lauf"] = True   # a card with a command: the run service reads the open cards marked so every poll, all others every 5 minutes
         fields = {k: to_fv(v) for k, v in data.items()}
@@ -208,11 +221,17 @@ def main():
             who = data["arm"] if data.get("quelle") == "arm" and isinstance(data.get("arm"), str) else ORCH      # an arm's answer over the direct line
             notify(who if data.get("status") == "erledigt" else who + " braucht dich", str(data["antwort"])[:140])
     elif cmd == "notify":
+        if len(a) < 2:
+            _usage_exit("octo-store notify requires <title> [text]")
         notify(a[1], a[2] if len(a) > 2 else "")
         print("ok")
     elif cmd == "delete":
+        if len(a) < 2 or not a[1].strip():
+            _usage_exit("octo-store delete requires <path>")
         call("DELETE", BASE + "/" + a[1]); print("ok")
     elif cmd == "push-bild":
+        if len(a) < 3:
+            _usage_exit("octo-store push-bild requires <file> <object>")
         import os, re, stat
         f, obj = a[1], a[2]
         if not re.fullmatch(r"karten/[a-z0-9-]{1,60}/[a-z0-9-]{1,50}-[0-9a-f]{12}\.(png|jpg|webp)", obj): sys.exit("bad object name")
@@ -221,11 +240,13 @@ def main():
         subprocess.check_call(["gcloud", "storage", "cp", f, "gs://" + BUCKET + "/" + obj, "--project", PROJECT, "--quiet"], env=clean_env())
         print("ok")
     elif cmd == "pull-aufnahme":
+        if len(a) < 3:
+            _usage_exit("octo-store pull-aufnahme requires <object> <target-dir>")
         import os
         os.makedirs(a[2], exist_ok=True)
         subprocess.check_call(["gcloud", "storage", "cp", "gs://" + BUCKET + "/" + a[1], a[2] + "/", "--project", PROJECT, "--quiet"], env=clean_env())
     else:
-        sys.exit(__doc__)
+        _usage_exit(f"unknown command: {cmd}")
 
 
 if __name__ == "__main__":

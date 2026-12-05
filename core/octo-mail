@@ -225,6 +225,11 @@ def cmd_list(args) -> int:
     return 0
 
 
+def cmd_search(args) -> int:
+    args.query = (getattr(args, "query_opt", "") or getattr(args, "query_pos", "") or "").strip() or "in:inbox"
+    return cmd_list(args)
+
+
 def _extract_body(payload: dict) -> str:
     """Extract plain text body safely (max 4000 chars, no attachments)."""
     texts: list[str] = []
@@ -579,6 +584,12 @@ def main() -> int:
     p_list.add_argument("-q", "--query", default="in:inbox")
     p_list.add_argument("-n", "--limit", type=int, default=10)
     p_list.set_defaults(fn=cmd_list)
+
+    p_search = sub.add_parser("search", help="Search messages matching Gmail query (alias for list)")
+    p_search.add_argument("query_pos", nargs="?", default="", help="Gmail search query")
+    p_search.add_argument("-q", "--query", dest="query_opt", default="")
+    p_search.add_argument("-n", "--limit", type=int, default=10)
+    p_search.set_defaults(fn=cmd_search)
 
     p_read = sub.add_parser("read", help="Read a message by ID")
     p_read.add_argument("id")
