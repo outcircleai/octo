@@ -198,9 +198,140 @@ def _finalize_card_note_outcome(
 
     - On failure/empty output: mark linked queue/{queue_job_id} as RED (never leave masked GREEN)
       and reopen an already-decided mail-train-* card so the mail is not silently orphaned in INBOX.
+    - For stuck_goal / no_dismiss cards: whenever the chat ends (failed, cancelled, or finished)
+      while the goal is still unresolved, post a fresh no_dismiss follow-up card so the goal never
+      stays stuck without an active board card.
     - On success with msg_id: post a deterministic 1-click follow-up card (Archivieren / Erledigt)
       so checked inbox mails can be archived in 1 click without staying stuck in INBOX.
     """
+    def _is_stuck_goal_unresolved(stuck_goal: str) -> bool:
+        scope = str(stuck_goal or "").strip()
+        if not scope:
+            return True
+        try:
+            gsnap = db.collection("goals").document(scope).get()
+            if gsnap.exists:
+                gdata = gsnap.to_dict() or {}
+                if gdata.get("enabled") is False or gdata.get("paused") is True:
+                    return False
+        except Exception:
+            pass
+        try:
+            qdocs = list(db.collection("queue").where("scope", "==", scope).stream())
+            if not qdocs:
+                return True
+            saw_status = False
+            for qd in qdocs:
+                qd_dict = qd.to_dict() or {}
+                st = str(qd_dict.get("status") or "").strip().upper()
+                if not st or st in ("ARCHIVED", "DONE"):
+                    continue
+                saw_status = True
+                if st in ("RED", "NEEDS_OWNER", "STUCK", "FAILED", "ERROR"):
+                    return True
+            return not saw_status
+        except Exception:
+            return True
+
+    def _has_open_stuck_goal_card(stuck_goal: str, src_cid: str = "") -> bool:
+        scope = str(stuck_goal or "").strip().lower()
+        try:
+            docs = list(db.collection("meldungen").where("status", "==", "offen").stream())
+            for d in docs:
+                dd = d.to_dict() or {}
+                if src_cid and d.id == src_cid:
+                    return True
+                if scope and str(dd.get("stuck_goal") or "").strip().lower() == scope:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _ensure_stuck_goal_followup_card(src_card_data: dict[str, Any], err_reason: str = "") -> bool:
+        src_cid = str(chat_doc.get("card_id") or "").strip()
+        src_karte = src_card_data.get("karte") if isinstance(src_card_data.get("karte"), dict) else {}
+        stuck_goal = str(chat_doc.get("stuck_goal") or src_card_data.get("stuck_goal") or "").strip()
+        is_stuck_card = bool(stuck_goal or src_card_data.get("no_dismiss") or src_karte.get("no_dismiss"))
+        if not is_stuck_card:
+            return False
+        if not _is_stuck_goal_unresolved(stuck_goal):
+            return False
+        if _has_open_stuck_goal_card(stuck_goal, src_cid=src_cid):
+            return False
+
+        c_arm = str(chat_doc.get("arm") or src_card_data.get("arm") or "Ops").strip() or "Ops"
+        c_thema = str(chat_doc.get("card_thema") or src_card_data.get("thema") or src_cid or doc_id).strip()
+        c_thread = str(chat_doc.get("thread_id") or doc_id).strip()
+        c_qid = str(chat_doc.get("queue_job_id") or "").strip()
+        is_fail = bool(err_reason or not (raw_ans or "").strip())
+
+        knoepfe = list(src_karte.get("knoepfe") or []) if isinstance(src_karte.get("knoepfe"), list) else []
+        button_labels = dict(src_karte.get("button_labels") or {}) if isinstance(src_karte.get("button_labels"), dict) else {}
+        button_actions = dict(src_karte.get("button_actions") or {}) if isinstance(src_karte.get("button_actions"), dict) else {}
+        if not knoepfe:
+            knoepfe = ["ja", "pause_goal"] if stuck_goal else ["ja"]
+        if not button_actions:
+            button_actions = {
+                "ja": {
+                    "type": "execute_plan",
+                    "arm": c_arm,
+                    "task": str(src_karte.get("vorschlag") or f"Goal `{stuck_goal or c_arm}` weiter prüfen und lösen."),
+                }
+            }
+            if stuck_goal:
+                button_actions["pause_goal"] = {"type": "pause_goal", "scope": stuck_goal, "arm": c_arm}
+        if not button_labels:
+            button_labels = {"ja": "▶ Weiter prüfen / starten"}
+            if "pause_goal" in knoepfe:
+                button_labels["pause_goal"] = "⏸ Goal pausieren"
+
+        if is_fail:
+            why_txt = (err_reason or "no_output_produced").strip()[:220]
+            body = (
+                f"Der vorherige Chat-Check (`{doc_id}`) wurde abgebrochen oder ist fehlgeschlagen ({why_txt}), "
+                f"während Goal `{stuck_goal or c_arm}` noch **STUCK / nicht behoben** ist.\n\n"
+                "Diese Folge-Karte bleibt aktiv, bis das Goal wirklich GRÜN oder explizit pausiert ist."
+            )
+        else:
+            excerpt = (raw_ans or "").strip()[:1400]
+            body = (
+                f"Der Chat-Check (`{doc_id}`) ist beendet, aber Goal `{stuck_goal or c_arm}` ist noch **nicht behoben (STUCK)**.\n\n"
+                f"Letzter Chat-Stand:\n{excerpt}\n\n"
+                "Diese Folge-Karte bleibt aktiv, bis das Goal wirklich GRÜN oder explizit pausiert ist."
+            )
+
+        follow_id = f"stuck-{doc_id}"[:80]
+        follow_card = {
+            "id": follow_id,
+            "arm": c_arm,
+            "thema": f"Noch offen (STUCK): {c_thema}"[:110],
+            "status": "offen",
+            "braucht": "klick",
+            "erstellt": now_iso(),
+            "quelle": "card-note-stuck-followup",
+            "no_dismiss": True,
+            "stuck_goal": stuck_goal,
+            "parent_card_id": src_cid,
+            "thread_id": c_thread,
+            "queue_job_id": c_qid,
+            "karte": {
+                "typ": "text",
+                "text": body[:2000],
+                "knoepfe": knoepfe,
+                "no_dismiss": True,
+                "button_labels": button_labels,
+                "button_actions": button_actions,
+                "warum": f"Goal `{stuck_goal or c_arm}` ist nach Chat-Ende ({doc_id}) noch nicht behoben.",
+                "haengt_daran": "Goal-blockierend: bleibt offen, bis das Goal GRÜN oder explizit pausiert ist.",
+            },
+        }
+        try:
+            db.collection("meldungen").document(follow_id).set(follow_card)
+            return True
+        except Exception as exc:
+            print(f"[octo-chat-daemon] stuck followup card warn ({follow_id}): {exc}", file=sys.stderr, flush=True)
+            return False
+
     qid = str(chat_doc.get("queue_job_id") or "").strip()
     src_card_id = str(chat_doc.get("card_id") or "").strip()
     msg_id = str(chat_doc.get("msg_id") or "").strip()
@@ -210,6 +341,15 @@ def _finalize_card_note_outcome(
     arm = str(chat_doc.get("arm") or "Mail").strip() or "Mail"
     card_thema = str(chat_doc.get("card_thema") or "").strip()
     failed = bool(error_str or not (raw_ans or "").strip())
+
+    src_card: dict[str, Any] = {}
+    if src_card_id:
+        try:
+            snap = db.collection("meldungen").document(src_card_id).get()
+            if snap.exists:
+                src_card = snap.to_dict() or {}
+        except Exception as exc:
+            print(f"[octo-chat-daemon] card-note load source card warn ({src_card_id}): {exc}", file=sys.stderr, flush=True)
 
     if failed:
         reason = (error_str or "no_output_produced").strip()[:180]
@@ -224,16 +364,18 @@ def _finalize_card_note_outcome(
                 print(f"[octo-chat-daemon] card-note queue RED warn ({qid}): {exc}", file=sys.stderr, flush=True)
         if src_card_id.startswith("mail-train-"):
             try:
-                ref = db.collection("meldungen").document(src_card_id)
-                snap = ref.get()
-                if snap.exists and (snap.to_dict() or {}).get("status") == "erledigt":
-                    ref.update({
+                if src_card.get("status") == "erledigt":
+                    db.collection("meldungen").document(src_card_id).update({
                         "status": "offen",
                         "last_check_error": reason,
                         "reopened_at": now_iso(),
                     })
             except Exception as exc:
                 print(f"[octo-chat-daemon] card-note reopen warn ({src_card_id}): {exc}", file=sys.stderr, flush=True)
+        _ensure_stuck_goal_followup_card(src_card, reason)
+        return
+
+    if _ensure_stuck_goal_followup_card(src_card, ""):
         return
 
     if msg_id:
@@ -1520,6 +1662,9 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                     "antwort_zeit": now_iso(),
                 })
                 print(f"[octo-chat-daemon] cancelled chat/{doc_id}", flush=True)
+                if is_card_note:
+                    _notify_card_note_done(doc_id, frage, failed=True)
+                    _finalize_card_note_outcome(db, doc_id, c, partial, "cancelled_by_user")
                 return
 
             raw_ans = (res.get("text") or "").strip()
