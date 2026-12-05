@@ -369,7 +369,39 @@ class TestGoalAutofix(unittest.TestCase):
             self.assertEqual(r_phys["outcome"], "NEEDS_OWNER")
             self.assertTrue(r_phys.get("post_card"))
             self.assertTrue(r_phys["card"]["no_approve"])
-            self.assertEqual(r_phys["card"]["karte"]["knoepfe"], ["quittieren"])
+            self.assertTrue(r_phys["card"]["no_dismiss"])
+            self.assertEqual(r_phys["card"]["stuck_goal"], "demo-goal")
+            self.assertEqual(r_phys["card"]["queue_job_id"], "")
+            self.assertEqual(r_phys["card"]["karte"]["knoepfe"], ["ja", "pause_goal"])
+            self.assertEqual(r_phys["card"]["karte"]["button_actions"]["ja"]["type"], "execute_plan")
+            self.assertEqual(r_phys["card"]["karte"]["button_actions"]["pause_goal"]["type"], "pause_goal")
+
+            # 1b) 2nd consecutive failure ending in timeout on unchanged SHA -> non-dismissable STUCK card (not silent RED)
+            ts_to = (self.now - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            prior_to = {
+                "id": "autofix-demo-goal-2026120513",
+                "scope": "demo-goal",
+                "status": "GREEN",
+                "summary": f"autofix_aborted:fixer_rc=3 [sha:{head_sha[:8]}]",
+                "started_at": ts_to,
+            }
+            r_to_stuck = MOD.run_fix(
+                FakeStore([prior_to]),
+                scope="demo-goal",
+                job_id="demo-task-1",
+                reason="still failing",
+                self_id="autofix-demo-goal-2026120514",
+                now_dt=self.now,
+                repo_dir=repo,
+                arch_md_path=arch,
+                cfg_path=cfg,
+                fixer_runner=lambda rdir, p, a: (3, "", "print timeout after 3m"),
+                reviewer_runner=lambda _: (0, "VERDICT: GO", ""),
+            )
+            self.assertEqual(r_to_stuck["outcome"], "NEEDS_OWNER")
+            self.assertIn("owner_timeout_stuck", r_to_stuck["summary"])
+            self.assertTrue(r_to_stuck["card"]["no_dismiss"])
+            self.assertEqual(r_to_stuck["card"]["karte"]["knoepfe"], ["ja", "pause_goal"])
 
             # 2) 2nd consecutive failure on unchanged SHA -> loud NEEDS_OWNER Engineering Card
             ts = (self.now - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")

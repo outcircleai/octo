@@ -713,8 +713,10 @@ _DISMISS_ONLY_BUTTONS = frozenset({"quittieren", "verstanden", "ok", "gesehen"})
 
 
 def is_dismiss_only_card(card: dict[str, Any]) -> bool:
-    """Return True if a card has only acknowledge/dismiss buttons (never an actionable 1-click approval)."""
+    """Return True if a card has only acknowledge/dismiss buttons (never an actionable 1-click approval or STUCK card)."""
     karte = card.get("karte") if isinstance(card.get("karte"), dict) else {}
+    if card.get("no_dismiss") or karte.get("no_dismiss") or card.get("stuck_goal"):
+        return False
     if karte.get("button_actions") or card.get("button_actions") or karte.get("draft"):
         return False
     btns = karte.get("knoepfe")

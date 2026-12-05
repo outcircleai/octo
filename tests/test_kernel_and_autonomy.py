@@ -653,9 +653,41 @@ class TestOctoKernel(unittest.TestCase):
         self.assertTrue(by_id["g-work"]["titel"].startswith("🔵 "))
         self.assertNotIn("Auto-Repair", by_id["g-work"]["zweck"])
 
-        # RED with queued brain-* diagnosis (no rec-*) STILL shows 🔴 fehler
+        # RED with queued brain-* diagnosis (no rec-*) STILL shows 🔴 fehler / phase=stuck
         self.assertEqual(by_id["g-esc"]["status"], "fehler")
+        self.assertEqual(by_id["g-esc"]["phase"], "stuck")
         self.assertTrue(by_id["g-esc"]["titel"].startswith("🔴 "))
+        self.assertIn("STUCK", by_id["g-esc"]["zweck"])
+
+        # RED with running autofix-* shows working; RED with queued work job shows scheduled
+        extra_goals = [
+            {"id": "g-af", "scope": "g-af", "name": "Autofix Goal", "arm": "Ops", "enabled": True},
+            {"id": "g-sched", "scope": "g-sched", "name": "Sched Goal", "arm": "Ops", "enabled": True},
+        ]
+        extra_queue = [
+            {"id": "per-af-slo", "scope": "g-af", "status": "RED", "summary": "low", "updated_at": "2026-12-03T13:30:00Z"},
+            {"id": "autofix-g-af-2026120313", "scope": "g-af", "status": "running", "job_key": "goal-autofix", "started_at": "2026-12-03T13:31:00Z"},
+            {"id": "per-sched-slo", "scope": "g-sched", "status": "RED", "summary": "low", "updated_at": "2026-12-03T13:30:00Z"},
+            {"id": "work-g-sched-2040", "scope": "g-sched", "status": "queued", "job_key": "work-run", "run_at": "2026-12-03T19:40:00Z"},
+        ]
+        with mock.patch.object(sv.subprocess, "run", side_effect=lambda cmd, **kw: mock.Mock(
+            returncode=0,
+            stdout="\n".join(json.dumps(r) for r in (extra_goals if cmd[-1] == "goals" else extra_queue)) + "\n",
+            stderr="",
+        )):
+            ex_by_id = {g["id"]: g for g in sv.list_goals()}
+        self.assertEqual(ex_by_id["g-af"]["status"], "fehler")
+        self.assertEqual(ex_by_id["g-af"]["phase"], "working")
+        self.assertTrue(ex_by_id["g-af"]["titel"].startswith("🔴 "))
+        self.assertEqual(ex_by_id["g-sched"]["status"], "fehler")
+        self.assertEqual(ex_by_id["g-sched"]["phase"], "scheduled")
+        self.assertTrue(ex_by_id["g-sched"]["titel"].startswith("🔴 "))
+
+        # Non-dismissable STUCK cards are never treated as dismiss-only (always stay on board)
+        self.assertFalse(octo_kernel.is_dismiss_only_card({
+            "no_dismiss": True, "stuck_goal": "g-esc",
+            "karte": {"knoepfe": ["quittieren"]},
+        }))
 
         # DENIED (NOT-AUS) and QUEUED never fall through to GREEN
         self.assertEqual(by_id["g-denied"]["status"], "fehler")
@@ -1682,6 +1714,78 @@ function makeReactDom() {
         self.assertEqual(res.returncode, 0, f"Issue #12 fill regression tests failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("ALL_ISSUE12_FILL_TESTS_OK", res.stdout)
 
+    def test_stuck_card_no_dismiss_and_pause_goal(self):
+        import importlib.machinery
+        import importlib.util
+        import json
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("octo_ca_stuck", str(REPO / "core/octo-card-actions"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        stuck_card = {
+            "id": "qcard-autofix-demo-1",
+            "arm": "demo-goal",
+            "thema": "STUCK (demo-goal)",
+            "no_dismiss": True,
+            "stuck_goal": "demo-goal",
+            "karte": {
+                "no_dismiss": True,
+                "knoepfe": ["ja", "pause_goal"],
+                "button_actions": {
+                    "ja": {"type": "execute_plan", "arm": "demo-goal", "task": "fix"},
+                    "pause_goal": {"type": "pause_goal", "scope": "demo-goal", "arm": "demo-goal"},
+                },
+            },
+        }
+        calls = []
+        with mock.patch.object(mod, "tafel", side_effect=lambda *a, **kw: (calls.append(a), (0, "{}", ""))[1]), \
+             mock.patch.object(mod, "list_col", side_effect=lambda col, *a, **kw: [{"id": "g-doc-1", "scope": "demo-goal"}] if col == "goals" else []), \
+             mock.patch.object(mod, "log_feedback"):
+            # Attempting any non-allowlisted / dismiss / empty choice on a STUCK card is blocked
+            for bad in ("verwerfen", "quittieren", "nein", "skip", "ignore", "ok", "", "random_x"):
+                self.assertEqual(mod.execute_button_action(stuck_card, bad), "blocked_no_dismiss")
+                self.assertEqual(mod.process_other_card({**stuck_card, "ergebnis": bad}), "blocked_no_dismiss")
+            self.assertEqual(calls, [])
+
+            # Path traversal and global stop scopes are rejected
+            for bad_scope in ("..", ".", "all", "alle", "global"):
+                bad_scope_card = {**stuck_card, "stuck_goal": bad_scope, "karte": {**stuck_card["karte"], "button_actions": {"pause_goal": {"type": "pause_goal", "scope": bad_scope}}}}
+                self.assertEqual(mod.execute_button_action(bad_scope_card, "pause_goal"), "invalid_goal_scope")
+            self.assertEqual(calls, [])
+
+            # board/app.py enforces strict allowlist on no_dismiss / stuck_goal cards
+            app_src = (REPO / "board/app.py").read_text(encoding="utf-8")
+            self.assertIn("is_no_dismiss_doc", app_src)
+            self.assertIn("valid_stuck_patch", app_src)
+
+            # Explicit pause_goal writes real stopps/<scope> AND disables matching goals/* doc (even when doc_id != scope)
+            res = mod.execute_button_action(stuck_card, "pause_goal")
+            self.assertEqual(res, "goal_paused:demo-goal")
+            self.assertEqual(calls[0][0], "set")
+            self.assertEqual(calls[0][1], "stopps/demo-goal")
+            stop_payload = json.loads(calls[0][2])
+            self.assertIs(stop_payload["aktiv"], True)
+            self.assertEqual(stop_payload["scope"], "demo-goal")
+            self.assertEqual(calls[1][0], "update")
+            self.assertEqual(calls[1][1], "goals/g-doc-1")
+            goal_payload = json.loads(calls[1][2])
+            self.assertIs(goal_payload["enabled"], False)
+
+        # End-to-end: run_card_actions_once reopens a STUCK card if dismissed instead of marking applied=True
+        reopen_calls = []
+        decided_stuck = {**stuck_card, "status": "erledigt", "ergebnis": "nein", "applied": False}
+        with mock.patch.object(mod, "list_col", side_effect=lambda col, *a, **kw: [decided_stuck] if col == "meldungen" else []), \
+             mock.patch.object(mod, "tafel", side_effect=lambda *a, **kw: (reopen_calls.append(a), (0, "{}", ""))[1]), \
+             mock.patch.object(mod, "log_feedback"):
+            mod.run_card_actions_once()
+        reopen_updates = [c for c in reopen_calls if c[0] == "update" and c[1] == "meldungen/qcard-autofix-demo-1"]
+        self.assertEqual(len(reopen_updates), 1)
+        reopen_body = json.loads(reopen_updates[0][2])
+        self.assertEqual(reopen_body["status"], "offen")
+        self.assertIs(reopen_body["applied"], False)
 
 
 if __name__ == "__main__":

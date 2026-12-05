@@ -290,7 +290,7 @@ def api_doc(doc):
             old = ref.get()
             od = old.to_dict() or {} if old.exists else {}
             k = od.get("karte")
-            if od.get("signiert") or (isinstance(k, dict) and (k.get("freigabe") or k.get("signiert"))):
+            if od.get("signiert") or od.get("no_dismiss") or od.get("stuck_goal") or (isinstance(k, dict) and (k.get("freigabe") or k.get("signiert") or k.get("no_dismiss"))):
                 abort(403)
         ref.delete()
         return jsonify(ok=True)
@@ -302,8 +302,8 @@ def api_doc(doc):
         if not body or not (set(body.keys()) <= {"cancel_requested"}) or not isinstance(body.get("cancel_requested"), bool):
             abort(403)
     if parts[0] == "meldungen" and len(parts) == 2:
-        # Promotion verification & signiert flag may NEVER be written via generic PATCH/PUT.
-        if "promotion_verified" in body or "promoted_by" in body or "signiert" in body:
+        # Promotion verification, signiert & no_dismiss/stuck_goal flags may NEVER be mutated via generic PATCH/PUT.
+        if "promotion_verified" in body or "promoted_by" in body or "signiert" in body or "no_dismiss" in body or "stuck_goal" in body:
             abort(403)
         erg_norm = str(body.get("ergebnis") or "").strip().lower()
         is_explicit_reject = (
@@ -312,12 +312,28 @@ def api_doc(doc):
             and body.get("status") in (None, "erledigt")
             and erg_norm in ("nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss")
         )
+        old = ref.get()
+        od = old.to_dict() or {} if old.exists else {}
+        k = od.get("karte")
+        is_no_dismiss_doc = bool(od.get("no_dismiss") or od.get("stuck_goal") or (isinstance(k, dict) and k.get("no_dismiss")))
+        if is_no_dismiss_doc:
+            _dismiss_codes = {"verwerfen", "dismiss", "quittieren", "nein", "skip", "reject", "ignore", "ablehnen", "cancel", "no", "verstanden", "ok", "gesehen"}
+            raw_btns = k.get("knoepfe") if (isinstance(k, dict) and isinstance(k.get("knoepfe"), list)) else []
+            allowed_codes = {str(c).strip().lower() for c in raw_btns if str(c).strip()} - _dismiss_codes
+            valid_stuck_patch = (
+                request.method == "PATCH"
+                and set(body.keys()) <= {"status", "ergebnis", "entschieden", "notiz", "draft_edited"}
+                and ("status" not in body or body.get("status") == "erledigt")
+                and bool(erg_norm)
+                and erg_norm in allowed_codes
+            )
+            if not valid_stuck_patch:
+                abort(403)
+            if body.get("status") == "erledigt" and not (isinstance(body.get("entschieden"), str) and body.get("entschieden").strip()):
+                body["entschieden"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if request.method == "PUT" or not is_explicit_reject:
             # a signed card (karte.freigabe or signiert:true) cannot be approved, replaced, or mutated via generic PATCH/PUT
             # (only a strict explicit reject payload with allowlisted fields is permitted)
-            old = ref.get()
-            od = old.to_dict() or {} if old.exists else {}
-            k = od.get("karte")
             if od.get("signiert") or (isinstance(k, dict) and (k.get("freigabe") or k.get("signiert"))):
                 abort(403)
     if request.method == "PUT":

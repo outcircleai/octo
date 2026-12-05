@@ -836,19 +836,42 @@ def _build_owner_escalation_result(
     )
     card = {
         "arm": scope,
-        "thema": f"Richtung / Eingriff nötig ({scope}): {job_id}"[:110],
+        "thema": f"🔴 STUCK ({scope}): Klärung nötig ({job_id})"[:110],
         "status": "offen",
         "braucht": "klick",
         "erstellt": iso_utc(now_dt),
         "quelle": "goal-autofix",
+        "queue_job_id": "",
         "no_approve": True,
+        "no_dismiss": True,
+        "stuck_goal": scope,
         "karte": {
             "typ": "text",
+            "no_dismiss": True,
             "text": body[:1800],
-            "knoepfe": ["quittieren"],
-            "button_labels": {"quittieren": "✓ Verstanden"},
-            "warum": f"Closed-Loop-Grenze erreicht ({kind}) — Owner-Entscheidung nötig."[:160],
-            "haengt_daran": "Quittieren schließt diese Eskalation; neuer Goal-Commit startet Loop neu."[:140],
+            "knoepfe": ["ja", "pause_goal"],
+            "button_labels": {
+                "ja": "▶ Vorschlag ausführen",
+                "pause_goal": "⏸ Goal pausieren",
+            },
+            "button_actions": {
+                "ja": {
+                    "type": "execute_plan",
+                    "arm": scope,
+                    "job_key": f"stuck-resolve-{scope}",
+                    "task": (
+                        f"Löse den Blocker für Goal `{scope}` (Job `{job_id}`): {reason[:220]}. "
+                        f"Diagnose: {detail[:500]}"
+                    ),
+                },
+                "pause_goal": {
+                    "type": "pause_goal",
+                    "scope": scope,
+                    "arm": scope,
+                },
+            },
+            "warum": f"Closed-Loop-Heal am Ende ({kind}) — STUCK bis geklärt oder Goal pausiert."[:160],
+            "haengt_daran": "STUCK-Karte kann nicht verworfen werden — bitte Vorschlag ausführen, im Chat klären oder Goal pausieren."[:140],
         },
     }
     return {
@@ -976,6 +999,16 @@ def run_fix(
         return {"outcome": "GREEN", "summary": f"autofix_aborted:{abort_code[:155]}{suffix}"}
 
     def _timeout_res(detail: str) -> dict[str, Any]:
+        if prior_stagnant + 1 >= MAX_STAGNANT_FAILURES_PER_HEAD:
+            return _build_owner_escalation_result(
+                scope=scope,
+                job_id=job_id,
+                scope_sha=scope_sha,
+                now_dt=now_dt,
+                kind="owner_timeout_stuck",
+                detail=f"autofix_timeout:{detail[:850]}",
+                reason=reason,
+            )
         suffix = f" {sha_tag}" if sha_tag else ""
         return {"outcome": "RED", "timeout": True, "summary": f"autofix_timeout:{detail[:165]}{suffix}"}
 

@@ -439,6 +439,27 @@ def _apply_learn_rule_flag(m: dict, spec: dict, choice: str) -> str:
     return record_learned_rule(when_txt, then_txt, job_key=job_key)
 
 
+_NO_DISMISS_BLOCKED_CHOICES = frozenset({
+    "verwerfen", "dismiss", "quittieren", "nein", "skip", "reject",
+    "ignore", "ablehnen", "cancel", "no", "verstanden", "ok", "gesehen",
+})
+_GLOBAL_STOP_SCOPES = frozenset({"all", "alle", "global", "octo"})
+
+
+def _is_valid_no_dismiss_choice(m: dict, choice: str) -> bool:
+    c = str(choice or "").strip().lower()
+    if not c or c in _NO_DISMISS_BLOCKED_CHOICES:
+        return False
+    karte = m.get("karte") if isinstance(m.get("karte"), dict) else {}
+    raw_btns = karte.get("knoepfe") if isinstance(karte.get("knoepfe"), list) else []
+    ba = karte.get("button_actions") or m.get("button_actions")
+    allowed = {str(x).strip().lower() for x in raw_btns if str(x).strip()}
+    if isinstance(ba, dict):
+        allowed |= {str(x).strip().lower() for x in ba.keys() if str(x).strip()}
+    allowed -= _NO_DISMISS_BLOCKED_CHOICES
+    return c in allowed
+
+
 def execute_button_action(m: dict, choice: str) -> str | None:
     """Generic executable click-action dispatcher for ALL cards (`button_actions[choice]`).
 
@@ -453,6 +474,10 @@ def execute_button_action(m: dict, choice: str) -> str | None:
     to execute the action AND persist the rule atomically in a single click.
     """
     ba = (m.get("karte") or {}).get("button_actions") or m.get("button_actions")
+    no_dismiss = bool(m.get("no_dismiss") or (m.get("karte") or {}).get("no_dismiss") or m.get("stuck_goal"))
+    if no_dismiss and not _is_valid_no_dismiss_choice(m, choice):
+        log_feedback(f"CARD BLOCKED DISMISS [{m.get('id') or ''}] ({choice}) -> no_dismiss")
+        return "blocked_no_dismiss"
     if not isinstance(ba, dict):
         return None
     spec = ba.get(choice) or (ba.get("ja") if choice in ("approve", "done") and "ja" in ba else None)
@@ -552,7 +577,56 @@ def execute_button_action(m: dict, choice: str) -> str | None:
         log_feedback(f"CARD RULE [{cid}] -> {rl or 'rule_empty'}")
         return rl or "rule_empty"
 
+    if atype == "pause_goal":
+        target_scope = str(spec.get("scope") or m.get("stuck_goal") or arm).strip()
+        if (
+            not target_scope
+            or target_scope.lower() in _GLOBAL_STOP_SCOPES
+            or target_scope in (".", "..")
+            or ".." in target_scope
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", target_scope)
+        ):
+            return "invalid_goal_scope"
+        # Enforce real NOT-AUS via stopps/<scope> (Policy Gate Step 1) so worker & autofix actually stop.
+        stop_payload = {
+            "name": target_scope,
+            "scope": target_scope,
+            "aktiv": True,
+            "active": True,
+            "status": "aktiv",
+            "grund": f"owner_paused_via_card:{cid}",
+            "von": "owner",
+            "zeit": now_iso(),
+        }
+        rc_st, _, err_st = tafel("set", f"stopps/{target_scope}", json.dumps(stop_payload, ensure_ascii=False))
+        if rc_st != 0:
+            raise RuntimeError(f"tafel set stopps/{target_scope} failed (rc={rc_st}): {err_st[:120]}")
+        reset_stopps_cache()
+        # Also mark matching goals/* doc disabled (supports doc id != scope).
+        for gdoc in (list_col("goals") or []):
+            gid = str(gdoc.get("id") or "").strip()
+            gscope = str(gdoc.get("scope") or gid).strip()
+            if (
+                gid
+                and gid not in (".", "..")
+                and ".." not in gid
+                and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", gid)
+                and (gid == target_scope or gscope == target_scope)
+            ):
+                rc_g, _, err_g = tafel("update", f"goals/{gid}", json.dumps({
+                    "enabled": False,
+                    "paused_at": now_iso(),
+                    "paused_reason": f"owner_paused_via_card:{cid}",
+                }, ensure_ascii=False))
+                if rc_g != 0:
+                    raise RuntimeError(f"tafel update goals/{gid} failed (rc={rc_g}): {err_g[:120]}")
+        out = _with_rule([f"goal_paused:{target_scope}"])
+        log_feedback(f"CARD PAUSE GOAL [{cid}] -> {out}")
+        return out
+
     if atype in ("dismiss", "noop"):
+        if no_dismiss:
+            return "blocked_no_dismiss"
         return "dismissed"
 
     return None
@@ -888,6 +962,10 @@ def process_other_card(m: dict) -> str:
     thema = m.get("thema") or cid
     actions = []
 
+    if (m.get("no_dismiss") or (m.get("karte") or {}).get("no_dismiss") or m.get("stuck_goal")) and not _is_valid_no_dismiss_choice(m, ergebnis):
+        log_feedback(f"CARD BLOCKED DISMISS [{cid}] ({ergebnis}) -> no_dismiss")
+        return "blocked_no_dismiss"
+
     if m.get("queue_job_id"):
         qjid = str(m["queue_job_id"]).strip()
         if not _SAFE_QID_RE.match(qjid) or ".." in qjid:
@@ -1100,7 +1178,10 @@ def run_card_actions_once() -> dict:
                 continue
         try:
             res = process_mail_card(m) if cid.startswith("mail-train-") else process_other_card(m)
-            u_rc, _, u_err = tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": res}, ensure_ascii=False))
+            if "blocked_no_dismiss" in str(res):
+                u_rc, _, u_err = tafel("update", f"meldungen/{cid}", json.dumps({"status": "offen", "ergebnis": "", "applied": False, "applied_result": "blocked_no_dismiss"}, ensure_ascii=False))
+            else:
+                u_rc, _, u_err = tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": res}, ensure_ascii=False))
             if u_rc != 0:
                 raise RuntimeError(f"tafel update meldungen/{cid} failed (rc={u_rc}): {u_err[:120]}")
             processed += 1

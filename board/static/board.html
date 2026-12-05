@@ -125,9 +125,11 @@ html[data-theme="cyberpunk"] .badge-solid{color:#040710}
 .zone{font-family:var(--mono);font-size:11px;font-weight:800;padding:2px 8px;border:1px solid var(--line)}
 .zone.rot{background:#fef2f2;color:#b91c1c;border-color:#fca5a5}
 .zone.gelb{background:#fffbeb;color:#b45309;border-color:#fcd34d}
+.zone.blau{background:#eff6ff;color:#1d4ed8;border-color:#93c5fd}
 .zone.gruen{background:var(--green-bg);color:var(--green);border-color:var(--green-border)}
 html[data-theme="dark"] .zone.rot,html[data-theme="cyberpunk"] .zone.rot{background:rgba(239,68,68,.16);color:#fca5a5;border-color:rgba(239,68,68,.42)}
 html[data-theme="dark"] .zone.gelb,html[data-theme="cyberpunk"] .zone.gelb{background:rgba(245,158,11,.15);color:#fcd34d;border-color:rgba(245,158,11,.42)}
+html[data-theme="dark"] .zone.blau,html[data-theme="cyberpunk"] .zone.blau{background:rgba(59,130,246,.18);color:#93c5fd;border-color:rgba(59,130,246,.45)}
 .card.alarm{border-color:var(--red);border-width:2px}
 .btn.confirm{background:#14532d;border-color:#14532d;color:#fff;font-weight:800}
 .btn.confirm:hover{opacity:.92}
@@ -648,6 +650,7 @@ function btnLabel(code, isManual){
   if(c==="done") return en ? "✓ Done" : "✓ Erledigt";
   if(c==="skip") return en ? "✕ Skip" : "✕ Überspringen";
   if(c==="nein" || c==="reject") return en ? "✕ Reject" : "✕ Ablehnen";
+  if(c==="pause_goal") return en ? "⏸ Pause goal" : "⏸ Goal pausieren";
   if(c==="ja" || c==="approve") return isManual ? (en ? "✓ Done" : "✓ Erledigt") : (en ? "✓ Approve" : "✓ Freigeben");
   return code;
 }
@@ -726,12 +729,30 @@ function renderSchedule(){
   const goalsBarHtml = goals.length
     ? `<div style="border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:4px;min-width:0">
         ${goals.map(g => {
-          const stCls = g.status === "fehler" ? "rot" : (g.status === "wartet" ? "gelb" : "gruen");
-          const stLbl = g.status === "fehler" ? "FEHLER" : (g.status === "wartet" ? "WARTET" : "OK");
+          const ph = String(g.phase || "").toLowerCase();
+          const en = curLang === "en";
+          let stCls = "gruen", stLbl = "OK";
+          if(g.status === "fehler" && ph === "working"){
+            stCls = "rot"; stLbl = en ? "RED · WORKING" : "RED · ARBEITET";
+          } else if(g.status === "fehler" && ph === "scheduled"){
+            const hhmm = g.next ? String(g.next).slice(11, 16) : "";
+            stCls = "rot"; stLbl = (en ? "RED · QUEUED" : "RED · GEPLANT") + (hhmm ? ` ${hhmm}` : "");
+          } else if(ph === "stuck" || ph === "escalated" || g.status === "fehler"){
+            stCls = "rot"; stLbl = "STUCK";
+          } else if(ph === "working"){
+            stCls = "blau"; stLbl = en ? "WORKING" : "ARBEITET";
+          } else if(ph === "scheduled"){
+            const hhmm = g.next ? String(g.next).slice(11, 16) : "";
+            stCls = "gelb"; stLbl = (en ? "QUEUED" : "GEPLANT") + (hhmm ? ` ${hhmm}` : "");
+          } else if(ph === "needs_owner"){
+            stCls = "gelb"; stLbl = en ? "YOUR TURN" : "DU BIST DRAN";
+          } else if(g.status === "wartet"){
+            stCls = "gelb"; stLbl = en ? "WAITING" : "WARTET";
+          }
           const fullText = `${g.rolle || ""}: ${g.zweck || g.titel || ""}`;
           return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;min-width:0">
             <span title="${esc(fullText)}" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><b>${esc(g.rolle || "")}:</b> ${esc(g.zweck || g.titel || "")}</span>
-            <span class="zone ${stCls}" style="font-size:9.5px;padding:1px 5px;flex:none">${stLbl}</span>
+            <span class="zone ${stCls}" style="font-size:9.5px;padding:1px 5px;flex:none">${esc(stLbl)}</span>
           </div>`;
         }).join("")}
       </div>`
@@ -912,8 +933,10 @@ function renderRegister(){
         editing: "✏️ Ändert Code…",
         testing: "🧪 Führt Test aus…",
         working: "🔵 Arbeitet…",
+        scheduled: "⏳ Geplant in Queue",
         needs_owner: "🟡 Wartet auf 1-Klick",
         retrying: "🔴 Retry läuft",
+        stuck: "🔴 STUCK · Klärung nötig",
         escalated: "🔴 Eskaliert (1-Klick)",
         done: "✅ Ziel erreicht",
       };
@@ -1288,12 +1311,14 @@ async function loadAll(){
       if(isDraft){
         const draftLabel = curLang==="en" ? "✍️ Editable Draft (edits train your voice)" : "✍️ Entwurf (direkt editierbar — Änderungen trainieren deinen Stil)";
         const copyDraftBtn = `<button type="button" class="btn" style="padding:3px 8px;font-size:11.5px" data-copy-draft="${esc(m.id)}">${curLang==="en"?"📋 Copy":"📋 Kopieren"}</button>`;
+      const isNoDismiss = Boolean(m.no_dismiss || kObj.no_dismiss || m.stuck_goal);
       const isExecPlanCard = Boolean(baObj && baObj.ja && String(baObj.ja.type || "").toLowerCase() === "execute_plan");
       const hasDismissCode = k.some(c => ["verwerfen", "dismiss", "nein", "skip"].includes(String(c || "").toLowerCase()));
-      const dismissFallbackBtn = (isExecPlanCard && !hasDismissCode)
+      const dismissFallbackBtn = (isExecPlanCard && !hasDismissCode && !isNoDismiss)
         ? `<button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="verwerfen">${curLang==="en" ? "✕ Dismiss / Done" : "✕ Verwerfen / Erledigt"}</button>`
         : "";
-      const effCodes = needsPasskey ? k.filter(c => ["nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss"].includes(String(c || "").toLowerCase())) : k;
+      const baseCodes = isNoDismiss ? k.filter(c => !["verwerfen", "dismiss", "quittieren", "nein", "skip", "reject", "ignore", "ablehnen", "cancel", "no", "verstanden", "ok", "gesehen"].includes(String(c || "").toLowerCase())) : k;
+      const effCodes = needsPasskey ? baseCodes.filter(c => ["nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss"].includes(String(c || "").toLowerCase())) : baseCodes;
       const actionBtns = effCodes.map((code, idx) => `<button type="button" class="btn ${(!needsPasskey && idx===0)?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + dismissFallbackBtn + discussBtn;
         return `
         <article class="card ctx-clickable" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="draft" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
@@ -1318,12 +1343,15 @@ async function loadAll(){
       }
 
       // TYPE 3: ONE-OFF DECISION / ALARM CARD (crisp, zero style-rule noise)
-      const whoBadge = isAlarm
-        ? (curLang==="en" ? "⚠️ SYSTEM ALERT" : "⚠️ ALARM")
-        : isManual
-          ? (curLang==="en" ? "👤 MANUAL STEP" : "👤 DU HANDELST")
-          : (curLang==="en" ? "🤖 AGENT EXECUTES" : "🤖 AGENT FÜHRT AUS");
-      const badgeCls = isAlarm ? "rot" : (isManual ? "gelb" : "gruen");
+      const isStuckCard = Boolean(m.stuck_goal || m.no_dismiss || kObj.no_dismiss);
+      const whoBadge = isStuckCard
+        ? (curLang==="en" ? "🔴 STUCK · ACTION NEEDED" : "🔴 STUCK · KLÄRUNG NÖTIG")
+        : isAlarm
+          ? (curLang==="en" ? "⚠️ SYSTEM ALERT" : "⚠️ ALARM")
+          : isManual
+            ? (curLang==="en" ? "👤 MANUAL STEP" : "👤 DU HANDELST")
+            : (curLang==="en" ? "🤖 AGENT EXECUTES" : "🤖 AGENT FÜHRT AUS");
+      const badgeCls = (isStuckCard || isAlarm) ? "rot" : (isManual ? "gelb" : "gruen");
       const baRuleSpec = baObj ? Object.values(baObj).find(s => s && typeof s === "object" && s.learn_rule) : null;
       const lrObj = (baRuleSpec && typeof baRuleSpec.learn_rule === "object") ? baRuleSpec.learn_rule : {};
       const hasRuleBox = !isAlarm && Boolean(kObj.rule_when || kObj.rule_then || baRuleSpec);
@@ -1337,12 +1365,14 @@ async function loadAll(){
               <textarea rows="2" class="rule-input" id="rule-${esc(m.id)}" data-rule-when="${esc(decRuleWhen)}" data-orig="${esc(decRuleThen)}" data-dirty="0" placeholder="Regel gilt sofort ab Klick #1…">${esc(decRuleThen)}</textarea>
             </div>
           </div>` : "";
+      const isNoDismiss = Boolean(m.no_dismiss || kObj.no_dismiss || m.stuck_goal);
       const isExecPlanCard = Boolean(baObj && baObj.ja && String(baObj.ja.type || "").toLowerCase() === "execute_plan");
       const hasDismissCode = k.some(c => ["verwerfen", "dismiss", "nein", "skip"].includes(String(c || "").toLowerCase()));
-      const dismissFallbackBtn = (isExecPlanCard && !hasDismissCode)
+      const dismissFallbackBtn = (isExecPlanCard && !hasDismissCode && !isNoDismiss)
         ? `<button type="button" class="btn" data-decide-id="${esc(m.id)}" data-decide-code="verwerfen">${curLang==="en" ? "✕ Dismiss / Done" : "✕ Verwerfen / Erledigt"}</button>`
         : "";
-      const effCodes = needsPasskey ? k.filter(c => ["nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss"].includes(String(c || "").toLowerCase())) : k;
+      const baseCodes = isNoDismiss ? k.filter(c => !["verwerfen", "dismiss", "quittieren", "nein", "skip", "reject", "ignore", "ablehnen", "cancel", "no", "verstanden", "ok", "gesehen"].includes(String(c || "").toLowerCase())) : k;
+      const effCodes = needsPasskey ? baseCodes.filter(c => ["nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss"].includes(String(c || "").toLowerCase())) : baseCodes;
       const actionBtns = effCodes.map((code, idx) => `<button type="button" class="btn ${(!needsPasskey && idx===0)?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + dismissFallbackBtn + discussBtn;
       return `
         <article class="card ctx-clickable ${isAlarm?'alarm':''}" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="${isAlarm?'alarm':'decision'}" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
@@ -2039,6 +2069,8 @@ function cardEffectSummary(m){
         parts.push(`⏰ Archiviert Thread & legt Wiedervorlage am ${d} an`);
       } else if(t === "run_check" || t === "execute_plan"){
         parts.push(`🔍 Startet automatische Prüfung/Ausführung (${spec.arm || m.arm || "Agent"}) & legt Ergebnis-Karte an`);
+      } else if(t === "pause_goal"){
+        parts.push(`⏸ Pausiert Goal (${spec.scope || m.stuck_goal || m.arm || "Goal"}) bewusst bis du es wieder aktivierst`);
       } else if(t === "archive"){
         parts.push("📁 Archiviert den gesamten E-Mail-Thread");
       } else if(t === "dismiss" || t === "noop"){
