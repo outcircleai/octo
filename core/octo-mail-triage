@@ -896,6 +896,8 @@ def flush_pending_cards(
     sent_dir: pathlib.Path,
     post_card_bin: str,
     dup_map: dict[str, list[str]] | None = None,
+    *,
+    timeout_out: list[str] | None = None,
 ) -> tuple[int, int, int]:
     """Post all pending mail cards through octo-post-card. Returns (flushed, blocked, failed)."""
     sent_dir.mkdir(parents=True, exist_ok=True)
@@ -936,9 +938,11 @@ def flush_pending_cards(
             continue
 
         try:
-            r = subprocess.run([post_card_bin, cid, str(f)], capture_output=True, text=True, timeout=90, check=False)
+            r = subprocess.run([post_card_bin, cid, str(f)], capture_output=True, text=True, timeout=75, check=False)
         except subprocess.TimeoutExpired:
             print(f"octo-mail-triage: WARN octo-post-card timeout for {cid}", file=sys.stderr)
+            if timeout_out is not None:
+                timeout_out.append(cid)
             failed += 1
             continue
 
@@ -997,7 +1001,8 @@ def main() -> int:
     except subprocess.TimeoutExpired:
         if not args.dry_run:
             write_status(paths["status_path"], False, "octo-mail list Timeout nach 45s")
-        return 1
+        print("octo-mail-triage: ERROR octo-mail list timeout after 45s", file=sys.stderr)
+        return 124
 
     if r_list.returncode != 0:
         err = (r_list.stderr or r_list.stdout or "octo-mail list failed").strip()[:240]
@@ -1048,7 +1053,8 @@ def main() -> int:
     skipped_seen_cnt = max(0, len(all_inbox) - len(pending_raw))
 
     if not pending:
-        flushed, blocked, failed = flush_pending_cards(paths["pending_dir"], paths["sent_dir"], post_card)
+        flush_timeouts: list[str] = []
+        flushed, blocked, failed = flush_pending_cards(paths["pending_dir"], paths["sent_dir"], post_card, timeout_out=flush_timeouts)
         ok_flag = failed == 0 and blocked == 0
         remaining_inbox = max(0, len(all_inbox) - auto_archived_cnt)
         inbox_note = f" ({remaining_inbox} gesamt in INBOX)" if remaining_inbox else ""
@@ -1065,6 +1071,8 @@ def main() -> int:
             },
         )
         print(f"octo-mail-triage: 0 pending inbox mails{inbox_note}{replied_note}{auto_note} -> flushed={flushed} blocked={blocked} failed={failed}")
+        if flush_timeouts:
+            return 124
         return 0 if ok_flag else 1
 
     if not os.path.isfile(agy_bin):
@@ -1086,10 +1094,10 @@ def main() -> int:
 
     err_log = paths["runs_dir"] / "agy.err"
     try:
-        proc = subprocess.run(cmd, cwd=str(paths["inbox_dir"]), capture_output=True, text=True, timeout=240, check=False)
+        proc = subprocess.run(cmd, cwd=str(paths["inbox_dir"]), capture_output=True, text=True, timeout=200, check=False)
     except subprocess.TimeoutExpired:
-        write_status(paths["status_path"], False, "agy timeout nach 240s")
-        return 1
+        write_status(paths["status_path"], False, "agy timeout nach 200s")
+        return 124
     finally:
         try:
             os.unlink(settings_file)
@@ -1101,6 +1109,10 @@ def main() -> int:
             ef.write(proc.stderr)
 
     out_txt = (proc.stdout or "").strip()
+    if proc.returncode in (3, 124) or (proc.returncode != 0 and "timeout" in (proc.stderr or "").lower()):
+        write_status(paths["status_path"], False, f"agy timeout (rc={proc.returncode})")
+        print(f"octo-mail-triage: ERROR agy timeout rc={proc.returncode}", file=sys.stderr)
+        return 124
     if proc.returncode != 0 or not out_txt:
         write_status(paths["status_path"], False, f"agy Fehler (rc={proc.returncode})")
         print(f"octo-mail-triage: ERROR agy rc={proc.returncode}", file=sys.stderr)
@@ -1117,7 +1129,8 @@ def main() -> int:
         parsed["decisions"], batch, paths["pending_dir"], octo_mail,
     )
     dup_map = {str(m.get("id") or ""): list(m.get("duplicate_copy_ids") or []) for m in batch}
-    flushed, blocked, failed = flush_pending_cards(paths["pending_dir"], paths["sent_dir"], post_card, dup_map=dup_map)
+    flush_timeouts: list[str] = []
+    flushed, blocked, failed = flush_pending_cards(paths["pending_dir"], paths["sent_dir"], post_card, dup_map=dup_map, timeout_out=flush_timeouts)
     summary_line = str(parsed.get("summary") or f"{archived_cnt} archiviert, {cards_written} Karten").strip()[:200]
     ok_flag = failed == 0 and blocked == 0 and apply_errors == 0
     remaining_inbox = max(0, len(all_inbox) - auto_archived_cnt - archived_cnt)
@@ -1142,8 +1155,13 @@ def main() -> int:
         )
 
     if os.path.isfile(schedule_view) and os.access(schedule_view, os.X_OK):
-        subprocess.run([schedule_view], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False)
+        try:
+            subprocess.run([schedule_view], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        except subprocess.TimeoutExpired:
+            print("octo-mail-triage: WARN schedule_view timeout (30s)", file=sys.stderr)
     print(f"octo-mail-triage: {'OK' if ok_flag else 'WARN'} ({len(batch)} mails, archived={archived_cnt} flushed={flushed} blocked={blocked} failed={failed} apply_err={apply_errors}) -> {summary_line}")
+    if flush_timeouts:
+        return 124
     return 0 if ok_flag else 1
 
 

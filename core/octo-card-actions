@@ -99,10 +99,15 @@ def post_board_card(cid: str, card: dict, allow_alarm: bool = False) -> tuple[in
     """Post a new card to 1. AKTIONEN through the optional quality gate."""
     cmd = [POST_CARD, cid, "-"]
     if allow_alarm:
-        cmd.append("--allow-alarm")
+        cmd.extend(["--allow-alarm", "--no-ai"])
     if pathlib.Path(POST_CARD).exists():
-        r = subprocess.run(cmd, input=json.dumps(card, ensure_ascii=False), env=ENV, capture_output=True, text=True, timeout=75, check=False)
-        return r.returncode, (r.stdout or r.stderr or "").strip()
+        try:
+            r = subprocess.run(cmd, input=json.dumps(card, ensure_ascii=False), env=ENV, capture_output=True, text=True, timeout=25 if allow_alarm else 68, check=False)
+            if r.returncode == 0 or r.returncode in (2, 3) or not allow_alarm:
+                return r.returncode, (r.stdout or r.stderr or "").strip()
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            if not allow_alarm:
+                return 124, f"post_card timeout/error: {exc}"
     rc, out, err = tafel("set", f"meldungen/{cid}", json.dumps(card, ensure_ascii=False))
     return rc, (out or err).strip()
 
@@ -957,7 +962,7 @@ def process_other_card(m: dict) -> str:
         log_feedback(f"CHAT TASK APPROVED [{cid}] -> {qref}")
         actions.append(qref)
 
-    if m.get("quelle") != "dead-mans-switch":
+    if m.get("quelle") not in ("dead-mans-switch", "queue-worker", "brain-oversight") and not cid.startswith("qcard-timeout-"):
         job_key = autonomy_key_for_card(m)
         k_obj = m.get("karte") or {}
         is_approve = ergebnis.lower() not in REJECT_CHOICES

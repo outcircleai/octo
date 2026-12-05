@@ -270,7 +270,7 @@ def ai_review(cid: str, card: dict) -> dict:
             "--model", MODEL,
             "--output-format", "text",
             "--disable-slash-commands",
-            "--print-timeout", "45s",
+            "--print-timeout", "30s",
             "-p", prompt,
         ]
         if pathlib.Path(AGY_SETTINGS).is_file():
@@ -280,7 +280,7 @@ def ai_review(cid: str, card: dict) -> dict:
             cmd,
             cwd="/tmp",
             env=safe_env,
-            capture_output=True, text=True, timeout=60, check=False,
+            capture_output=True, text=True, timeout=40, check=False,
         )
         parsed = _extract_json_obj(r.stdout or "")
         if not parsed or str(parsed.get("verdict") or "").upper() not in ("PASS", "REWRITE", "BLOCK"):
@@ -395,7 +395,7 @@ def _find_open_thread_duplicate(cid: str, thread_id: str) -> dict | None:
     try:
         r = subprocess.run(
             [TAFEL, "list", "meldungen", "status=offen"],
-            env=ENV, capture_output=True, text=True, timeout=15, check=False,
+            env=ENV, capture_output=True, text=True, timeout=10, check=False,
         )
     except Exception:
         return None
@@ -520,10 +520,14 @@ def post_card(
                 }
                 if merged_doc.get("covered_message_ids"):
                     patch_fields["covered_message_ids"] = merged_doc["covered_message_ids"]
-                r_m = subprocess.run(
-                    [TAFEL, "update", f"meldungen/{dup_id}", json.dumps(patch_fields, ensure_ascii=False)],
-                    env=ENV, capture_output=True, text=True, check=False,
-                )
+                try:
+                    r_m = subprocess.run(
+                        [TAFEL, "update", f"meldungen/{dup_id}", json.dumps(patch_fields, ensure_ascii=False)],
+                        env=ENV, capture_output=True, text=True, timeout=20, check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    log_gate(cid, "TAFEL_ERR", "tafel merge update timeout (20s)", thema)
+                    return "ERROR", "tafel merge update timeout (20s)", merged_doc
                 if r_m.returncode != 0:
                     err_m = (r_m.stderr or r_m.stdout or "").strip()[:200]
                     log_gate(cid, "TAFEL_ERR", err_m, thema)
@@ -584,10 +588,14 @@ def post_card(
 
     log_gate(cid, verdict, v_reason, str(final_card.get("thema") or ""))
     if not dry_run:
-        r = subprocess.run(
-            [TAFEL, "set", f"meldungen/{cid}", json.dumps(final_card, ensure_ascii=False)],
-            env=ENV, capture_output=True, text=True, check=False,
-        )
+        try:
+            r = subprocess.run(
+                [TAFEL, "set", f"meldungen/{cid}", json.dumps(final_card, ensure_ascii=False)],
+                env=ENV, capture_output=True, text=True, timeout=20, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            log_gate(cid, "TAFEL_ERR", "tafel set timeout (20s)", str(final_card.get("thema") or ""))
+            return "ERROR", "tafel set timeout (20s)", final_card
         if r.returncode != 0:
             err = (r.stderr or r.stdout or "").strip()[:200]
             log_gate(cid, "TAFEL_ERR", err, str(final_card.get("thema") or ""))

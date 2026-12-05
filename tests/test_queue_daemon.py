@@ -629,6 +629,115 @@ class TestQueueDaemonPhase1(unittest.TestCase):
             self.assertTrue(proc2._stop_event.is_set())
             self.assertIsNone(proc2.claim_next("fast"))
 
+    def test_timeout_escalates_directly_to_owner_card_safely(self):
+        t0 = datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        with tempfile.TemporaryDirectory() as td:
+            hang_script = pathlib.Path(td) / "hang.py"
+            hang_script.write_text("#!/usr/bin/env python3\nimport time; time.sleep(5)\n")
+            hang_script.chmod(0o755)
+
+            struct_timeout_script = pathlib.Path(td) / "struct_to.py"
+            struct_timeout_script.write_text(
+                '#!/usr/bin/env python3\nimport json\n'
+                'print(json.dumps({"outcome":"RED","timeout":True,"summary":"autofix_timeout:fixer_rc=3:print timeout"}))\n'
+            )
+            struct_timeout_script.chmod(0o755)
+
+            proc = self._make_proc(store, t0, prefixes=[td + "/"])
+
+            # 1) Hard worker timeout (rc=124) after retries exhausted -> RED + direct owner escalation card
+            proc.enqueue_job({
+                "idempotency_key": "j-hard-to", "job_key": "sales-hunt", "scope": "sales-outreach",
+                "lane": "fast", "priority": 2, "attempt": 2, "timeout_s": 1,
+                "action_class": "self_heal", "retry_mode": "safe_auto",
+                "cmd": [str(hang_script)],
+                "ctx": {"approve_cmd": ["/bin/echo", "MUST_NOT_RUN"]},
+            })
+            self.assertEqual(proc.step_lane("fast"), "RED")
+            self.assertEqual(store.get_doc("queue/j-hard-to")["status"], "RED")
+            card = store.cards.get("qcard-timeout-j-hard-to")
+            self.assertIsNotNone(card)
+            self.assertEqual(card["queue_job_id"], "")
+            self.assertEqual(card["ack_queue_ids"], ["j-hard-to"])
+            self.assertEqual(card["karte"]["knoepfe"], ["quittieren"])
+            self.assertIn("Timeout-Eskalation", card["thema"])
+
+            # 2) Structured timeout (rc=0, outcome=RED, timeout=True) -> immediate RED + card, 0 extra retries
+            proc.enqueue_job({
+                "idempotency_key": "autofix-sales-2026120511", "job_key": "goal-autofix", "scope": "sales-outreach",
+                "lane": "slow", "priority": 2, "attempt": 0,
+                "action_class": "self_heal", "retry_mode": "safe_auto",
+                "cmd": [str(struct_timeout_script)],
+                "ctx": {"approve_cmd": ["/bin/echo", "APPLY_MUST_NOT_RUN"]},
+            })
+            self.assertEqual(proc.step_lane("slow"), "RED")
+            self.assertEqual(store.get_doc("queue/autofix-sales-2026120511")["status"], "RED")
+            scard = store.cards.get("qcard-timeout-autofix-sales-2026120511")
+            self.assertIsNotNone(scard)
+            self.assertEqual(scard["queue_job_id"], "")
+            self.assertEqual(scard["ack_queue_ids"], ["autofix-sales-2026120511"])
+
+            # 3) Lease-expired after retry limit -> RED + direct owner escalation card
+            store.set_doc("queue/j-lease-dead", {
+                "status": "running", "lease_until": "2026-12-05T10:00:00Z", "in_flight": False,
+                "retry_mode": "safe_auto", "priority": 1, "attempt": 2, "scope": "sales-outreach", "job_key": "sales-slo",
+            })
+            self.assertEqual(proc.reap_expired_leases(), 1)
+            self.assertEqual(store.get_doc("queue/j-lease-dead")["status"], "RED")
+            self.assertIn("qcard-timeout-j-lease-dead", store.cards)
+
+            # 4) End-to-end claim_next -> execute_job -> ack -> re-enqueue -> claim_next -> execute_job
+            # Verifies claim_next sets job["started_at"] in memory so post-ack re-timeout reopens card!
+            t1 = datetime(2026, 12, 5, 11, 35, tzinfo=timezone.utc)
+            proc.clock = lambda: t1
+            proc.enqueue_job({
+                "idempotency_key": "per-e2e-to", "job_key": "e2e-to", "scope": "sales-outreach",
+                "lane": "slow", "priority": 2, "attempt": 0,
+                "action_class": "self_heal", "retry_mode": "safe_auto",
+                "cmd": [str(struct_timeout_script)],
+            })
+            self.assertEqual(proc.step_lane("slow"), "RED")
+            self.assertEqual(store.get_doc("meldungen/qcard-timeout-per-e2e-to")["erstellt"], "2026-12-05T11:35:00Z")
+
+            # Periodic re-run while card still open refreshes erstellt so ack always succeeds
+            t2 = datetime(2026, 12, 5, 12, 5, tzinfo=timezone.utc)
+            proc.clock = lambda: t2
+            proc.enqueue_job({
+                "idempotency_key": "per-e2e-to", "job_key": "e2e-to", "scope": "sales-outreach",
+                "lane": "slow", "priority": 2, "attempt": 0,
+                "action_class": "self_heal", "retry_mode": "safe_auto",
+                "cmd": [str(struct_timeout_script)],
+            })
+            self.assertEqual(proc.step_lane("slow"), "RED")
+            self.assertEqual(store.get_doc("meldungen/qcard-timeout-per-e2e-to")["erstellt"], "2026-12-05T12:05:00Z")
+
+            # Owner clicks quittieren (status -> erledigt); newer periodic timeout at t3 reopens card!
+            store.update_doc("meldungen/qcard-timeout-per-e2e-to", {"status": "erledigt"})
+            t3 = datetime(2026, 12, 5, 12, 35, tzinfo=timezone.utc)
+            proc.clock = lambda: t3
+            proc.enqueue_job({
+                "idempotency_key": "per-e2e-to", "job_key": "e2e-to", "scope": "sales-outreach",
+                "lane": "slow", "priority": 2, "attempt": 0,
+                "action_class": "self_heal", "retry_mode": "safe_auto",
+                "cmd": [str(struct_timeout_script)],
+            })
+            self.assertEqual(proc.step_lane("slow"), "RED")
+            self.assertEqual(store.get_doc("meldungen/qcard-timeout-per-e2e-to")["status"], "offen")
+            self.assertEqual(store.get_doc("meldungen/qcard-timeout-per-e2e-to")["erstellt"], "2026-12-05T12:35:00Z")
+
+            # 5) StoreClient.post_card timeout fallback when allow_alarm=True
+            import unittest.mock as mock
+            real_store = self.qw.StoreClient()
+            with mock.patch.object(self.qw.subprocess, "run", side_effect=self.qw.subprocess.TimeoutExpired(["octo-post-card"], 75)), \
+                 mock.patch.object(real_store, "set_doc", return_value=True) as mock_set:
+                self.assertTrue(real_store.post_card("qcard-timeout-x", {"thema": "Timeout"}, allow_alarm=True))
+                mock_set.assert_called_once()
+            with mock.patch.object(self.qw.subprocess, "run", side_effect=self.qw.subprocess.TimeoutExpired(["octo-post-card"], 75)), \
+                 mock.patch.object(real_store, "set_doc", return_value=True) as mock_set2:
+                self.assertFalse(real_store.post_card("qcard-normal-x", {"thema": "Normal"}, allow_alarm=False))
+                mock_set2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
