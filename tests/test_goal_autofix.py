@@ -658,6 +658,76 @@ class TestGoalAutofix(unittest.TestCase):
             self.assertEqual(r_exists["outcome"], "GREEN")
             self.assertIn("watch_paused_waiting_owner", r_exists["summary"])
 
+    def test_stuck_card_proposal_first_no_700_truncation_and_clean_md(self):
+        """Long OWNER_DECISION_REQUIRED output must put the full proposal at the top and strip file:// links."""
+        long_proof = (
+            "Live-Check in [runner.py](file:///tmp/demo/runner.py) und [config\\_map.py](file:///tmp/demo/config_map.py) bestätigt Bestand 12/15. "
+            + ("Detail-Befund aus Log-Prüfung. " * 25)
+        )
+        legacy_output = (
+            "OWNER_DECISION_REQUIRED:\n\n"
+            f"1. **Live-Beweis:**\n   - {long_proof}\n\n"
+            "2. **Warum `goals/demo-goal/` allein nicht reicht:**\n"
+            "   - Ein sofortiger Recheck misst nur den unveränderten DB-Bestand.\n\n"
+            "3. **Konkreter nächster Schritt für den Owner:**\n"
+            "   - Option A: Bis 06:00 Uhr laufen lassen. Option B: Einmalig manuell einen Refill-Job starten."
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo, arch, cfg = _init_temp_repo(pathlib.Path(td))
+            res = MOD.run_fix(
+                FakeStore([]),
+                scope="demo-goal",
+                job_id="recheck-demo-goal-1",
+                reason="pipeline_low: 12/15 bereit",
+                self_id="autofix-demo-goal-1",
+                now_dt=self.now,
+                repo_dir=repo,
+                arch_md_path=arch,
+                cfg_path=cfg,
+                fixer_runner=lambda rdir, p, a: (0, legacy_output, ""),
+                reviewer_runner=lambda *a: (0, "GO", ""),
+            )
+            self.assertEqual(res["outcome"], "NEEDS_OWNER")
+            card_txt = res["card"]["karte"]["text"]
+            # Proposal must appear BEFORE the diagnosis and must NOT be truncated at 700 chars
+            self.assertIn("### 👉 Konkreter Vorschlag", card_txt)
+            self.assertIn("Option A: Bis 06:00 Uhr laufen lassen.", card_txt)
+            self.assertIn("Option B: Einmalig manuell einen Refill-Job starten.", card_txt)
+            self.assertLess(
+                card_txt.index("### 👉 Konkreter Vorschlag"),
+                card_txt.index("### 🟡 Was passiert ist"),
+            )
+            # file:// links must be stripped to clean inline code
+            self.assertNotIn("file://", card_txt)
+            self.assertIn("`runner.py`", card_txt)
+            self.assertIn("`config_map.py`", card_txt)
+            # Execute button task must carry the extracted concrete proposal
+            ja_task = res["card"]["karte"]["button_actions"]["ja"]["task"]
+            self.assertIn("Option A: Bis 06:00 Uhr laufen lassen.", ja_task)
+
+    def test_stuck_card_structured_vorschlag_warum_beweis_format(self):
+        """New VORSCHLAG / WARUM / BEWEIS format parses cleanly into proposal-first card."""
+        structured = (
+            "OWNER_DECISION_REQUIRED:\n"
+            "VORSCHLAG: 1) API-Key im Vault erneuern oder 2) Goal pausieren.\n"
+            "WARUM: Externer Provider liefert 401 Unauthorized — kein Code-Fix möglich.\n"
+            "BEWEIS: Live-GET auf /v1/status lieferte HTTP 401 (0/5 Retries)."
+        )
+        res = MOD._build_owner_escalation_result(
+            scope="demo-goal",
+            job_id="job-42",
+            scope_sha="abcdef1234567890",
+            now_dt=self.now,
+            kind="owner_decision_required",
+            detail=structured,
+            reason="http_401",
+        )
+        txt = res["card"]["karte"]["text"]
+        self.assertTrue(txt.startswith("### 👉 Konkreter Vorschlag\n1) API-Key im Vault erneuern"))
+        self.assertIn("**Warum kein Auto-Fix reicht:**", txt)
+        self.assertIn("**Live-Beweis:**", txt)
+        self.assertIn("Goal `demo-goal` · Job `job-42` · Stand `abcdef12`", txt)
+
 
 if __name__ == "__main__":
     unittest.main()
