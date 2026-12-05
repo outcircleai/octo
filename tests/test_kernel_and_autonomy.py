@@ -430,6 +430,7 @@ class TestOctoKernel(unittest.TestCase):
             inst_cfg.write_text(json.dumps({"project": "demo-proj", "core": {}}), encoding="utf-8")
             (cfg_dir / "config.json").symlink_to(inst_cfg)
             bin_dir = td_p / ".local/bin"
+            skills_dir = td_p / ".gemini/config/skills"
 
             calls = []
             def fake_run(cmd, *a, **kw):
@@ -445,6 +446,7 @@ class TestOctoKernel(unittest.TestCase):
 
             with mock.patch.object(mod, "CFG_DIR", cfg_dir), \
                  mock.patch.object(mod, "BIN_DIR", bin_dir), \
+                 mock.patch.object(mod, "SKILLS_DIR", skills_dir), \
                  mock.patch.object(mod.subprocess, "run", side_effect=fake_run), \
                  mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), \
                  mock.patch.object(mod, "cmd_doctor", return_value=0) as m_doc, \
@@ -455,6 +457,7 @@ class TestOctoKernel(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 m_doc.assert_called_once()
                 self.assertTrue((bin_dir / "octo-setup").is_symlink())
+                self.assertTrue((skills_dir / "3d-webgl-showcase").is_symlink())
                 self.assertIn([str(mod.REPO / "board/deploy.sh"), "myinst"], calls)
                 self.assertIn(["systemctl", "--user", "restart", "octo-queue-worker.service"], calls)
                 self.assertIn(["systemctl", "--user", "restart", "octo-chat-daemon.service"], calls)
@@ -493,6 +496,7 @@ class TestOctoKernel(unittest.TestCase):
             out_buf, err_buf = io.StringIO(), io.StringIO()
             with mock.patch.object(mod, "CFG_DIR", cfg_dir), \
                  mock.patch.object(mod, "BIN_DIR", bin_dir), \
+                 mock.patch.object(mod, "SKILLS_DIR", skills_dir), \
                  mock.patch.object(mod.subprocess, "run", side_effect=fake_queue_run), \
                  mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), \
                  mock.patch.object(mod, "cmd_doctor", return_value=0), \
@@ -514,6 +518,7 @@ class TestOctoKernel(unittest.TestCase):
             out_buf2 = io.StringIO()
             with mock.patch.object(mod, "CFG_DIR", cfg_dir), \
                  mock.patch.object(mod, "BIN_DIR", bin_dir), \
+                 mock.patch.object(mod, "SKILLS_DIR", skills_dir), \
                  mock.patch.object(mod.subprocess, "run", side_effect=fake_queue_run), \
                  mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), \
                  mock.patch.object(mod, "cmd_doctor", side_effect=subprocess.TimeoutExpired(["octo-store"], 15)), \
@@ -526,6 +531,58 @@ class TestOctoKernel(unittest.TestCase):
             self.assertFalse(last_json2["restart_worker"])
             self.assertIn("doctor_warn", last_json2["summary"])
             self.assertIn("manual_worker_restart", last_json2["summary"])
+
+    def test_octo_setup_link_skills_safe_and_idempotent(self):
+        import importlib.machinery
+        import importlib.util
+        import tempfile
+        from unittest import mock
+
+        setup_path = REPO / "core/octo-setup"
+        loader = importlib.machinery.SourceFileLoader("octo_setup_skills_mod", str(setup_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            fake_repo = td_p / "repo"
+            skills_src = fake_repo / "skills"
+            (skills_src / "good-skill").mkdir(parents=True)
+            (skills_src / "good-skill/SKILL.md").write_text("# Good\n", encoding="utf-8")
+            (skills_src / "no-skill-md").mkdir(parents=True)
+            (skills_src / "local-dir-skill").mkdir(parents=True)
+            (skills_src / "local-dir-skill/SKILL.md").write_text("# Repo copy\n", encoding="utf-8")
+            (skills_src / "override-skill").mkdir(parents=True)
+            (skills_src / "override-skill/SKILL.md").write_text("# Repo copy\n", encoding="utf-8")
+            (skills_src / "broken-skill").mkdir(parents=True)
+            (skills_src / "broken-skill/SKILL.md").write_text("# Repo copy\n", encoding="utf-8")
+
+            skills_dst = td_p / ".gemini/config/skills"
+            skills_dst.mkdir(parents=True)
+            # 1) Real local directory must never be clobbered
+            (skills_dst / "local-dir-skill").mkdir()
+            (skills_dst / "local-dir-skill/local.txt").write_text("keep", encoding="utf-8")
+            # 2) Live symlink pointing outside repo (custom user override) must stay untouched
+            ext_override = td_p / "custom/override-skill"
+            ext_override.mkdir(parents=True)
+            (skills_dst / "override-skill").symlink_to(ext_override)
+            # 3) Dangling/broken symlink should be repaired
+            (skills_dst / "broken-skill").symlink_to(td_p / "nonexistent/old-clone")
+
+            with mock.patch.object(mod, "REPO", fake_repo), \
+                 mock.patch.object(mod, "SKILLS_DIR", skills_dst):
+                linked = mod.link_skills()
+                self.assertEqual(linked, ["broken-skill", "good-skill"])
+                self.assertTrue((skills_dst / "good-skill").is_symlink())
+                self.assertEqual((skills_dst / "good-skill").resolve(), (skills_src / "good-skill").resolve())
+                self.assertFalse((skills_dst / "no-skill-md").exists())
+                self.assertFalse((skills_dst / "local-dir-skill").is_symlink())
+                self.assertTrue((skills_dst / "local-dir-skill/local.txt").is_file())
+                self.assertEqual((skills_dst / "override-skill").resolve(), ext_override.resolve())
+                self.assertEqual((skills_dst / "broken-skill").resolve(), (skills_src / "broken-skill").resolve())
+                # Idempotent re-run
+                self.assertEqual(mod.link_skills(), ["broken-skill", "good-skill"])
 
 
     def test_schedule_view_reads_v3_goals_and_live_queue(self):

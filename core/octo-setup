@@ -21,6 +21,7 @@ HOME = pathlib.Path.home()
 REPO = pathlib.Path(__file__).resolve().parents[1]
 CFG_DIR = HOME / ".config/octo"
 BIN_DIR = HOME / ".local/bin"
+SKILLS_DIR = HOME / ".gemini/config/skills"
 TAFEL = str(REPO / "core/octo-store")
 
 
@@ -50,6 +51,33 @@ def link_core_scripts() -> list[str]:
                     dst.unlink()
                 dst.symlink_to(p)
                 linked.append(p.name)
+    return linked
+
+
+def link_skills() -> list[str]:
+    """Symlink repo skills (skills/<name>/SKILL.md) into SKILLS_DIR without clobbering local overrides."""
+    src_root = REPO / "skills"
+    if not src_root.is_dir():
+        return []
+    SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+    src_root_real = src_root.resolve()
+    linked: list[str] = []
+    for p in sorted(src_root.iterdir()):
+        if not p.is_dir() or not (p / "SKILL.md").is_file():
+            continue
+        dst = SKILLS_DIR / p.name
+        if dst.is_symlink():
+            try:
+                target = dst.resolve(strict=False)
+            except (OSError, RuntimeError):
+                target = None
+            if dst.exists() and target is not None and target != p.resolve() and src_root_real not in target.parents:
+                continue
+            dst.unlink()
+        elif dst.exists():
+            continue
+        dst.symlink_to(p)
+        linked.append(p.name)
     return linked
 
 
@@ -188,12 +216,15 @@ def cmd_init(args) -> int:
         default_cfg.symlink_to(out_cfg)
 
     linked = link_core_scripts()
+    linked_skills = link_skills()
     _ensure_agy_settings(ws_dir)
     _ensure_persona(ws_dir / "persona.md", org=org, owner=owner)
     venv_py = _ensure_venv()
     unit_dir = _write_systemd_units(venv_py, out_cfg)
     print(f"\n✓ Saved config (0600): {out_cfg} (default symlink: {default_cfg})")
     print(f"✓ Linked core scripts in {BIN_DIR}: {', '.join(linked) or '(already present)'}")
+    if linked_skills:
+        print(f"✓ Linked skills in {SKILLS_DIR}: {', '.join(linked_skills)}")
     print(f"✓ Created venv, agy settings & starter persona.md in {ws_dir}")
     print(f"✓ Wrote systemd user units in {unit_dir}")
     print("\nNext steps:")
@@ -653,6 +684,9 @@ def cmd_update(args) -> int:
 
     linked = link_core_scripts()
     print(f"✓ Refreshed CLI symlinks in {BIN_DIR}: {len(linked)} script(s)")
+    linked_skills = link_skills()
+    if linked_skills:
+        print(f"✓ Refreshed skill symlinks in {SKILLS_DIR}: {', '.join(linked_skills)}")
 
     if not getattr(args, "no_deploy", False):
         if not resolved_cfg_path.is_file():
