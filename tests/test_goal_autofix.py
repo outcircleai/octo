@@ -181,6 +181,17 @@ class TestGoalAutofix(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("scope_job_in_flight", reason)
 
+        # Upcoming chained chunk (e.g. +20m) MUST block autofix; distant future (+6h) must NOT
+        soon_ts = (self.now + dt.timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        chained_chunk = [{"id": "demo-hunt-3", "scope": "demo-goal", "status": "QUEUED", "run_at": soon_ts}]
+        ok, reason = MOD.check_autofix_rate_limits(chained_chunk, scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=sha_new)
+        self.assertFalse(ok)
+        self.assertIn("scope_job_in_flight", reason)
+
+        far_ts = (self.now + dt.timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        far_work = [{"id": "demo-daily-report", "scope": "demo-goal", "status": "QUEUED", "run_at": far_ts}]
+        self.assertTrue(MOD.check_autofix_rate_limits(far_work, scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=sha_new)[0])
+
         # Future periodic slot (per-*) must NOT block autofix
         future_ts = (self.now + dt.timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
         future_per = [{"id": "per-demo-goal-slo", "scope": "demo-goal", "status": "QUEUED", "run_at": future_ts}]
@@ -227,6 +238,47 @@ class TestGoalAutofix(unittest.TestCase):
             docs.append({"id": "demo-enrich-new", "job_key": "demo-enrich", "scope": "demo-goal", "status": "RED", "started_at": t_new, "summary": "crash"})
             reds = MOD.find_hard_red_goals(docs, self.now, repo_dir=repo)
             self.assertEqual([r["id"] for r in reds], ["demo-enrich-new"])
+
+    def test_find_hard_red_goals_waits_while_slow_worker_is_green(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = _init_temp_repo(pathlib.Path(td))
+            t_recent = (self.now - dt.timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            t_stale = (self.now - dt.timedelta(minutes=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            t_slo = (self.now - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # Recent GREEN slow worker -> non-crashing SLO symptom must wait (no blind code churn)
+            docs_progress = [
+                {"id": "demo-crawl-1", "job_key": "demo-crawl", "lane": "slow", "scope": "demo-goal", "status": "GREEN", "updated_at": t_recent},
+                {"id": "per-demo-goal-slo", "job_key": "demo-slo", "lane": "fast", "scope": "demo-goal", "status": "RED", "started_at": t_slo, "summary": "pipeline_low: 12/15"},
+            ]
+            self.assertEqual(MOD.find_hard_red_goals(docs_progress, self.now, repo_dir=repo), [])
+
+            # Fast-lane GREEN job does NOT mask a RED SLO symptom
+            docs_fast_only = [
+                {"id": "demo-ping-1", "job_key": "demo-ping", "lane": "fast", "scope": "demo-goal", "status": "GREEN", "updated_at": t_recent},
+                {"id": "per-demo-goal-slo", "job_key": "demo-slo", "lane": "fast", "scope": "demo-goal", "status": "RED", "started_at": t_slo, "summary": "pipeline_low: 12/15"},
+            ]
+            self.assertEqual([r["id"] for r in MOD.find_hard_red_goals(docs_fast_only, self.now, repo_dir=repo)], ["per-demo-goal-slo"])
+
+            # Crashing SLO monitor MUST still trigger even with recent GREEN slow worker
+            docs_slo_crash = [
+                {"id": "demo-crawl-1", "job_key": "demo-crawl", "lane": "slow", "scope": "demo-goal", "status": "GREEN", "updated_at": t_recent},
+                {"id": "per-demo-goal-slo", "job_key": "demo-slo", "lane": "fast", "scope": "demo-goal", "status": "RED", "started_at": t_slo, "summary": "RuntimeError: db parse failed"},
+            ]
+            self.assertEqual([r["id"] for r in MOD.find_hard_red_goals(docs_slo_crash, self.now, repo_dir=repo)], ["per-demo-goal-slo"])
+
+            # Concrete failing slow subtask MUST still trigger even when another slow job was GREEN
+            docs_subtask_red = list(docs_progress) + [
+                {"id": "demo-enrich-1", "job_key": "demo-enrich", "lane": "slow", "scope": "demo-goal", "status": "RED", "started_at": t_slo, "summary": "rc=1"},
+            ]
+            self.assertEqual([r["id"] for r in MOD.find_hard_red_goals(docs_subtask_red, self.now, repo_dir=repo)], ["demo-enrich-1"])
+
+            # Stale (>60m) slow GREEN -> genuinely stalled, SLO symptom triggers again
+            docs_stalled = [
+                {"id": "demo-crawl-old", "job_key": "demo-crawl", "lane": "slow", "scope": "demo-goal", "status": "GREEN", "updated_at": t_stale},
+                {"id": "per-demo-goal-slo", "job_key": "demo-slo", "lane": "fast", "scope": "demo-goal", "status": "RED", "started_at": t_slo, "summary": "pipeline_low: 12/15"},
+            ]
+            self.assertEqual([r["id"] for r in MOD.find_hard_red_goals(docs_stalled, self.now, repo_dir=repo)], ["per-demo-goal-slo"])
 
     def test_watch_enqueues_clean_fix_job_without_branch_or_apply(self):
         with tempfile.TemporaryDirectory() as td:
