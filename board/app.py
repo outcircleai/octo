@@ -118,7 +118,7 @@ def harden(r):
         "default-src 'self'; script-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/client; "
         "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; "
         "font-src 'none'; frame-src https://accounts.google.com/gsi/; "
-        "connect-src 'self' https://accounts.google.com/gsi/ wss://api.deepgram.com wss://api.eu.deepgram.com wss://agent.deepgram.com; media-src 'self' blob: data:; "
+        f"connect-src 'self' https://accounts.google.com/gsi/ wss://api.deepgram.com wss://api.eu.deepgram.com wss://agent.deepgram.com; media-src 'self' blob: data:{(' ' + CSP_EXTRA_IMG) if CSP_EXTRA_IMG else ''}; "
         f"img-src 'self' data: blob: https://lh3.googleusercontent.com{(' ' + CSP_EXTRA_IMG) if CSP_EXTRA_IMG else ''}; frame-ancestors 'none'")
     return r
 
