@@ -75,8 +75,6 @@ def _resolve_repo_dir(cfg_path: pathlib.Path = CONFIG_PATH) -> pathlib.Path:
 REPO_DIR = _resolve_repo_dir()
 
 MAX_STAGNANT_FAILURES_PER_HEAD = 2
-SCOPE_QUEUED_HORIZON_S = 3600
-ACTIVE_PROGRESS_WINDOW_S = 3600
 MAX_CHANGED_FILES = 15
 MAX_CHANGED_LINES = 600
 MAX_DIFF_CHARS = 36000
@@ -269,7 +267,6 @@ def find_hard_red_goals(
     latest_by_key: dict[str, tuple[datetime, dict[str, Any]]] = {}
     rec_by_parent: dict[str, list[dict[str, Any]]] = {}
     latest_applied_by_scope: dict[str, datetime] = {}
-    latest_slow_green_by_scope: dict[str, datetime] = {}
 
     for doc in queue_docs:
         did = str(doc.get("id") or doc.get("idempotency_key") or "")
@@ -292,9 +289,9 @@ def find_hard_red_goals(
             if len(parts) == 2 and parts[0].startswith("rec-"):
                 rec_by_parent.setdefault(parts[0][4:], []).append(doc)
             continue
-        if did.startswith(("brain-", "deadline-")):
+        if did.startswith(("brain-", "deadline-", "snooze-")):
             continue
-        if str(doc.get("type") or "") in ("brain_oversight", "goal_autofix", "deadline_alert"):
+        if str(doc.get("type") or "") in ("brain_oversight", "goal_autofix", "deadline_alert", "snooze_reminder"):
             continue
         if str(doc.get("status") or "").upper() not in ("GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"):
             continue
@@ -302,18 +299,6 @@ def find_hard_red_goals(
         if ts is None or ts < cutoff:
             continue
         key = str(doc.get("job_key") or did)
-        if (
-            str(doc.get("status") or "").upper() == "GREEN"
-            and str(doc.get("lane") or "").strip().lower() == "slow"
-            and not did.startswith(("per-", "recheck-"))
-            and not key.endswith("-slo")
-        ):
-            g_scope = str(doc.get("scope") or "").strip().lower()
-            g_ts = parse_iso(doc.get("updated_at") or doc.get("started_at") or doc.get("run_at")) or ts
-            if g_scope:
-                prev_g = latest_slow_green_by_scope.get(g_scope)
-                if prev_g is None or g_ts > prev_g:
-                    latest_slow_green_by_scope[g_scope] = g_ts
         prev = latest_by_key.get(key)
         if prev is None or ts >= prev[0]:
             latest_by_key[key] = (ts, doc)
@@ -332,15 +317,10 @@ def find_hard_red_goals(
         did = str(doc.get("id") or doc.get("idempotency_key") or "")
         job_key = str(doc.get("job_key") or "")
         summary = str(doc.get("summary") or doc.get("reason") or "")
-        # Do not re-trigger code autofix on non-crashing SLO symptom monitors that are either
-        # explicitly waiting out a cooldown OR backed by recent GREEN slow-lane worker progress.
+        # Do not re-trigger code autofix on non-crashing SLO symptom monitors explicitly waiting out a cooldown.
         is_slo_monitor = did.startswith(("per-", "recheck-")) or job_key.endswith("-slo")
-        if is_slo_monitor and not CRASH_RE.search(summary):
-            if COOLDOWN_RE.search(summary):
-                continue
-            slow_green_ts = latest_slow_green_by_scope.get(scope.lower())
-            if slow_green_ts is not None and (now_dt - slow_green_ts).total_seconds() <= ACTIVE_PROGRESS_WINDOW_S:
-                continue
+        if is_slo_monitor and not CRASH_RE.search(summary) and COOLDOWN_RE.search(summary):
+            continue
         recs = rec_by_parent.get(did) or []
         if any(str(r.get("status") or "").upper() in ("QUEUED", "RUNNING", "GREEN") for r in recs):
             continue
@@ -421,28 +401,34 @@ def check_autofix_rate_limits(
     self_id: str,
     now_dt: datetime,
     current_head_sha: str = "",
+    deadline_at: Any = None,
 ) -> tuple[bool, str]:
-    """Physical convergence guards derived purely from `queue/*` (zero arbitrary time/daily caps)."""
+    """Physical convergence guards derived purely from `queue/*` (zero arbitrary short time caps)."""
     norm_scope = (scope or "").strip().lower()
     head = (current_head_sha or "").strip()
+    deadline_dt = parse_iso(deadline_at)
+    cycle_horizon = max(now_dt, deadline_dt) if deadline_dt is not None else (now_dt + timedelta(hours=24))
 
     for doc in queue_docs:
         did = str(doc.get("id") or doc.get("idempotency_key") or "")
         if not did or did == self_id:
             continue
-        if did.startswith(("brain-", "deadline-")) or str(doc.get("type") or "") in ("brain_oversight", "deadline_alert"):
+        if did.startswith(("brain-", "deadline-", "snooze-")) or str(doc.get("type") or "") in (
+            "brain_oversight", "deadline_alert", "snooze_reminder",
+        ):
             continue
         status = str(doc.get("status") or "").upper()
         doc_scope = str(doc.get("scope") or (doc.get("ctx") or {}).get("target_scope") or "").strip().lower()
         if doc_scope != norm_scope:
             continue
-        # Wait for any active or soon-due non-meta work/recovery/chunk job in this scope before mutating code again.
+        # Wait for any active RUNNING job (guarded by 60s lease heartbeat + reaper) or any
+        # scheduled non-periodic continuation job whose run_at is within the SLO deadline / 24h cycle.
         if not did.startswith("autofix-"):
             if status == "RUNNING":
                 return False, f"scope_job_in_flight:{scope}:{did}"
             if status == "QUEUED" and not did.startswith("per-"):
                 run_at_dt = parse_iso(doc.get("run_at"))
-                if run_at_dt is None or run_at_dt <= now_dt + timedelta(seconds=SCOPE_QUEUED_HORIZON_S):
+                if run_at_dt is None or run_at_dt <= cycle_horizon:
                     return False, f"scope_job_in_flight:{scope}:{did}"
             continue
         if status in ("QUEUED", "RUNNING"):
@@ -1084,8 +1070,10 @@ def run_watch(
         if scope.lower() in stopped_scopes:
             continue
         scope_sha = _head_sha(repo_dir, scope)
+        target_deadline = doc.get("deadline_at") or (doc.get("ctx") or {}).get("deadline_at")
         allowed, block_reason = check_autofix_rate_limits(
             queue_docs, scope=scope, self_id="", now_dt=now_dt, current_head_sha=scope_sha,
+            deadline_at=target_deadline,
         )
         if not allowed:
             if block_reason.startswith(("autofix_unacked_red:", "autofix_needs_owner:", "stagnant_on_head:", "owner_rejected_on_head:")):
@@ -1184,8 +1172,17 @@ def run_fix(
     if queue_docs is None:
         return {"outcome": "RED", "timeout": True, "summary": "autofix_timeout:firestore_read_failed"}
     scope_sha = _head_sha(repo_dir, scope)
+    target_doc = next(
+        (d for d in queue_docs if str(d.get("id") or d.get("idempotency_key") or "") == job_id),
+        None,
+    )
+    target_deadline = (
+        (target_doc.get("deadline_at") or (target_doc.get("ctx") or {}).get("deadline_at"))
+        if isinstance(target_doc, dict) else None
+    )
     allowed, rl_reason = check_autofix_rate_limits(
         queue_docs, scope=scope, self_id=self_id, now_dt=now_dt, current_head_sha=scope_sha,
+        deadline_at=target_deadline,
     )
     if not allowed:
         return {"outcome": "GREEN", "summary": rl_reason}
