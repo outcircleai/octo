@@ -209,6 +209,49 @@ class TestBrainOversightPhase4(unittest.TestCase):
             self.assertEqual(proc.step_lane("fast"), "RED")
             self.assertEqual(set(store.cols["queue"].keys()), before_keys)
 
+    def test_universal_owner_layer_deduplicates_managed_stale_and_ephemeral_reds(self):
+        now = datetime(2026, 12, 6, 10, 30, tzinfo=timezone.utc)
+        docs = [
+            # Managed goal RED (prio=2) -> skipped (goal-autofix owns this channel)
+            {"id": "sales-hunt-1", "job_key": "sales-hunt", "status": "RED", "scope": "sales-outreach", "priority": 2, "updated_at": "2026-12-06T09:00:00Z"},
+            # Ephemeral one-off chat failure -> skipped
+            {"id": "chat-seo-1", "job_key": "chat-card", "status": "RED", "scope": "seo-aiseo", "priority": 2, "updated_at": "2026-12-05T21:45:00Z"},
+            # Principle 3: sibling sub-stream RED MUST NOT be masked by a newer GREEN/NEEDS_OWNER in same scope!
+            {"id": "supply-err-1", "job_key": "billing-supply", "status": "RED", "scope": "billing", "priority": 1, "updated_at": "2026-12-06T08:00:00Z"},
+            {"id": "billing-review-1", "job_key": "billing-review", "status": "NEEDS_OWNER", "scope": "billing", "priority": 1, "updated_at": "2026-12-06T09:30:00Z"},
+            # Scope already has an explicit STUCK card -> skipped
+            {"id": "ops-red-1", "job_key": "ops-slo", "status": "RED", "scope": "custom-ops", "priority": 1, "updated_at": "2026-12-06T09:00:00Z"},
+            # Watchman stays awake: goal_autofix RED itself MUST still surface!
+            {"id": "autofix-sales-1", "job_key": "goal-autofix", "type": "goal_autofix", "status": "RED", "scope": "sales-outreach", "priority": 2, "updated_at": "2026-12-06T09:40:00Z"},
+            # prio=0 urgent RED on managed goal -> MUST still surface!
+            {"id": "p0-alert", "job_key": "p0-check", "status": "RED", "scope": "sales-outreach", "priority": 0, "summary": "chmod +x /var/opt/demo/run.sh rc=2", "updated_at": "2026-12-06T09:45:00Z"},
+        ]
+        reds = self.brain.find_unresolved_reds(
+            docs, now, window_h=24, managed_scopes={"sales-outreach"}, stuck_scopes={"custom-ops"},
+        )
+        self.assertEqual([d["id"] for d in reds], ["p0-alert", "supply-err-1", "autofix-sales-1"])
+
+        # run_post_batch formats in universal 3-block business language with jargon stripped
+        pb = self.brain.run_post_batch(FakeReadOnlyStore(docs), now, "brain-post-batch-2026-12-06", managed_scopes={"sales-outreach"})
+        self.assertEqual(pb["outcome"], "NEEDS_OWNER")
+        txt = pb["card"]["karte"]["text"]
+        self.assertIn("**Was fehlt fürs Geschäft", txt)
+        self.assertIn("**Was bereits probiert wurde:**", txt)
+        self.assertIn("**Deine 1-Klick-Entscheidung:**", txt)
+        self.assertNotIn("chmod +x", txt)
+        self.assertNotIn("rc=2", txt)
+        self.assertNotIn("/var/opt/demo/run.sh", txt)
+
+        # run_incident for managed goal (prio=1) delegates silently and does NOT consume rate-limit budget
+        inc = self.brain.run_incident(
+            FakeReadOnlyStore(docs), job_id="sales-hunt-1", scope="sales-outreach", priority=1,
+            reason="rc=2", self_id="b-1", now_dt=now, managed_scopes={"sales-outreach"},
+        )
+        self.assertEqual(inc["outcome"], "GREEN")
+        self.assertIn("delegated_to_goal_channel", inc["summary"])
+        delegated_doc = {"id": "brain-red-sales-1", "status": "GREEN", "scope": "sales-outreach", "priority": 1, "summary": inc["summary"], "updated_at": "2026-12-06T10:00:00Z"}
+        self.assertFalse(self.brain._is_counted_brain_run(delegated_doc, "b-2"))
+
 
 if __name__ == "__main__":
     unittest.main()

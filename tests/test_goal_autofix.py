@@ -741,14 +741,12 @@ class TestGoalAutofix(unittest.TestCase):
             )
             self.assertEqual(res["outcome"], "NEEDS_OWNER")
             card_txt = res["card"]["karte"]["text"]
-            # Proposal must appear BEFORE the diagnosis and must NOT be truncated at 700 chars
-            self.assertIn("### 👉 Konkreter Vorschlag", card_txt)
+            # Universal 3-block business format with clean markdown and full proposal
+            self.assertIn("**Was fehlt fürs Geschäft (demo-goal):**", card_txt)
+            self.assertIn("**Was bereits probiert wurde:**", card_txt)
+            self.assertIn("**Deine 1-Klick-Entscheidung:**", card_txt)
             self.assertIn("Option A: Bis 06:00 Uhr laufen lassen.", card_txt)
             self.assertIn("Option B: Einmalig manuell einen Refill-Job starten.", card_txt)
-            self.assertLess(
-                card_txt.index("### 👉 Konkreter Vorschlag"),
-                card_txt.index("### 🟡 Was passiert ist"),
-            )
             # file:// links must be stripped to clean inline code
             self.assertNotIn("file://", card_txt)
             self.assertIn("`runner.py`", card_txt)
@@ -775,10 +773,13 @@ class TestGoalAutofix(unittest.TestCase):
             reason="http_401",
         )
         txt = res["card"]["karte"]["text"]
-        self.assertTrue(txt.startswith("### 👉 Konkreter Vorschlag\n1) API-Key im Vault erneuern"))
-        self.assertIn("**Warum kein Auto-Fix reicht:**", txt)
-        self.assertIn("**Live-Beweis:**", txt)
-        self.assertIn("Goal `demo-goal` · Job `job-42` · Stand `abcdef12`", txt)
+        self.assertIn("**Was fehlt fürs Geschäft (demo-goal):**", txt)
+        self.assertIn("**Was bereits probiert wurde:**", txt)
+        self.assertIn("**Deine 1-Klick-Entscheidung:**", txt)
+        self.assertIn("1) API-Key im Vault erneuern", txt)
+        self.assertIn("401 Unauthorized", txt)
+        self.assertNotIn("Stand `abcdef12`", txt)
+        self.assertNotIn("Job `job-42`", txt)
 
 
 if __name__ == "__main__":

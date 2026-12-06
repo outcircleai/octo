@@ -579,71 +579,67 @@ def parse_goal_check_result(rc: int, out_full: str) -> dict[str, Any]:
     }
 
 
-def format_goal_escalation_md(
+_OWNER_JARGON_PATTERNS = (
+    (re.compile(r"\[sha:[0-9a-f]{7,40}\]", re.IGNORECASE), ""),
+    (re.compile(r"\b(?:rc|exit[ _]?code)\s*=\s*-?\d+\b", re.IGNORECASE), ""),
+    (re.compile(r"\btimeout_after_(\d+)s\b", re.IGNORECASE), r"Zeitlimit (\1 Sek.) überschritten"),
+    (re.compile(r"\blease_expired(?:_in_flight)?\b", re.IGNORECASE), "Lauf abgebrochen oder hängengeblieben"),
+    (re.compile(r"(?:^|\s)(?:~/|/home/|/usr/|/var/|/tmp/)[^\s,;:)]+"), " (internes Skript)"),
+    (re.compile(r"\b(?:chmod|chown|systemctl|journalctl|git\s+(?:commit|push|reset|checkout|status))\b[^\n;]*", re.IGNORECASE), "(interner Schritt)"),
+)
+
+
+def sanitize_owner_text(text: str, *, max_len: int = 420) -> str:
+    """Strip terminal commands, VM paths, exit codes, and git SHAs before crossing the owner boundary."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    for pat, repl in _OWNER_JARGON_PATTERNS:
+        s = pat.sub(repl, s)
+    s = re.sub(r"\(\s*\)", "", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    s = re.sub(r"\n{3,}", "\n\n", s).strip()
+    return truncate_at_word(s, max_len) if len(s) > max_len else s
+
+
+def is_autofix_managed_scope(scope: str, workspace_dir: pathlib.Path | str | None) -> bool:
+    """Return True iff `scope` is a valid Goal slug inside a git-backed workspace (`goals/<scope>/` + `.git`)."""
+    sc = str(scope or "").strip()
+    if not sc or sc.lower() in ("all", "brain", "octo", "system") or not VALID_SLUG_RE.fullmatch(sc):
+        return False
+    if not workspace_dir:
+        return False
+    try:
+        ws = pathlib.Path(workspace_dir).expanduser()
+        return (ws / ".git").exists() and (ws / "goals" / sc).is_dir()
+    except OSError:
+        return False
+
+
+def format_owner_escalation(
     *,
-    goal_txt: str,
-    state: str,
-    blocking: bool,
-    reason_code: str,
-    summary: str,
-    detail: str = "",
-    last_progress_at: str = "",
-    heals_today: int = 0,
-    max_heals_per_day: int = 2,
-    heal_note: str = "",
-    owner_action: dict[str, Any] | None = None,
+    scope: str,
+    impact: str,
+    tried: str,
+    decision: str,
+    action_url: str = "",
+    action_label: str = "",
 ) -> str:
-    """Render a clean, scannable Markdown escalation/owner-action card body."""
-    st = str(state or "STUCK").upper()
-    if st == "STUCK":
-        badge = f"🔴 **Klemmt** (`{reason_code or 'stuck'}`)"
-    elif blocking:
-        badge = f"🟡 **Owner-Aktion nötig (pausiert)** (`{reason_code or 'needs_owner'}`)"
-    else:
-        badge = f"🟡 **Hinweis — Ziel läuft weiter** (`{reason_code or 'needs_owner'}`)"
-
+    """Universal 3-block business-language owner escalation (zero dev jargon, zero VM commands)."""
+    clean_scope = str(scope or "System").strip() or "System"
+    clean_impact = sanitize_owner_text(impact, max_len=480) or "Ein automatischer Ablauf ist blockiert."
+    clean_tried = sanitize_owner_text(tried, max_len=360) or "Automatische Prüfung und Wiederholung wurden durchgeführt."
+    clean_decision = sanitize_owner_text(decision, max_len=480) or "Bitte per 1-Klick entscheiden oder kurz Richtung vorgeben."
     parts = [
-        f"**Ziel:** {goal_txt}",
-        f"**Status:** {badge}",
-        f"**Ursache:** {summary or 'Unbekannt'}",
+        f"**Was fehlt fürs Geschäft ({clean_scope}):**\n{clean_impact}",
+        f"**Was bereits probiert wurde:**\n{clean_tried}",
+        f"**Deine 1-Klick-Entscheidung:**\n{clean_decision}",
     ]
-    if last_progress_at:
-        parts.append(f"**Letzter Fortschritt:** `{last_progress_at}`")
-    if st == "STUCK" or heals_today > 0:
-        heal_txt = f"{heals_today}/{max_heals_per_day} Auto-Repair-Versuche heute"
-        if heal_note:
-            heal_txt += f" ({heal_note[:120]})"
-        parts.append(f"**Auto-Repair:** {heal_txt}")
-
-    # Trim raw detail cleanly (strip trailing JSON contract line if present)
-    det_lines = [
-        ln.strip() for ln in str(detail or "").splitlines()
-        if ln.strip() and not (ln.strip().startswith("{") and '"state"' in ln)
-    ]
-    if det_lines:
-        # Avoid repeating identical summary line
-        if det_lines[0] == summary:
-            det_lines = det_lines[1:]
-        if det_lines:
-            snippet = "\n".join(det_lines[:6])[:480]
-            parts.append(f"\n**Details:**\n{snippet}")
-
-    oa = owner_action if isinstance(owner_action, dict) else {}
-    oa_label = str(oa.get("label") or "").strip()
-    oa_url = str(oa.get("url") or "").strip()
-    if oa_url and oa_url.startswith(("https://", "http://")):
-        link_md = f"[{oa_label or oa_url}]({oa_url})"
-        parts.append(f"\n**Direktlink:** {link_md}")
-    elif oa_label:
-        parts.append(f"\n**Nächster Schritt:** {oa_label}")
-
-    if st == "STUCK":
-        parts.append("\n**1-Klick:** `OK` = sofort neu prüfen & Auto-Repair starten · `Skip` = 4h pausieren (Auto-Resolve läuft alle 15 Min weiter).")
-    elif blocking:
-        parts.append("\n**1-Klick:** `OK` = Ziel sofort fortsetzen · `Skip` = 4h pausieren.")
-    else:
-        parts.append("\n**1-Klick:** `OK` = Hinweis abhaken (Ziel arbeitet im Hintergrund weiter) · `Skip` = 4h ausblenden.")
-    return "\n".join(parts)
+    url = str(action_url or "").strip()
+    if url.startswith(("https://", "http://")):
+        lbl = sanitize_owner_text(action_label or url, max_len=100) or url
+        parts.append(f"**Direktlink:** [{lbl}]({url})")
+    return "\n\n".join(parts)
 
 
 def whitelisted_goal_argv(
@@ -805,20 +801,43 @@ def escalate_needs_owner_to_chat(
     )
 
 
+def escalate_timeout_card(store: Any, job: dict[str, Any], reason: str, now_s: str) -> bool:
+    """Post/refresh a universal-format legacy timeout card in `meldungen/` (when escalate_to_chat=False)."""
+    jid = str(job.get("id") or job.get("idempotency_key") or "job")
+    scope, jk = str(job.get("scope") or "Octo"), str(job.get("job_key") or "job")
+    cid = f"qcard-timeout-{re.sub(r'[^A-Za-z0-9_.-]+', '-', jid).strip('-')[:90] or 'job'}"
+    body = format_owner_escalation(
+        scope=scope,
+        impact=f"Der Ablauf `{jk}` hat nach dem Zeitlimit nicht abgeschlossen ({reason}).",
+        tried=f"Automatische Ausführung ({int(job.get('attempt') or 0) + 1}×) ohne Abschluss.",
+        decision="Kurz im Chat vorgeben, ob ich die Ursache prüfen & beheben oder den Ablauf pausieren soll.",
+    )
+    karte = {"typ": "text", "text": body[:1800], "knoepfe": ["quittieren"], "warum": sanitize_owner_text(reason, max_len=160), "haengt_daran": f"Bereich {scope}"[:140]}
+    ex = store.get_doc(f"meldungen/{cid}")
+    if isinstance(ex, dict):
+        if ex.get("status") == "offen":
+            return store.update_doc(f"meldungen/{cid}", {"erstellt": now_s, "karte": karte})
+        q_dt, ex_dt = _parse_iso_utc(job.get("started_at")), _parse_iso_utc(ex.get("erstellt"))
+        if q_dt is not None and ex_dt is not None and q_dt <= ex_dt:
+            return True
+    return store.post_card(cid, {
+        "arm": scope, "thema": f"Timeout-Eskalation ({scope}): {jk}"[:110], "status": "offen", "braucht": "klick",
+        "erstellt": now_s, "quelle": "queue-worker", "queue_job_id": "", "ack_queue_ids": [jid], "karte": karte,
+    }, allow_alarm=True)
+
+
 def escalate_timeout_to_chat(store: Any, job: dict[str, Any], reason: str, now_s: str) -> bool:
-    """Route a terminal queue timeout directly into Firestore `chat/` with a concrete next-step suggestion."""
+    """Route a terminal queue timeout directly into Firestore `chat/` using the universal owner format."""
     jid = str(job.get("id") or job.get("idempotency_key") or "job")
     clean_jid = re.sub(r"[^A-Za-z0-9_.-]+", "-", jid).strip("-")[:90] or "job"
     scope, jk = str(job.get("scope") or "Octo"), str(job.get("job_key") or jid)
-    thema = f"Timeout-Eskalation ({scope}): {jk}"[:110]
-    body = (
-        f"**{thema}**\n\n"
-        f"Queue-Job `{jid}` (`{jk}`, Scope: `{scope}`, Lane: `{job.get('lane') or 'fast'}`, "
-        f"Versuch {int(job.get('attempt') or 0) + 1}) ist endgültig ins Timeout gelaufen.\n\n"
-        f"- **Grund:** {reason}\n"
-        f"- **Status:** bleibt ehrlich `RED`\n\n"
-        f"**Vorschlag:** Sag mir hier kurz, ob ich die Ursache direkt prüfen & beheben "
-        f"(z. B. längere `slow`-Lane/Chunking) oder den Job gezielt neu starten soll."
+    thema = f"Entscheidung nötig ({scope}): Ablauf hängt"[:110]
+    attempts = int(job.get("attempt") or 0) + 1
+    body = format_owner_escalation(
+        scope=scope,
+        impact=f"Der Ablauf `{jk}` hat nach dem Zeitlimit nicht abgeschlossen ({reason}).",
+        tried=f"Automatische Ausführung ({attempts}×) ohne Abschluss.",
+        decision="Kurz vorgeben: **1)** Ich prüfe & behebe die Ursache direkt für dich oder **2)** wir pausieren den Ablauf.",
     )
     return post_chat_escalation(
         store,

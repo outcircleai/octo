@@ -889,8 +889,10 @@ class TestQueueDaemonPhase1(unittest.TestCase):
         self.assertIsNotNone(to_doc)
         self.assertEqual(to_doc["status"], "erledigt")
         self.assertEqual(to_doc["frage"], "")
-        self.assertIn("timeout_after_90s", to_doc["antwort"])
-        self.assertIn("Vorschlag:", to_doc["antwort"])
+        self.assertIn("**Was fehlt fürs Geschäft (all):**", to_doc["antwort"])
+        self.assertIn("**Deine 1-Klick-Entscheidung:**", to_doc["antwort"])
+        self.assertIn("Zeitlimit (90 Sek.) überschritten", to_doc["antwort"])
+        self.assertNotIn("timeout_after_90s", to_doc["antwort"])
         self.assertTrue(to_doc["thread_id"].startswith("esc_timeout_"))
 
         # Archived timeout escalation for same started_at (including naive ISO timestamp) is not re-posted & never crashes
@@ -904,6 +906,25 @@ class TestQueueDaemonPhase1(unittest.TestCase):
         p2._post_needs_owner(job_autofix, "dirty_scope", dismiss_card)
         self.assertIn("qcard-autofix-sales-1", s2.cards)
         self.assertIsNone(s2.get_doc("chat/esc-autofix-sales-1"))
+
+        # 5) Autofix-managed goal (git-backed workspace + allowed binary) suppresses duplicate brain-incident and timeout chat (prio=0 still fires!)
+        with tempfile.TemporaryDirectory() as td:
+            (pathlib.Path(td) / ".git").mkdir()
+            (pathlib.Path(td) / "goals" / "sales-outreach").mkdir(parents=True)
+            s3 = InMemoryStore()
+            p3 = self.qw.QueueProcessor(
+                s3,
+                cfg={"core": {"escalate_to_chat": True, "goal_autofix_enabled": True, "workspace_dir": td, "allowed_cmd_prefixes": [str(REPO / "core") + "/"]}},
+                clock=lambda: t0,
+            )
+            managed_job = {"id": "sales-hunt-1", "job_key": "sales-hunt", "scope": "sales-outreach", "priority": 2, "started_at": "2026-12-05T18:58:00Z"}
+            self.assertTrue(p3._post_timeout_escalation(managed_job, "timeout_after_90s"))
+            self.assertEqual(s3.cols.get("chat", {}), {})
+            p3._enqueue_brain_incident(managed_job, "rc=2")
+            self.assertEqual(s3.cols.get("queue", {}), {})
+            # prio=0 urgent incident MUST still fire immediately even for managed goals
+            p3._enqueue_brain_incident({**managed_job, "priority": 0}, "prod_down")
+            self.assertIn("brain-inc-sales-hunt-1", s3.cols.get("queue", {}))
 
 
 if __name__ == "__main__":
