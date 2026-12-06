@@ -75,6 +75,8 @@ def _resolve_repo_dir(cfg_path: pathlib.Path = CONFIG_PATH) -> pathlib.Path:
 REPO_DIR = _resolve_repo_dir()
 
 MAX_STAGNANT_FAILURES_PER_HEAD = 2
+FLAP_WINDOW_RUNS = 5
+FLAP_MIN_REDS = 3
 MAX_CHANGED_FILES = 15
 MAX_CHANGED_LINES = 600
 MAX_DIFF_CHARS = 36000
@@ -262,9 +264,9 @@ def find_hard_red_goals(
     repo_dir: pathlib.Path = REPO_DIR,
     window_h: int = 24,
 ) -> list[dict[str, Any]]:
-    """Return latest hard RED docs per job_key for valid workspace goals (skipping active recovery)."""
+    """Return latest hard RED or chronically flapping (>=3/5 RED) docs per job_key for valid workspace goals."""
     cutoff = now_dt - timedelta(hours=window_h)
-    latest_by_key: dict[str, tuple[datetime, dict[str, Any]]] = {}
+    runs_by_key: dict[str, list[tuple[datetime, str, dict[str, Any]]]] = {}
     rec_by_parent: dict[str, list[dict[str, Any]]] = {}
     latest_applied_by_scope: dict[str, datetime] = {}
 
@@ -299,32 +301,62 @@ def find_hard_red_goals(
         if ts is None or ts < cutoff:
             continue
         key = str(doc.get("job_key") or did)
-        prev = latest_by_key.get(key)
-        if prev is None or ts >= prev[0]:
-            latest_by_key[key] = (ts, doc)
+        runs_by_key.setdefault(key, []).append((ts, did, doc))
 
-    reds: list[dict[str, Any]] = []
-    for ts, doc in latest_by_key.values():
+    def _is_actionable_red(ts: datetime, doc: dict[str, Any]) -> bool:
         if str(doc.get("status") or "").upper() != "RED":
-            continue
+            return False
         scope = str(doc.get("scope") or "").strip()
         if not is_valid_goal_scope(scope, repo_dir=repo_dir):
-            continue
+            return False
         # Ignore stale pre-fix RED jobs that already happened before the latest applied autofix for this scope.
         applied_ts = latest_applied_by_scope.get(scope.lower())
         if applied_ts is not None and ts <= applied_ts:
-            continue
+            return False
         did = str(doc.get("id") or doc.get("idempotency_key") or "")
         job_key = str(doc.get("job_key") or "")
         summary = str(doc.get("summary") or doc.get("reason") or "")
         # Do not re-trigger code autofix on non-crashing SLO symptom monitors explicitly waiting out a cooldown.
         is_slo_monitor = did.startswith(("per-", "recheck-")) or job_key.endswith("-slo")
         if is_slo_monitor and not CRASH_RE.search(summary) and COOLDOWN_RE.search(summary):
-            continue
+            return False
         recs = rec_by_parent.get(did) or []
         if any(str(r.get("status") or "").upper() in ("QUEUED", "RUNNING", "GREEN") for r in recs):
+            return False
+        return True
+
+    reds: list[dict[str, Any]] = []
+    for runs in runs_by_key.values():
+        runs.sort(key=lambda item: (item[0], item[1]))
+        latest_ts, _, latest_doc = runs[-1]
+        latest_status = str(latest_doc.get("status") or "").upper()
+        if latest_status == "RED":
+            if _is_actionable_red(latest_ts, latest_doc):
+                reds.append(latest_doc)
             continue
-        reds.append(doc)
+        if latest_status != "GREEN":
+            continue
+        scope = str(latest_doc.get("scope") or "").strip()
+        if not is_valid_goal_scope(scope, repo_dir=repo_dir):
+            continue
+        applied_ts = latest_applied_by_scope.get(scope.lower())
+        post_fix = [item for item in runs if applied_ts is None or item[0] > applied_ts]
+        # Respect owner acknowledgment / escalation boundaries inside the window.
+        last_ack_idx = -1
+        for idx, (_, _, d) in enumerate(post_fix):
+            if str(d.get("status") or "").upper() in ("ACKNOWLEDGED", "NEEDS_OWNER"):
+                last_ack_idx = idx
+        if last_ack_idx >= 0:
+            post_fix = post_fix[last_ack_idx + 1:]
+        recent = post_fix[-FLAP_WINDOW_RUNS:]
+        actionable_reds = [(t, d) for t, _, d in recent if _is_actionable_red(t, d)]
+        if len(actionable_reds) >= FLAP_MIN_REDS:
+            _, flap_doc = actionable_reds[-1]
+            copy_doc = dict(flap_doc)
+            orig_summary = str(copy_doc.get("summary") or copy_doc.get("reason") or "").strip()
+            prefix = f"chronic_flapping ({len(actionable_reds)}/{len(recent)} RED)"
+            copy_doc["summary"] = f"{prefix}: {orig_summary}" if orig_summary else prefix
+            reds.append(copy_doc)
 
     # Prefer concrete failing subtasks over generic periodic SLO symptom monitors (`per-*-slo`).
     def _red_sort_key(d: dict[str, Any]) -> tuple[int, int, str, str]:

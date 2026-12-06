@@ -791,6 +791,77 @@ class TestGoalAutofix(unittest.TestCase):
         self.assertNotIn("Stand `abcdef12`", txt)
         self.assertNotIn("Job `job-42`", txt)
 
+    def test_find_hard_red_goals_detects_chronic_flapping_and_respects_boundaries(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = _init_temp_repo(pathlib.Path(td))
+
+            def _doc(idx: int, status: str, *, minutes_ago: int, summary: str = "chunk rc=2"):
+                ts = (self.now - dt.timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                return {
+                    "id": f"demo-chunk-{idx}",
+                    "job_key": "demo-chunk",
+                    "scope": "demo-goal",
+                    "status": status,
+                    "priority": 2,
+                    "started_at": ts,
+                    "summary": summary,
+                }
+
+            # 1) 3/5 RED ending GREEN -> triggers chronic_flapping on the newest RED (without mutating input)
+            flapping = [
+                _doc(1, "RED", minutes_ago=100, summary="rc=2 old"),
+                _doc(2, "GREEN", minutes_ago=80, summary="ok"),
+                _doc(3, "RED", minutes_ago=60, summary="rc=2 mid"),
+                _doc(4, "RED", minutes_ago=40, summary="rc=2 latest"),
+                _doc(5, "GREEN", minutes_ago=20, summary="ok"),
+            ]
+            reds = MOD.find_hard_red_goals(flapping, self.now, repo_dir=repo)
+            self.assertEqual([r["id"] for r in reds], ["demo-chunk-4"])
+            self.assertIn("chronic_flapping (3/5 RED)", reds[0]["summary"])
+            self.assertIn("rc=2 latest", reds[0]["summary"])
+            self.assertEqual(flapping[3]["summary"], "rc=2 latest")
+
+            # 2) Below threshold (2/5 RED ending GREEN) -> no trigger
+            below = [
+                _doc(1, "GREEN", minutes_ago=100),
+                _doc(2, "RED", minutes_ago=80),
+                _doc(3, "GREEN", minutes_ago=60),
+                _doc(4, "RED", minutes_ago=40),
+                _doc(5, "GREEN", minutes_ago=20),
+            ]
+            self.assertEqual(MOD.find_hard_red_goals(below, self.now, repo_dir=repo), [])
+
+            # 3) Applied autofix resets pre-fix REDs
+            applied_ts = (self.now - dt.timedelta(minutes=50)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            with_applied = list(flapping) + [{
+                "id": "autofix-demo-goal-2026120513",
+                "scope": "demo-goal",
+                "status": "GREEN",
+                "summary": "autofix_applied:demo-goal:1234567",
+                "updated_at": applied_ts,
+            }]
+            self.assertEqual(MOD.find_hard_red_goals(with_applied, self.now, repo_dir=repo), [])
+
+            # 4) ACKNOWLEDGED boundary resets older REDs
+            with_ack = [
+                _doc(1, "RED", minutes_ago=120),
+                _doc(2, "RED", minutes_ago=100),
+                _doc(3, "ACKNOWLEDGED", minutes_ago=80),
+                _doc(4, "RED", minutes_ago=60),
+                _doc(5, "RED", minutes_ago=40),
+                _doc(6, "GREEN", minutes_ago=20),
+            ]
+            self.assertEqual(MOD.find_hard_red_goals(with_ack, self.now, repo_dir=repo), [])
+
+            # 5) Recovered RED (rec-* GREEN) does not count toward flapping
+            with_rec = list(flapping) + [{
+                "id": "rec-demo-chunk-4-1",
+                "scope": "demo-goal",
+                "status": "GREEN",
+                "started_at": (self.now - dt.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }]
+            self.assertEqual(MOD.find_hard_red_goals(with_rec, self.now, repo_dir=repo), [])
+
 
 if __name__ == "__main__":
     unittest.main()
