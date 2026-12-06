@@ -211,6 +211,46 @@ class TestGoalOnboardingGates(unittest.TestCase):
         rc, _, err = self._run_activate(self._act_args(force=True))
         self.assertEqual(rc, 0, err)
 
+    def test_add_and_activate_goal_write_v3_goals_collection(self):
+        tafel_calls = []
+        fake_tafel = self.bin_dir / "octo-store"
+        fake_tafel.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_tafel.chmod(0o755)
+        real_run = self.mod.subprocess.run
+
+        def fake_run(cmd, *a, **kw):
+            if isinstance(cmd, list) and cmd and str(cmd[0]) == str(fake_tafel):
+                tafel_calls.append(cmd[1:])
+                return argparse.Namespace(returncode=0, stdout="{}", stderr="")
+            return real_run(cmd, *a, **kw)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.mod, "CFG_DIR", self.cfg_dir), \
+             mock.patch.object(self.mod, "BIN_DIR", self.bin_dir), \
+             mock.patch.object(self.mod, "TAFEL", str(fake_tafel)), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
+             mock.patch.dict("os.environ", {"OCTO_CONFIG": str(self.cfg_path)}, clear=False), \
+             redirect_stdout(out), redirect_stderr(err):
+            rc_add = self.mod.cmd_add_goal(self._add_args(dry_run=False))
+            rc_act = self.mod.cmd_activate_goal(self._act_args(force=True))
+
+        self.assertEqual(rc_add, 0, err.getvalue())
+        self.assertEqual(rc_act, 0, err.getvalue())
+        self.assertEqual(len(tafel_calls), 2)
+        self.assertEqual(tafel_calls[0][0], "set")
+        self.assertEqual(tafel_calls[0][1], "goals/weekly-blog-proof")
+        doc = json.loads(tafel_calls[0][2])
+        self.assertEqual(doc["id"], "weekly-blog-proof")
+        self.assertEqual(doc["scope"], "weekly-blog-proof")
+        self.assertTrue(doc["enabled"])
+        self.assertNotIn("mode", doc)
+
+        self.assertEqual(tafel_calls[1][0], "update")
+        self.assertEqual(tafel_calls[1][1], "goals/weekly-blog-proof")
+        upd = json.loads(tafel_calls[1][2])
+        self.assertTrue(upd["enabled"])
+        self.assertEqual(upd["status"], "watching")
+
 
 if __name__ == "__main__":
     unittest.main()

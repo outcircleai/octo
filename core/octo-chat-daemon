@@ -367,6 +367,8 @@ def _finalize_card_note_outcome(
                 if src_card.get("status") == "erledigt":
                     db.collection("meldungen").document(src_card_id).update({
                         "status": "offen",
+                        "applied": False,
+                        "ergebnis": "",
                         "last_check_error": reason,
                         "reopened_at": now_iso(),
                     })

@@ -345,7 +345,7 @@ def cmd_add_goal(args) -> int:
             "click": click_scope,
             "sources": [str(check_py), f"JOB_MAX_STAGE={max_stage}"],
         }
-        core.setdefault("goal_area_map", {})[f"goal-{slug}"] = arm
+        core.setdefault("goal_area_map", {})[slug] = arm
         if str(core.get("default_area") or "").strip() in ("", "General") and arm and arm != "General":
             core["default_area"] = arm
         allowlist = core.setdefault("goal_check_allowlist", [])
@@ -353,31 +353,28 @@ def cmd_add_goal(args) -> int:
             allowlist.append({"argv": ["octo-goal-check", slug]})
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    # 3. Register work-driven until_done goal in Firestore (starts in setup_pending so empty scaffold never triggers immediate errors)
+    # 3. Register v3 goal in Firestore goals/* (starts in setup_pending so empty scaffold never triggers immediate errors)
     goal_doc = {
-        "id": f"goal-{slug}",
-        "mode": "until_done",
-        "status": "setup_pending",
+        "id": slug,
+        "scope": slug,
+        "name": goal_name,
+        "goal": goal_name,
         "arm": arm,
         "job_key": slug,
-        "goal": goal_name,
+        "enabled": True,
+        "status": "setup_pending",
         "green_criterion": green_def,
         "proof_source": proof_source,
         "check_cmd": f"octo-goal-check {slug}",
-        "adaptive_cadence": True,
         "check_every_min": 60,
         "phase": "setup_pending",
         "last_summary": f"Einrichtung offen: {check_py} + {test_py} implementieren, dann 'octo-setup activate-goal {slug}'",
-        "iteration": 0,
-        "code_changed": False,
-        "test_status": "none",
-        "trace": [{"ts": now_iso(), "phase": "setup_pending", "msg": f"Goal angelegt (max. Stufe {max_stage}) — wartet auf check.py + Aktivierung"}],
         "created_at": now_iso(),
     }
     env = dict(os.environ, OCTO_CONFIG=str(cfg_path))
     if not args.dry_run and pathlib.Path(TAFEL).exists():
-        r = subprocess.run([TAFEL, "set", f"queue/goal-{slug}", json.dumps(goal_doc, ensure_ascii=False)], env=env, capture_output=True, text=True, check=False)
-        fs_msg = "synced to Firestore queue/goal-" + slug + " (status=setup_pending)" if r.returncode == 0 else f"local only (tafel rc={r.returncode})"
+        r = subprocess.run([TAFEL, "set", f"goals/{slug}", json.dumps(goal_doc, ensure_ascii=False)], env=env, capture_output=True, text=True, check=False)
+        fs_msg = f"synced to Firestore goals/{slug} (status=setup_pending)" if r.returncode == 0 else f"local only (tafel rc={r.returncode})"
     else:
         fs_msg = "dry-run (not written to Firestore)"
 
@@ -545,15 +542,16 @@ def cmd_activate_goal(args) -> int:
             return 1
         print(f"Verifier pre-check ({slug}): state={parsed['state']} reason={parsed['reason_code']} — {parsed['summary'][:160]}")
     upd = {
+        "enabled": True,
         "status": "watching",
         "phase": "checking",
         "consecutive_errors": 0,
         "activated_at": now_iso(),
         "last_summary": "Aktiviert — wartet auf nächsten Worker-Tick",
     }
-    r = subprocess.run([TAFEL, "update", f"queue/goal-{slug}", json.dumps(upd, ensure_ascii=False)], env=env, capture_output=True, text=True, check=False)
+    r = subprocess.run([TAFEL, "update", f"goals/{slug}", json.dumps(upd, ensure_ascii=False)], env=env, capture_output=True, text=True, check=False)
     if r.returncode != 0:
-        print(f"ERROR activating queue/goal-{slug}: {(r.stderr or r.stdout)[:200]}", file=sys.stderr)
+        print(f"ERROR activating goals/{slug}: {(r.stderr or r.stdout)[:200]}", file=sys.stderr)
         return 1
     sv = BIN_DIR / "octo-schedule-view"
     if sv.exists():

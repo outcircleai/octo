@@ -200,7 +200,12 @@ class TestIssue29InboxZeroClosedLoop(unittest.TestCase):
         finalize = ns["_finalize_card_note_outcome"]
         db = _FakeDB({
             "queue/q-note-1": {"id": "q-note-1", "status": "GREEN"},
-            "meldungen/mail-train-m1": {"id": "mail-train-m1", "status": "erledigt"},
+            "meldungen/mail-train-m1": {
+                "id": "mail-train-m1",
+                "status": "erledigt",
+                "applied": True,
+                "ergebnis": "notiz: check gestartet",
+            },
         })
         chat_doc = {
             "quelle": "card-note",
@@ -214,6 +219,8 @@ class TestIssue29InboxZeroClosedLoop(unittest.TestCase):
         self.assertEqual(db.docs["queue/q-note-1"]["status"], "RED")
         self.assertIn("card_note_failed", db.docs["queue/q-note-1"]["summary"])
         self.assertEqual(db.docs["meldungen/mail-train-m1"]["status"], "offen")
+        self.assertFalse(db.docs["meldungen/mail-train-m1"]["applied"])
+        self.assertEqual(db.docs["meldungen/mail-train-m1"]["ergebnis"], "")
         self.assertNotIn("meldungen/check-note-q-note-1", db.docs)
 
     def test_finalize_card_note_posts_archive_followup_card_on_success_with_msg_id(self):
