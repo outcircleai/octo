@@ -1239,8 +1239,8 @@ async function loadAll(){
       const bildUrl = kObj.bild_url || kObj.bild || "";
       const videoUrl = kObj.video_url || kObj.video || (/\.(mp4|webm|mov)(\?.*)?$/i.test(bildUrl) ? bildUrl : "");
       const mediaPreviewHtml = videoUrl
-        ? `<div class="preview-box" style="padding:8px;text-align:center"><video controls playsinline preload="metadata" onclick="event.stopPropagation()" ${bildUrl && bildUrl !== videoUrl ? `poster="${esc(bildUrl)}"` : ""} src="${esc(videoUrl)}" style="max-width:100%;max-height:420px;border:1px solid var(--line);border-radius:4px;background:#000"></video></div>`
-        : (bildUrl ? `<div class="preview-box" style="padding:8px;text-align:center"><img src="${esc(bildUrl)}" alt="Visual" style="max-width:100%;max-height:340px;object-fit:contain;border:1px solid var(--line);border-radius:4px"></div>` : "");
+        ? `<div class="preview-box" style="padding:8px;text-align:center;max-height:none;overflow:visible"><video controls playsinline preload="metadata" onclick="event.stopPropagation()" ${bildUrl && bildUrl !== videoUrl ? `poster="${esc(bildUrl)}"` : ""} src="${esc(videoUrl)}" style="max-width:100%;max-height:420px;border:1px solid var(--line);border-radius:4px;background:#000"></video></div>`
+        : (bildUrl ? `<div class="preview-box" style="padding:8px;text-align:center;max-height:none;overflow:visible"><img src="${esc(bildUrl)}" alt="Visual" style="max-width:100%;max-height:340px;object-fit:contain;border:1px solid var(--line);border-radius:4px"></div>` : "");
       const customLabels = kObj.button_labels || {};
       const e2e = cardE2EInfo(m, isManual, isAlarm);
       const aStat = (lastAutonomy && lastAutonomy[e2e.key]) || {streak: 0, learned_edits: 0};
@@ -1343,6 +1343,7 @@ async function loadAll(){
       const baseCodes = isNoDismiss ? k.filter(c => !["verwerfen", "dismiss", "quittieren", "nein", "skip", "reject", "ignore", "ablehnen", "cancel", "no", "verstanden", "ok", "gesehen"].includes(String(c || "").toLowerCase())) : k;
       const effCodes = needsPasskey ? baseCodes.filter(c => ["nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerfen", "dismiss"].includes(String(c || "").toLowerCase())) : baseCodes;
       const actionBtns = effCodes.map((code, idx) => `<button type="button" class="btn ${(!needsPasskey && idx===0)?'confirm':''}" data-decide-id="${esc(m.id)}" data-decide-code="${esc(code)}">${esc(customLabels[code] || btnLabel(code, isManual))}</button>`).join("") + dismissFallbackBtn + discussBtn;
+        const draftRows = Math.min(32, Math.max(7, draftTxt.split("\n").reduce((acc, ln) => acc + Math.max(1, Math.ceil(ln.length / 72)), 0) + 1));
         return `
         <article class="card ctx-clickable" data-ctx-id="${esc(m.id)}" data-ctx-thema="${esc(m.thema||m.id)}" data-card-kind="draft" data-autonomy-key="${esc(e2e.key)}" data-autonomy-label="${esc(e2e.label)}">
           <div class="card-head">
@@ -1358,7 +1359,7 @@ async function loadAll(){
           ${txt ? `<div class="chat-md card-md-muted">${renderChatMd(txt)}</div>` : ""}
           ${proofHtml}
           ${criticHtml}
-          <div class="preview-box" style="border-color:var(--fg)"><div class="preview-label" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>${draftLabel}</span>${copyDraftBtn}</div><textarea id="draft-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" rows="7" style="width:100%;box-sizing:border-box;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:10px;font-family:inherit;font-size:13.5px;line-height:1.5;resize:vertical">${esc(draftTxt)}</textarea></div>
+          <div class="preview-box" style="border-color:var(--fg);max-height:none;overflow:visible"><div class="preview-label" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>${draftLabel}</span>${copyDraftBtn}</div><textarea id="draft-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" rows="${draftRows}" style="width:100%;box-sizing:border-box;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:10px;font-family:inherit;font-size:13.5px;line-height:1.5;resize:vertical">${esc(draftTxt)}</textarea></div>
           <div style="font-family:var(--mono);font-size:11.5px;padding:6px 9px;background:var(--bg);border-left:3px solid ${cardEffectSummary(m).hasAction?'var(--green)':'var(--yellow)'}"><b>Wirkung bei Klick:</b> ${esc(cardEffectSummary(m).text)}</div>
           <input type="text" id="note-${esc(m.id)}" data-dirty="0" oninput="this.dataset.dirty='1'" placeholder="Optional: Stil-Feedback (z. B. kürzer, direkter)…" style="width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);padding:8px 10px;font-size:13px">
           <div class="actions">${actionBtns}</div>
