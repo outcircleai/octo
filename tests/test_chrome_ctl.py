@@ -223,5 +223,149 @@ class TestVmChromeBridgeReconnect(unittest.TestCase):
                 self.assertFalse(mod._wait_extension_alive(timeout_s=0.05))
 
 
+class TestConnectorCheckVmChrome(unittest.TestCase):
+    def _load_checker(self):
+        path = REPO / "core" / "octo-connector-check"
+        loader = importlib.machinery.SourceFileLoader("octo_connector_check_mod", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_vm_chrome_portal_logged_in_and_closes_tab(self):
+        mod = self._load_checker()
+        calls = []
+
+        def fake_ctl(*args, **kwargs):
+            calls.append(args)
+            if args[0] == "open":
+                return {"ok": True, "tab": {"id": 777}}
+            if args[0] == "snapshot":
+                return {"ok": True, "snapshot": {"url": "https://portal.example.org/app", "title": "Portal App", "text": "Inbox ready", "elements": []}}
+            if args[0] == "close":
+                return {"ok": True}
+            raise AssertionError(f"unexpected call {args}")
+
+        with mock.patch.object(mod, "_run_chrome_ctl", side_effect=fake_ctl):
+            st, detail = mod._check_vm_chrome_portal({
+                "id": "demo",
+                "check_url": "https://portal.example.org/app",
+                "logged_in_markers": ["inbox"],
+                "wait_s": 0,
+            })
+        self.assertEqual(st, "green")
+        self.assertIn("Ping OK", detail)
+        self.assertEqual([c[0] for c in calls], ["open", "snapshot", "close"])
+
+    def test_vm_chrome_portal_login_redirect_marks_red_and_closes_tab(self):
+        mod = self._load_checker()
+        calls = []
+
+        def fake_ctl(*args, **kwargs):
+            calls.append(args)
+            if args[0] == "open":
+                return {"ok": True, "tab": {"id": 888}}
+            if args[0] == "snapshot":
+                return {"ok": True, "snapshot": {"url": "https://portal.example.org/login?next=/app", "title": "Sign In", "text": "Sign in", "elements": []}}
+            if args[0] == "close":
+                return {"ok": True}
+            raise AssertionError(f"unexpected call {args}")
+
+        with mock.patch.object(mod, "_run_chrome_ctl", side_effect=fake_ctl):
+            st, detail = mod._check_vm_chrome_portal({
+                "id": "demo",
+                "check_url": "https://portal.example.org/app",
+                "wait_s": 0,
+            })
+        self.assertEqual(st, "red")
+        self.assertIn("Login abgelaufen", detail)
+        self.assertEqual([c[0] for c in calls], ["open", "snapshot", "close"])
+
+    def test_vm_chrome_portal_bridge_offline_marks_yellow(self):
+        mod = self._load_checker()
+        with mock.patch.object(mod, "_run_chrome_ctl", return_value={"ok": False, "error": "VM-Chrome-Bridge nicht verbunden (--vm-only)"}):
+            st, detail = mod._check_vm_chrome_portal({
+                "id": "demo",
+                "check_url": "https://portal.example.org/app",
+                "wait_s": 0,
+            })
+        self.assertEqual(st, "yellow")
+        self.assertIn("Bridge offline", detail)
+
+    def test_vm_chrome_portal_markers_and_empty_url_fail_closed(self):
+        mod = self._load_checker()
+
+        # Both in_markers and out_markers set, neither matches (e.g. blank/500/captcha) -> red
+        def fake_blank(*args, **kwargs):
+            if args[0] == "open":
+                return {"ok": True, "tab": {"id": 901}}
+            if args[0] == "snapshot":
+                return {"ok": True, "snapshot": {"url": "https://portal.example.org/app", "title": "Error", "text": "Service Unavailable", "elements": []}}
+            return {"ok": True}
+
+        with mock.patch.object(mod, "_run_chrome_ctl", side_effect=fake_blank):
+            st, _ = mod._check_vm_chrome_portal({
+                "id": "demo",
+                "check_url": "https://portal.example.org/app",
+                "logged_in_markers": ["inbox"],
+                "logged_out_markers": ["log in"],
+                "wait_s": 0,
+            })
+        self.assertEqual(st, "red")
+
+        # Only logged_out_markers set and matches -> red
+        def fake_logged_out(*args, **kwargs):
+            if args[0] == "open":
+                return {"ok": True, "tab": {"id": 902}}
+            if args[0] == "snapshot":
+                return {"ok": True, "snapshot": {"url": "https://portal.example.org/app", "title": "Welcome", "text": "Please Log In", "elements": []}}
+            return {"ok": True}
+
+        with mock.patch.object(mod, "_run_chrome_ctl", side_effect=fake_logged_out):
+            st, _ = mod._check_vm_chrome_portal({
+                "id": "demo",
+                "check_url": "https://portal.example.org/app",
+                "logged_out_markers": ["log in"],
+                "wait_s": 0,
+            })
+        self.assertEqual(st, "red")
+
+        # Empty/non-https snapshot URL -> red
+        def fake_empty_url(*args, **kwargs):
+            if args[0] == "open":
+                return {"ok": True, "tab": {"id": 903}}
+            if args[0] == "snapshot":
+                return {"ok": True, "snapshot": {"url": "about:blank", "title": "", "text": "", "elements": []}}
+            return {"ok": True}
+
+        with mock.patch.object(mod, "_run_chrome_ctl", side_effect=fake_empty_url):
+            st, _ = mod._check_vm_chrome_portal({
+                "id": "demo",
+                "check_url": "https://portal.example.org/app",
+                "wait_s": 0,
+            })
+        self.assertEqual(st, "red")
+
+        # Snapshot error (e.g. allowlist redirect) still closes the tab
+        calls = []
+
+        def fake_snap_err(*args, **kwargs):
+            calls.append(args)
+            if args[0] == "open":
+                return {"ok": True, "tab": {"id": 904}}
+            if args[0] == "snapshot":
+                return {"ok": False, "error": "Aktiver Tab nicht auf Allowlist (https://auth.other.example/login)"}
+            return {"ok": True}
+
+        with mock.patch.object(mod, "_run_chrome_ctl", side_effect=fake_snap_err):
+            st, _ = mod._check_vm_chrome_portal({
+                "id": "demo",
+                "check_url": "https://portal.example.org/app",
+                "wait_s": 0,
+            })
+        self.assertEqual(st, "red")
+        self.assertEqual([c[0] for c in calls], ["open", "snapshot", "close"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -28,6 +29,7 @@ from typing import Any
 REPO = pathlib.Path(__file__).resolve().parents[1]
 CATALOG_PATH = pathlib.Path(__file__).resolve().parent / "connector_catalog.json"
 STORE_BIN = pathlib.Path(__file__).resolve().parent / "octo-store"
+CHROME_CTL_BIN = pathlib.Path(__file__).resolve().parent / "octo-chrome-ctl"
 CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser()
 PROFILES_DIR = pathlib.Path(os.environ.get("OCTO_BROWSER_PROFILES", "~/.local/share/octo/browser-profiles")).expanduser()
 
@@ -365,6 +367,103 @@ def _check_youtube() -> tuple[str, str]:
     return "green", "Token vorhanden"
 
 
+DEFAULT_LOGGED_OUT_URL_PATTERNS = (
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/uas/login",
+    "authwall",
+    "accounts.google.com/v3/signin",
+    "accounts.google.com/servicelogin",
+    "/checkpoint",
+)
+
+
+def _run_chrome_ctl(*args: str, timeout: int = 26) -> dict[str, Any]:
+    if not CHROME_CTL_BIN.is_file():
+        return {"ok": False, "error": f"octo-chrome-ctl nicht gefunden ({CHROME_CTL_BIN})"}
+    try:
+        r = subprocess.run(
+            [str(CHROME_CTL_BIN), *args, "--vm-only"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:80]}"}
+    raw = (r.stdout or "").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    err = (r.stderr or raw or f"rc={r.returncode}").strip()[:120]
+    return {"ok": False, "error": err}
+
+
+def _check_vm_chrome_portal(entry: dict[str, Any]) -> tuple[str, str]:
+    url = str(entry.get("check_url") or entry.get("login_url") or "").strip()
+    if not url.startswith("https://"):
+        return "yellow", "Keine gültige https:// check_url konfiguriert"
+
+    opened = _run_chrome_ctl("open", url)
+    if not opened.get("ok"):
+        err = str(opened.get("error") or "Unbekannter Fehler")
+        if "nicht verbunden" in err.lower() or "--vm-only" in err.lower() or "bridge" in err.lower():
+            return "yellow", "VM Chrome Bridge offline — Chrome auf VM prüfen"
+        return "red", f"VM Chrome öffnen fehlgeschlagen: {err[:70]}"
+
+    tab = opened.get("tab") if isinstance(opened.get("tab"), dict) else {}
+    tid = str(tab.get("id") or opened.get("tab_id") or "").strip()
+    if not tid:
+        return "red", "VM Chrome lieferte keine Tab-ID"
+
+    try:
+        wait_s = max(0.0, min(10.0, float(entry.get("wait_s") if entry.get("wait_s") is not None else 3.5)))
+        if wait_s > 0:
+            time.sleep(wait_s)
+        snap_res = _run_chrome_ctl("snapshot", "--tab", tid)
+        if not snap_res.get("ok"):
+            err = str(snap_res.get("error") or "Snapshot fehlgeschlagen")
+            if "nicht auf allowlist" in err.lower():
+                return "red", f"Redirect auf Login/nicht-allowlisted URL ({err[:70]})"
+            return "red", f"VM Chrome Snapshot fehlgeschlagen: {err[:70]}"
+
+        snap = snap_res.get("snapshot") if isinstance(snap_res.get("snapshot"), dict) else {}
+        cur_url = str(snap.get("url") or "").strip()
+        cur_url_l = cur_url.lower()
+        title = str(snap.get("title") or "").strip()
+
+        if not cur_url_l.startswith("https://"):
+            return "red", f"Seite nicht geladen ({cur_url[:65] or 'leere URL'}) — in VM Chrome prüfen"
+
+        patterns = tuple(str(p).lower() for p in (entry.get("logged_out_url_patterns") or DEFAULT_LOGGED_OUT_URL_PATTERNS) if p)
+        if any(pat in cur_url_l for pat in patterns):
+            return "red", f"Login abgelaufen ({cur_url[:65]}) — in VM Chrome neu einloggen"
+
+        haystack_parts = [title, str(snap.get("text") or "")]
+        for el in (snap.get("elements") or []):
+            if isinstance(el, dict) and el.get("label"):
+                haystack_parts.append(str(el.get("label")))
+        haystack = " ".join(haystack_parts).lower()
+
+        in_markers = [str(m).lower() for m in (entry.get("logged_in_markers") or []) if m]
+        out_markers = [str(m).lower() for m in (entry.get("logged_out_markers") or []) if m]
+        if in_markers:
+            if not any(m in haystack for m in in_markers):
+                return "red", "Session nicht eingeloggt — in VM Chrome neu einloggen"
+        elif out_markers and any(m in haystack for m in out_markers):
+            return "red", "Session nicht eingeloggt — in VM Chrome neu einloggen"
+
+        label = title[:45] if title else cur_url[:45]
+        return "green", f"VM Chrome Session aktiv (Ping OK · {label})"
+    finally:
+        _run_chrome_ctl("close", "--tab", tid, timeout=10)
+
+
 def _check_browser_portal(entry: dict[str, Any]) -> tuple[str, str]:
     cid = str(entry.get("id") or "portal")
     pdir = PROFILES_DIR / cid
@@ -393,7 +492,7 @@ def _check_browser_portal(entry: dict[str, Any]) -> tuple[str, str]:
 
 def run_all_checks() -> dict[str, Any]:
     catalog = _load_catalog()
-    has_real_browser = any(c.get("mode") == "browser" and c.get("id") != "web-portal" for c in catalog)
+    has_real_browser = any(c.get("mode") in ("browser", "vm_chrome") and c.get("id") != "web-portal" for c in catalog)
     if has_real_browser:
         catalog = [c for c in catalog if c.get("id") != "web-portal"]
     sched_doc = _read_store_doc("system/zeitplan")
@@ -425,6 +524,8 @@ def run_all_checks() -> dict[str, Any]:
                 status, detail = _check_buffer()
             elif cid == "youtube":
                 status, detail = _check_youtube()
+            elif mode == "vm_chrome":
+                status, detail = _check_vm_chrome_portal(c)
             elif mode == "browser":
                 status, detail = _check_browser_portal(c)
             else:
