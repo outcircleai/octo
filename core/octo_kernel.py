@@ -788,6 +788,66 @@ def _is_overdue_deadline(doc: dict[str, Any], ref_now: datetime) -> bool:
     return dl is not None and dl <= ref_now
 
 
+def is_active_queue_red(doc: dict[str, Any], *, now_dt: datetime | None = None, window_h: int = 24) -> bool:
+    """Return True if a RED queue doc is still active for status reporting (Principles 3 & 7).
+
+    Always keeps (never aged out):
+    - deadline RED docs (`deadline_at` / `deadline_imminent`) and event-SLA docs (`max_age_min`);
+    - `in_flight` failures;
+    - periodic SLO monitors (`per-*`, `recheck-*`, `*-slo`);
+    - `priority == 0` incidents;
+    - undated / unparseable-timestamp RED docs (fail-closed);
+    - any RED doc within `window_h` (default 24h).
+    Excludes aged-out (>window_h) non-SLO/non-deadline historical RED docs from live error counts.
+    """
+    if not isinstance(doc, dict) or str(doc.get("status") or "").strip().upper() != "RED":
+        return False
+    ctx = doc.get("ctx") if isinstance(doc.get("ctx"), dict) else {}
+    if _is_deadline_red(doc) or _is_in_flight_failure(doc):
+        return True
+    if doc.get("max_age_min") is not None or ctx.get("max_age_min") is not None:
+        return True
+    did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
+    jk = str(doc.get("job_key") or did).strip()
+    if did.startswith(("per-", "recheck-")) or jk.endswith("-slo"):
+        return True
+    raw_prio = doc.get("priority")
+    if raw_prio is not None:
+        try:
+            if int(raw_prio) == 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    ts = _parse_iso_utc(doc.get("updated_at") or doc.get("started_at") or doc.get("run_at") or doc.get("created_at"))
+    if ts is None:
+        return True
+    ref_now = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(timezone.utc)
+    return ts >= (ref_now - timedelta(hours=window_h))
+
+
+def active_red_jobs(
+    red_docs: Iterable[dict[str, Any]],
+    *,
+    now_dt: datetime | None = None,
+    window_h: int = 24,
+) -> list[dict[str, Any]]:
+    """Filter RED docs via `is_active_queue_red` and sort newest-first by UTC instant + doc id."""
+    epoch0 = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    active = [d for d in red_docs if is_active_queue_red(d, now_dt=now_dt, window_h=window_h)]
+    active.sort(
+        key=lambda d: (
+            _parse_iso_utc(d.get("updated_at") or d.get("started_at") or d.get("run_at") or d.get("created_at")) or epoch0,
+            str(d.get("id") or d.get("idempotency_key") or ""),
+        ),
+        reverse=True,
+    )
+    return active
+
+
 def _is_recovered_by_green_rec(
     doc_id: str,
     run_ts_raw: datetime | None,

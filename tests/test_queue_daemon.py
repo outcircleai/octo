@@ -550,6 +550,38 @@ class TestQueueDaemonPhase1(unittest.TestCase):
         self.assertEqual(qs["running"][0]["id"], "rec-1")
         self.assertEqual(qs["running"][0]["scope"], "sales-outreach")
 
+        # Aged-out (>24h) non-SLO/non-deadline RED excluded; deadline_at, max_age_min, in_flight,
+        # periodic SLO (per-*/recheck-*/*-slo), priority=0, undated, and recent RED always kept.
+        store.set_doc("queue/r-old", {"id": "r-old", "status": "RED", "scope": "demo", "updated_at": "2026-12-01T09:00:00Z"})
+        store.set_doc("queue/r-recent-utc", {"id": "r-recent-utc", "status": "RED", "scope": "demo", "updated_at": "2026-12-03T09:30:00Z"})
+        store.set_doc("queue/r-recent-off", {"id": "r-recent-off", "status": "RED", "scope": "demo", "updated_at": "2026-12-03T10:30:00+02:00"})  # 08:30Z < 09:30Z
+        store.set_doc("queue/r-created-only", {"id": "r-created-only", "status": "RED", "scope": "demo", "created_at": "2026-12-03T09:45:00Z"})
+        store.set_doc("queue/r-bad-ts", {"id": "r-bad-ts", "status": "RED", "scope": "demo", "updated_at": "invalid"})
+        store.set_doc("queue/r-old-dl", {"id": "r-old-dl", "status": "RED", "scope": "demo", "updated_at": "2026-12-01T09:00:00Z", "deadline_at": "2026-12-01T08:00:00Z"})
+        store.set_doc("queue/r-old-sla", {"id": "r-old-sla", "status": "RED", "scope": "demo", "updated_at": "2026-12-01T09:00:00Z", "max_age_min": 60})
+        store.set_doc("queue/r-old-if", {"id": "r-old-if", "status": "RED", "scope": "demo", "updated_at": "2026-12-01T09:00:00Z", "in_flight": True})
+        store.set_doc("queue/per-demo-slo", {"id": "per-demo-slo", "job_key": "demo-slo", "status": "RED", "scope": "demo", "updated_at": "2026-12-01T09:00:00Z"})
+        store.set_doc("queue/recheck-demo-1", {"id": "recheck-demo-1", "job_key": "demo-slo", "status": "RED", "scope": "demo", "updated_at": "2026-12-01T09:00:00Z"})
+        store.set_doc("queue/r-old-p0", {"id": "r-old-p0", "status": "RED", "scope": "demo", "priority": 0, "updated_at": "2026-12-01T09:00:00Z"})
+        self.assertTrue(proc.publish_queue_status())
+        qs2 = store.get_doc("system/queue_status")
+        self.assertEqual(qs2["fehler"], 11)
+        self.assertNotIn("r-old", qs2["failed_ids"])
+        # Strict UTC instant sort: created_at 09:45Z -> 09:30Z -> 08:30Z (+02:00); malformed timestamp sinks to epoch0
+        self.assertEqual(qs2["failed_ids"][:3], ["r-created-only", "r-recent-utc", "r-recent-off"])
+        self.assertNotEqual(qs2["failed_ids"][0], "r-bad-ts")
+        for expected_id in ("r-old-dl", "r-old-sla", "r-old-if", "per-demo-slo", "recheck-demo-1", "r-old-p0", "r-bad-ts", "r-1"):
+            self.assertIn(expected_id, qs2["failed_ids"])
+        # Naive now_dt must normalize to UTC without raising TypeError
+        self.assertTrue(self.qw.octo_kernel.is_active_queue_red(
+            {"id": "r-recent-utc", "status": "RED", "updated_at": "2026-12-03T09:30:00Z"},
+            now_dt=datetime(2026, 12, 3, 10, 0),
+        ))
+        self.assertFalse(self.qw.octo_kernel.is_active_queue_red(
+            {"id": "r-old", "status": "RED", "updated_at": "2026-12-01T09:00:00Z"},
+            now_dt=datetime(2026, 12, 3, 10, 0),
+        ))
+
         # Fail closed when list_col returns None or raises (never throws)
         orig_list = store.list_col
         store.list_col = lambda col, filt=None: None
@@ -559,7 +591,7 @@ class TestQueueDaemonPhase1(unittest.TestCase):
         store.list_col = _boom
         self.assertFalse(proc.publish_queue_status())
         store.list_col = orig_list
-        self.assertEqual(store.get_doc("system/queue_status")["fehler"], 1)
+        self.assertEqual(store.get_doc("system/queue_status")["fehler"], 11)
 
         # Fault isolation: status publish failure inside step_lane never leaks resource/job locks
         store2 = InMemoryStore()

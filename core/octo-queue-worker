@@ -525,12 +525,14 @@ class QueueProcessor:
             with self._status_lock:
                 running, queued, red = self.store.list_col("queue", "status=running"), self.store.list_col("queue", "status=queued"), self.store.list_col("queue", "status=RED")
                 if running is None or queued is None or red is None: return False
+                active_red = octo_kernel.active_red_jobs(red, now_dt=self.clock())
                 run_list = [{"id": str(d.get("id") or d.get("idempotency_key") or ""), "scope": str(d.get("scope") or ""),
                              "lane": str(d.get("lane") or ""), "job_key": str(d.get("job_key") or ""),
                              "started_at": str(d.get("started_at") or d.get("updated_at") or "")} for d in running[:20]]
                 return self.store.update_doc("system/queue_status", {
                     "aktualisiert": self._now_iso(), "running": run_list, "queued_count": len(queued),
-                    "fehler": len(red), "failed_queue": len(red), "failed_ids": [str(d.get("id") or "") for d in red[:20]],
+                    "fehler": len(active_red), "failed_queue": len(active_red),
+                    "failed_ids": [str(d.get("id") or d.get("idempotency_key") or "") for d in active_red[:20]],
                 })
         except Exception:
             return False
