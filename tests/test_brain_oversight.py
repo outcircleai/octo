@@ -252,6 +252,49 @@ class TestBrainOversightPhase4(unittest.TestCase):
         delegated_doc = {"id": "brain-red-sales-1", "status": "GREEN", "scope": "sales-outreach", "priority": 1, "summary": inc["summary"], "updated_at": "2026-12-06T10:00:00Z"}
         self.assertFalse(self.brain._is_counted_brain_run(delegated_doc, "b-2"))
 
+    def test_post_batch_does_not_reescalate_diagnosed_or_acked_prio0_and_includes_trace(self):
+        now = datetime(2026, 12, 7, 9, 10, tzinfo=timezone.utc)
+        docs = [
+            # Already escalated by brain-inc (NEEDS_OWNER) -> must NOT be re-escalated in post-batch
+            {"id": "alarm-1", "job_key": "ops-alarm", "status": "RED", "scope": "demo-ops", "priority": 0,
+             "summary": "ALARM: prod health failed (exit=1, e2e=0, findings=1)", "updated_at": "2026-12-07T07:25:00Z"},
+            {"id": "brain-inc-alarm-1", "type": "brain_oversight", "status": "NEEDS_OWNER", "scope": "demo-ops", "priority": 0,
+             "ctx": {"target_job_id": "alarm-1"}, "summary": "incident_diagnosed:alarm-1", "updated_at": "2026-12-07T07:25:20Z"},
+            # Already tracked by an open card's ack_queue_ids -> must NOT be re-escalated even at prio=0
+            {"id": "alarm-acked", "job_key": "ops-alarm-2", "status": "RED", "scope": "demo-ops", "priority": 0,
+             "summary": "ALARM: already open", "updated_at": "2026-12-07T08:00:00Z"},
+            # Failed brain-inc (status RED) -> MUST NOT hide the underlying incident!
+            {"id": "alarm-fresh", "job_key": "ops-alarm-3", "status": "RED", "scope": "demo-ops", "priority": 0,
+             "summary": "ALARM: fresh finding (exit=1, e2e=0, findings=1)", "updated_at": "2026-12-07T08:30:00Z"},
+            {"id": "brain-inc-alarm-fresh", "type": "brain_oversight", "status": "RED", "scope": "demo-ops", "priority": 0,
+             "ctx": {"target_job_id": "alarm-fresh"}, "summary": "firestore_read_failed", "updated_at": "2026-12-07T08:31:00Z"},
+            # Recent context trace in same scope (e.g. autofix finding)
+            {"id": "autofix-demo-ops-1", "job_key": "goal-autofix", "type": "goal_autofix", "status": "NEEDS_OWNER",
+             "scope": "demo-ops", "priority": 2, "summary": "VORSCHLAG: Release ausrollen wegen Drift > 2d", "updated_at": "2026-12-07T08:35:00Z"},
+        ]
+        reds = self.brain.find_unresolved_reds(
+            docs, now, window_h=24, managed_scopes={"demo-ops"}, stuck_scopes={"demo-ops"}, acked_job_ids={"alarm-acked"},
+        )
+        self.assertEqual([d["id"] for d in reds], ["alarm-fresh"])
+
+        # Capture prompt sent by run_post_batch to verify scope trace + '=0' guardrail are present
+        captured: list[str] = []
+        orig_synth = self.brain.synthesize_diagnosis
+        try:
+            def _spy(prompt_text: str, fallback_text: str) -> str:
+                captured.append(prompt_text)
+                return fallback_text
+            self.brain.synthesize_diagnosis = _spy
+            pb = self.brain.run_post_batch(FakeReadOnlyStore(docs), now, "brain-post-batch-2026-12-07", managed_scopes={"demo-ops"})
+            self.assertEqual(pb["outcome"], "NEEDS_OWNER")
+        finally:
+            self.brain.synthesize_diagnosis = orig_synth
+
+        self.assertEqual(len(captured), 1)
+        self.assertIn("Verlauf (demo-ops):", captured[0])
+        self.assertIn("VORSCHLAG: Release ausrollen wegen Drift > 2d", captured[0])
+        self.assertIn("'=0'", captured[0])
+
 
 if __name__ == "__main__":
     unittest.main()
