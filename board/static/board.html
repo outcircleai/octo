@@ -741,7 +741,22 @@ function renderSchedule(){
   const kiCnt = workers.filter(e => e.typ === "agy").length;
   const errCnt = all.filter(e => e.status === "fehler").length;
   const waitCnt = all.filter(e => e.status === "wartet").length;
-  const nextJob = workers.find(e => e.next);
+  const now = new Date();
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}-${String(now.getDate()).padStart(2,"0")}`;
+  const fmtNextShort = (s) => {
+    const raw = String(s || "").trim();
+    if(raw.length < 16) return raw;
+    return raw.slice(0, 10) === todayStr ? raw.slice(11, 16) : raw.slice(5, 16);
+  };
+  const scheduled = [...workers, ...goals]
+    .filter(e => e.next)
+    .sort((a, b) => {
+      const ta = Number(a.next_ts) || 0;
+      const tb = Number(b.next_ts) || 0;
+      if(ta > 0 && tb > 0 && ta !== tb) return ta - tb;
+      return String(a.next).localeCompare(String(b.next));
+    });
+  const nextJob = scheduled[0] || null;
   const ms = sc.mail_status;
 
   // Compact human feedback card on Tab 1 (AKTIONEN) — zero clutter!
@@ -765,24 +780,28 @@ function renderSchedule(){
           if(g.status === "fehler" && ph === "working"){
             stCls = "rot"; stLbl = en ? "RED · WORKING" : "RED · ARBEITET";
           } else if(g.status === "fehler" && ph === "scheduled"){
-            const hhmm = g.next ? String(g.next).slice(11, 16) : "";
+            const hhmm = g.next ? fmtNextShort(g.next) : "";
             stCls = "rot"; stLbl = (en ? "RED · QUEUED" : "RED · GEPLANT") + (hhmm ? ` ${hhmm}` : "");
           } else if(ph === "stuck" || ph === "escalated" || g.status === "fehler"){
             stCls = "rot"; stLbl = "STUCK";
           } else if(ph === "working"){
             stCls = "blau"; stLbl = en ? "WORKING" : "ARBEITET";
           } else if(ph === "scheduled"){
-            const hhmm = g.next ? String(g.next).slice(11, 16) : "";
+            const hhmm = g.next ? fmtNextShort(g.next) : "";
             stCls = "gelb"; stLbl = (en ? "QUEUED" : "GEPLANT") + (hhmm ? ` ${hhmm}` : "");
           } else if(ph === "needs_owner"){
             stCls = "gelb"; stLbl = en ? "YOUR TURN" : "DU BIST DRAN";
           } else if(g.status === "wartet"){
             stCls = "gelb"; stLbl = en ? "WAITING" : "WARTET";
           }
+          const showNextHint = Boolean(g.next && ph !== "scheduled");
+          const nextHintHtml = showNextHint
+            ? `<span class="role-meta" style="flex:none;font-family:var(--mono);font-size:10.5px" title="${esc((en?"Next run":"Nächster Lauf")+": "+g.next)}">↻ ${esc(fmtNextShort(g.next))}</span>`
+            : "";
           const fullText = `${g.rolle || ""}: ${g.zweck || g.titel || ""}`;
           return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;min-width:0">
             <span title="${esc(fullText)}" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><b>${esc(g.rolle || "")}:</b> ${esc(g.zweck || g.titel || "")}</span>
-            <span class="zone ${stCls}" style="font-size:9.5px;padding:1px 5px;flex:none">${esc(stLbl)}</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;flex:none">${nextHintHtml}<span class="zone ${stCls}" style="font-size:9.5px;padding:1px 5px">${esc(stLbl)}</span></span>
           </div>`;
         }).join("")}
       </div>`
@@ -790,12 +809,15 @@ function renderSchedule(){
 
   let nextLine = "";
   if(nextJob && nextJob.next){
-    const nextDt = new Date(nextJob.next.replace(" ", "T"));
+    const nextDt = new Date(String(nextJob.next).replace(" ", "T"));
     const overdue = !isNaN(nextDt.getTime()) && (Date.now() - nextDt.getTime() > 90000);
-    const tLabel = nextJob.next.slice(11, 16);
+    const tLabel = fmtNextShort(nextJob.next);
+    const jobLabel = nextJob.typ === "goal"
+      ? (nextJob.rolle || String(nextJob.titel || nextJob.id).replace(/^[^\w]*ZIEL:\s*/i, ""))
+      : (nextJob.titel || nextJob.id);
     nextLine = overdue
-      ? `<span class="zone gelb">${curLang==="en"?"OVERDUE":"ÜBERFÄLLIG"} (${esc(tLabel)})</span> · ${esc(nextJob.titel || nextJob.id)}`
-      : `${curLang==="en"?"Next run":"Nächster Lauf"}: <b>${esc(tLabel)}</b> · ${esc(nextJob.titel || nextJob.id)}`;
+      ? `<span class="zone gelb">${curLang==="en"?"OVERDUE":"ÜBERFÄLLIG"} (${esc(tLabel)})</span> · ${esc(jobLabel)}`
+      : `${curLang==="en"?"Next run":"Nächster Lauf"}: <b>${esc(tLabel)}</b> · ${esc(jobLabel)}`;
   }
   $("#feedback-wrap").innerHTML = `
     ${mailHtml}
@@ -812,9 +834,11 @@ function renderSchedule(){
     : `Kompletten Zeitplan anzeigen (${goals.length} Ziele · ${workers.length} Worker · ${errCnt} Fehler)`;
 
   $("#sched-filters").innerHTML = [
-    {k:"agy", label: curLang==="en"?`AI agents (${kiCnt})`:`Nur KI-Agenten (${kiCnt})`},
     {k:"all", label: curLang==="en"?`All (${all.length})`:`Alle (${all.length})`},
+    {k:"goal", label: curLang==="en"?`Goals (${goals.length})`:`Ziele (${goals.length})`},
+    {k:"agy", label: curLang==="en"?`AI agents (${kiCnt})`:`KI-Agenten (${kiCnt})`},
     {k:"script", label: curLang==="en"?`Scripts (${workers.length-kiCnt})`:`Skripte (${workers.length-kiCnt})`},
+    {k:"daemon", label: `Daemons (${daemons.length})`},
   ].map(f => `
     <button type="button" class="job-chip" style="cursor:pointer;${schedFilter===f.k?'background:var(--ink);color:var(--card);border-color:var(--ink);font-weight:800':''}" onclick="setSchedFilter('${f.k}')">${esc(f.label)}</button>
   `).join("");
@@ -823,8 +847,10 @@ function renderSchedule(){
   $("#sched-list").innerHTML = items.map(e => {
     const nxt = e.next ? e.next.slice(5) : "—";
     const lst = e.last ? e.last.slice(11) : "—";
-    const typBadge = e.typ === "agy" ? "🤖 KI" : "⚙️ Skript";
-    const stCls = e.status === "ok" ? "gruen" : "rot";
+    const typBadge = e.typ === "goal" ? "🎯 Goal"
+      : (e.typ === "daemon" ? "🟢 Daemon"
+      : (e.typ === "agy" ? "🤖 KI" : "⚙️ Skript"));
+    const stCls = e.status === "ok" ? "gruen" : (e.status === "wartet" ? "gelb" : "rot");
     return `
       <div style="align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:6px">
         <div style="min-width:0">
@@ -868,7 +894,7 @@ function liveAreas(){
         jobs,
         errCount: jobs.filter(j => j.status === "fehler").length,
         waitCount: jobs.filter(j => j.status === "wartet").length,
-        nextRun: workers.filter(j => j.typ !== "daemon").map(j => j.next).filter(Boolean).sort()[0] || "",
+        nextRun: jobs.filter(j => j.typ !== "daemon").map(j => j.next).filter(Boolean).sort()[0] || "",
       };
     })
     .sort((a, b) => (b.errCount - a.errCount) || (b.waitCount - a.waitCount) || a.rolle.localeCompare(b.rolle));
@@ -917,7 +943,11 @@ function renderRegister(){
 
   $("#register-list").innerHTML = onboardingHtml + visibleAreas.map(a => {
     const badgeCls = a.errCount ? "rot" : (a.waitCount ? "gelb" : "gruen");
-    const statusTxt = a.errCount ? `${a.errCount} FEHLER` : (a.waitCount ? `${a.waitCount} WARTET` : `${a.workers.length} WORKER`);
+    const workerCnt = a.workers.filter(w => w.typ !== "daemon").length;
+    const daemonCnt = a.workers.filter(w => w.typ === "daemon").length;
+    const statusTxt = a.errCount ? `${a.errCount} ${curLang==="en"?"ERROR":"FEHLER"}`
+      : (a.waitCount ? `${a.waitCount} ${curLang==="en"?"WAITING":"WARTET"}`
+      : (workerCnt > 0 ? `${workerCnt} WORKER` : (a.goal ? (curLang==="en"?"OK":"GRÜN") : (daemonCnt > 0 ? `${daemonCnt} DAEMON${daemonCnt===1?"":"S"}` : "0 WORKER"))));
     const nextLbl = a.nextRun ? a.nextRun.slice(5, 16) : "—";
     const gKey = a.goal ? String(a.goal.job_key || "") : "";
     const areaRunning = gKey ? runningJobs.filter(j => String(j.scope || "") === gKey) : [];
@@ -1019,7 +1049,7 @@ function renderRegister(){
               <b style="font-size:14px">${esc(a.rolle)}</b>
               ${runningBadgeHtml}
               ${autoBadgeHtml}
-              <span class="role-meta" style="margin-left:8px">nächster Worker: ${esc(nextLbl)}</span>
+              <span class="role-meta" style="margin-left:8px">${curLang==="en"?"next run":"nächster Lauf"}: ${esc(nextLbl)}</span>
             </div>
             <span class="zone ${badgeCls}">${esc(statusTxt)} ▾</span>
           </div>

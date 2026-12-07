@@ -149,7 +149,7 @@ def list_daemons() -> list:
             "zweck": zweck,
             "rolle": DEFAULT_AREA,
             "typ": "daemon",
-            "next_ts": 2,
+            "next_ts": 0,
             "next": now_str,
             "last": now_str,
             "status": "ok" if is_alive else "fehler",
@@ -178,9 +178,25 @@ def _fmt_iso_local(raw: str | None) -> str | None:
     if not raw:
         return None
     try:
-        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
     except Exception:
         return None
+
+
+def _iso_to_us(raw: str | None) -> int:
+    """Convert ISO-8601 timestamp to UTC microseconds (matching systemctl list-timers unit)."""
+    if not raw:
+        return 0
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.astimezone(timezone.utc).timestamp() * 1_000_000)
+    except Exception:
+        return 0
 
 
 def _parse_jsonl(raw: str) -> list[dict]:
@@ -300,6 +316,7 @@ def list_goals() -> list:
             zweck = "Einrichtung offen (noch kein Queue-Lauf)"
             last_iso = ""
             next_iso = ""
+            next_ts_us = 0
         else:
             p_status = str(primary.get("status") or "").upper()
             p_summary = str(primary.get("summary") or primary.get("reason") or "").strip()
@@ -350,17 +367,27 @@ def list_goals() -> list:
             if not last_iso and scoped:
                 last_iso = str(scoped[0].get("updated_at") or scoped[0].get("started_at") or "")
 
-            queued_runs = sorted(str(q.get("run_at") or "") for q in queued_jobs if q.get("run_at"))
-            if queued_runs:
-                next_iso = queued_runs[0]
-            elif last_iso and spec.get("interval_s"):
+            next_candidates: list[tuple[int, str]] = []
+            for q in queued_jobs:
+                ra = str(q.get("run_at") or "").strip()
+                us = _iso_to_us(ra)
+                if us > 0:
+                    next_candidates.append((us, ra))
+            if last_iso and spec.get("interval_s") and str(primary.get("status") or "").lower() != "queued":
                 try:
-                    dt_last = datetime.fromisoformat(last_iso.replace("Z", "+00:00")).astimezone(timezone.utc)
-                    next_iso = (dt_last + timedelta(seconds=int(spec["interval_s"]))).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    dt_last = datetime.fromisoformat(last_iso.replace("Z", "+00:00"))
+                    if dt_last.tzinfo is None:
+                        dt_last = dt_last.replace(tzinfo=timezone.utc)
+                    dt_next = dt_last.astimezone(timezone.utc) + timedelta(seconds=int(spec["interval_s"]))
+                    p_iso = dt_next.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    next_candidates.append((int(dt_next.timestamp() * 1_000_000), p_iso))
                 except Exception:
-                    next_iso = ""
+                    pass
+            if next_candidates:
+                next_candidates.sort(key=lambda item: item[0])
+                next_ts_us, next_iso = next_candidates[0]
             else:
-                next_iso = ""
+                next_ts_us, next_iso = 0, ""
 
         trace = []
         for q in reversed(scoped[:6]):
@@ -382,7 +409,7 @@ def list_goals() -> list:
             "zweck": zweck,
             "rolle": area,
             "typ": "goal",
-            "next_ts": 1,
+            "next_ts": next_ts_us,
             "next": _fmt_iso_local(next_iso),
             "last": _fmt_iso_local(last_iso),
             "last_iso": last_iso,
