@@ -75,8 +75,8 @@ def _resolve_repo_dir(cfg_path: pathlib.Path = CONFIG_PATH) -> pathlib.Path:
 REPO_DIR = _resolve_repo_dir()
 
 MAX_STAGNANT_FAILURES_PER_HEAD = 2
-FLAP_WINDOW_RUNS = 5
-FLAP_MIN_REDS = 3
+FLAP_WINDOW_RUNS = octo_kernel.FLAP_WINDOW_RUNS
+FLAP_MIN_REDS = octo_kernel.FLAP_MIN_REDS
 MAX_CHANGED_FILES = 15
 MAX_CHANGED_LINES = 600
 MAX_DIFF_CHARS = 36000
@@ -291,9 +291,9 @@ def find_hard_red_goals(
             if len(parts) == 2 and parts[0].startswith("rec-"):
                 rec_by_parent.setdefault(parts[0][4:], []).append(doc)
             continue
-        if did.startswith(("brain-", "deadline-", "snooze-")):
+        if did.startswith(octo_kernel.META_JOB_PREFIXES):
             continue
-        if str(doc.get("type") or "") in ("brain_oversight", "goal_autofix", "deadline_alert", "snooze_reminder"):
+        if str(doc.get("type") or "") in octo_kernel.META_JOB_TYPES:
             continue
         if str(doc.get("status") or "").upper() not in ("GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"):
             continue
@@ -459,8 +459,8 @@ def check_autofix_rate_limits(
         did = str(doc.get("id") or doc.get("idempotency_key") or "")
         if not did or did == self_id:
             continue
-        if did.startswith(("brain-", "deadline-", "snooze-")) or str(doc.get("type") or "") in (
-            "brain_oversight", "deadline_alert", "snooze_reminder",
+        if did.startswith(("q-note-", "brain-", "deadline-", "snooze-")) or str(doc.get("type") or "") in (
+            "board_note_task", "brain_oversight", "deadline_alert", "snooze_reminder",
         ):
             continue
         status = str(doc.get("status") or "").upper()
@@ -1076,17 +1076,11 @@ def _has_open_card_for_scope(open_cards: list[dict[str, Any]], scope: str, scope
     return False
 
 
-def _active_stop_scopes(store: ReadOnlyStore) -> set[str]:
+def _active_stop_scopes(store: ReadOnlyStore) -> set[str] | None:
     docs = store.list_col("stopps")
-    if not docs:
-        return set()
-    out: set[str] = set()
-    for d in docs:
-        if isinstance(d, dict) and d.get("aktiv"):
-            sc = str(d.get("scope") or d.get("id") or "").strip().lower()
-            if sc:
-                out.add(sc)
-    return out
+    if docs is None:
+        return None
+    return octo_kernel.active_stopps_from_docs(docs)
 
 
 def run_watch(
@@ -1105,15 +1099,20 @@ def run_watch(
         return {"outcome": "GREEN", "summary": "watch_clean: 0 hard RED goals"}
 
     stopped_scopes = _active_stop_scopes(store)
-    if "all" in stopped_scopes:
+    if stopped_scopes is None:
+        return {"outcome": "RED", "summary": "firestore_read_failed"}
+    if octo_kernel.is_stopped(stopped_scopes, "all"):
         return {"outcome": "GREEN", "summary": "watch_paused_not_aus:all"}
 
+    goals_docs = store.list_col("goals")
+    if goals_docs is None:
+        return {"outcome": "RED", "summary": "firestore_read_failed"}
     script_path = str(pathlib.Path(__file__).resolve())
     existing_ids = {str(d.get("id") or d.get("idempotency_key") or "") for d in queue_docs}
     stuck_candidates: list[tuple[dict[str, Any], str, str]] = []
     for doc in reds:
         scope = str(doc.get("scope") or "").strip()
-        if scope.lower() in stopped_scopes:
+        if octo_kernel.is_stopped(stopped_scopes, scope) or octo_kernel.goal_docs_paused(goals_docs, scope):
             continue
         scope_sha = _head_sha(repo_dir, scope)
         target_deadline = doc.get("deadline_at") or (doc.get("ctx") or {}).get("deadline_at")

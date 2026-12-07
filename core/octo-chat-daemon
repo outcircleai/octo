@@ -30,6 +30,11 @@ from typing import Any, Callable, Optional
 
 from google.cloud import firestore, storage
 
+CORE_DIR = pathlib.Path(__file__).resolve().parent
+if str(CORE_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR))
+import octo_kernel
+
 HOME = pathlib.Path.home()
 CONFIG_PATH = pathlib.Path(os.environ.get("OCTO_CONFIG", str(HOME / ".config/octo/config.json"))).expanduser()
 
@@ -208,30 +213,34 @@ def _finalize_card_note_outcome(
         scope = str(stuck_goal or "").strip()
         if not scope:
             return True
+        matched_goals: dict[str, dict[str, Any]] = {}
         try:
-            gsnap = db.collection("goals").document(scope).get()
-            if gsnap.exists:
-                gdata = gsnap.to_dict() or {}
-                if gdata.get("enabled") is False or gdata.get("paused") is True:
-                    return False
+            if octo_kernel.is_safe_doc_id(scope):
+                gsnap = db.collection("goals").document(scope).get()
+                if gsnap.exists:
+                    matched_goals[gsnap.id] = {"id": gsnap.id, **(gsnap.to_dict() or {})}
+            for gdoc in db.collection("goals").where("scope", "==", scope).stream():
+                matched_goals[gdoc.id] = {"id": gdoc.id, **(gdoc.to_dict() or {})}
         except Exception:
-            pass
+            matched_goals = {}
+        stop_docs: list[dict[str, Any]] | None = None
         try:
-            qdocs = list(db.collection("queue").where("scope", "==", scope).stream())
-            if not qdocs:
-                return True
-            saw_status = False
-            for qd in qdocs:
-                qd_dict = qd.to_dict() or {}
-                st = str(qd_dict.get("status") or "").strip().upper()
-                if not st or st in ("ARCHIVED", "DONE"):
-                    continue
-                saw_status = True
-                if st in ("RED", "NEEDS_OWNER", "STUCK", "FAILED", "ERROR"):
-                    return True
-            return not saw_status
+            stop_docs = [{"id": sd.id, **(sd.to_dict() or {})} for sd in db.collection("stopps").stream()]
+        except Exception:
+            stop_docs = None
+        try:
+            qdocs = [
+                {"id": qd.id, **(qd.to_dict() or {})}
+                for qd in db.collection("queue").where("scope", "==", scope).stream()
+            ]
         except Exception:
             return True
+        return octo_kernel.is_scope_unresolved(
+            qdocs,
+            scope,
+            goal_doc=list(matched_goals.values()) if matched_goals else None,
+            stopps=stop_docs,
+        )
 
     def _has_open_stuck_goal_card(stuck_goal: str, src_cid: str = "") -> bool:
         scope = str(stuck_goal or "").strip().lower()
@@ -261,6 +270,7 @@ def _finalize_card_note_outcome(
 
         c_arm = str(chat_doc.get("arm") or src_card_data.get("arm") or "Ops").strip() or "Ops"
         c_thema = str(chat_doc.get("card_thema") or src_card_data.get("thema") or src_cid or doc_id).strip()
+        base_thema = re.sub(r"^(?:Noch offen \(STUCK\):\s*)+", "", c_thema).strip() or c_thema
         c_thread = str(chat_doc.get("thread_id") or doc_id).strip()
         c_qid = str(chat_doc.get("queue_job_id") or "").strip()
         is_fail = bool(err_reason or not (raw_ans or "").strip())
@@ -304,7 +314,7 @@ def _finalize_card_note_outcome(
         follow_card = {
             "id": follow_id,
             "arm": c_arm,
-            "thema": f"Noch offen (STUCK): {c_thema}"[:110],
+            "thema": f"Noch offen (STUCK): {base_thema}"[:110],
             "status": "offen",
             "braucht": "klick",
             "erstellt": now_iso(),

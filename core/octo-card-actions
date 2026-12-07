@@ -443,7 +443,7 @@ _NO_DISMISS_BLOCKED_CHOICES = frozenset({
     "verwerfen", "dismiss", "quittieren", "nein", "skip", "reject",
     "ignore", "ablehnen", "cancel", "no", "verstanden", "ok", "gesehen",
 })
-_GLOBAL_STOP_SCOPES = frozenset({"all", "alle", "global", "octo"})
+_GLOBAL_STOP_SCOPES = octo_kernel.GLOBAL_STOP_TOKENS
 
 
 def _is_valid_no_dismiss_choice(m: dict, choice: str) -> bool:
@@ -1134,6 +1134,98 @@ def is_emergency_stopped(scope: str = "all") -> bool:
 
 
 
+_AUTO_CLOSE_STUCK_SOURCES = frozenset({"goal-autofix", "card-note-stuck-followup"})
+
+
+def _auto_close_resolved_stuck_cards() -> tuple[int, int]:
+    """Auto-close obsolete STUCK escalation cards once the goal is GREEN or paused (Principles 1, 3, 6, 7)."""
+    open_cards = list_col("meldungen", "status=offen", fail_none=True)
+    if open_cards is None:
+        log_feedback("ERROR auto-close: Firestore meldungen status=offen read failed")
+        return 0, 1
+    if not open_cards:
+        return 0, 0
+    stuck_cards = [
+        m for m in open_cards
+        if str(m.get("status") or "").strip().lower() == "offen"
+        and str(m.get("quelle") or "").strip() in _AUTO_CLOSE_STUCK_SOURCES
+        and str(m.get("stuck_goal") or "").strip()
+    ]
+    if not stuck_cards:
+        return 0, 0
+
+    stops = active_stopps(force_refresh=True)
+    # Fail-closed (Principle 7): never mutate cards during global NOT-AUS or stopps read error (which returns {"all"}).
+    if octo_kernel.is_stopped(stops, "all"):
+        return 0, 0
+
+    all_goals = list_col("goals", fail_none=True)
+    if all_goals is None:
+        log_feedback("WARN auto-close: Firestore goals read failed (continuing fail-closed without pause relaxation)")
+    now_dt = datetime.now(timezone.utc)
+    resolved_cache: dict[str, bool] = {}
+    closed = 0
+    errors = 0
+
+    for m in stuck_cards:
+        cid = str(m.get("id") or "").strip()
+        scope = str(m.get("stuck_goal") or "").strip()
+        if not cid or not scope:
+            continue
+        if not octo_kernel.is_safe_doc_id(cid):
+            log_feedback(f"SKIP auto-close unsafe card_id: {cid[:80]}")
+            continue
+        if scope not in resolved_cache:
+            qdocs = list_col("queue", f"scope={scope}", fail_none=True)
+            if qdocs is None:
+                log_feedback(f"ERROR auto-close: Firestore queue read failed for {scope}")
+                errors += 1
+                resolved_cache[scope] = False
+                continue  # Fail-closed on read error: keep STUCK card visible.
+            resolved_cache[scope] = not octo_kernel.is_scope_unresolved(
+                qdocs, scope, goal_doc=all_goals, stopps=stops, now_dt=now_dt,
+            )
+        if not resolved_cache[scope]:
+            continue
+        # TOCTOU + live NOT-AUS guard right before mutation (Principle 7).
+        if octo_kernel.is_stopped(active_stopps(force_refresh=True), "all"):
+            return closed, errors
+        rc_live, out_live, _ = tafel("get", f"meldungen/{cid}")
+        if rc_live != 0 or not out_live.strip():
+            continue
+        try:
+            live_card = json.loads(out_live)
+        except Exception:
+            continue
+        if (
+            not isinstance(live_card, dict)
+            or str(live_card.get("status") or "").strip().lower() != "offen"
+            or str(live_card.get("quelle") or "").strip() not in _AUTO_CLOSE_STUCK_SOURCES
+            or str(live_card.get("stuck_goal") or "").strip() != scope
+            or str(live_card.get("ergebnis") or "").strip()
+            or str(live_card.get("notiz") or "").strip()
+        ):
+            continue
+        ts = now_iso()
+        patch = {
+            "status": "erledigt",
+            "ergebnis": "auto_resolved",
+            "entschieden": ts,
+            "applied": True,
+            "applied_at": ts,
+            "applied_result": "auto_resolved:scope_green_or_paused",
+            "notiz": "Automatisch geschlossen: Goal ist wieder GRÜN oder pausiert.",
+        }
+        rc_u, _, err_u = tafel("update", f"meldungen/{cid}", json.dumps(patch, ensure_ascii=False))
+        if rc_u == 0:
+            log_feedback(f"STUCK AUTO-CLOSED [{cid}] ({scope}): scope_green_or_paused")
+            closed += 1
+        else:
+            errors += 1
+            log_feedback(f"ERROR auto-close meldungen/{cid}: {err_u[:120]}")
+    return closed, errors
+
+
 def run_card_actions_once() -> dict:
     """Process decided board cards (meldungen/*) and [TRAINING] chat messages once."""
     reset_stopps_cache()
@@ -1198,6 +1290,10 @@ def run_card_actions_once() -> dict:
         except Exception as e:
             errors += 1
             log_feedback(f"ERROR chat/{c.get('id')}: {e}")
+
+    ac_closed, ac_errors = _auto_close_resolved_stuck_cards()
+    processed += ac_closed
+    errors += ac_errors
 
     outcome = "RED" if errors > 0 else "GREEN"
     return {"outcome": outcome, "summary": f"card-actions processed={processed} errors={errors}", "processed": processed, "errors": errors}

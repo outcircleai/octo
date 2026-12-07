@@ -15,12 +15,23 @@ import pathlib
 import re
 import shlex
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
 VALID_SLUG_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+SAFE_DOC_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
+GLOBAL_STOP_TOKENS = frozenset({"all", "alle", "global", "octo"})
+FLAP_WINDOW_RUNS = 5
+FLAP_MIN_REDS = 3
 VALID_ACTION_CLASSES = ("self_heal", "reversible", "external", "destructive")
 GOAL_STATES = ("DONE", "RUNNING", "STUCK", "NEEDS_OWNER")
+
+
+def is_safe_doc_id(raw: Any) -> bool:
+    """Validate a single Firestore document ID segment (rejects ., .., /, whitespace, traversal)."""
+    if not isinstance(raw, str):
+        return False
+    return bool(raw and raw not in (".", "..") and ".." not in raw and "/" not in raw and SAFE_DOC_ID_RE.fullmatch(raw))
 
 
 def now_iso() -> str:
@@ -94,7 +105,7 @@ def active_stopps_from_docs(docs: Iterable[dict]) -> set[str]:
 
 
 def is_stopped(stops: set[str], scope: str = "all") -> bool:
-    if {"all", "alle", "global", "octo"} & stops:
+    if GLOBAL_STOP_TOKENS & stops:
         return True
     sc = (scope or "").strip().lower()
     return bool(sc and sc != "all" and sc in stops)
@@ -731,6 +742,283 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
+
+
+META_JOB_PREFIXES = ("q-note-", "brain-", "deadline-", "snooze-", "autofix-", "rec-")
+META_JOB_TYPES = frozenset({
+    "board_note_task",
+    "brain_oversight",
+    "goal_autofix",
+    "deadline_alert",
+    "snooze_reminder",
+})
+_UNRESOLVED_HARD_STATES = frozenset({"RED", "STUCK", "FAILED", "ERROR", "DENIED"})
+_NON_PERIODIC_OUTCOME_STATES = frozenset({
+    "GREEN",
+    "NEEDS_OWNER",
+    "ACKNOWLEDGED",
+    "RED",
+    "STUCK",
+    "FAILED",
+    "ERROR",
+    "DENIED",
+})
+
+
+def _is_in_flight_failure(doc: dict[str, Any]) -> bool:
+    if bool(doc.get("in_flight")):
+        return True
+    for field in ("reason", "summary"):
+        val = str(doc.get(field) or "").strip().lower()
+        if val.startswith(("lease_expired_in_flight", "failed_in_flight")):
+            return True
+    return False
+
+
+def _is_deadline_red(doc: dict[str, Any]) -> bool:
+    ctx = doc.get("ctx") if isinstance(doc.get("ctx"), dict) else {}
+    if doc.get("deadline_at") or ctx.get("deadline_at"):
+        return True
+    return str(doc.get("reason") or "").strip().lower() == "deadline_imminent"
+
+
+def _is_overdue_deadline(doc: dict[str, Any], ref_now: datetime) -> bool:
+    ctx = doc.get("ctx") if isinstance(doc.get("ctx"), dict) else {}
+    dl = _parse_iso_utc(doc.get("deadline_at") or ctx.get("deadline_at"))
+    return dl is not None and dl <= ref_now
+
+
+def _is_recovered_by_green_rec(
+    doc_id: str,
+    run_ts_raw: datetime | None,
+    green_rec_parents: dict[str, datetime | None],
+) -> bool:
+    if doc_id not in green_rec_parents:
+        return False
+    rec_ts = green_rec_parents[doc_id]
+    return rec_ts is None or run_ts_raw is None or rec_ts >= run_ts_raw
+
+
+def goal_docs_paused(goal_docs: dict[str, Any] | list[dict[str, Any]] | None, scope: str) -> bool:
+    """Return True iff matching `goals/*` docs exist for `scope` and ALL of them are disabled/paused."""
+    norm_low = str(scope or "").strip().lower()
+    if not norm_low or goal_docs is None:
+        return False
+    if isinstance(goal_docs, dict):
+        tag_scope = str(goal_docs.get("scope") or "").strip().lower()
+        tag_id = str(goal_docs.get("id") or "").strip().lower()
+        if (tag_scope or tag_id) and norm_low not in (tag_scope, tag_id):
+            return False
+        return goal_docs.get("enabled") is False or goal_docs.get("paused") is True
+    matched = [
+        d for d in goal_docs
+        if isinstance(d, dict)
+        and (
+            str(d.get("scope") or "").strip().lower() == norm_low
+            or str(d.get("id") or "").strip().lower() == norm_low
+        )
+    ]
+    return bool(matched) and all(d.get("enabled") is False or d.get("paused") is True for d in matched)
+
+
+def is_scope_unresolved(
+    queue_docs: list[dict[str, Any]],
+    scope: str,
+    *,
+    goal_doc: dict[str, Any] | list[dict[str, Any]] | None = None,
+    stopps: set[str] | list[dict[str, Any]] | None = None,
+    now_dt: datetime | None = None,
+    window_h: int = 24,
+) -> bool:
+    """Single shared truth for whether a stuck_goal scope is still unresolved.
+
+    Derived purely from Firestore `queue/*`, `goals/*`, and `stopps/*` (ARCHITECTURE.md Principles 1, 3, 4, 6, 7):
+    - Explicitly paused via `goals/*` (all matching goal docs disabled/paused) or scope-specific `stopps/<scope>`
+      (NEVER global `all` NOT-AUS or read-error fail-closed `{"all"}`) -> False.
+    - Unconditional blockers anywhere in scope (never shadowed by sibling runs or aged out by `window_h`):
+      * Any `in_flight` crash (`NEEDS_OWNER` + `in_flight` / `lease_expired_in_flight` / `failed_in_flight`, on real jobs or `rec-*`).
+      * Any overdue `deadline_at` (`NEEDS_OWNER` past `deadline_at`, or unrecovered hard-failure `RED` with `deadline_at` / `deadline_imminent`).
+    - Evaluates real goal jobs (shared `META_JOB_PREFIXES` / `META_JOB_TYPES`); never masks an unverified `RED`
+      or chronic flapping behind `autofix_applied:` (Principle 4) — only an actual post-fix `GREEN`, `ACKNOWLEDGED`,
+      or timestamp-valid `GREEN` `rec-<id>-*` clears a failure.
+    - Periodic SLO monitors (`per-*`, `recheck-*`, `*-slo` — propagated across the whole `job_key` group)
+      require `GREEN` or `ACKNOWLEDGED` (mid-tick `QUEUED`/`RUNNING` or `NEEDS_OWNER` stays unresolved).
+    - Routine 1-click `NEEDS_OWNER` cards are steady-state, NOT STUCK — unless they shadow a preceding recent
+      unrecovered `RED` on the same `job_key` (Principle 3) or the scope has zero `GREEN`/`ACKNOWLEDGED` evidence.
+    """
+    norm_scope = str(scope or "").strip()
+    if not norm_scope:
+        return True
+    norm_low = norm_scope.lower()
+    if goal_docs_paused(goal_doc, norm_low):
+        return False
+    if stopps is not None:
+        active = active_stopps_from_docs(stopps) if isinstance(stopps, list) else stopps
+        # Only an explicit scope-specific pause resolves a STUCK goal — NEVER global NOT-AUS / read-error {"all"}.
+        if norm_low not in GLOBAL_STOP_TOKENS and norm_low in active:
+            return False
+
+    ref_now = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    cutoff = ref_now - timedelta(hours=window_h)
+    epoch0 = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+    green_rec_parents: dict[str, datetime | None] = {}
+    red_rec_parents: dict[str, datetime] = {}
+    latest_applied_ts: datetime | None = None
+
+    for raw in queue_docs:
+        if not isinstance(raw, dict):
+            continue
+        did = str(raw.get("id") or raw.get("idempotency_key") or "").strip()
+        if not did:
+            continue
+        raw_ctx = raw.get("ctx") if isinstance(raw.get("ctx"), dict) else {}
+        doc_scope = str(raw.get("scope") or raw_ctx.get("target_scope") or "").strip().lower()
+        if doc_scope != norm_low:
+            continue
+        st = str(raw.get("status") or "").strip().upper()
+        if did.startswith("autofix-"):
+            if st == "GREEN" and str(raw.get("summary") or "").startswith("autofix_applied:"):
+                ats = _parse_iso_utc(raw.get("updated_at") or raw.get("started_at") or raw.get("run_at"))
+                if ats is not None and (latest_applied_ts is None or ats > latest_applied_ts):
+                    latest_applied_ts = ats
+            continue
+        if did.startswith("rec-"):
+            if st == "NEEDS_OWNER" and _is_in_flight_failure(raw):
+                return True
+            if st in ("NEEDS_OWNER", "QUEUED", "RUNNING") and _is_overdue_deadline(raw, ref_now):
+                return True
+            if st in _UNRESOLVED_HARD_STATES and _is_deadline_red(raw):
+                return True
+            parts = did.rsplit("-", 1)
+            if len(parts) == 2 and parts[0].startswith("rec-"):
+                parent_id = parts[0][4:]
+                rts = _parse_iso_utc(raw.get("updated_at") or raw.get("started_at") or raw.get("run_at"))
+                if st == "GREEN":
+                    prev_g = green_rec_parents.get(parent_id)
+                    if parent_id not in green_rec_parents or (rts is not None and (prev_g is None or rts > prev_g)):
+                        green_rec_parents[parent_id] = rts
+                elif st in _UNRESOLVED_HARD_STATES:
+                    if rts is None or rts >= cutoff:
+                        prev_r = red_rec_parents.get(parent_id)
+                        if prev_r is None or (rts is not None and rts > prev_r):
+                            red_rec_parents[parent_id] = rts if rts is not None else ref_now
+
+    runs_by_key: dict[str, list[tuple[datetime, datetime | None, str, dict[str, Any], datetime | None]]] = {}
+    periodic_keys: set[str] = set()
+
+    for raw in queue_docs:
+        if not isinstance(raw, dict):
+            continue
+        did = str(raw.get("id") or raw.get("idempotency_key") or "").strip()
+        if not did:
+            continue
+        doc_scope = str(raw.get("scope") or "").strip().lower()
+        if doc_scope != norm_low:
+            continue
+        if did.startswith(META_JOB_PREFIXES) or str(raw.get("type") or "").strip() in META_JOB_TYPES:
+            continue
+        st = str(raw.get("status") or "").strip().upper()
+        if not st or st in ("ARCHIVED", "DONE"):
+            continue
+        run_ts = _parse_iso_utc(raw.get("started_at") or raw.get("run_at") or raw.get("updated_at") or raw.get("created_at"))
+        # Unconditional blockers (Principle 3 & 7): never shadowed by newer sibling runs or aged out by window_h.
+        if st == "NEEDS_OWNER" and _is_in_flight_failure(raw):
+            return True
+        if st in ("NEEDS_OWNER", "QUEUED", "RUNNING") and _is_overdue_deadline(raw, ref_now):
+            return True
+        if st in _UNRESOLVED_HARD_STATES and _is_deadline_red(raw) and not _is_recovered_by_green_rec(did, run_ts, green_rec_parents):
+            return True
+        jk = str(raw.get("job_key") or did).strip() or did
+        if did.startswith(("per-", "recheck-")) or jk.endswith("-slo"):
+            periodic_keys.add(jk)
+        upd_ts = _parse_iso_utc(raw.get("updated_at"))
+        recency_ts = max(t for t in (run_ts, upd_ts) if t is not None) if (run_ts or upd_ts) else None
+        runs_by_key.setdefault(jk, []).append((run_ts if run_ts is not None else epoch0, run_ts, did, raw, recency_ts))
+
+    if not runs_by_key:
+        return True
+
+    saw_any_active_group = False
+    saw_resolved_evidence = False
+
+    for jk, raw_runs in runs_by_key.items():
+        group_is_periodic = jk in periodic_keys
+        filtered_runs = []
+        for sort_ts, run_ts_raw, did, doc, recency_ts in raw_runs:
+            st = str(doc.get("status") or "").strip().upper()
+            if not group_is_periodic and st not in _NON_PERIODIC_OUTCOME_STATES:
+                continue
+            keep_for_red_rec = did in red_rec_parents and not _is_recovered_by_green_rec(did, run_ts_raw, green_rec_parents)
+            if (
+                not group_is_periodic
+                and not keep_for_red_rec
+                and recency_ts is not None
+                and recency_ts < cutoff
+            ):
+                continue
+            filtered_runs.append((sort_ts, run_ts_raw, did, doc, recency_ts))
+        if not filtered_runs:
+            continue
+        saw_any_active_group = True
+        filtered_runs.sort(key=lambda item: (item[0], item[2]))
+        _, latest_ts_raw, latest_id, latest_doc, _ = filtered_runs[-1]
+        latest_st = str(latest_doc.get("status") or "").strip().upper()
+
+        if group_is_periodic:
+            if latest_st not in ("GREEN", "ACKNOWLEDGED"):
+                return True
+            saw_resolved_evidence = True
+        elif latest_st in _UNRESOLVED_HARD_STATES:
+            if _is_recovered_by_green_rec(latest_id, latest_ts_raw, green_rec_parents):
+                saw_resolved_evidence = True
+                continue
+            return True
+        elif latest_st == "NEEDS_OWNER":
+            # Routine 1-click card must never hide a preceding recent unrecovered RED on the same job_key (Principle 3).
+            for _, prev_ts_raw, prev_id, prev_doc, _ in reversed(filtered_runs[:-1]):
+                prev_st = str(prev_doc.get("status") or "").strip().upper()
+                if prev_st == "NEEDS_OWNER":
+                    continue
+                if prev_st in _UNRESOLVED_HARD_STATES and not _is_recovered_by_green_rec(prev_id, prev_ts_raw, green_rec_parents):
+                    return True
+                break
+            continue
+        elif latest_st in ("GREEN", "ACKNOWLEDGED"):
+            saw_resolved_evidence = True
+
+        # Align with octo-goal-autofix chronic_flapping (>=3/5 post-fix/post-ack hard failures within window_h):
+        # only reset pre-fix flapping once a real post-fix GREEN run has actually executed (Principle 4).
+        if latest_st == "GREEN":
+            apply_fix_cutoff = (
+                latest_applied_ts is not None
+                and latest_ts_raw is not None
+                and latest_ts_raw > latest_applied_ts
+            )
+            post_fix = [
+                item for item in filtered_runs
+                if str(item[3].get("status") or "").strip().upper() in _NON_PERIODIC_OUTCOME_STATES
+                and (item[4] is None or item[4] >= cutoff)
+                and (not apply_fix_cutoff or item[1] is None or item[1] > latest_applied_ts)
+            ]
+            last_ack_idx = -1
+            for idx, (_, _, _, d, _) in enumerate(post_fix):
+                if str(d.get("status") or "").strip().upper() in ("ACKNOWLEDGED", "NEEDS_OWNER"):
+                    last_ack_idx = idx
+            if last_ack_idx >= 0:
+                post_fix = post_fix[last_ack_idx + 1:]
+            recent = post_fix[-FLAP_WINDOW_RUNS:]
+            flap_reds = [
+                d for _, rts, did, d, _ in recent
+                if str(d.get("status") or "").strip().upper() in _UNRESOLVED_HARD_STATES
+                and not _is_recovered_by_green_rec(did, rts, green_rec_parents)
+            ]
+            if len(flap_reds) >= FLAP_MIN_REDS:
+                return True
+
+    if not saw_any_active_group:
+        return True
+    return not saw_resolved_evidence
 
 
 def post_chat_escalation(
