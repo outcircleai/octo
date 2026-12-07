@@ -10,6 +10,8 @@ Usage:
   octo-chrome-ctl snapshot [tab_id]
   octo-chrome-ctl click <octo_id> [tab_id]
   octo-chrome-ctl fill <octo_id> "<text>" [tab_id]
+  octo-chrome-ctl native-fill <octo_id> "<text>" [--tab <id>]
+  octo-chrome-ctl upload-file <path> [css_selector] [--tab <id>] [--vm-only]
   octo-chrome-ctl scroll <dy> [tab_id]
   octo-chrome-ctl stop
 """
@@ -19,6 +21,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 import urllib.error
@@ -92,10 +95,11 @@ def _send_and_wait(db: firestore.Client, sid: str, cmd: dict, timeout_s: float =
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Control Octo VM Chrome (24/7) or paired laptop Chrome tab")
-    ap.add_argument("cmd", choices=("status", "tabs", "open", "switch", "close", "snapshot", "click", "native-click", "native-click-text", "fill", "native-fill", "press", "scroll", "stop"))
+    ap.add_argument("cmd", choices=("status", "tabs", "open", "switch", "close", "snapshot", "click", "native-click", "native-click-text", "fill", "native-fill", "upload-file", "press", "scroll", "stop"))
     ap.add_argument("arg1", nargs="?", default="")
     ap.add_argument("arg2", nargs="?", default="")
     ap.add_argument("--tab", default="")
+    ap.add_argument("--vm-only", action="store_true", help="Fail closed if local 24/7 VM Chrome bridge is unavailable (never fall back to laptop Chrome)")
     args = ap.parse_args()
 
     payload: dict = {"type": args.cmd}
@@ -113,6 +117,33 @@ def main() -> int:
     elif args.cmd in ("fill", "native-fill"):
         payload["id"] = args.arg1
         payload["value"] = args.arg2
+    elif args.cmd == "upload-file":
+        if not str(args.arg1 or "").strip():
+            print(json.dumps({"ok": False, "error": "Dateipfad erforderlich"}, ensure_ascii=False))
+            return 1
+        raw_p = pathlib.Path(args.arg1).expanduser()
+        try:
+            resolved = raw_p.resolve(strict=True)
+        except (OSError, RuntimeError):
+            print(json.dumps({"ok": False, "error": f"Datei nicht gefunden: {args.arg1}"}, ensure_ascii=False))
+            return 1
+        if not resolved.is_file():
+            print(json.dumps({"ok": False, "error": f"Kein regulärer Dateipfad: {resolved}"}, ensure_ascii=False))
+            return 1
+        sensitive_parts = {
+            ".ssh", ".config", ".gnupg", ".aws", ".kube", ".docker",
+            "etc", "proc", "sys", "secrets", "vm-extension", "vm-chrome-profile",
+        }
+        if any(p.lower() in sensitive_parts for p in resolved.parts) or re.search(
+            r"(^\.env|^\.netrc$|vm_config\.json$|id_rsa|id_ed25519|token|secret|credentials|\.pem$|\.key$|\.p12$|\.pfx$)",
+            resolved.name,
+            re.IGNORECASE,
+        ):
+            print(json.dumps({"ok": False, "error": "Sicherheits-Stopp: Sensibler Dateipfad für Upload gesperrt"}, ensure_ascii=False))
+            return 1
+        payload["path"] = str(resolved)
+        if args.arg2:
+            payload["selector"] = args.arg2
     elif args.cmd == "press":
         payload["key"] = args.arg1 or "Enter"
         if args.arg2:
@@ -127,6 +158,11 @@ def main() -> int:
             vm_res = {"mode": "vm-chrome-24x7", **vm_res}
         print(json.dumps(vm_res, ensure_ascii=False, indent=2))
         return 0 if vm_res.get("ok") else 1
+
+    if args.vm_only or args.cmd == "upload-file":
+        reason = "VM-Chrome-Bridge nicht verbunden (--vm-only)" if args.vm_only else "VM-Chrome-Bridge nicht verbunden (upload-file unterstützt nur lokale VM-Chrome)"
+        print(json.dumps({"ok": False, "error": reason}, ensure_ascii=False))
+        return 1
 
     # 2) Fallback: paired laptop Chrome tab (Firestore ext_sessions)
     from google.cloud import firestore

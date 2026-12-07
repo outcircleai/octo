@@ -21,7 +21,7 @@ This installs and enables:
 - `octo-chrome-ctl status` / `octo-chrome-ctl tabs`
 - `octo-chrome-ctl open https://example.com`
 - `octo-chrome-ctl snapshot [--tab <id>]`
-- `octo-chrome-ctl click <o_id> | fill <o_id> "<text>" | press Enter [<o_id>] | native-click <o_id> | native-click-text "<label>"`
+- `octo-chrome-ctl click <o_id> | fill <o_id> "<text>" | native-fill <o_id> "<text>" | upload-file <path> [selector] | press Enter [<o_id>] | native-click <o_id> | native-click-text "<label>"` (pass `--vm-only` to fail closed without laptop fallback)
 - `octo-chrome-run "<goal>" [--url https://...] [--tab <id>]` (runs with fail-closed `stopps/*` check & strict no-tools planner)
 
 ### Hard Security Guarantees

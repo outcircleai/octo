@@ -35,7 +35,7 @@ function isHostAllowed(urlStr) {
 }
 
 function domSnapshotFn() {
-  const SEL = "a, button, input, textarea, select, [role='button'], [role='menuitem'], [role='textbox'], [contenteditable='true']";
+  const SEL = "a, button, input, textarea, select, [role='button'], [role='menuitem'], [role='textbox'], [contenteditable]:not([contenteditable='false'])";
   function collectDeep(root, out) {
     for (const el of root.querySelectorAll(SEL)) out.push(el);
     for (const el of root.querySelectorAll("*")) {
@@ -64,6 +64,7 @@ function domSnapshotFn() {
       id: oid,
       tag,
       type: type || undefined,
+      editable: el.isContentEditable || undefined,
       label,
       val: isPwd ? "[PROTECTED]" : (tag === "input" || tag === "textarea" || tag === "select" ? String(el.value || "").slice(0, 40) : undefined),
     });
@@ -356,6 +357,9 @@ function fillValuesMatch(actual, expected, prevVal) {
   const a = String(actual ?? "");
   const e = String(expected ?? "");
   if (a === e || a.trim() === e.trim()) return true;
+  const normA = a.replace(/\s+/g, " ").trim();
+  const normE = e.replace(/\s+/g, " ").trim();
+  if (normA && normA === normE) return true;
   const expDigits = e.replace(/\D+/g, "");
   const actDigits = a.replace(/\D+/g, "");
   if (expDigits.length >= 4 && actDigits.length >= expDigits.length && actDigits.endsWith(expDigits)) {
@@ -431,6 +435,47 @@ async function nativeFillTab(tabId, id, rawVal, prevVal) {
   };
 }
 
+const SENSITIVE_DIR_RX = /(^|\/)(\.ssh|\.config|\.gnupg|\.aws|\.kube|\.docker|etc|proc|sys|secrets|vm-extension|vm-chrome-profile)(\/|$)/i;
+const SENSITIVE_FILE_RX = /(^\.env|^\.netrc$|vm_config\.json$|id_rsa|id_ed25519|token|secret|credentials|\.pem$|\.key$|\.p12$|\.pfx$)/i;
+
+async function uploadFileTab(tabId, filePath, selector) {
+  const pathStr = String(filePath || "").trim();
+  if (!pathStr || !pathStr.startsWith("/") || pathStr.split("/").includes("..")) {
+    return { ok: false, error: "Absoluter Dateipfad ohne '..' erforderlich" };
+  }
+  const baseName = pathStr.split("/").pop() || "";
+  if (SENSITIVE_DIR_RX.test(pathStr) || SENSITIVE_FILE_RX.test(baseName)) {
+    return { ok: false, error: "Sicherheits-Stopp: Sensibler Dateipfad für Upload gesperrt" };
+  }
+  const sel = String(selector || 'input[type="file"]').trim() || 'input[type="file"]';
+  const dbg = { tabId };
+  let attached = false;
+  try {
+    await chrome.debugger.attach(dbg, "1.3");
+    attached = true;
+    await chrome.debugger.sendCommand(dbg, "DOM.enable");
+    const doc = await chrome.debugger.sendCommand(dbg, "DOM.getDocument", { depth: -1, pierce: true });
+    const q = await chrome.debugger.sendCommand(dbg, "DOM.querySelector", {
+      nodeId: doc.root.nodeId,
+      selector: sel,
+    });
+    if (!q || !q.nodeId) {
+      return { ok: false, error: `Kein Datei-Input gefunden (${sel})` };
+    }
+    await chrome.debugger.sendCommand(dbg, "DOM.setFileInputFiles", {
+      nodeId: q.nodeId,
+      files: [pathStr],
+    });
+  } finally {
+    if (attached) {
+      try { await chrome.debugger.detach(dbg); } catch (_) {}
+    }
+  }
+  await new Promise((r) => setTimeout(r, 800));
+  const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId }, func: domSnapshotFn });
+  return { ok: true, tab_id: tabId, uploaded: pathStr, snapshot: snap };
+}
+
 async function resolveTab(tabId) {
   if (tabId) {
     try { return await chrome.tabs.get(Number(tabId)); } catch (_) {}
@@ -469,8 +514,25 @@ async function handleCmd(cmd) {
   if (t === "close") {
     const tab = await resolveTab(cmd.tab_id);
     if (!tab) return { ok: false, error: "Tab nicht gefunden" };
-    await chrome.tabs.remove(tab.id);
-    return { ok: true, closed: tab.id };
+    // Never deadlock pollLoop if the tab triggers a native beforeunload dialog
+    let closeTimer;
+    const outcome = await Promise.race([
+      chrome.tabs.remove(tab.id).then(
+        () => ({ status: "closed" }),
+        (err) => ({ status: "error", error: String((err && err.message) || err) }),
+      ),
+      new Promise((r) => {
+        closeTimer = setTimeout(() => r({ status: "timeout" }), 3000);
+      }),
+    ]);
+    clearTimeout(closeTimer);
+    if (outcome.status === "closed") {
+      return { ok: true, closed: tab.id };
+    }
+    if (outcome.status === "timeout") {
+      return { ok: false, error: `Tab ${tab.id} konnte nicht innerhalb 3s geschlossen werden (Dialog offen?)` };
+    }
+    return { ok: false, error: `Tab ${tab.id} schließen fehlgeschlagen: ${outcome.error}` };
   }
 
   const tab = await resolveTab(cmd.tab_id);
@@ -491,6 +553,9 @@ async function handleCmd(cmd) {
   }
   if (t === "native-fill") {
     return await nativeFillTab(tab.id, cmd.id, cmd.value);
+  }
+  if (t === "upload-file") {
+    return await uploadFileTab(tab.id, cmd.path || cmd.file, cmd.selector);
   }
 
   const knownDom = new Set(["batch", "click", "fill", "press", "scroll"]);
@@ -558,7 +623,16 @@ async function pollLoop() {
         if (d && Array.isArray(d.allowlist)) CFG.allowlist = d.allowlist;
         if (d && d.cmd) {
           let res;
-          try { res = await handleCmd(d.cmd); } catch (e) { res = { ok: false, error: String(e && e.message || e) }; }
+          let cmdTimer;
+          try {
+            res = await Promise.race([
+              handleCmd(d.cmd),
+              new Promise((r) => {
+                cmdTimer = setTimeout(() => r({ ok: false, error: "VM-Chrome Befehl Timeout (18s)" }), 18000);
+              }),
+            ]);
+          } catch (e) { res = { ok: false, error: String(e && e.message || e) }; }
+          finally { clearTimeout(cmdTimer); }
           await fetch(`${CFG.bridgeUrl}/result`, {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-Octo-VM-Token": CFG.token },
