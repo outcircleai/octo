@@ -67,6 +67,7 @@ Battle-tested methodology for autonomous yet auditable engineering projects — 
 5. **3-Stage Convergence (ASME V&V 20):** Run Coarse → Medium → Fine and log `ΔT_max` / `Δσ_p99`.
 6. **Blind-Review (Pattern #12):** Run read-only review against ground truth. If physics hits a real spec wall, pause for an explicit `HUMAN_DECISION` ECR (`scripts/flight_recorder.py human-decision ...`).
 7. **Publish / Showcase:** Once `>= 85/100` & `0 P0`, optionally pair with the `3d-webgl-showcase` skill to build a `< 1 MB` interactive 3D HTML infographic.
+   - **Mandatory Social/Review Video Standard (No Silent Preview Stubs):** Never hand a short silent website hover-loop (e.g., 20s muted preview) to the review board or social posts. Always render a **punchy ~60–90 s H.264/AAC MP4** (`yuv420p`, `+faststart`) directly from the live 3D showcase showing **all core 3D models/failure states** plus the **complete synchronized TTS narration + SFX/score** (dropping bloated marketing outros when a tighter cut tells the full story).
 
 ## Bundled References & Scripts
 
