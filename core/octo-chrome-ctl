@@ -2,17 +2,20 @@
 """Octo Core CLI — Drive either the 24/7 VM Chrome Manager (localhost ~20ms) or a paired laptop tab.
 
 Usage:
-  octo-chrome-ctl status
-  octo-chrome-ctl tabs
-  octo-chrome-ctl open <https://url>
-  octo-chrome-ctl switch <tab_id>
-  octo-chrome-ctl close <tab_id>
-  octo-chrome-ctl snapshot [tab_id]
-  octo-chrome-ctl click <octo_id> [tab_id]
-  octo-chrome-ctl fill <octo_id> "<text>" [tab_id]
-  octo-chrome-ctl native-fill <octo_id> "<text>" [--tab <id>]
+  octo-chrome-ctl status [--vm-only]
+  octo-chrome-ctl tabs [--vm-only]
+  octo-chrome-ctl open <https://url> [--background] [--vm-only]
+  octo-chrome-ctl switch <tab_id> [--vm-only]
+  octo-chrome-ctl close <tab_id> [--vm-only]
+  octo-chrome-ctl snapshot [--tab <id>] [--readonly] [--vm-only]
+  octo-chrome-ctl click <octo_id> [--tab <id>] [--allow-approved-action] [--vm-only]
+  octo-chrome-ctl native-click <octo_id> [--tab <id>] [--allow-approved-action] [--vm-only]
+  octo-chrome-ctl native-click-text "<text>" [--tab <id>] [--allow-approved-action] [--vm-only]
+  octo-chrome-ctl fill <octo_id> "<text>" [--tab <id>] [--vm-only]
+  octo-chrome-ctl native-fill <octo_id> "<text>" [--tab <id>] [--vm-only]
   octo-chrome-ctl upload-file <path> [css_selector] [--tab <id>] [--vm-only]
-  octo-chrome-ctl scroll <dy> [tab_id]
+  octo-chrome-ctl press <key> [octo_id] [--tab <id>] [--allow-approved-action] [--vm-only]
+  octo-chrome-ctl scroll <dy> [--tab <id>] [--vm-only]
   octo-chrome-ctl stop
 """
 from __future__ import annotations
@@ -32,23 +35,41 @@ CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expa
 VM_BRIDGE_URL = f"http://127.0.0.1:{os.environ.get('OCTO_VM_CHROME_PORT', '8792')}"
 VM_TOKEN_FILE = CFG_DIR / "vm-chrome.token"
 
+_SENSITIVE_DIR_PARTS = {
+    ".ssh", ".config", ".gnupg", ".aws", ".kube", ".docker", ".git",
+    "etc", "proc", "sys", "secrets", "vm-extension", "vm-chrome-profile", "browser-profiles",
+}
+_SENSITIVE_FILE_RE = re.compile(
+    r"(^\.env|^\.netrc$|^\.npmrc$|^\.bash_history$|vm_config\.json$|id_rsa|id_ed25519|token|secret|credentials|\.pem$|\.key$|\.p12$|\.pfx$)",
+    re.IGNORECASE,
+)
+
 
 def _vm_exec(payload: dict) -> dict | None:
+    """POST directly to VM bridge /exec so the bridge's 5s extension reconnect grace window works."""
     if not VM_TOKEN_FILE.is_file():
         return None
     tok = VM_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    req = urllib.request.Request(
+        f"{VM_BRIDGE_URL}/exec",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Octo-VM-Token": tok},
+        method="POST",
+    )
     try:
-        h = json.loads(urllib.request.urlopen(f"{VM_BRIDGE_URL}/health", timeout=1.5).read().decode())
-        if not h.get("extension_connected"):
-            return None
-        req = urllib.request.Request(
-            f"{VM_BRIDGE_URL}/exec",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-Octo-VM-Token": tok},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=22) as r:
+        with urllib.request.urlopen(req, timeout=27) as r:
             return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        # 503 means extension offline after grace window -> return None so caller fails closed or falls back
+        if exc.code == 503:
+            return None
+        try:
+            err_body = json.loads(exc.read().decode("utf-8"))
+            if isinstance(err_body, dict):
+                return err_body
+        except Exception:
+            pass
+        return {"ok": False, "error": f"VM-Chrome Bridge HTTP {exc.code}"}
     except Exception:
         return None
 
@@ -65,7 +86,7 @@ def _load_project() -> str:
     return os.environ.get("OCTO_PROJECT", "").strip()
 
 
-def _get_active_session(db: firestore.Client):
+def _get_active_session(db):
     docs = list(db.collection("ext_sessions").limit(10).stream())
     active = [s for s in docs if (s.to_dict() or {}).get("status") == "active"]
     if not active:
@@ -74,7 +95,7 @@ def _get_active_session(db: firestore.Client):
     return active[0].id, active[0].to_dict() or {}
 
 
-def _send_and_wait(db: firestore.Client, sid: str, cmd: dict, timeout_s: float = 20.0) -> dict:
+def _send_and_wait(db, sid: str, cmd: dict, timeout_s: float = 20.0) -> dict:
     cid = "cmd-" + uuid.uuid4().hex[:10]
     cmd["cmd_id"] = cid
     cmd["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S.%fZ", time.gmtime())
@@ -100,6 +121,9 @@ def main() -> int:
     ap.add_argument("arg2", nargs="?", default="")
     ap.add_argument("--tab", default="")
     ap.add_argument("--vm-only", action="store_true", help="Fail closed if local 24/7 VM Chrome bridge is unavailable (never fall back to laptop Chrome)")
+    ap.add_argument("--background", action="store_true", help="For `open`: open tab without stealing window focus (active=false)")
+    ap.add_argument("--readonly", action="store_true", help="For `snapshot`: read-only DOM inspection without mutating data-octo-id attributes")
+    ap.add_argument("--allow-approved-action", action="store_true", help="Explicitly unlock Tier-2 owner-approved publish/approve clicks (never unlocks Tier-1 delete/pay)")
     args = ap.parse_args()
 
     payload: dict = {"type": args.cmd}
@@ -107,13 +131,34 @@ def main() -> int:
         payload["tab_id"] = args.tab
     if args.cmd == "open":
         payload["url"] = args.arg1
+        if args.background:
+            payload["background"] = True
     elif args.cmd in ("switch", "close"):
         if args.arg1:
             payload["tab_id"] = args.arg1
+    elif args.cmd == "snapshot":
+        if args.arg1 and not args.tab:
+            if args.arg1.isdigit():
+                payload["tab_id"] = args.arg1
+            else:
+                print(json.dumps({"ok": False, "error": f"Ungültige Tab-ID für snapshot: {args.arg1} (nutze --tab <id>)"}, ensure_ascii=False))
+                return 1
+        if args.readonly:
+            payload["readonly"] = True
     elif args.cmd in ("click", "native-click"):
         payload["id"] = args.arg1
+        if args.arg2 and not args.tab:
+            if args.arg2.isdigit():
+                payload["tab_id"] = args.arg2
+            else:
+                print(json.dumps({"ok": False, "error": f"Ungültige Tab-ID: {args.arg2} (nutze --tab <id>)"}, ensure_ascii=False))
+                return 1
+        if args.allow_approved_action:
+            payload["allow_approved_action"] = True
     elif args.cmd == "native-click-text":
         payload["text"] = args.arg1
+        if args.allow_approved_action:
+            payload["allow_approved_action"] = True
     elif args.cmd in ("fill", "native-fill"):
         payload["id"] = args.arg1
         payload["value"] = args.arg2
@@ -130,15 +175,7 @@ def main() -> int:
         if not resolved.is_file():
             print(json.dumps({"ok": False, "error": f"Kein regulärer Dateipfad: {resolved}"}, ensure_ascii=False))
             return 1
-        sensitive_parts = {
-            ".ssh", ".config", ".gnupg", ".aws", ".kube", ".docker",
-            "etc", "proc", "sys", "secrets", "vm-extension", "vm-chrome-profile",
-        }
-        if any(p.lower() in sensitive_parts for p in resolved.parts) or re.search(
-            r"(^\.env|^\.netrc$|vm_config\.json$|id_rsa|id_ed25519|token|secret|credentials|\.pem$|\.key$|\.p12$|\.pfx$)",
-            resolved.name,
-            re.IGNORECASE,
-        ):
+        if any(p.lower() in _SENSITIVE_DIR_PARTS for p in resolved.parts) or _SENSITIVE_FILE_RE.search(resolved.name):
             print(json.dumps({"ok": False, "error": "Sicherheits-Stopp: Sensibler Dateipfad für Upload gesperrt"}, ensure_ascii=False))
             return 1
         payload["path"] = str(resolved)
@@ -148,16 +185,25 @@ def main() -> int:
         payload["key"] = args.arg1 or "Enter"
         if args.arg2:
             payload["id"] = args.arg2
+        if args.allow_approved_action:
+            payload["allow_approved_action"] = True
     elif args.cmd == "scroll":
         payload["dy"] = int(args.arg1 or "450")
+        if args.arg2 and not args.tab and args.arg2.isdigit():
+            payload["tab_id"] = args.arg2
+    elif args.cmd == "stop":
+        if args.vm_only:
+            print(json.dumps({"ok": False, "error": "Befehl `stop` gilt nur für gekoppelte Laptop-Sessions, nicht für 24/7 VM-Chrome"}, ensure_ascii=False))
+            return 1
 
-    # 1) Prefer 24/7 local VM Chrome Manager (~20ms, multi-tab)
-    vm_res = _vm_exec({"type": "tabs"} if args.cmd == "status" else payload)
-    if vm_res is not None:
-        if args.cmd == "status":
-            vm_res = {"mode": "vm-chrome-24x7", **vm_res}
-        print(json.dumps(vm_res, ensure_ascii=False, indent=2))
-        return 0 if vm_res.get("ok") else 1
+    # 1) Prefer 24/7 local VM Chrome Manager (~20ms, multi-tab) except for laptop-session `stop`
+    if args.cmd != "stop":
+        vm_res = _vm_exec({"type": "tabs"} if args.cmd == "status" else payload)
+        if vm_res is not None:
+            if args.cmd == "status":
+                vm_res = {"mode": "vm-chrome-24x7", **vm_res}
+            print(json.dumps(vm_res, ensure_ascii=False, indent=2))
+            return 0 if vm_res.get("ok") else 1
 
     if args.vm_only or args.cmd == "upload-file":
         reason = "VM-Chrome-Bridge nicht verbunden (--vm-only)" if args.vm_only else "VM-Chrome-Bridge nicht verbunden (upload-file unterstützt nur lokale VM-Chrome)"

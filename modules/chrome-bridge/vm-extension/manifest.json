@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Octo VM Chrome Manager",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "24/7 multi-tab local VM bridge for Octo (strict domain allowlist, zero password access, localhost-only).",
   "permissions": [
     "tabs",

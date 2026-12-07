@@ -49,7 +49,7 @@ def _check_emergency_stop() -> tuple[bool, str]:
     """Fail-closed NOT-AUS check against Firestore stopps/* via octo-store."""
     cfg_p = pathlib.Path(os.environ.get("OCTO_CONFIG", str(CFG_DIR / "config.json"))).expanduser()
     if not STORE_BIN.is_file() or not cfg_p.exists():
-        return False, ""
+        return True, "Fail-closed NOT-AUS: octo-store oder config.json fehlt"
     env = dict(os.environ, OCTO_CONFIG=str(cfg_p))
     try:
         r = subprocess.run([str(STORE_BIN), "list", "stopps"], env=env, capture_output=True, text=True, timeout=12, check=False)
@@ -72,18 +72,25 @@ def _vm_exec(payload: dict) -> dict | None:
     if not VM_TOKEN_FILE.is_file():
         return None
     tok = VM_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    req = urllib.request.Request(
+        f"{VM_BRIDGE_URL}/exec",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Octo-VM-Token": tok},
+        method="POST",
+    )
     try:
-        h = json.loads(urllib.request.urlopen(f"{VM_BRIDGE_URL}/health", timeout=1.5).read().decode())
-        if not h.get("extension_connected"):
-            return None
-        req = urllib.request.Request(
-            f"{VM_BRIDGE_URL}/exec",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-Octo-VM-Token": tok},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=22) as r:
+        with urllib.request.urlopen(req, timeout=27) as r:
             return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 503:
+            return None
+        try:
+            err_body = json.loads(exc.read().decode("utf-8"))
+            if isinstance(err_body, dict):
+                return err_body
+        except Exception:
+            pass
+        return {"ok": False, "error": f"VM-Chrome Bridge HTTP {exc.code}"}
     except Exception:
         return None
 
@@ -187,7 +194,7 @@ def main() -> int:
     # 1) Prefer 24/7 local VM Chrome Bridge (localhost:8792, zero Firestore dependency)
     tab_id = str(args.tab or "").strip()
     vm_probe = _vm_exec({"type": "tabs"})
-    use_vm = vm_probe is not None
+    use_vm = bool(vm_probe and vm_probe.get("ok"))
 
     db = None
     sid = ""
@@ -231,7 +238,12 @@ def main() -> int:
         if plan.get("done") or not plan.get("actions"):
             print("DONE:", plan.get("summary", ""))
             return 0
-        res = _exec({"type": "batch", "actions": plan["actions"]})
+        safe_actions = [
+            {k: v for k, v in a.items() if k != "allow_approved_action"}
+            for a in plan["actions"]
+            if isinstance(a, dict)
+        ]
+        res = _exec({"type": "batch", "actions": safe_actions})
         history.append(f"{plan.get('summary','')} -> ok={res.get('ok')}")
         if not res.get("ok"):
             print("STOPPED:", res.get("error", "Fehler"), file=sys.stderr)

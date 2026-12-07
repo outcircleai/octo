@@ -1,11 +1,15 @@
 // Octo VM Chrome Manager — 24/7 Multi-Tab Service Worker (localhost-only bridge)
 // Talks strictly to 127.0.0.1:8792 using the local token baked into vm_config.json (chmod 600).
-// Enforces domain allowlist, blocks password fields, and blocks irreversible destructive clicks.
+// Enforces domain allowlist, blocks password/OTP/card fields, and blocks destructive/unapproved actions.
 
+const EXT_VERSION = "2.0.0";
 let CFG = { bridgeUrl: "http://127.0.0.1:8792", token: "", allowlist: [] };
 let polling = false;
+let cmdInFlight = false;
+let activeDebuggerTabId = null;
 let lastPollBeat = 0;
 let pollGen = 0;
+const MANAGED_TABS = new Set();
 
 async function fetchWithTimeout(url, opts, timeoutMs) {
   const ac = new AbortController();
@@ -17,7 +21,11 @@ async function fetchWithTimeout(url, opts, timeoutMs) {
   }
 }
 
-const HARD_BOUNDARY_RX = /(?<![\p{L}\p{N}])(delete|löschen|entfernen|remove|pay|bezahlen|kaufen|purchase|überweisen|transfer|send money|geld senden|senden|abschicken|absenden|bestellen|order|veröffentlichen|publish|kündigen|submit)(?![\p{L}\p{N}])/iu;
+// Tier 1: Unconditional hard stop (NEVER overridable via any flag)
+const NEVER_ALLOW_RX = /(?<![\p{L}\p{N}])(delete|löschen|entfernen|remove|deactivate|deaktivieren|revoke|widerrufen|kündigen|cancel\s+subscription|close\s+account|konto\s+schließen|pay|bezahlen|kaufen|buy|purchase|überweisen|transfer|send\s+money|geld\s+senden|bestellen|order|checkout|subscribe|abonnieren|authorize|autorisieren|allow\s+access|grant\s+access)(?![\p{L}\p{N}])/iu;
+
+// Default hard boundary (Tier 1 + Tier 2): blocks all destructive, payment, auth, and external send/publish/approve clicks
+const HARD_BOUNDARY_RX = /(?<![\p{L}\p{N}])(delete|löschen|entfernen|remove|deactivate|deaktivieren|revoke|widerrufen|kündigen|cancel\s+subscription|close\s+account|konto\s+schließen|pay|bezahlen|kaufen|buy|purchase|überweisen|transfer|send\s+money|geld\s+senden|bestellen|order|checkout|subscribe|abonnieren|authorize|autorisieren|allow\s+access|grant\s+access|send|senden|abschicken|absenden|post|post\s+now|veröffentlichen|publish|comment|kommentieren|reply|antworten|submit|confirm|bestätigen|approve|genehmigen|connect|invite|einladen)(?![\p{L}\p{N}])/iu;
 
 async function loadConfig() {
   try {
@@ -46,7 +54,37 @@ function isHostAllowed(urlStr) {
   }
 }
 
-function domSnapshotFn() {
+async function ensureTabAllowed(tabId) {
+  let fresh;
+  try {
+    fresh = await chrome.tabs.get(Number(tabId));
+  } catch (_) {
+    return { ok: false, error: `Tab nicht mehr vorhanden (${tabId})` };
+  }
+  if (!fresh || !fresh.url || !isHostAllowed(fresh.url)) {
+    return { ok: false, error: `Aktiver Tab nicht auf Allowlist (${(fresh && fresh.url) || ""})` };
+  }
+  return { ok: true, tab: fresh };
+}
+
+function domSnapshotFn(readonly) {
+  const isReadonly = Boolean(readonly);
+  function isSensitiveField(el) {
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+    const meta = [
+      el.getAttribute("name"),
+      el.getAttribute("id"),
+      el.getAttribute("aria-label"),
+      el.getAttribute("placeholder"),
+    ].filter(Boolean).join(" ").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
+    return (
+      type === "password" ||
+      /(?:cc-|password|one-time-code|current-password|new-password)/i.test(ac) ||
+      /(?:password|passwd|passcode|otp|totp|2fa|mfa|cvv|cvc|cardnumber|card.?num|security.?code|verification.?code)/i.test(meta) ||
+      /(?:^|[^a-z])pin(?:[^a-z]|$)/i.test(meta)
+    );
+  }
   const SEL = "a, button, input, textarea, select, [role='button'], [role='menuitem'], [role='textbox'], [contenteditable]:not([contenteditable='false'])";
   function collectDeep(root, out) {
     for (const el of root.querySelectorAll(SEL)) out.push(el);
@@ -65,12 +103,14 @@ function domSnapshotFn() {
     if (rect.bottom < 0 || rect.top > window.innerHeight + 600) continue;
     idx += 1;
     const oid = "o" + idx;
-    el.setAttribute("data-octo-id", oid);
+    if (!isReadonly) {
+      el.setAttribute("data-octo-id", oid);
+    }
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute("type") || "").toLowerCase();
-    const isPwd = type === "password" || /cc-|password/i.test(el.getAttribute("autocomplete") || "");
+    const isPwd = isSensitiveField(el);
     const label = (
-      el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("name") || ""
+      el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || ""
     ).replace(/\s+/g, " ").trim().slice(0, 70);
     items.push({
       id: oid,
@@ -85,13 +125,85 @@ function domSnapshotFn() {
     .map((h) => (h.innerText || "").replace(/\s+/g, " ").trim())
     .filter(Boolean)
     .slice(0, 12);
-  const textRoot = document.querySelector(".msg-s-message-list-content") || document.querySelector("main") || document.body;
+  const textRoot = document.querySelector("main") || document.body;
   const text = (textRoot ? textRoot.innerText || "" : "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 6000);
   return { url: location.href, host: location.hostname, title: document.title, headings, elements: items, text };
 }
 
-function domActionFn(actions, hardRxSource) {
+function domActionFn(actions, hardRxSource, neverRxSource, allowApproved) {
   const hardRx = new RegExp(hardRxSource, "iu");
+  const neverRx = new RegExp(neverRxSource, "iu");
+  const approved = Boolean(allowApproved);
+
+  function isSensitiveField(el) {
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+    const meta = [
+      el.getAttribute("name"),
+      el.getAttribute("id"),
+      el.getAttribute("aria-label"),
+      el.getAttribute("placeholder"),
+    ].filter(Boolean).join(" ").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
+    return (
+      type === "password" ||
+      /(?:cc-|password|one-time-code|current-password|new-password)/i.test(ac) ||
+      /(?:password|passwd|passcode|otp|totp|2fa|mfa|cvv|cvc|cardnumber|card.?num|security.?code|verification.?code)/i.test(meta) ||
+      /(?:^|[^a-z])pin(?:[^a-z]|$)/i.test(meta)
+    );
+  }
+  function collectActionText(el) {
+    const parts = [];
+    const seen = new Set();
+    const pushVal = (raw) => {
+      const s = String(raw || "").replace(/\s+/g, " ").trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        parts.push(s.slice(0, 240));
+      }
+    };
+    const pushNode = (node) => {
+      if (!node || typeof node.getAttribute !== "function") return;
+      const tag = String(node.tagName || "").toUpperCase();
+      const rawInner = String(node.innerText || "");
+      const isLongContainer = (tag === "DIV" || tag === "LI" || tag === "ARTICLE") && rawInner.includes("\n") && rawInner.length > 80;
+      if (isLongContainer) {
+        // Multi-line list card (e.g. inbox row): inspect first line + explicit control attributes, not free-form message snippet lines
+        pushVal(rawInner.trim().split("\n")[0]);
+      } else {
+        pushVal(rawInner);
+        pushVal(node.textContent);
+      }
+      pushVal(node.getAttribute("aria-label"));
+      pushVal(node.getAttribute("title"));
+      pushVal(node.getAttribute("value"));
+      if (!isLongContainer && typeof node.querySelectorAll === "function") {
+        let count = 0;
+        for (const child of node.querySelectorAll("[aria-label], [title], img[alt]")) {
+          if (++count > 6) break;
+          pushVal(child.getAttribute("aria-label"));
+          pushVal(child.getAttribute("title"));
+          pushVal(child.getAttribute("alt"));
+        }
+      }
+    };
+    pushNode(el);
+    const ancestor = typeof el.closest === "function"
+      ? el.closest("button, a, [role='button'], [role='menuitem'], [role='link']")
+      : null;
+    if (ancestor && ancestor !== el) pushNode(ancestor);
+    return parts.join(" | ");
+  }
+  function checkBoundary(el, actionWord) {
+    const combined = collectActionText(el);
+    const shortLbl = combined.slice(0, 80);
+    if (neverRx.test(combined)) {
+      return `Sicherheits-Stopp (gesperrt): ${actionWord} auf „${shortLbl}“ ist dauerhaft blockiert`;
+    }
+    if (!approved && hardRx.test(combined)) {
+      return `Sicherheits-Stopp: ${actionWord} auf „${shortLbl}“ erfordert menschliche Freigabe`;
+    }
+    return "";
+  }
   function findByOctoIdDeep(root, octoId) {
     const sel = `[data-octo-id="${CSS.escape(String(octoId || ""))}"]`;
     const direct = root.querySelector(sel);
@@ -120,10 +232,9 @@ function domActionFn(actions, hardRxSource) {
     } else if (act.type === "click") {
       const el = findByOctoIdDeep(document, act.id);
       if (!el) return { ok: false, error: "Element nicht gefunden: " + act.id, steps: results };
-      const lbl = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("value") || "").replace(/\s+/g, " ").trim().slice(0, 80);
-      if (hardRx.test(lbl)) {
-        return { ok: false, error: `Sicherheits-Stopp: Klick auf „${lbl}“ erfordert menschliche Freigabe`, steps: results };
-      }
+      const blockErr = checkBoundary(el, "Klick");
+      if (blockErr) return { ok: false, error: blockErr, steps: results };
+      const lbl = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("title") || el.getAttribute("value") || "").replace(/\s+/g, " ").trim().slice(0, 80);
       el.scrollIntoView({ block: "center", behavior: "instant" });
       el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
       el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
@@ -141,13 +252,19 @@ function domActionFn(actions, hardRxSource) {
         : (getActiveDeep(document) || document.body);
       if (!el) return { ok: false, error: "Element nicht gefunden: " + act.id, steps: results };
       const key = String(act.key || "Enter");
-      if (key.toLowerCase() === "enter") {
-        const ownLbl = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("value") || "").replace(/\s+/g, " ").trim().slice(0, 80);
-        const submitBtn = el.form ? el.form.querySelector('button[type="submit"], input[type="submit"], button:not([type])') : null;
-        const submitLbl = submitBtn ? (submitBtn.innerText || submitBtn.getAttribute("aria-label") || submitBtn.getAttribute("value") || "").replace(/\s+/g, " ").trim().slice(0, 80) : "";
-        const checkLbl = hardRx.test(ownLbl) ? ownLbl : (hardRx.test(submitLbl) ? submitLbl : "");
-        if (checkLbl) {
-          return { ok: false, error: `Sicherheits-Stopp: Enter auf „${checkLbl}“ erfordert menschliche Freigabe`, steps: results };
+      const keyLow = key.toLowerCase();
+      if (key.toLowerCase() === "enter" || keyLow === " " || keyLow === "space" || keyLow === "spacebar") {
+        const ownBlock = checkBoundary(el, key);
+        if (ownBlock) return { ok: false, error: ownBlock, steps: results };
+        if (keyLow === "enter") {
+          const scopeRoot = el.form || (typeof el.closest === "function" ? el.closest('form, [role="dialog"]') : null);
+          if (scopeRoot) {
+            const subBtns = scopeRoot.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])');
+            for (const sb of subBtns) {
+              const sbBlock = checkBoundary(sb, "Enter");
+              if (sbBlock) return { ok: false, error: sbBlock, steps: results };
+            }
+          }
         }
       }
       el.focus();
@@ -161,10 +278,8 @@ function domActionFn(actions, hardRxSource) {
     } else if (act.type === "fill") {
       const el = findByOctoIdDeep(document, act.id);
       if (!el) return { ok: false, error: "Feld nicht gefunden: " + act.id, steps: results };
-      const type = (el.getAttribute("type") || "").toLowerCase();
-      const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
-      if (type === "password" || /cc-|password/.test(ac)) {
-        return { ok: false, error: "Passwortfelder sind gesperrt", password_blocked: true, steps: results };
+      if (isSensitiveField(el)) {
+        return { ok: false, error: "Passwort-/OTP-/Zahlungsfelder sind gesperrt", password_blocked: true, steps: results };
       }
       el.scrollIntoView({ block: "center", behavior: "instant" });
       el.focus();
@@ -252,8 +367,54 @@ function domActionFn(actions, hardRxSource) {
   return { ok: true, steps: results };
 }
 
-function domFindCenterFn(target, byText, hardRxSource) {
+function domFindCenterFn(target, byText, hardRxSource, neverRxSource, allowApproved) {
   const hardRx = new RegExp(hardRxSource, "iu");
+  const neverRx = new RegExp(neverRxSource, "iu");
+  const approved = Boolean(allowApproved);
+
+  function collectActionText(el) {
+    const parts = [];
+    const seen = new Set();
+    const pushVal = (raw) => {
+      const s = String(raw || "").replace(/\s+/g, " ").trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        parts.push(s.slice(0, 240));
+      }
+    };
+    const pushNode = (node) => {
+      if (!node || typeof node.getAttribute !== "function") return;
+      const tag = String(node.tagName || "").toUpperCase();
+      const rawInner = String(node.innerText || "");
+      const isLongContainer = (tag === "DIV" || tag === "LI" || tag === "ARTICLE") && rawInner.includes("\n") && rawInner.length > 80;
+      if (isLongContainer) {
+        // Multi-line list card (e.g. inbox row): inspect first line + explicit control attributes, not free-form message snippet lines
+        pushVal(rawInner.trim().split("\n")[0]);
+      } else {
+        pushVal(rawInner);
+        pushVal(node.textContent);
+      }
+      pushVal(node.getAttribute("aria-label"));
+      pushVal(node.getAttribute("title"));
+      pushVal(node.getAttribute("value"));
+      if (!isLongContainer && typeof node.querySelectorAll === "function") {
+        let count = 0;
+        for (const child of node.querySelectorAll("[aria-label], [title], img[alt]")) {
+          if (++count > 6) break;
+          pushVal(child.getAttribute("aria-label"));
+          pushVal(child.getAttribute("title"));
+          pushVal(child.getAttribute("alt"));
+        }
+      }
+    };
+    pushNode(el);
+    const ancestor = typeof el.closest === "function"
+      ? el.closest("button, a, [role='button'], [role='menuitem'], [role='link']")
+      : null;
+    if (ancestor && ancestor !== el) pushNode(ancestor);
+    return parts.join(" | ");
+  }
+
   function findDeep(root) {
     if (!byText) {
       const hit = root.querySelector(`[data-octo-id="${CSS.escape(String(target || ""))}"]`);
@@ -265,7 +426,7 @@ function domFindCenterFn(target, byText, hardRxSource) {
       for (const c of cands) {
         const r = c.getBoundingClientRect();
         if (!r.width || !r.height) continue;
-        const lbl = (c.innerText || c.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+        const lbl = (c.innerText || c.getAttribute("aria-label") || c.getAttribute("title") || c.getAttribute("value") || "").replace(/\s+/g, " ").trim();
         const low = lbl.toLowerCase();
         if (low === want || low.endsWith(" " + want) || low.includes(want)) best = c;
       }
@@ -288,9 +449,13 @@ function domFindCenterFn(target, byText, hardRxSource) {
   }
   const el = findDeep(document);
   if (!el) return { ok: false, error: "Element nicht gefunden: " + target };
-  const lbl = (el.innerText || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 60);
-  if (hardRx.test(lbl)) {
-    return { ok: false, error: `Sicherheits-Stopp: Klick auf „${lbl}“ erfordert menschliche Freigabe` };
+  const combined = collectActionText(el);
+  const lbl = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("title") || el.getAttribute("value") || "").replace(/\s+/g, " ").trim().slice(0, 60);
+  if (neverRx.test(combined)) {
+    return { ok: false, error: `Sicherheits-Stopp (gesperrt): Klick auf „${combined.slice(0, 80)}“ ist dauerhaft blockiert` };
+  }
+  if (!approved && hardRx.test(combined)) {
+    return { ok: false, error: `Sicherheits-Stopp: Klick auf „${combined.slice(0, 80)}“ erfordert menschliche Freigabe` };
   }
   el.scrollIntoView({ block: "center", behavior: "instant" });
   const r = el.getBoundingClientRect();
@@ -298,11 +463,11 @@ function domFindCenterFn(target, byText, hardRxSource) {
   return { ok: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), label: lbl || String(target) };
 }
 
-async function nativeClickTab(tabId, target, byText) {
+async function nativeClickTab(tabId, target, byText, allowApproved) {
   const [{ result: info }] = await chrome.scripting.executeScript({
     target: { tabId },
     func: domFindCenterFn,
-    args: [target, !!byText, HARD_BOUNDARY_RX.source],
+    args: [target, !!byText, HARD_BOUNDARY_RX.source, NEVER_ALLOW_RX.source, !!allowApproved],
   });
   if (!info || !info.ok) return info || { ok: false, error: "Element-Suche fehlgeschlagen" };
   const dbg = { tabId };
@@ -310,20 +475,40 @@ async function nativeClickTab(tabId, target, byText) {
   try {
     await chrome.debugger.attach(dbg, "1.3");
     attached = true;
+    activeDebuggerTabId = tabId;
     await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mouseMoved", x: info.x, y: info.y });
     await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mousePressed", x: info.x, y: info.y, button: "left", clickCount: 1 });
     await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mouseReleased", x: info.x, y: info.y, button: "left", clickCount: 1 });
   } finally {
     if (attached) {
       try { await chrome.debugger.detach(dbg); } catch (_) {}
+      if (activeDebuggerTabId === tabId) activeDebuggerTabId = null;
     }
   }
   await new Promise((r) => setTimeout(r, 350));
-  const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId }, func: domSnapshotFn });
+  const allowedAfter = await ensureTabAllowed(tabId);
+  if (!allowedAfter.ok) return allowedAfter;
+  const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId }, func: domSnapshotFn, args: [false] });
   return { ok: true, tab_id: tabId, steps: [{ native_clicked: info.label, x: info.x, y: info.y, ok: true }], snapshot: snap };
 }
 
 function domReadFieldFn(id, doBlur) {
+  function isSensitiveField(el) {
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+    const meta = [
+      el.getAttribute("name"),
+      el.getAttribute("id"),
+      el.getAttribute("aria-label"),
+      el.getAttribute("placeholder"),
+    ].filter(Boolean).join(" ").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
+    return (
+      type === "password" ||
+      /(?:cc-|password|one-time-code|current-password|new-password)/i.test(ac) ||
+      /(?:password|passwd|passcode|otp|totp|2fa|mfa|cvv|cvc|cardnumber|card.?num|security.?code|verification.?code)/i.test(meta) ||
+      /(?:^|[^a-z])pin(?:[^a-z]|$)/i.test(meta)
+    );
+  }
   function findDeep(root) {
     const hit = root.querySelector(`[data-octo-id="${CSS.escape(String(id || ""))}"]`);
     if (hit) return hit;
@@ -337,10 +522,8 @@ function domReadFieldFn(id, doBlur) {
   }
   const el = findDeep(document);
   if (!el) return { ok: false, error: "Feld nicht gefunden: " + id };
-  const type = (el.getAttribute("type") || "").toLowerCase();
-  const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
-  if (type === "password" || /cc-|password/.test(ac)) {
-    return { ok: false, error: "Passwortfelder sind gesperrt", password_blocked: true };
+  if (isSensitiveField(el)) {
+    return { ok: false, error: "Passwort-/OTP-/Zahlungsfelder sind gesperrt", password_blocked: true };
   }
   if (doBlur) {
     try {
@@ -396,6 +579,7 @@ async function nativeFillTab(tabId, id, rawVal, prevVal) {
   try {
     await chrome.debugger.attach(dbg, "1.3");
     attached = true;
+    activeDebuggerTabId = tabId;
     if (info.visible) {
       await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mouseMoved", x: info.x, y: info.y });
       await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mousePressed", x: info.x, y: info.y, button: "left", clickCount: 1 });
@@ -412,15 +596,20 @@ async function nativeFillTab(tabId, id, rawVal, prevVal) {
   } finally {
     if (attached) {
       try { await chrome.debugger.detach(dbg); } catch (_) {}
+      if (activeDebuggerTabId === tabId) activeDebuggerTabId = null;
     }
   }
   await new Promise((r) => setTimeout(r, 120));
+  const allowed1 = await ensureTabAllowed(tabId);
+  if (!allowed1.ok) return allowed1;
   const [{ result: afterBlur }] = await chrome.scripting.executeScript({
     target: { tabId },
     func: domReadFieldFn,
     args: [id, true],
   });
   await new Promise((r) => setTimeout(r, 150));
+  const allowed2 = await ensureTabAllowed(tabId);
+  if (!allowed2.ok) return allowed2;
   const [{ result: check }] = await chrome.scripting.executeScript({
     target: { tabId },
     func: domReadFieldFn,
@@ -428,7 +617,7 @@ async function nativeFillTab(tabId, id, rawVal, prevVal) {
   });
   const actual = check && check.ok ? check.actual : (afterBlur && afterBlur.actual) || "";
   const matched = fillValuesMatch(actual, val, prevVal !== undefined ? prevVal : info.actual);
-  const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId }, func: domSnapshotFn });
+  const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId }, func: domSnapshotFn, args: [false] });
   const step = {
     ok: matched,
     filled: id,
@@ -447,8 +636,8 @@ async function nativeFillTab(tabId, id, rawVal, prevVal) {
   };
 }
 
-const SENSITIVE_DIR_RX = /(^|\/)(\.ssh|\.config|\.gnupg|\.aws|\.kube|\.docker|etc|proc|sys|secrets|vm-extension|vm-chrome-profile)(\/|$)/i;
-const SENSITIVE_FILE_RX = /(^\.env|^\.netrc$|vm_config\.json$|id_rsa|id_ed25519|token|secret|credentials|\.pem$|\.key$|\.p12$|\.pfx$)/i;
+const SENSITIVE_DIR_RX = /(^|\/)(\.ssh|\.config|\.gnupg|\.aws|\.kube|\.docker|\.git|etc|proc|sys|secrets|vm-extension|vm-chrome-profile|browser-profiles)(\/|$)/i;
+const SENSITIVE_FILE_RX = /(^\.env|^\.netrc$|^\.npmrc$|^\.bash_history$|vm_config\.json$|id_rsa|id_ed25519|token|secret|credentials|\.pem$|\.key$|\.p12$|\.pfx$)/i;
 
 async function uploadFileTab(tabId, filePath, selector) {
   const pathStr = String(filePath || "").trim();
@@ -465,6 +654,7 @@ async function uploadFileTab(tabId, filePath, selector) {
   try {
     await chrome.debugger.attach(dbg, "1.3");
     attached = true;
+    activeDebuggerTabId = tabId;
     await chrome.debugger.sendCommand(dbg, "DOM.enable");
     const doc = await chrome.debugger.sendCommand(dbg, "DOM.getDocument", { depth: -1, pierce: true });
     const q = await chrome.debugger.sendCommand(dbg, "DOM.querySelector", {
@@ -481,16 +671,26 @@ async function uploadFileTab(tabId, filePath, selector) {
   } finally {
     if (attached) {
       try { await chrome.debugger.detach(dbg); } catch (_) {}
+      if (activeDebuggerTabId === tabId) activeDebuggerTabId = null;
     }
   }
   await new Promise((r) => setTimeout(r, 800));
-  const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId }, func: domSnapshotFn });
+  const allowedAfter = await ensureTabAllowed(tabId);
+  if (!allowedAfter.ok) return allowedAfter;
+  const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId }, func: domSnapshotFn, args: [false] });
   return { ok: true, tab_id: tabId, uploaded: pathStr, snapshot: snap };
 }
 
 async function resolveTab(tabId) {
-  if (tabId) {
-    try { return await chrome.tabs.get(Number(tabId)); } catch (_) {}
+  if (tabId !== undefined && tabId !== null && String(tabId).trim() !== "") {
+    const num = Number(tabId);
+    if (!Number.isInteger(num) || num <= 0) return null;
+    try {
+      return await chrome.tabs.get(num);
+    } catch (_) {
+      // Fail closed: NEVER fall back to the active tab when an explicit tab_id is missing/closed
+      return null;
+    }
   }
   const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (tabs && tabs[0]) return tabs[0];
@@ -501,18 +701,25 @@ async function resolveTab(tabId) {
 async function handleCmd(cmd) {
   const t = String(cmd.type || "").toLowerCase();
   if (t === "tabs") {
-    const tabs = await chrome.tabs.query({});
-    return {
-      ok: true,
-      tabs: tabs.map((x) => ({ id: x.id, active: x.active, title: x.title || "", url: x.url || "" })),
-    };
+    const allTabs = await chrome.tabs.query({});
+    const allowed = [];
+    let hiddenCount = 0;
+    for (const x of allTabs) {
+      if (isHostAllowed(x.url || "")) {
+        allowed.push({ id: x.id, active: x.active, title: x.title || "", url: x.url || "" });
+      } else {
+        hiddenCount += 1;
+      }
+    }
+    return { ok: true, tabs: allowed, hidden_count: hiddenCount };
   }
   if (t === "open") {
     const url = String(cmd.url || "").trim();
     if (!isHostAllowed(url)) {
       return { ok: false, error: `Domain nicht auf Allowlist: ${url}` };
     }
-    const tab = await chrome.tabs.create({ url, active: true });
+    const tab = await chrome.tabs.create({ url, active: !cmd.background });
+    MANAGED_TABS.add(tab.id);
     await new Promise((r) => setTimeout(r, 1500));
     const fresh = await chrome.tabs.get(tab.id);
     return { ok: true, tab: { id: fresh.id, title: fresh.title || "", url: fresh.url || url } };
@@ -520,12 +727,18 @@ async function handleCmd(cmd) {
   if (t === "switch") {
     const tab = await resolveTab(cmd.tab_id);
     if (!tab) return { ok: false, error: "Tab nicht gefunden" };
+    if (!isHostAllowed(tab.url || "")) {
+      return { ok: false, error: `Tab nicht auf Allowlist (${tab.url || ""})` };
+    }
     await chrome.tabs.update(tab.id, { active: true });
     return { ok: true, tab: { id: tab.id, title: tab.title || "", url: tab.url || "" } };
   }
   if (t === "close") {
     const tab = await resolveTab(cmd.tab_id);
     if (!tab) return { ok: false, error: "Tab nicht gefunden" };
+    if (!isHostAllowed(tab.url || "") && !MANAGED_TABS.has(tab.id)) {
+      return { ok: false, error: `Schließen verweigert: Tab nicht auf Allowlist (${tab.url || ""})` };
+    }
     // Never deadlock pollLoop if the tab triggers a native beforeunload dialog
     let closeTimer;
     const outcome = await Promise.race([
@@ -539,6 +752,7 @@ async function handleCmd(cmd) {
     ]);
     clearTimeout(closeTimer);
     if (outcome.status === "closed") {
+      MANAGED_TABS.delete(tab.id);
       return { ok: true, closed: tab.id };
     }
     if (outcome.status === "timeout") {
@@ -548,20 +762,26 @@ async function handleCmd(cmd) {
   }
 
   const tab = await resolveTab(cmd.tab_id);
-  if (!tab || !tab.id || !tab.url) return { ok: false, error: "Kein aktiver Web-Tab" };
+  if (!tab || !tab.id || !tab.url) {
+    return { ok: false, error: cmd.tab_id ? `Tab nicht gefunden (${cmd.tab_id})` : "Kein aktiver Web-Tab" };
+  }
   if (!isHostAllowed(tab.url)) {
     return { ok: false, error: `Aktiver Tab nicht auf Allowlist (${tab.url})` };
   }
 
   if (t === "snapshot") {
-    const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: domSnapshotFn });
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: domSnapshotFn,
+      args: [Boolean(cmd.readonly)],
+    });
     return { ok: true, tab_id: tab.id, snapshot: result };
   }
   if (t === "native-click") {
-    return await nativeClickTab(tab.id, cmd.id, false);
+    return await nativeClickTab(tab.id, cmd.id, false, Boolean(cmd.allow_approved_action));
   }
   if (t === "native-click-text") {
-    return await nativeClickTab(tab.id, cmd.text || cmd.id, true);
+    return await nativeClickTab(tab.id, cmd.text || cmd.id, true, Boolean(cmd.allow_approved_action));
   }
   if (t === "native-fill") {
     return await nativeFillTab(tab.id, cmd.id, cmd.value);
@@ -578,9 +798,12 @@ async function handleCmd(cmd) {
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: domActionFn,
-    args: [actions, HARD_BOUNDARY_RX.source],
+    args: [actions, HARD_BOUNDARY_RX.source, NEVER_ALLOW_RX.source, Boolean(cmd.allow_approved_action)],
   });
   await new Promise((r) => setTimeout(r, 250));
+
+  const allowedAfter = await ensureTabAllowed(tab.id);
+  if (!allowedAfter.ok) return allowedAfter;
 
   // Post-render verification for fill steps (catches React/Formik async re-render resets)
   if (result && result.ok && Array.isArray(result.steps)) {
@@ -615,12 +838,19 @@ async function handleCmd(cmd) {
     }
   }
 
-  const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: domSnapshotFn });
+  const allowedFinal = await ensureTabAllowed(tab.id);
+  if (!allowedFinal.ok) return allowedFinal;
+  const [{ result: snap }] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: domSnapshotFn,
+    args: [false],
+  });
   return { ...result, tab_id: tab.id, snapshot: snap };
 }
 
 async function pollLoop() {
   const now = Date.now();
+  if (cmdInFlight && (now - lastPollBeat) < 25000) return;
   if (polling && (now - lastPollBeat) < 25000) return;
   const myGen = ++pollGen;
   polling = true;
@@ -636,7 +866,7 @@ async function pollLoop() {
           {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-Octo-VM-Token": CFG.token },
-            body: JSON.stringify({ ts: Date.now() }),
+            body: JSON.stringify({ ts: Date.now(), ext_ver: EXT_VERSION }),
           },
           12000
         );
@@ -653,17 +883,30 @@ async function pollLoop() {
           if (d && Array.isArray(d.allowlist)) CFG.allowlist = d.allowlist;
           if (d && d.cmd) {
             lastPollBeat = Date.now();
+            cmdInFlight = true;
             let res;
             let cmdTimer;
+            let timedOut = false;
             try {
               res = await Promise.race([
                 handleCmd(d.cmd),
                 new Promise((resolve) => {
-                  cmdTimer = setTimeout(() => resolve({ ok: false, error: "VM-Chrome Befehl Timeout (18s)" }), 18000);
+                  cmdTimer = setTimeout(() => {
+                    timedOut = true;
+                    resolve({ ok: false, error: "VM-Chrome Befehl Timeout (18s)" });
+                  }, 18000);
                 }),
               ]);
+              if (timedOut && activeDebuggerTabId !== null) {
+                const stuckId = activeDebuggerTabId;
+                activeDebuggerTabId = null;
+                try { await chrome.debugger.detach({ tabId: stuckId }); } catch (_) {}
+              }
             } catch (e) { res = { ok: false, error: String(e && e.message || e) }; }
-            finally { clearTimeout(cmdTimer); }
+            finally {
+              clearTimeout(cmdTimer);
+              cmdInFlight = false;
+            }
             lastPollBeat = Date.now();
             await fetchWithTimeout(
               `${CFG.bridgeUrl}/result`,
@@ -693,6 +936,9 @@ async function pollLoop() {
   }
 }
 
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => { MANAGED_TABS.delete(tabId); });
+}
 chrome.alarms.create("octo_vm_keepalive", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(() => { pollLoop(); });
 chrome.runtime.onStartup.addListener(() => { pollLoop(); });

@@ -6,10 +6,11 @@ Checks all configured API/OAuth and isolated browser-profile connectors determin
 `system/connectors`, and enforces the API-first gate during Goal onboarding.
 
 Usage:
-  octo-connector-check                   # Run all checks & publish to Firestore system/connectors
-  octo-connector-check --dry-run         # Print JSON report without writing to Firestore
-  octo-connector-check lookup <service>  # API-First check for Goal onboarding
-  octo-connector-check login <portal_id> # Launch isolated Chrome profile for human 1-click login
+  octo-connector-check                              # Run API checks (default) & publish to Firestore system/connectors
+  octo-connector-check --mode vm_chrome --daily-hour 7 --queue-json  # 1x/day queue job (resource=vm-chrome)
+  octo-connector-check --mode all --force --dry-run # Print full JSON report without writing to Firestore
+  octo-connector-check lookup <service>             # API-First check for Goal onboarding
+  octo-connector-check login <portal_id>            # Launch isolated Chrome profile for human 1-click login
 """
 from __future__ import annotations
 
@@ -19,19 +20,28 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
+from zoneinfo import ZoneInfo
 
-REPO = pathlib.Path(__file__).resolve().parents[1]
-CATALOG_PATH = pathlib.Path(__file__).resolve().parent / "connector_catalog.json"
-STORE_BIN = pathlib.Path(__file__).resolve().parent / "octo-store"
-CHROME_CTL_BIN = pathlib.Path(__file__).resolve().parent / "octo-chrome-ctl"
+CORE_DIR = pathlib.Path(__file__).resolve().parent
+if str(CORE_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR))
+import octo_kernel
+
+REPO = CORE_DIR.parent
+CATALOG_PATH = CORE_DIR / "connector_catalog.json"
+STORE_BIN = CORE_DIR / "octo-store"
+CHROME_CTL_BIN = CORE_DIR / "octo-chrome-ctl"
 CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser()
 PROFILES_DIR = pathlib.Path(os.environ.get("OCTO_BROWSER_PROFILES", "~/.local/share/octo/browser-profiles")).expanduser()
+LOCAL_TZ = ZoneInfo(os.environ.get("OCTO_TZ", "Europe/Berlin"))
 
 
 def _utc_now() -> str:
@@ -74,16 +84,63 @@ def _find_env_value(key: str) -> str:
     return ""
 
 
-def _read_store_doc(doc_path: str) -> dict[str, Any]:
+def _store_env() -> dict[str, str]:
+    cfg_p = pathlib.Path(os.environ.get("OCTO_CONFIG", str(CFG_DIR / "config.json"))).expanduser()
+    return dict(os.environ, OCTO_CONFIG=str(cfg_p))
+
+
+def _read_store_doc_checked(doc_path: str) -> tuple[bool, dict[str, Any]]:
+    """Read a Firestore doc via octo-store, distinguishing NOT_FOUND (True, {}) from errors (False, {})."""
     if not STORE_BIN.is_file():
-        return {}
+        return False, {}
     try:
-        r = subprocess.run([str(STORE_BIN), "get", doc_path], capture_output=True, text=True, timeout=12, check=False)
-        if r.returncode == 0 and r.stdout.strip().startswith("{"):
-            return json.loads(r.stdout)
+        r = subprocess.run(
+            [str(STORE_BIN), "get", doc_path],
+            env=_store_env(),
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
     except Exception:
-        pass
-    return {}
+        return False, {}
+    out = (r.stdout or "").strip()
+    err = (r.stderr or "").strip()
+    if r.returncode == 0 and out.startswith("{"):
+        try:
+            parsed = json.loads(out)
+            if isinstance(parsed, dict):
+                return True, parsed
+        except Exception:
+            return False, {}
+    combined = f"{out}\n{err}"
+    if "NOT_FOUND" in combined or "Error 404" in combined:
+        return True, {}
+    return False, {}
+
+
+def _read_store_doc(doc_path: str) -> dict[str, Any]:
+    _, doc = _read_store_doc_checked(doc_path)
+    return doc
+
+
+def _write_store_doc(doc_path: str, payload: dict[str, Any]) -> tuple[bool, str]:
+    if not STORE_BIN.is_file():
+        return False, "octo-store nicht gefunden"
+    try:
+        r = subprocess.run(
+            [str(STORE_BIN), "set", doc_path, json.dumps(payload, ensure_ascii=False)],
+            env=_store_env(),
+            text=True,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+    except Exception as exc:
+        return False, str(exc)[:120]
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout or f"rc={r.returncode}").strip()[:120]
+    return True, ""
 
 
 def _check_gcloud() -> tuple[str, str]:
@@ -367,6 +424,13 @@ def _check_youtube() -> tuple[str, str]:
     return "green", "Token vorhanden"
 
 
+CHECKPOINT_URL_PATTERNS = (
+    "/checkpoint",
+    "/challenge",
+    "/restriction",
+    "/verify",
+)
+
 DEFAULT_LOGGED_OUT_URL_PATTERNS = (
     "/login",
     "/signin",
@@ -375,11 +439,45 @@ DEFAULT_LOGGED_OUT_URL_PATTERNS = (
     "authwall",
     "accounts.google.com/v3/signin",
     "accounts.google.com/servicelogin",
-    "/checkpoint",
+    "accountchooser",
+    "/o/oauth2",
+    "/signup",
+    "/auth/login",
+    *CHECKPOINT_URL_PATTERNS,
+)
+
+CAPTCHA_MARKERS = (
+    "verify you are human",
+    "verify to continue",
+    "drag the slider",
+    "security verification",
+    "let's do a quick security check",
+    "unusual traffic",
+    "solve this puzzle",
+    "are you a robot",
 )
 
 
-def _run_chrome_ctl(*args: str, timeout: int = 26) -> dict[str, Any]:
+def _check_emergency_stop() -> tuple[bool, str]:
+    """Fail-closed NOT-AUS check against Firestore stopps/* before touching VM Chrome."""
+    cfg_p = pathlib.Path(os.environ.get("OCTO_CONFIG", str(CFG_DIR / "config.json"))).expanduser()
+    if not STORE_BIN.is_file() or not cfg_p.exists():
+        return True, "Fail-closed NOT-AUS: octo-store oder config.json fehlt"
+    env = dict(os.environ, OCTO_CONFIG=str(cfg_p))
+    try:
+        r = subprocess.run([str(STORE_BIN), "list", "stopps"], env=env, capture_output=True, text=True, timeout=12, check=False)
+        if r.returncode != 0:
+            return True, f"Fail-closed NOT-AUS: stopps/* nicht lesbar (rc={r.returncode})"
+        docs = [json.loads(ln.strip()) for ln in (r.stdout or "").splitlines() if ln.strip().startswith("{")]
+        stops = octo_kernel.active_stopps_from_docs(docs)
+        if octo_kernel.is_stopped(stops, "all") or octo_kernel.is_stopped(stops, "browser"):
+            return True, f"NOT-AUS aktiv ({', '.join(sorted(stops))})"
+        return False, ""
+    except Exception as exc:
+        return True, f"Fail-closed NOT-AUS: stopps/* Fehler ({exc})"
+
+
+def _run_chrome_ctl(*args: str, timeout: int = 30) -> dict[str, Any]:
     if not CHROME_CTL_BIN.is_file():
         return {"ok": False, "error": f"octo-chrome-ctl nicht gefunden ({CHROME_CTL_BIN})"}
     try:
@@ -404,64 +502,140 @@ def _run_chrome_ctl(*args: str, timeout: int = 26) -> dict[str, Any]:
     return {"ok": False, "error": err}
 
 
-def _check_vm_chrome_portal(entry: dict[str, Any]) -> tuple[str, str]:
+_ACTIVE_PROBE_TIDS: list[str] = []
+
+
+def _check_vm_chrome_portal_ex(
+    entry: dict[str, Any],
+    *,
+    prev_entry: dict[str, Any] | None = None,
+    force: bool = False,
+) -> tuple[str, str, bool]:
+    """Read-only VM Chrome portal login probe. Returns (status, detail, circuit_breaker)."""
+    if not force and isinstance(prev_entry, dict) and prev_entry.get("circuit_breaker"):
+        return (
+            "red",
+            "Circuit-Breaker aktiv (Checkpoint/Security-Wall) — nach manuellem Login mit --force neu prüfen",
+            True,
+        )
+
     url = str(entry.get("check_url") or entry.get("login_url") or "").strip()
     if not url.startswith("https://"):
-        return "yellow", "Keine gültige https:// check_url konfiguriert"
+        return "yellow", "Keine gültige https:// check_url konfiguriert", False
 
-    opened = _run_chrome_ctl("open", url)
+    opened = _run_chrome_ctl("open", url, "--background", timeout=18)
     if not opened.get("ok"):
         err = str(opened.get("error") or "Unbekannter Fehler")
         if "nicht verbunden" in err.lower() or "--vm-only" in err.lower() or "bridge" in err.lower():
-            return "yellow", "VM Chrome Bridge offline — Chrome auf VM prüfen"
-        return "red", f"VM Chrome öffnen fehlgeschlagen: {err[:70]}"
+            return "red", "VM Chrome Bridge offline — Chrome auf VM prüfen", False
+        return "red", f"VM Chrome öffnen fehlgeschlagen: {err[:70]}", False
 
     tab = opened.get("tab") if isinstance(opened.get("tab"), dict) else {}
     tid = str(tab.get("id") or opened.get("tab_id") or "").strip()
     if not tid:
-        return "red", "VM Chrome lieferte keine Tab-ID"
+        return "red", "VM Chrome lieferte keine Tab-ID", False
 
+    _ACTIVE_PROBE_TIDS.append(tid)
     try:
         wait_s = max(0.0, min(10.0, float(entry.get("wait_s") if entry.get("wait_s") is not None else 3.5)))
         if wait_s > 0:
             time.sleep(wait_s)
-        snap_res = _run_chrome_ctl("snapshot", "--tab", tid)
-        if not snap_res.get("ok"):
-            err = str(snap_res.get("error") or "Snapshot fehlgeschlagen")
-            if "nicht auf allowlist" in err.lower():
-                return "red", f"Redirect auf Login/nicht-allowlisted URL ({err[:70]})"
-            return "red", f"VM Chrome Snapshot fehlgeschlagen: {err[:70]}"
-
-        snap = snap_res.get("snapshot") if isinstance(snap_res.get("snapshot"), dict) else {}
-        cur_url = str(snap.get("url") or "").strip()
-        cur_url_l = cur_url.lower()
-        title = str(snap.get("title") or "").strip()
-
-        if not cur_url_l.startswith("https://"):
-            return "red", f"Seite nicht geladen ({cur_url[:65] or 'leere URL'}) — in VM Chrome prüfen"
-
-        patterns = tuple(str(p).lower() for p in (entry.get("logged_out_url_patterns") or DEFAULT_LOGGED_OUT_URL_PATTERNS) if p)
-        if any(pat in cur_url_l for pat in patterns):
-            return "red", f"Login abgelaufen ({cur_url[:65]}) — in VM Chrome neu einloggen"
-
-        haystack_parts = [title, str(snap.get("text") or "")]
-        for el in (snap.get("elements") or []):
-            if isinstance(el, dict) and el.get("label"):
-                haystack_parts.append(str(el.get("label")))
-        haystack = " ".join(haystack_parts).lower()
 
         in_markers = [str(m).lower() for m in (entry.get("logged_in_markers") or []) if m]
         out_markers = [str(m).lower() for m in (entry.get("logged_out_markers") or []) if m]
-        if in_markers:
-            if not any(m in haystack for m in in_markers):
-                return "red", "Session nicht eingeloggt — in VM Chrome neu einloggen"
-        elif out_markers and any(m in haystack for m in out_markers):
-            return "red", "Session nicht eingeloggt — in VM Chrome neu einloggen"
+        patterns = tuple(str(p).lower() for p in (entry.get("logged_out_url_patterns") or DEFAULT_LOGGED_OUT_URL_PATTERNS) if p)
+
+        def _extract_signals(snap_dict: dict[str, Any]) -> dict[str, Any]:
+            c_url = str(snap_dict.get("url") or "").strip()
+            c_title = str(snap_dict.get("title") or "").strip()
+            els = [str(el.get("label") or "").strip() for el in (snap_dict.get("elements") or []) if isinstance(el, dict) and el.get("label")]
+            short_els = [lbl for lbl in els if len(lbl) <= 45]
+            hds = [str(h).strip() for h in (snap_dict.get("headings") or []) if str(h).strip()]
+            short_hds = [h for h in hds if len(h) <= 50]
+            b_txt = str(snap_dict.get("text") or "")
+            has_struct = bool(els or hds)
+            ui_hay = " ".join([*hds, *els]).lower() if has_struct else " ".join([c_title, b_txt]).lower()
+            neg_hay = " ".join([c_title, *short_hds, *short_els]).lower() if has_struct else " ".join([c_title, b_txt]).lower()
+            full_hay = " ".join([c_title, *hds, *els, b_txt]).lower()
+            return {
+                "url": c_url,
+                "url_l": c_url.lower(),
+                "title": c_title,
+                "ui_hay": ui_hay,
+                "neg_hay": neg_hay,
+                "full_hay": full_hay,
+                "in_matched": bool(in_markers) and any(m in ui_hay for m in in_markers),
+                "out_matched": bool(out_markers) and any(m in neg_hay for m in out_markers),
+                "url_logged_out": any(pat in c_url.lower() for pat in patterns),
+                "is_empty": (not els) and len(b_txt.strip()) < 40,
+            }
+
+        snap_res = _run_chrome_ctl("snapshot", "--tab", tid, "--readonly", timeout=18)
+        if snap_res.get("ok") and wait_s > 0:
+            _s0 = snap_res.get("snapshot") if isinstance(snap_res.get("snapshot"), dict) else {}
+            sig0 = _extract_signals(_s0)
+            needs_hydration = sig0["is_empty"] or (bool(in_markers) and not sig0["in_matched"] and not sig0["out_matched"] and not sig0["url_logged_out"])
+            if needs_hydration:
+                time.sleep(2.5)
+                snap_res = _run_chrome_ctl("snapshot", "--tab", tid, "--readonly", timeout=18)
+
+        if not snap_res.get("ok"):
+            err = str(snap_res.get("error") or "Snapshot fehlgeschlagen")
+            if "nicht auf allowlist" in err.lower():
+                return "red", f"Redirect auf Login/nicht-allowlisted URL ({err[:70]})", False
+            return "red", f"VM Chrome Snapshot fehlgeschlagen: {err[:70]}", False
+
+        snap = snap_res.get("snapshot") if isinstance(snap_res.get("snapshot"), dict) else {}
+        sig = _extract_signals(snap)
+        cur_url, cur_url_l, title = sig["url"], sig["url_l"], sig["title"]
+
+        if not cur_url_l.startswith("https://"):
+            return "red", f"Seite nicht geladen ({cur_url[:65] or 'leere URL'}) — in VM Chrome prüfen", False
+
+        if any(cp in cur_url_l for cp in CHECKPOINT_URL_PATTERNS):
+            return "red", f"Security-Check/Checkpoint erkannt ({cur_url[:65]}) — Circuit-Breaker aktiv", True
+
+        if sig["url_logged_out"]:
+            return "red", f"Login abgelaufen ({cur_url[:65]}) — in VM Chrome neu einloggen", False
+
+        parsed = urllib.parse.urlparse(cur_url)
+        cur_host = (parsed.hostname or "").lower()
+        cur_path = (parsed.path or "/").lower()
+        exp_host = str(entry.get("expected_host") or "").strip().lower()
+        if exp_host and not (cur_host == exp_host or cur_host.endswith("." + exp_host)):
+            return "red", f"Redirect auf fremden Host ({cur_host} != {exp_host}) — in VM Chrome prüfen", False
+        exp_prefix = str(entry.get("expected_path_prefix") or "").strip().lower()
+        if exp_prefix and not cur_path.startswith(exp_prefix):
+            return "red", f"Redirect weg von {exp_prefix} ({cur_path[:50]}) — Login in VM Chrome prüfen", False
+
+        # Check in-page CAPTCHA / security-wall UI markers BEFORE logged_out_markers so the circuit breaker latches
+        if not sig["in_matched"] and any(cm in sig["neg_hay"] for cm in CAPTCHA_MARKERS):
+            return "red", "CAPTCHA / Security-Wall erkannt — Circuit-Breaker aktiv, in VM Chrome lösen", True
+
+        # Evaluate logged_out_markers (short UI labels/headings/title — fail closed even if logged_in_markers set)
+        if sig["out_matched"]:
+            return "red", "Session nicht eingeloggt (Login-Marker erkannt) — in VM Chrome neu einloggen", False
+
+        # Fallback full-body CAPTCHA check (only when authenticated UI markers are absent and not a plain login page)
+        if not sig["in_matched"] and any(cm in sig["full_hay"] for cm in CAPTCHA_MARKERS):
+            return "red", "CAPTCHA / Security-Wall erkannt — Circuit-Breaker aktiv, in VM Chrome lösen", True
+
+        if in_markers and not sig["in_matched"]:
+            return "red", "Session nicht eingeloggt (UI-Marker fehlen) — in VM Chrome neu einloggen", False
 
         label = title[:45] if title else cur_url[:45]
-        return "green", f"VM Chrome Session aktiv (Ping OK · {label})"
+        return "green", f"VM Chrome Session aktiv (Check OK · {label})", False
     finally:
-        _run_chrome_ctl("close", "--tab", tid, timeout=10)
+        try:
+            _ACTIVE_PROBE_TIDS.remove(tid)
+        except ValueError:
+            pass
+        _run_chrome_ctl("close", "--tab", tid, timeout=8)
+
+
+def _check_vm_chrome_portal(entry: dict[str, Any]) -> tuple[str, str]:
+    st, detail, _ = _check_vm_chrome_portal_ex(entry, force=True)
+    return st, detail
 
 
 def _check_browser_portal(entry: dict[str, Any]) -> tuple[str, str]:
@@ -490,17 +664,73 @@ def _check_browser_portal(entry: dict[str, Any]) -> tuple[str, str]:
     return "yellow", "Profil vorhanden — Login prüfen"
 
 
-def run_all_checks() -> dict[str, Any]:
+def run_all_checks(
+    *,
+    mode: str = "all",
+    prev_doc: dict[str, Any] | None = None,
+    force: bool = False,
+    on_circuit_breaker=None,
+) -> dict[str, Any]:
     catalog = _load_catalog()
     has_real_browser = any(c.get("mode") in ("browser", "vm_chrome") and c.get("id") != "web-portal" for c in catalog)
     if has_real_browser:
         catalog = [c for c in catalog if c.get("id") != "web-portal"]
-    sched_doc = _read_store_doc("system/zeitplan")
-    results: list[dict[str, Any]] = []
 
-    for c in catalog:
+    prev_map: dict[str, dict[str, Any]] = {}
+    if isinstance(prev_doc, dict):
+        for item in (prev_doc.get("connectors") or []):
+            if isinstance(item, dict) and item.get("id"):
+                prev_map[str(item["id"])] = item
+
+    sched_doc = _read_store_doc("system/zeitplan") if mode in ("api", "all") else {}
+    now_iso = _utc_now()
+    today_local = datetime.datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+    results: list[dict[str, Any]] = []
+    checked_vm_chrome = False
+    prev_vm_date = str((prev_doc or {}).get("vm_chrome_last_checked_date") or "")
+
+    def _build_report(rows: list[dict[str, Any]], *, set_vm_date: bool) -> dict[str, Any]:
+        cnt = {
+            "green": sum(1 for r in rows if r["status"] == "green"),
+            "yellow": sum(1 for r in rows if r["status"] == "yellow"),
+            "red": sum(1 for r in rows if r["status"] == "red"),
+        }
+        doc: dict[str, Any] = {
+            "updated_at": now_iso,
+            "policy": "api_first",
+            "counts": cnt,
+            "connectors": rows,
+        }
+        if set_vm_date:
+            doc["vm_chrome_last_checked_date"] = today_local
+        elif prev_vm_date:
+            doc["vm_chrome_last_checked_date"] = prev_vm_date
+        return doc
+
+    for idx, c in enumerate(catalog):
         cid = str(c.get("id") or "")
-        mode = str(c.get("mode") or "api").lower()
+        cmode = str(c.get("mode") or "api").lower()
+        is_vm = cmode == "vm_chrome"
+        should_run = (mode == "all") or (mode == "vm_chrome" and is_vm) or (mode == "api" and not is_vm)
+
+        if not should_run:
+            prev = prev_map.get(cid)
+            if prev:
+                results.append(dict(prev))
+            else:
+                results.append({
+                    "id": cid,
+                    "name": str(c.get("name") or cid),
+                    "mode": cmode,
+                    "category": str(c.get("category") or "other"),
+                    "status": "yellow",
+                    "detail": "Noch nicht geprüft (wartet auf Queue-Lauf)",
+                    "setup_hint": str(c.get("setup_hint") or ""),
+                    "api_first_note": str(c.get("api_first_note") or ""),
+                })
+            continue
+
+        cb = False
         try:
             if cid == "gcloud":
                 status, detail = _check_gcloud()
@@ -524,37 +754,44 @@ def run_all_checks() -> dict[str, Any]:
                 status, detail = _check_buffer()
             elif cid == "youtube":
                 status, detail = _check_youtube()
-            elif mode == "vm_chrome":
-                status, detail = _check_vm_chrome_portal(c)
-            elif mode == "browser":
+            elif cmode == "vm_chrome":
+                checked_vm_chrome = True
+                status, detail, cb = _check_vm_chrome_portal_ex(c, prev_entry=prev_map.get(cid), force=force)
+            elif cmode == "browser":
                 status, detail = _check_browser_portal(c)
             else:
                 status, detail = "yellow", "Kein automatischer Probe-Check hinterlegt"
         except Exception as exc:
             status, detail = "red", f"Check-Fehler: {type(exc).__name__}"
 
-        results.append({
+        rec: dict[str, Any] = {
             "id": cid,
             "name": str(c.get("name") or cid),
-            "mode": mode,
+            "mode": cmode,
             "category": str(c.get("category") or "other"),
             "status": status,  # green | yellow | red
             "detail": detail,
+            "checked_at": now_iso,
             "setup_hint": str(c.get("setup_hint") or ""),
             "api_first_note": str(c.get("api_first_note") or ""),
-        })
+        }
+        if is_vm:
+            rec["circuit_breaker"] = bool(cb)
+        results.append(rec)
 
-    counts = {
-        "green": sum(1 for r in results if r["status"] == "green"),
-        "yellow": sum(1 for r in results if r["status"] == "yellow"),
-        "red": sum(1 for r in results if r["status"] == "red"),
-    }
-    return {
-        "updated_at": _utc_now(),
-        "policy": "api_first",
-        "counts": counts,
-        "connectors": results,
-    }
+        # Immediately flush circuit_breaker=True to Firestore so a mid-run timeout/kill can never lose it
+        if is_vm and cb and callable(on_circuit_breaker):
+            partial_rows = list(results)
+            for rem in catalog[idx + 1:]:
+                rcid = str(rem.get("id") or "")
+                if rcid in prev_map:
+                    partial_rows.append(dict(prev_map[rcid]))
+            try:
+                on_circuit_breaker(_build_report(partial_rows, set_vm_date=False))
+            except Exception:
+                pass
+
+    return _build_report(results, set_vm_date=checked_vm_chrome)
 
 
 def cmd_lookup(query: str) -> int:
@@ -601,10 +838,69 @@ def cmd_login(portal_id: str) -> int:
     return 0
 
 
+def _emit_queue_outcome(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+def _build_red_escalation(mode: str, red_items: list[dict[str, Any]]) -> dict[str, Any]:
+    lines = [f"- **{r['name']}** ({r['mode']}): {r['detail']}" for r in red_items]
+    names = ", ".join(r["name"] for r in red_items)
+    all_vm = all(r.get("mode") == "vm_chrome" for r in red_items)
+    all_non_vm = all(r.get("mode") != "vm_chrome" for r in red_items)
+    if all_vm:
+        thema = f"VM Chrome Session prüfen ({len(red_items)} rot)"
+        intro = "Folgende VM-Chrome-Portale brauchen einen Login-Check:"
+        summary = f"VM Chrome Login/Bridge prüfen: {names}"
+        quelle = "connector-check-vm-chrome"
+    elif all_non_vm:
+        thema = f"API-/System-Connector prüfen ({len(red_items)} rot)"
+        intro = "Folgende API-/System-Connectoren melden einen Fehler:"
+        summary = f"API-Connector(en) rot: {names}"
+        quelle = "connector-check-api"
+    else:
+        thema = f"Connectoren prüfen ({len(red_items)} rot)"
+        intro = "Folgende Connectoren melden einen Fehler:"
+        summary = f"Connector(en) rot: {names}"
+        quelle = f"connector-check-{mode}"
+    return {
+        "outcome": "NEEDS_OWNER",
+        "summary": summary,
+        "card": {
+            "thema": thema,
+            "arm": "System",
+            "quelle": quelle,
+            "karte": {
+                "typ": "text",
+                "text": intro + "\n" + "\n".join(lines),
+                "knoepfe": ["Quittieren"],
+            },
+        },
+    }
+
+
+def _cleanup_active_probe_tabs(signum=None, frame=None) -> None:
+    for tid in list(_ACTIVE_PROBE_TIDS):
+        try:
+            _run_chrome_ctl("close", "--tab", tid, timeout=5)
+        except Exception:
+            pass
+    if signum is not None:
+        raise SystemExit(128 + signum)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Octo 0-Token Connector Health Check & API-First Gate")
     ap.add_argument("cmd", nargs="?", default="check", choices=("check", "lookup", "login"))
     ap.add_argument("arg", nargs="?", default="")
+    ap.add_argument(
+        "--mode",
+        default="api",
+        choices=("api", "vm_chrome", "vm_chrome_trigger", "all"),
+        help="Connector subset: api (default), vm_chrome_trigger (0-lock daily enqueue), vm_chrome (queue slow/vm-chrome), all",
+    )
+    ap.add_argument("--daily-hour", type=int, default=-1, help="For vm_chrome/vm_chrome_trigger: run at most 1x/day at or after this local hour (0-23)")
+    ap.add_argument("--force", action="store_true", help="Bypass daily window and checkpoint circuit breaker")
+    ap.add_argument("--queue-json", action="store_true", help="Emit canonical octo-queue-worker JSON outcome line")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -613,24 +909,117 @@ def main() -> int:
     if args.cmd == "login":
         return cmd_login(args.arg)
 
-    report = run_all_checks()
+    ok_prev, prev_doc = _read_store_doc_checked("system/connectors")
+    if not ok_prev and not args.dry_run:
+        msg = "system/connectors nicht lesbar (fail-closed — kein Browser-Ping, kein Überschreiben)"
+        if args.queue_json:
+            _emit_queue_outcome({"outcome": "RED", "summary": msg})
+            return 1
+        print(msg, file=sys.stderr)
+        return 1
+
+    if args.mode in ("vm_chrome", "vm_chrome_trigger", "all"):
+        stopped, stop_reason = _check_emergency_stop()
+        if stopped:
+            if args.queue_json:
+                _emit_queue_outcome({"outcome": "NEEDS_OWNER", "post_card": False, "summary": stop_reason})
+                return 0
+            print(f"STOPPED: {stop_reason}", file=sys.stderr)
+            return 2
+
+    if args.mode == "vm_chrome_trigger":
+        now_local = datetime.datetime.now(LOCAL_TZ)
+        today_local = now_local.strftime("%Y-%m-%d")
+        if args.daily_hour >= 0 and not args.force and now_local.hour < args.daily_hour:
+            msg = f"VM Chrome Trigger wartet auf {args.daily_hour:02d}:00-Fenster ({now_local.strftime('%H:%M')})"
+            _emit_queue_outcome({"outcome": "GREEN", "summary": msg}) if args.queue_json else print(msg)
+            return 0
+        if not args.force and str(prev_doc.get("vm_chrome_last_checked_date") or "") == today_local:
+            red_vm = [
+                r for r in (prev_doc.get("connectors") or [])
+                if isinstance(r, dict) and r.get("mode") == "vm_chrome" and r.get("status") == "red"
+            ]
+            if red_vm:
+                names = ", ".join(str(r.get("name") or r.get("id")) for r in red_vm)
+                msg = f"VM Chrome Portal(e) heute bereits rot ({names}) — kein erneuter Ping"
+                _emit_queue_outcome({"outcome": "NEEDS_OWNER", "post_card": False, "summary": msg}) if args.queue_json else print(msg)
+                return 0
+            msg = f"VM Chrome Portale heute ({today_local}) bereits geprüft (alle grün)"
+            _emit_queue_outcome({"outcome": "GREEN", "summary": msg}) if args.queue_json else print(msg)
+            return 0
+        fup = {
+            "idempotency_key": f"connector-check-vm-chrome-{today_local}",
+            "job_key": "connector-check-vm-chrome",
+            "lane": "slow",
+            "priority": 2,
+            "resource": "vm-chrome",
+            "timeout_s": 240,
+            "retry_mode": "safe_auto",
+            "action_class": "self_heal",
+            "scope": "all",
+            "cmd": [str(pathlib.Path(__file__).resolve()), "--mode", "vm_chrome", "--queue-json"],
+        }
+        msg = f"Täglichen VM-Chrome-Check für {today_local} eingereiht (slow/vm-chrome)"
+        _emit_queue_outcome({"outcome": "GREEN", "summary": msg, "follow_ups": [fup]}) if args.queue_json else print(msg)
+        return 0
+
+    if args.mode == "vm_chrome" and args.daily_hour >= 0 and not args.force:
+        now_local = datetime.datetime.now(LOCAL_TZ)
+        today_local = now_local.strftime("%Y-%m-%d")
+        if now_local.hour < args.daily_hour:
+            msg = f"VM Chrome Check wartet auf {args.daily_hour:02d}:00-Fenster ({now_local.strftime('%H:%M')})"
+            _emit_queue_outcome({"outcome": "GREEN", "summary": msg}) if args.queue_json else print(msg)
+            return 0
+        if str(prev_doc.get("vm_chrome_last_checked_date") or "") == today_local:
+            red_vm = [
+                r for r in (prev_doc.get("connectors") or [])
+                if isinstance(r, dict) and r.get("mode") == "vm_chrome" and r.get("status") == "red"
+            ]
+            if red_vm:
+                names = ", ".join(str(r.get("name") or r.get("id")) for r in red_vm)
+                msg = f"VM Chrome Portal(e) heute bereits rot ({names}) — kein erneuter Ping"
+                _emit_queue_outcome({"outcome": "NEEDS_OWNER", "post_card": False, "summary": msg}) if args.queue_json else print(msg)
+                return 0
+            msg = f"VM Chrome Portale heute ({today_local}) bereits geprüft (alle grün)"
+            _emit_queue_outcome({"outcome": "GREEN", "summary": msg}) if args.queue_json else print(msg)
+            return 0
+
+    if args.mode in ("vm_chrome", "all"):
+        signal.signal(signal.SIGTERM, _cleanup_active_probe_tabs)
+
+    def _flush_cb(partial_doc: dict[str, Any]) -> None:
+        if not args.dry_run:
+            _write_store_doc("system/connectors", partial_doc)
+
+    report = run_all_checks(mode=args.mode, prev_doc=prev_doc, force=args.force, on_circuit_breaker=_flush_cb)
     if args.dry_run:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
-    if STORE_BIN.is_file():
-        r = subprocess.run(
-            [str(STORE_BIN), "set", "system/connectors", json.dumps(report, ensure_ascii=False)],
-            text=True,
-            capture_output=True,
-            timeout=20,
-            check=False,
-        )
-        if r.returncode != 0:
-            print(f"octo-store warn: {r.stderr.strip()}", file=sys.stderr)
-            return 1
+    ok_wr, wr_err = _write_store_doc("system/connectors", report)
+    if not ok_wr:
+        if args.queue_json:
+            _emit_queue_outcome({"outcome": "RED", "summary": f"system/connectors Schreibfehler: {wr_err}"})
+        print(f"octo-store warn: {wr_err}", file=sys.stderr)
+        return 1
+
     c = report["counts"]
-    print(f"Connectors checked: {c['green']} green · {c['yellow']} yellow · {c['red']} red ({report['updated_at']})")
+    if args.queue_json:
+        checked_subset = [
+            r for r in report["connectors"]
+            if (args.mode == "all") or (args.mode == "vm_chrome" and r["mode"] == "vm_chrome") or (args.mode == "api" and r["mode"] != "vm_chrome")
+        ]
+        red_items = [r for r in checked_subset if r["status"] == "red"]
+        if red_items:
+            _emit_queue_outcome(_build_red_escalation(args.mode, red_items))
+            return 0
+        _emit_queue_outcome({
+            "outcome": "GREEN",
+            "summary": f"Connectors ({args.mode}): {c['green']} green · {c['yellow']} yellow · {c['red']} red",
+        })
+        return 0
+
+    print(f"Connectors checked ({args.mode}): {c['green']} green · {c['yellow']} yellow · {c['red']} red ({report['updated_at']})")
     return 0
 
 

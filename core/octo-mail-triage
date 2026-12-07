@@ -604,13 +604,6 @@ def auto_download_archive_mails(
         return pending, []
 
     tok = VM_TOKEN_FILE.read_text(encoding="utf-8").strip()
-    try:
-        with urllib.request.urlopen(f"{VM_BRIDGE_URL}/health", timeout=2) as hr:
-            hdata = json.loads(hr.read().decode("utf-8"))
-        if not hdata.get("extension_connected"):
-            return pending, []
-    except Exception:
-        return pending, []
 
     def vm_exec(payload: dict[str, Any]) -> dict[str, Any] | None:
         req = urllib.request.Request(
@@ -619,8 +612,15 @@ def auto_download_archive_mails(
             headers={"Content-Type": "application/json", "X-Octo-VM-Token": tok},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=22) as r:
-            return json.loads(r.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=27) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return None
+
+    probe = vm_exec({"type": "tabs"})
+    if not (probe and probe.get("ok")):
+        return pending, []
 
     downloads_dir = HOME / "Downloads"
     remaining: list[dict[str, Any]] = []
@@ -721,8 +721,8 @@ def auto_download_archive_mails(
 def prefetch_chat_threads(pending: list[dict[str, Any]], octo_mail: str, allowed_senders: list[str]) -> str:
     """Optional read-only prefetch of external chat digest threads via local VM Chrome Bridge.
 
-    Strict security: matches exact normalized sender address (never display name), checks
-    bridge /health first, and restricts captured thread IDs to strict URL-safe tokens.
+    Strict security: matches exact normalized sender address (never display name), probes
+    VM Chrome bridge via /exec (honoring the 5s reconnect grace window), and restricts captured thread IDs to strict URL-safe tokens.
     """
     if not allowed_senders or not VM_TOKEN_FILE.is_file():
         return ""
@@ -732,14 +732,6 @@ def prefetch_chat_threads(pending: list[dict[str, Any]], octo_mail: str, allowed
         return ""
     tok = VM_TOKEN_FILE.read_text(encoding="utf-8").strip()
 
-    try:
-        with urllib.request.urlopen(f"{VM_BRIDGE_URL}/health", timeout=2) as hr:
-            hdata = json.loads(hr.read().decode("utf-8"))
-        if not hdata.get("extension_connected"):
-            return ""
-    except Exception:
-        return ""
-
     def vm_exec(payload: dict[str, Any]) -> dict[str, Any] | None:
         req = urllib.request.Request(
             f"{VM_BRIDGE_URL}/exec",
@@ -747,8 +739,15 @@ def prefetch_chat_threads(pending: list[dict[str, Any]], octo_mail: str, allowed
             headers={"Content-Type": "application/json", "X-Octo-VM-Token": tok},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=22) as r:
-            return json.loads(r.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=27) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return None
+
+    probe = vm_exec({"type": "tabs"})
+    if not (probe and probe.get("ok")):
+        return ""
 
     blocks: list[str] = []
     for m in matched[:5]:
