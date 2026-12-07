@@ -98,7 +98,31 @@ CMD_Q: queue.Queue[dict[str, Any]] = queue.Queue()
 RESULTS: dict[str, dict[str, Any]] = {}
 WAITERS: dict[str, threading.Event] = {}
 LAST_EXT_SEEN = 0.0
+EXT_ALIVE_WINDOW_S = 35.0
+EXEC_RECONNECT_WAIT_S = 5.0
+EXT_ONLINE_EV = threading.Event()
 LOCK = threading.Lock()
+
+
+def _extension_alive() -> bool:
+    with LOCK:
+        return LAST_EXT_SEEN > 0.0 and (time.monotonic() - LAST_EXT_SEEN) < EXT_ALIVE_WINDOW_S
+
+
+def _mark_extension_seen() -> None:
+    global LAST_EXT_SEEN
+    with LOCK:
+        LAST_EXT_SEEN = time.monotonic()
+        EXT_ONLINE_EV.set()
+
+
+def _wait_extension_alive(timeout_s: float = EXEC_RECONNECT_WAIT_S) -> bool:
+    with LOCK:
+        if LAST_EXT_SEEN > 0.0 and (time.monotonic() - LAST_EXT_SEEN) < EXT_ALIVE_WINDOW_S:
+            return True
+        EXT_ONLINE_EV.clear()
+    EXT_ONLINE_EV.wait(timeout=timeout_s)
+    return _extension_alive()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -110,27 +134,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, obj: Any) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Octo-VM-Token")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Octo-VM-Token")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_OPTIONS(self):
         self._send_json(204, {})
 
     def do_GET(self):
         if self.path == "/health":
-            alive = (time.monotonic() - LAST_EXT_SEEN) < 15.0
+            alive = _extension_alive()
             self._send_json(200, {"ok": True, "extension_connected": alive, "last_seen_s": round(time.monotonic() - LAST_EXT_SEEN, 1) if LAST_EXT_SEEN else None})
             return
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self):
-        global LAST_EXT_SEEN
         if not self._auth_ok():
             self._send_json(401, {"error": "unauthorized"})
             return
@@ -138,7 +164,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
 
         if self.path == "/poll":
-            LAST_EXT_SEEN = time.monotonic()
+            _mark_extension_seen()
             al = _load_effective_allowlist()
             try:
                 cmd = CMD_Q.get(timeout=5.0)
@@ -148,7 +174,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if self.path == "/result":
-            LAST_EXT_SEEN = time.monotonic()
+            _mark_extension_seen()
             cid = str(body.get("cmd_id") or "")
             with LOCK:
                 RESULTS[cid] = body.get("result") or {}
@@ -159,7 +185,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if self.path == "/exec":
-            if (time.monotonic() - LAST_EXT_SEEN) > 15.0:
+            if not _wait_extension_alive():
                 self._send_json(503, {"ok": False, "error": "VM Chrome Extension nicht verbunden"})
                 return
             cid = "vm-" + uuid.uuid4().hex[:10]
@@ -178,8 +204,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not found"})
 
 
+class BridgeServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+
 def main() -> None:
-    srv = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
+    srv = BridgeServer((HOST, PORT), Handler)
     print(f"[octo-vm-chrome-bridge] Listening on http://{HOST}:{PORT}", flush=True)
     srv.serve_forever()
 

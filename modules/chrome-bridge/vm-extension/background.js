@@ -4,6 +4,18 @@
 
 let CFG = { bridgeUrl: "http://127.0.0.1:8792", token: "", allowlist: [] };
 let polling = false;
+let lastPollBeat = 0;
+let pollGen = 0;
+
+async function fetchWithTimeout(url, opts, timeoutMs) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...opts, signal: ac.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const HARD_BOUNDARY_RX = /(?<![\p{L}\p{N}])(delete|löschen|entfernen|remove|pay|bezahlen|kaufen|purchase|überweisen|transfer|send money|geld senden|senden|abschicken|absenden|bestellen|order|veröffentlichen|publish|kündigen|submit)(?![\p{L}\p{N}])/iu;
 
@@ -608,48 +620,80 @@ async function handleCmd(cmd) {
 }
 
 async function pollLoop() {
-  if (polling) return;
+  const now = Date.now();
+  if (polling && (now - lastPollBeat) < 25000) return;
+  const myGen = ++pollGen;
   polling = true;
+  lastPollBeat = now;
   if (!CFG.token) await loadConfig();
-  while (CFG.token) {
-    try {
-      const r = await fetch(`${CFG.bridgeUrl}/poll`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Octo-VM-Token": CFG.token },
-        body: JSON.stringify({ ts: Date.now() }),
-      });
-      if (r.ok) {
-        const d = await r.json();
-        if (d && Array.isArray(d.allowlist)) CFG.allowlist = d.allowlist;
-        if (d && d.cmd) {
-          let res;
-          let cmdTimer;
-          try {
-            res = await Promise.race([
-              handleCmd(d.cmd),
-              new Promise((r) => {
-                cmdTimer = setTimeout(() => r({ ok: false, error: "VM-Chrome Befehl Timeout (18s)" }), 18000);
-              }),
-            ]);
-          } catch (e) { res = { ok: false, error: String(e && e.message || e) }; }
-          finally { clearTimeout(cmdTimer); }
-          await fetch(`${CFG.bridgeUrl}/result`, {
+  let backoffMs = 500;
+  try {
+    while (CFG.token && myGen === pollGen) {
+      lastPollBeat = Date.now();
+      try {
+        const r = await fetchWithTimeout(
+          `${CFG.bridgeUrl}/poll`,
+          {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-Octo-VM-Token": CFG.token },
-            body: JSON.stringify({ cmd_id: d.cmd.cmd_id, result: res }),
-          });
+            body: JSON.stringify({ ts: Date.now() }),
+          },
+          12000
+        );
+        if (myGen !== pollGen) break;
+        if (r.status === 401) {
+          await loadConfig();
+          await new Promise((res) => setTimeout(res, backoffMs));
+          backoffMs = Math.min(backoffMs * 2, 2000);
           continue;
         }
+        if (r.ok) {
+          backoffMs = 500;
+          const d = await r.json();
+          if (d && Array.isArray(d.allowlist)) CFG.allowlist = d.allowlist;
+          if (d && d.cmd) {
+            lastPollBeat = Date.now();
+            let res;
+            let cmdTimer;
+            try {
+              res = await Promise.race([
+                handleCmd(d.cmd),
+                new Promise((resolve) => {
+                  cmdTimer = setTimeout(() => resolve({ ok: false, error: "VM-Chrome Befehl Timeout (18s)" }), 18000);
+                }),
+              ]);
+            } catch (e) { res = { ok: false, error: String(e && e.message || e) }; }
+            finally { clearTimeout(cmdTimer); }
+            lastPollBeat = Date.now();
+            await fetchWithTimeout(
+              `${CFG.bridgeUrl}/result`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "X-Octo-VM-Token": CFG.token },
+                body: JSON.stringify({ cmd_id: d.cmd.cmd_id, result: res }),
+              },
+              10000
+            );
+            continue;
+          }
+        } else {
+          await new Promise((res) => setTimeout(res, backoffMs));
+          backoffMs = Math.min(backoffMs * 2, 2000);
+          continue;
+        }
+      } catch (_) {
+        await new Promise((res) => setTimeout(res, backoffMs));
+        backoffMs = Math.min(backoffMs * 2, 2000);
+        continue;
       }
-    } catch (_) {
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((res) => setTimeout(res, 150));
     }
-    await new Promise((r) => setTimeout(r, 150));
+  } finally {
+    if (myGen === pollGen) polling = false;
   }
-  polling = false;
 }
 
-chrome.alarms.create("octo_vm_keepalive", { periodInMinutes: 0.4 });
+chrome.alarms.create("octo_vm_keepalive", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(() => { pollLoop(); });
 chrome.runtime.onStartup.addListener(() => { pollLoop(); });
 chrome.runtime.onInstalled.addListener(() => { pollLoop(); });

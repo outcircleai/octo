@@ -144,6 +144,10 @@ class TestVmExtensionBackgroundJs(unittest.TestCase):
         self.assertIn("[contenteditable]:not([contenteditable='false'])", src)
         self.assertIn("VM-Chrome Befehl Timeout (18s)", src)
         self.assertIn("konnte nicht innerhalb 3s geschlossen werden", src)
+        self.assertIn("fetchWithTimeout", src)
+        self.assertIn("AbortController", src)
+        self.assertIn("lastPollBeat", src)
+        self.assertIn("periodInMinutes: 0.5", src)
 
         node = shutil.which("node")
         if node:
@@ -181,6 +185,42 @@ console.log('OK');
 """
             res = subprocess.run([node, "-e", probe, str(BG_JS)], capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, f"JS guard probe failed: {res.stderr} {res.stdout}")
+
+
+class TestVmChromeBridgeReconnect(unittest.TestCase):
+    def test_wait_extension_alive_succeeds_when_poll_arrives_during_grace_window(self):
+        import threading
+        import time
+
+        bridge_path = REPO / "core" / "octo-vm-chrome-bridge"
+        with tempfile.TemporaryDirectory() as td:
+            env_patch = {
+                "OCTO_CONFIG_DIR": td,
+                "OCTO_VM_EXT_DIR": str(pathlib.Path(td) / "ext"),
+            }
+            with mock.patch.dict("os.environ", env_patch, clear=False):
+                loader = importlib.machinery.SourceFileLoader("octo_vm_chrome_bridge_mod", str(bridge_path))
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+
+                # Initially disconnected -> short wait returns False
+                self.assertFalse(mod._wait_extension_alive(timeout_s=0.05))
+
+                # Poll arrives mid-wait -> returns True promptly
+                def _late_poll():
+                    time.sleep(0.05)
+                    mod._mark_extension_seen()
+
+                t = threading.Thread(target=_late_poll, daemon=True)
+                t.start()
+                self.assertTrue(mod._wait_extension_alive(timeout_s=1.0))
+                t.join(timeout=1.0)
+
+                # Stale expiry: even if EXT_ONLINE_EV was previously set, old LAST_EXT_SEEN clears it and times out
+                mod.LAST_EXT_SEEN = time.monotonic() - (mod.EXT_ALIVE_WINDOW_S + 5.0)
+                mod.EXT_ONLINE_EV.set()
+                self.assertFalse(mod._wait_extension_alive(timeout_s=0.05))
 
 
 if __name__ == "__main__":
