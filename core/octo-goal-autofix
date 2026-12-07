@@ -358,11 +358,25 @@ def find_hard_red_goals(
             copy_doc["summary"] = f"{prefix}: {orig_summary}" if orig_summary else prefix
             reds.append(copy_doc)
 
-    # Prefer concrete failing subtasks over generic periodic SLO symptom monitors (`per-*-slo`).
-    def _red_sort_key(d: dict[str, Any]) -> tuple[int, int, str, str]:
+    # Prefer concrete failing subtasks over generic periodic SLO symptom monitors (`per-*-slo` / `recheck-*`)
+    # within the same scope, even when the SLO monitor has higher priority (e.g. prio 1 vs prio 2 subtask).
+    def _is_slo_symptom(d: dict[str, Any]) -> bool:
         did = str(d.get("id") or d.get("idempotency_key") or "")
-        is_slo_symptom = 1 if (did.startswith("per-") and did.endswith("-slo")) else 0
-        return (int(d.get("priority", 2)), is_slo_symptom, str(d.get("scope") or ""), did)
+        jk = str(d.get("job_key") or "")
+        return did.startswith(("per-", "recheck-")) and (did.endswith("-slo") or jk.endswith("-slo"))
+
+    scopes_with_concrete_red = {
+        str(d.get("scope") or "").strip().lower()
+        for d in reds
+        if not _is_slo_symptom(d)
+    }
+
+    def _red_sort_key(d: dict[str, Any]) -> tuple[int, int, int, str, str]:
+        did = str(d.get("id") or d.get("idempotency_key") or "")
+        scope = str(d.get("scope") or "").strip()
+        is_slo_symptom = 1 if _is_slo_symptom(d) else 0
+        shadowed_slo = 1 if (is_slo_symptom and scope.lower() in scopes_with_concrete_red) else 0
+        return (shadowed_slo, int(d.get("priority", 2)), is_slo_symptom, scope, did)
 
     reds.sort(key=_red_sort_key)
     return reds

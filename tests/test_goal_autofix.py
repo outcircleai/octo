@@ -125,12 +125,22 @@ class TestGoalAutofix(unittest.TestCase):
             repo, _, _ = _init_temp_repo(pathlib.Path(td))
             ts = (self.now - dt.timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
             docs = [
-                {"id": "per-demo-goal-slo", "job_key": "demo-slo", "scope": "demo-goal", "status": "RED", "priority": 2, "started_at": ts},
+                {"id": "per-demo-goal-slo", "job_key": "demo-slo", "scope": "demo-goal", "status": "RED", "priority": 1, "started_at": ts},
                 {"id": "demo-enrich-1", "job_key": "demo-enrich", "scope": "demo-goal", "status": "RED", "priority": 2, "started_at": ts},
                 {"id": "other-red", "job_key": "other", "scope": "nonexistent", "status": "RED", "priority": 1, "started_at": ts},
             ]
             reds = MOD.find_hard_red_goals(docs, self.now, repo_dir=repo)
             self.assertEqual([r["id"] for r in reds], ["demo-enrich-1", "per-demo-goal-slo"])
+
+            # Cross-scope: an unshadowed prio-1 SLO in another scope still precedes a prio-2 subtask in demo-goal
+            (repo / "goals/other-goal").mkdir(parents=True, exist_ok=True)
+            docs_cross = [
+                {"id": "per-other-goal-slo", "job_key": "other-slo", "scope": "other-goal", "status": "RED", "priority": 1, "started_at": ts},
+                {"id": "per-demo-goal-slo", "job_key": "demo-slo", "scope": "demo-goal", "status": "RED", "priority": 1, "started_at": ts},
+                {"id": "demo-enrich-1", "job_key": "demo-enrich", "scope": "demo-goal", "status": "RED", "priority": 2, "started_at": ts},
+            ]
+            reds_cross = MOD.find_hard_red_goals(docs_cross, self.now, repo_dir=repo)
+            self.assertEqual([r["id"] for r in reds_cross], ["per-other-goal-slo", "demo-enrich-1", "per-demo-goal-slo"])
 
     def test_rate_limits_from_queue_docs(self):
         ts = (self.now - dt.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
