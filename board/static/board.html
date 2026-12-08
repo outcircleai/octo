@@ -2133,6 +2133,12 @@ function cardEffectSummary(m){
     }
     if(parts.length) return { hasAction: true, text: parts.join(" · ") };
   }
+  if(m.karte && m.karte.click_effect) parts.push(String(m.karte.click_effect));
+  if(!parts.length && m.queue_job_id && !m.no_approve){
+    const kn = Array.isArray(m.karte && m.karte.knoepfe) ? m.karte.knoepfe.map(k => String(k || "").toLowerCase()) : [];
+    const canApprove = !kn.length || kn.some(k => k === "ja" || k === "approve" || k === "freigeben");
+    if(canApprove) parts.push("⚙️ Freigeben führt den Queue-Auftrag aus · Ablehnen bricht ihn ab");
+  }
   if(m.draft_to) parts.push(`✉️ Gmail-Entwurf an ${m.draft_to} speichern (sendet nicht automatisch)`);
   if(m.buffer_push) parts.push("📅 Beitrag direkt in Buffer einplanen");
   if(q === "marketing-draft") parts.push("🗓️ Beitrag in 2. BUSINESS → Geplante Beiträge eintragen");

@@ -1135,6 +1135,23 @@ class TestQueueDaemonPhase1(unittest.TestCase):
             self.assertIn(must_keep, qs["failed_ids"], f"{must_keep} must remain in active failed_ids")
         self.assertEqual(qs["fehler"], 5)
 
+    def test_in_flight_stop_card_uses_plain_german_and_click_effect(self):
+        t0 = datetime(2026, 12, 8, 20, 0, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        proc = self._make_proc(store, t0)
+        job = {"id": "pub-job-1", "job_key": "social-publish", "scope": "content-goal"}
+        proc._post_needs_owner(job, 'caption_fill_failed: expected "Hello\\nWorld"\nmore details', is_in_flight_stop=True)
+        card = store.get_doc("meldungen/qcard-pub-job-1")
+        self.assertIsNotNone(card)
+        self.assertEqual(card["thema"], "Ausführung gestoppt: social-publish")
+        self.assertEqual(card["queue_job_id"], "pub-job-1")
+        karte = card["karte"]
+        self.assertNotIn("in_flight=true", karte["text"])
+        self.assertNotIn("\\n", karte["warum"])
+        self.assertIn("nicht automatisch wiederholt", karte["text"])
+        self.assertEqual(karte["button_labels"]["ja"], "↻ Erneut ausführen")
+        self.assertIn("startet den Auftrag noch einmal", karte["click_effect"])
+
 
 if __name__ == "__main__":
     unittest.main()

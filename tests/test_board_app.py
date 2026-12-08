@@ -365,6 +365,10 @@ class TestFrontendHardeningInvariants(unittest.TestCase):
         self.assertIn("/api/system/update", board_html)
         self.assertNotIn("onclick=\"triggerSystemUpdate(", board_html)
 
+        # Queue-worker cards must show real click effect instead of "Nur Quittung/Notiz" fallback
+        self.assertIn("m.karte && m.karte.click_effect", board_html)
+        self.assertIn("m.queue_job_id && !m.no_approve", board_html)
+
 
 if __name__ == "__main__":
     unittest.main()

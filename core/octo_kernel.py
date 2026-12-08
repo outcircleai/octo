@@ -1435,3 +1435,58 @@ def prunable_queue_doc_ids(
     return [did for _, did in candidates[:cap]], prune_ctx
 
 
+def build_needs_owner_card(
+    job: dict[str, Any],
+    reason: str,
+    now_s: str,
+    card_override: dict[str, Any] | None = None,
+    *,
+    is_in_flight_stop: bool = False,
+) -> tuple[str, dict[str, Any], str]:
+    """Build a plain-German 1-click owner card for queue-worker NEEDS_OWNER states."""
+    jid = str(job.get("id") or job.get("idempotency_key") or "job")
+    job_label = str(job.get("job_key") or jid)
+    card = dict(card_override or {})
+    ctx = job.get("ctx") if isinstance(job.get("ctx"), dict) else {}
+    custom_cid = str(card.pop("card_id", "") or "").strip()
+    cid = custom_cid if (custom_cid and VALID_SLUG_RE.match(custom_cid)) else f"qcard-{jid}"
+    ctx_thema, ctx_summary = str(ctx.get("thema") or "").strip(), str(ctx.get("summary") or "").strip()
+    raw_flat = " ".join(str(reason or "").replace("\\n", " ").split()).strip()
+    clean_reason = sanitize_owner_text(raw_flat, max_len=200) or "Details siehe Protokoll."
+    if is_in_flight_stop:
+        default_thema = ctx_thema or f"Ausführung gestoppt: {job_label}"
+        default_text = (
+            f"Der Auftrag `{job_label}` wurde beim Ausführen gestoppt und aus Sicherheitsgründen "
+            f"nicht automatisch wiederholt (verhindert Doppel-Aktionen).\n\n"
+            f"Ursache: {clean_reason}\n\n"
+            f"• Erneut ausführen: startet den Auftrag noch einmal neu\n"
+            f"• Abbrechen: schließt den Auftrag endgültig ohne Neustart"
+        )
+        default_karte: dict[str, Any] = {
+            "typ": "text", "text": default_text, "knoepfe": ["ja", "nein"],
+            "button_labels": {"ja": "↻ Erneut ausführen", "nein": "✗ Abbrechen"},
+            "click_effect": "↻ Erneut ausführen startet den Auftrag noch einmal · ✗ Abbrechen beendet ihn endgültig",
+            "warum": clean_reason[:160], "haengt_daran": f"Queue-Job {jid}",
+        }
+    else:
+        default_thema = ctx_thema or f"Freigabe nötig: {job_label}"
+        default_text = (
+            f"{ctx_summary}\n\nGrund: {clean_reason}"
+            if ctx_summary
+            else f"Auftrag `{job_label}` wartet auf deine 1-Klick-Freigabe.\nGrund: {clean_reason}"
+        )
+        default_karte = {
+            "typ": "text", "text": default_text, "knoepfe": ["ja", "nein"],
+            "click_effect": "⚙️ Freigeben startet den Auftrag · Ablehnen bricht ihn ab",
+            "warum": clean_reason[:160], "haengt_daran": f"Queue-Job {jid}",
+        }
+    for k, v in {
+        "arm": str(job.get("scope") or "Octo"), "thema": default_thema[:110],
+        "status": "offen", "braucht": "klick", "erstellt": now_s, "quelle": "queue-worker", "queue_job_id": jid,
+        "karte": default_karte,
+    }.items():
+        card.setdefault(k, v)
+    return cid, card, default_text
+
+
+
