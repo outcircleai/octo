@@ -532,7 +532,9 @@ class QueueProcessor:
             with self._status_lock:
                 running, queued, red = self.store.list_col("queue", "status=running"), self.store.list_col("queue", "status=queued"), self.store.list_col("queue", "status=RED")
                 if running is None or queued is None or red is None: return False
-                active_red = octo_kernel.active_red_jobs(red, now_dt=self.clock())
+                recheck_jks = {str(d.get("job_key") or "").strip() for d in red if not str(d.get("id") or "").startswith("per-") and (str(d.get("id") or "").startswith("recheck-") or str(d.get("job_key") or "").endswith("-slo"))}
+                periodics = [p for jk in recheck_jks if jk and octo_kernel.is_safe_doc_id(f"per-{jk}") and isinstance(p := self.store.get_doc(f"queue/per-{jk}"), dict)]
+                active_red = octo_kernel.active_red_jobs(red, now_dt=self.clock(), resolved_periodics=periodics)
                 run_list = [{"id": str(d.get("id") or d.get("idempotency_key") or ""), "scope": str(d.get("scope") or ""),
                              "lane": str(d.get("lane") or ""), "job_key": str(d.get("job_key") or ""),
                              "started_at": str(d.get("started_at") or d.get("updated_at") or "")} for d in running[:20]]

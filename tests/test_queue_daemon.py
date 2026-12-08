@@ -1109,6 +1109,32 @@ class TestQueueDaemonPhase1(unittest.TestCase):
         )
         self.assertEqual(ids_w, [])
 
+    def test_publish_queue_status_excludes_rechecks_superseded_by_green_periodic(self):
+        t0 = datetime(2026, 12, 8, 17, 0, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        # Historical RED rechecks for demo-slo, while canonical per-demo-slo is now GREEN and newer
+        store.set_doc("queue/per-demo-slo", {"id": "per-demo-slo", "job_key": "demo-slo", "scope": "demo", "status": "GREEN", "updated_at": "2026-12-08T16:40:00Z"})
+        store.set_doc("queue/recheck-demo-2026120810", {"id": "recheck-demo-2026120810", "job_key": "demo-slo", "scope": "demo", "status": "RED", "updated_at": "2026-12-08T10:00:00Z"})
+        store.set_doc("queue/recheck-demo-2026120813", {"id": "recheck-demo-2026120813", "job_key": "demo-slo", "scope": "demo", "status": "RED", "updated_at": "2026-12-08T13:00:00Z"})
+        # Must STAY active: newer recheck RED than per-demo-slo GREEN
+        store.set_doc("queue/recheck-demo-20261208-1650", {"id": "recheck-demo-20261208-1650", "job_key": "demo-slo", "scope": "demo", "status": "RED", "updated_at": "2026-12-08T16:50:00Z"})
+        # Must STAY active: deadline_at RED recheck even when per-demo-slo is GREEN (Principle 3)
+        store.set_doc("queue/recheck-demo-dl", {"id": "recheck-demo-dl", "job_key": "demo-slo", "scope": "demo", "status": "RED", "deadline_at": "2026-12-08T12:00:00Z", "updated_at": "2026-12-08T12:05:00Z"})
+        # Must STAY active: prio=0 RED recheck even when per-demo-slo is GREEN
+        store.set_doc("queue/recheck-demo-p0", {"id": "recheck-demo-p0", "job_key": "demo-slo", "scope": "demo", "status": "RED", "priority": 0, "updated_at": "2026-12-08T12:00:00Z"})
+        # Must STAY active: recheck whose canonical per-other-slo is still RED
+        store.set_doc("queue/per-other-slo", {"id": "per-other-slo", "job_key": "other-slo", "scope": "other", "status": "RED", "updated_at": "2026-12-08T16:40:00Z"})
+        store.set_doc("queue/recheck-other-2026120810", {"id": "recheck-other-2026120810", "job_key": "other-slo", "scope": "other", "status": "RED", "updated_at": "2026-12-08T10:00:00Z"})
+
+        proc = self._make_proc(store, t0)
+        self.assertTrue(proc.publish_queue_status())
+        qs = store.get_doc("system/queue_status")
+        self.assertNotIn("recheck-demo-2026120810", qs["failed_ids"])
+        self.assertNotIn("recheck-demo-2026120813", qs["failed_ids"])
+        for must_keep in ("recheck-demo-20261208-1650", "recheck-demo-dl", "recheck-demo-p0", "per-other-slo", "recheck-other-2026120810"):
+            self.assertIn(must_keep, qs["failed_ids"], f"{must_keep} must remain in active failed_ids")
+        self.assertEqual(qs["fehler"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

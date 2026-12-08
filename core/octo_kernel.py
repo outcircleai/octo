@@ -829,15 +829,67 @@ def is_active_queue_red(doc: dict[str, Any], *, now_dt: datetime | None = None, 
     return ts >= (ref_now - timedelta(hours=window_h))
 
 
+def _is_superseded_slo_recheck(
+    doc: dict[str, Any],
+    periodic_by_jk: dict[str, dict[str, Any]],
+) -> bool:
+    """Return True iff a non-canonical SLO/recheck RED snapshot is superseded by a newer GREEN canonical per-<job_key>."""
+    if not periodic_by_jk:
+        return False
+    did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
+    jk = str(doc.get("job_key") or "").strip()
+    if not did or not jk or did.startswith("per-"):
+        return False
+    if not (did.startswith("recheck-") or jk.endswith("-slo")):
+        return False
+    # Never hide unconditional blockers (Principles 3 & 7).
+    if _is_deadline_red(doc) or _is_in_flight_failure(doc):
+        return False
+    raw_prio = doc.get("priority")
+    if raw_prio is not None:
+        try:
+            if int(raw_prio) == 0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    per = periodic_by_jk.get(jk)
+    if not isinstance(per, dict):
+        return False
+    if str(per.get("status") or "").strip().upper() not in ("GREEN", "ACKNOWLEDGED"):
+        return False
+    doc_scope = str(doc.get("scope") or "").strip().lower()
+    per_scope = str(per.get("scope") or "").strip().lower()
+    if doc_scope and per_scope and doc_scope != per_scope:
+        return False
+    red_ts = _doc_latest_ts(doc)
+    per_ts = _parse_iso_utc(per.get("updated_at") or per.get("started_at") or per.get("run_at") or per.get("created_at"))
+    if red_ts is None or per_ts is None:
+        return False
+    return per_ts >= red_ts
+
+
 def active_red_jobs(
     red_docs: Iterable[dict[str, Any]],
     *,
     now_dt: datetime | None = None,
     window_h: int = 24,
+    resolved_periodics: Iterable[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Filter RED docs via `is_active_queue_red` and sort newest-first by UTC instant + doc id."""
+    """Filter RED docs via `is_active_queue_red` (excluding SLO rechecks superseded by a newer GREEN canonical `per-*`) and sort newest-first."""
     epoch0 = datetime(1970, 1, 1, tzinfo=timezone.utc)
-    active = [d for d in red_docs if is_active_queue_red(d, now_dt=now_dt, window_h=window_h)]
+    periodic_by_jk: dict[str, dict[str, Any]] = {}
+    for pdoc in (resolved_periodics or ()):
+        if not isinstance(pdoc, dict):
+            continue
+        pid = str(pdoc.get("id") or pdoc.get("idempotency_key") or "").strip()
+        pjk = str(pdoc.get("job_key") or (pid[4:] if pid.startswith("per-") else "")).strip()
+        if pid.startswith("per-") and pjk and pid == f"per-{pjk}":
+            periodic_by_jk[pjk] = pdoc
+    active = [
+        d for d in red_docs
+        if is_active_queue_red(d, now_dt=now_dt, window_h=window_h)
+        and not _is_superseded_slo_recheck(d, periodic_by_jk)
+    ]
     active.sort(
         key=lambda d: (
             _parse_iso_utc(d.get("updated_at") or d.get("started_at") or d.get("run_at") or d.get("created_at")) or epoch0,
