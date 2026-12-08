@@ -3,11 +3,13 @@
 
 Usage:
   octo-verify --ci [--history]             # 100% offline: py_compile + unittest + octo-guard
-  octo-verify --vm [--workspace <dir>]     # --ci + live VM systemd units + Firestore smoke
+  octo-verify --vm [--workspace <dir>]     # --ci + live VM systemd, daemon freshness & Firestore invariants
 """
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import json
 import os
 import pathlib
 import re
@@ -15,8 +17,12 @@ import shutil
 import subprocess
 import sys
 import time
+from typing import Any, Callable
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT / "core") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "core"))
+import octo_kernel
 
 
 def _is_python_script(path: pathlib.Path) -> bool:
@@ -94,23 +100,272 @@ def check_vm_units(units: list[str]) -> tuple[bool, str]:
     return True, f"systemd units: {len(units)}/{len(units)} active"
 
 
-def check_firestore_smoke() -> tuple[bool, str]:
+def _stale_daemon_files(proc_start_ts: float, files: list[pathlib.Path], *, grace_s: float = 2.0) -> list[str]:
+    """Return names of watched files whose mtime is newer than the running daemon start time."""
+    stale: list[str] = []
+    for path in files:
+        try:
+            if path.stat().st_mtime > proc_start_ts + grace_s:
+                stale.append(path.name)
+        except OSError:
+            stale.append(f"{path.name}(unreadable)")
+    return stale
+
+
+def _parse_systemd_start_epoch(raw: str) -> tuple[int, float] | None:
+    """Parse `systemctl show --property=ExecMainPID,ExecMainStartTimestamp --timestamp=unix` output."""
+    props: dict[str, str] = {}
+    for ln in (raw or "").splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            props[k.strip()] = v.strip()
+    pid_raw = props.get("ExecMainPID", "")
+    if not pid_raw.isdigit() or int(pid_raw) <= 0:
+        return None
+    ts_raw = props.get("ExecMainStartTimestamp", "")
+    if ts_raw.startswith("@"):
+        ts_raw = ts_raw[1:]
+    try:
+        epoch = float(ts_raw)
+    except ValueError:
+        return None
+    if epoch <= 0:
+        return None
+    return int(pid_raw), epoch
+
+
+def check_daemon_freshness(
+    unit_files: list[tuple[str, list[pathlib.Path]]],
+    *,
+    grace_s: float = 2.0,
+) -> tuple[bool, str]:
+    """Fail closed if any running core daemon predates its script or watched dependency on disk."""
+    if not shutil.which("systemctl"):
+        return False, "daemon freshness: systemctl not found"
+    stale_units: list[str] = []
+    for unit, files in unit_files:
+        try:
+            r = subprocess.run(
+                [
+                    "systemctl", "--user", "show", unit,
+                    "--property=ExecMainPID,ExecMainStartTimestamp",
+                    "--timestamp=unix",
+                ],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            stale_units.append(f"{unit}=err({type(exc).__name__})")
+            continue
+        if r.returncode != 0:
+            stale_units.append(f"{unit}=show-rc{r.returncode}")
+            continue
+        parsed = _parse_systemd_start_epoch(r.stdout or "")
+        if parsed is None:
+            stale_units.append(f"{unit}=no-start-ts")
+            continue
+        _, proc_start = parsed
+        stale = _stale_daemon_files(proc_start, files, grace_s=grace_s)
+        if stale:
+            stale_units.append(f"{unit}({','.join(stale)})")
+    if stale_units:
+        return False, f"daemon freshness: FAIL (restart required: {', '.join(stale_units)})"
+    return True, f"daemon freshness: {len(unit_files)}/{len(unit_files)} up-to-date with disk"
+
+
+def _store_jsonl(store: str, args: list[str], *, timeout: int = 30) -> tuple[bool, list[dict[str, Any]], str]:
+    try:
+        r = subprocess.run([store, *args], capture_output=True, text=True, timeout=timeout, check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, [], f"exec error ({type(exc).__name__})"
+    if r.returncode != 0:
+        return False, [], f"rc={r.returncode} ({(r.stderr or r.stdout).strip()[:120]})"
+    docs: list[dict[str, Any]] = []
+    for ln in (r.stdout or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError as exc:
+            return False, [], f"invalid JSON ({exc})"
+        if isinstance(obj, dict):
+            docs.append(obj)
+    return True, docs, ""
+
+
+def _store_doc(store: str, doc_path: str, *, timeout: int = 20) -> tuple[bool, dict[str, Any], str]:
+    try:
+        r = subprocess.run([store, "get", doc_path], capture_output=True, text=True, timeout=timeout, check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, {}, f"exec error ({type(exc).__name__})"
+    if r.returncode != 0:
+        return False, {}, f"rc={r.returncode} ({(r.stderr or r.stdout).strip()[:120]})"
+    raw = (r.stdout or "").strip()
+    if not raw:
+        return False, {}, "empty document"
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return False, {}, f"invalid JSON ({exc})"
+    if not isinstance(obj, dict):
+        return False, {}, "non-object document"
+    return True, obj, ""
+
+
+def evaluate_live_invariants(
+    goals: list[dict[str, Any]],
+    queue_docs: list[dict[str, Any]],
+    open_cards: list[dict[str, Any]],
+    queue_status: dict[str, Any],
+    stopps: list[dict[str, Any]] | None = None,
+    *,
+    now_dt: datetime | None = None,
+    max_queue_docs: int = 1500,
+    heartbeat_max_age_s: int = 600,
+    path_exists: Callable[[str], bool] | None = None,
+) -> list[str]:
+    """Evaluate operational invariants across goals/*, queue/*, meldungen/*, and system/queue_status."""
+    ref_now = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    exists_fn = path_exists if path_exists is not None else os.path.exists
+    violations: list[str] = []
+
+    # 1. Queue worker heartbeat freshness
+    hb_raw = queue_status.get("aktualisiert") or queue_status.get("updated_at")
+    hb_dt = octo_kernel._parse_iso_utc(hb_raw)
+    if hb_dt is None:
+        violations.append("queue_status missing aktualisiert timestamp")
+    else:
+        age_s = (ref_now - hb_dt).total_seconds()
+        if age_s > heartbeat_max_age_s:
+            violations.append(f"queue_status stale ({int(age_s)}s>{heartbeat_max_age_s}s)")
+
+    # 2. Bounded queue size (prevents Firestore read-cost bloat)
+    if len(queue_docs) > max_queue_docs:
+        violations.append(f"queue bloat ({len(queue_docs)}>{max_queue_docs} docs)")
+
+    # 3. Active goal entrypoints must be declared and exist on disk if local path
+    for g in goals:
+        if not isinstance(g, dict):
+            continue
+        gid = str(g.get("id") or g.get("scope") or "<unknown>").strip()
+        if (
+            g.get("enabled") is False
+            or g.get("active") is False
+            or g.get("paused") is True
+            or str(g.get("status") or "").strip().lower() in ("paused", "disabled", "archived")
+        ):
+            continue
+        ep = str(g.get("entrypoint") or "").strip()
+        if not ep:
+            violations.append(f"goal:{gid} missing entrypoint")
+        elif ep.startswith(("/", "~")) and not exists_fn(os.path.expanduser(ep)):
+            violations.append(f"goal:{gid} entrypoint missing on disk")
+
+    # 4 & 5. Open card invariants: no zombie STUCK cards, no dangling queue_job_id refs
+    q_by_id: dict[str, dict[str, Any]] = {}
+    for q in queue_docs:
+        if isinstance(q, dict):
+            qid = str(q.get("id") or q.get("idempotency_key") or "").strip()
+            if qid:
+                q_by_id[qid] = q
+
+    for card in open_cards:
+        if not isinstance(card, dict):
+            continue
+        if str(card.get("status") or "offen").strip().lower() != "offen":
+            continue
+        cid = str(card.get("id") or card.get("card_id") or "<unknown>").strip()
+        typ = str(card.get("typ") or "").strip().lower()
+        stuck_scope = str(card.get("stuck_goal") or "").strip()
+        if cid.startswith("stuck-") or stuck_scope or typ == "stuck_goal":
+            scope = (
+                stuck_scope
+                or str(card.get("scope") or card.get("goal_id") or card.get("arm") or "").strip()
+                or (cid[6:] if cid.startswith("stuck-") else "")
+            )
+            if scope and not octo_kernel.is_scope_unresolved(
+                queue_docs, scope, goal_doc=goals, stopps=stopps, now_dt=ref_now,
+            ):
+                violations.append(f"zombie_stuck_card:{cid}")
+        qid = str(card.get("queue_job_id") or "").strip()
+        karte = card.get("karte") if isinstance(card.get("karte"), dict) else {}
+        has_explicit_ba = bool(
+            (isinstance(card.get("button_actions"), dict) and card.get("button_actions"))
+            or (isinstance(karte.get("button_actions"), dict) and karte.get("button_actions"))
+        )
+        if qid and not has_explicit_ba:
+            qdoc = q_by_id.get(qid)
+            if qdoc is None:
+                violations.append(f"dangling_card_queue_ref:{cid}->{qid}(missing)")
+            else:
+                qst = str(qdoc.get("status") or "").strip().upper()
+                if qst in ("GREEN", "ACKNOWLEDGED"):
+                    violations.append(f"dangling_card_queue_ref:{cid}->{qid}({qst})")
+
+    # 6. No stuck running jobs past expired lease (Principle 2: Lease Heartbeat & Reaper)
+    lease_grace_s = 120
+    for q in queue_docs:
+        if not isinstance(q, dict):
+            continue
+        if str(q.get("status") or "").strip().lower() != "running":
+            continue
+        qid = str(q.get("id") or q.get("idempotency_key") or "<unknown>").strip()
+        lease_dt = octo_kernel._parse_iso_utc(q.get("lease_until"))
+        if lease_dt is None:
+            violations.append(f"running_job_missing_lease:{qid}")
+        elif (ref_now - lease_dt).total_seconds() > lease_grace_s:
+            violations.append(f"expired_running_lease:{qid}")
+
+    # 7. Zero unresolved active RED queue jobs (single truth from octo_kernel)
+    red_docs = [q for q in queue_docs if isinstance(q, dict) and str(q.get("status") or "").strip().upper() == "RED"]
+    periodics = [
+        q for q in queue_docs
+        if isinstance(q, dict) and str(q.get("id") or q.get("idempotency_key") or "").startswith("per-")
+    ]
+    active_reds = octo_kernel.active_red_jobs(red_docs, now_dt=ref_now, resolved_periodics=periodics)
+    if active_reds:
+        red_ids = ",".join(str(d.get("id") or d.get("idempotency_key")) for d in active_reds[:5])
+        violations.append(f"active_red_jobs({len(active_reds)}): {red_ids}")
+
+    return violations
+
+
+def check_live_invariants() -> tuple[bool, str]:
     store = shutil.which("octo-store") or str(pathlib.Path.home() / ".local/bin/octo-store")
     if not pathlib.Path(store).is_file():
-        return False, "firestore smoke: octo-store binary not found"
-    r = subprocess.run([store, "list", "stopps"], capture_output=True, text=True, timeout=20, check=False)
-    if r.returncode != 0:
-        return False, f"firestore smoke: FAIL rc={r.returncode} ({(r.stderr or r.stdout)[:120]})"
-    lines = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
-    return True, f"firestore smoke: OK (stopps readable, {len(lines)} doc(s))"
+        return False, "live invariants: octo-store binary not found"
+    ok_s, stopps, err_s = _store_jsonl(store, ["list", "stopps"], timeout=20)
+    if not ok_s:
+        return False, f"live invariants: stopps read failed ({err_s})"
+    ok_g, goals, err_g = _store_jsonl(store, ["list", "goals"], timeout=20)
+    if not ok_g:
+        return False, f"live invariants: goals read failed ({err_g})"
+    ok_q, queue_docs, err_q = _store_jsonl(store, ["list", "queue"], timeout=30)
+    if not ok_q:
+        return False, f"live invariants: queue read failed ({err_q})"
+    ok_c, open_cards, err_c = _store_jsonl(store, ["list", "meldungen", "status=offen"], timeout=20)
+    if not ok_c:
+        return False, f"live invariants: meldungen read failed ({err_c})"
+    ok_qs, queue_status, err_qs = _store_doc(store, "system/queue_status", timeout=20)
+    if not ok_qs:
+        return False, f"live invariants: system/queue_status read failed ({err_qs})"
+
+    violations = evaluate_live_invariants(goals, queue_docs, open_cards, queue_status, stopps=stopps)
+    if violations:
+        return False, f"live invariants: FAIL ({len(violations)} issue(s)) -> {'; '.join(violations[:4])}"
+    return True, (
+        f"live invariants: OK (goals={len(goals)}, queue={len(queue_docs)}, "
+        f"open_cards={len(open_cards)}, active_reds=0, stopps={len(stopps)})"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Octo mechanical verification gate (--ci offline / --vm live)")
     ap.add_argument("--ci", action="store_true", help="Run 100%% offline CI checks (py_compile, unittest, octo-guard)")
-    ap.add_argument("--vm", action="store_true", help="Run --ci plus live VM systemd & Firestore smoke checks")
+    ap.add_argument("--vm", action="store_true", help="Run --ci plus live VM systemd, daemon freshness & Firestore invariant checks")
     ap.add_argument("--history", action="store_true", help="Pass --history to octo-guard")
     ap.add_argument("--workspace", default="", help="Optional workspace directory to also py_compile & test")
+    ap.add_argument("--workspace-python", default="", help="Optional Python interpreter for --workspace unit tests")
     args = ap.parse_args(argv)
 
     run_vm = args.vm
@@ -155,12 +410,24 @@ def main(argv: list[str] | None = None) -> int:
                 results.append((False, f"workspace({ws.name}): no goals/, bin/, or jobs/ directory found"))
             ws_tests = ws / "tests"
             if ws_tests.is_dir():
-                results.append(check_cmd(
-                    f"unittest({ws.name})",
-                    [test_py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
-                    cwd=ws,
-                    timeout=180,
-                ))
+                ws_py = test_py
+                if args.workspace_python:
+                    ws_py_path = pathlib.Path(args.workspace_python).expanduser()
+                    if not ws_py_path.is_file():
+                        results.append((False, f"workspace({ws.name}): --workspace-python not found ({ws_py_path})"))
+                        ws_py = ""
+                    else:
+                        ws_py = str(ws_py_path)
+                elif (ws / ".venv/bin/python").is_file():
+                    ws_py = str(ws / ".venv/bin/python")
+                if ws_py:
+                    results.append(check_cmd(
+                        f"unittest({ws.name})",
+                        [ws_py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+                        cwd=ws,
+                        timeout=180,
+                        forbid_skips=bool(args.workspace_python),
+                    ))
 
     if run_vm:
         results.append(check_vm_units([
@@ -168,7 +435,13 @@ def main(argv: list[str] | None = None) -> int:
             "octo-chat-daemon.service",
             "octo-browser-daemon.service",
         ]))
-        results.append(check_firestore_smoke())
+        kernel_py = REPO_ROOT / "core/octo_kernel.py"
+        results.append(check_daemon_freshness([
+            ("octo-queue-worker.service", [REPO_ROOT / "core/octo-queue-worker", kernel_py]),
+            ("octo-chat-daemon.service", [REPO_ROOT / "core/octo-chat-daemon", kernel_py]),
+            ("octo-browser-daemon.service", [REPO_ROOT / "core/octo-browser-daemon", REPO_ROOT / "core/connector_catalog.json"]),
+        ]))
+        results.append(check_live_invariants())
 
     failed = 0
     for ok, msg in results:
