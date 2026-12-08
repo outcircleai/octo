@@ -1233,3 +1233,153 @@ def matching_slo_periodics(
             continue
         matched.append(sp)
     return matched
+
+
+PRUNABLE_QUEUE_STATES = frozenset({"GREEN", "acknowledged", "done"})
+_SHORT_SLOT_ID_RE = re.compile(
+    r"(?:-\d{4}-\d{2}-\d{2}-(?:\d{2}|\d{4}|am|pm|s\d{2})|-\d{10,14}|-\d{8})$",
+    re.IGNORECASE,
+)
+_ISO_WEEK_TOKEN_RE = re.compile(r"(?:^|[-_])w\d{1,2}(?:$|[-_])", re.IGNORECASE)
+
+
+def _doc_latest_ts(doc: dict[str, Any]) -> datetime | None:
+    stamps = [
+        ts for field in ("updated_at", "started_at", "run_at", "created_at")
+        if (ts := _parse_iso_utc(doc.get(field))) is not None
+    ]
+    return max(stamps) if stamps else None
+
+
+def _is_short_slot_doc_id(did: str) -> bool:
+    if did.startswith(("autofix-", "rec-")) or _ISO_WEEK_TOKEN_RE.search(did):
+        return False
+    return bool(_SHORT_SLOT_ID_RE.search(did))
+
+
+def is_prunable_queue_doc(
+    doc: dict[str, Any] | None,
+    *,
+    now_dt: datetime | None = None,
+    retention_h: int = 336,
+    short_slot_retention_h: int = 48,
+    protected_ids: set[str] | frozenset[str] = frozenset(),
+    active_ids: set[str] | frozenset[str] = frozenset(),
+    unresolved_parent_ids: set[str] | frozenset[str] = frozenset(),
+    latest_applied_autofix_by_scope: dict[str, datetime] | None = None,
+) -> tuple[bool, datetime | None]:
+    """Return `(prunable, latest_ts)` for a single queue doc under fail-closed retention rules.
+
+    Protects:
+    - non-terminal states, `in_flight`, future `run_at`, missing timestamps, unsafe IDs;
+    - canonical periodic monitors (`id == f"per-{job_key}"` or `protected_ids`) and active jobs;
+    - `rec-<parent>-*` recovery proofs while `<parent>` remains non-prunable;
+    - `autofix-*` SHA-convergence/owner-reject guards unless superseded by a newer `GREEN` `autofix_applied:` in scope;
+    - multi-day/ISO-week/event-ID docs (`>= 168h`, default `336h`), limiting short `48h` (min `24h`) retention
+      strictly to high-frequency hourly/sub-daily/epoch-slotted IDs.
+    """
+    if not isinstance(doc, dict):
+        return False, None
+    did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
+    if not did or not is_safe_doc_id(did) or did in protected_ids or did in active_ids:
+        return False, None
+    if str(doc.get("status") or "").strip() not in PRUNABLE_QUEUE_STATES:
+        return False, None
+    if bool(doc.get("in_flight")):
+        return False, None
+    jk = str(doc.get("job_key") or "").strip()
+    if did.startswith("per-") and (not jk or did == f"per-{jk}"):
+        return False, None
+    ref_now = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    ref_now = ref_now.replace(tzinfo=timezone.utc) if ref_now.tzinfo is None else ref_now.astimezone(timezone.utc)
+    run_dt = _parse_iso_utc(doc.get("run_at"))
+    if run_dt is not None and run_dt > ref_now:
+        return False, None
+    ts = _doc_latest_ts(doc)
+    if ts is None:
+        return False, None
+    if did.startswith("rec-"):
+        parts = did.rsplit("-", 1)
+        parent_id = parts[0][4:] if (len(parts) == 2 and parts[0].startswith("rec-")) else ""
+        if not parent_id or parent_id in unresolved_parent_ids:
+            return False, ts
+    if did.startswith("autofix-"):
+        ctx = doc.get("ctx") if isinstance(doc.get("ctx"), dict) else {}
+        scope = str(doc.get("scope") or ctx.get("target_scope") or "").strip().lower()
+        applied_ts = (latest_applied_autofix_by_scope or {}).get(scope)
+        if applied_ts is None or ts >= applied_ts:
+            return False, ts
+    eff_h = max(24, int(short_slot_retention_h)) if _is_short_slot_doc_id(did) else max(168, int(retention_h))
+    if ts >= ref_now - timedelta(hours=eff_h):
+        return False, ts
+    return True, ts
+
+
+def prunable_queue_doc_ids(
+    queue_docs: Iterable[dict[str, Any]],
+    *,
+    now_dt: datetime | None = None,
+    retention_h: int = 336,
+    short_slot_retention_h: int = 48,
+    protected_ids: Iterable[str] = (),
+    active_ids: Iterable[str] = (),
+    limit: int = 25,
+) -> tuple[list[str], dict[str, Any]]:
+    """Return `(doc_ids, ctx)` of oldest safe-to-delete terminal queue docs up to `limit`."""
+    cap = max(0, int(limit))
+    docs = [d for d in queue_docs if isinstance(d, dict)]
+    protected = {str(x).strip() for x in protected_ids if str(x).strip()}
+    active = {str(x).strip() for x in active_ids if str(x).strip()}
+
+    unresolved_parents: set[str] = set()
+    latest_applied_autofix: dict[str, datetime] = {}
+    latest_terminal_by_scope: dict[str, tuple[datetime, str]] = {}
+    for doc in docs:
+        did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
+        if not did:
+            continue
+        st = str(doc.get("status") or "").strip()
+        if st not in PRUNABLE_QUEUE_STATES:
+            unresolved_parents.add(did)
+            continue
+        ts = _doc_latest_ts(doc)
+        ctx = doc.get("ctx") if isinstance(doc.get("ctx"), dict) else {}
+        scope = str(doc.get("scope") or ctx.get("target_scope") or "").strip().lower()
+        if scope and ts is not None:
+            prev_t = latest_terminal_by_scope.get(scope)
+            if prev_t is None or (ts, did) > prev_t:
+                latest_terminal_by_scope[scope] = (ts, did)
+        if did.startswith("autofix-") and st == "GREEN" and str(doc.get("summary") or "").startswith("autofix_applied:"):
+            if scope and ts is not None:
+                prev_a = latest_applied_autofix.get(scope)
+                if prev_a is None or ts > prev_a:
+                    latest_applied_autofix[scope] = ts
+
+    # Keep at least the single newest terminal doc per scope so dashboards never drop to setup_pending.
+    protected |= {did for _, did in latest_terminal_by_scope.values()}
+    prune_ctx = {
+        "protected_ids": frozenset(protected),
+        "unresolved_parent_ids": frozenset(unresolved_parents),
+        "latest_applied_autofix_by_scope": latest_applied_autofix,
+    }
+    if cap == 0:
+        return [], prune_ctx
+    candidates: list[tuple[datetime, str]] = []
+    for doc in docs:
+        ok, ts = is_prunable_queue_doc(
+            doc,
+            now_dt=now_dt,
+            retention_h=retention_h,
+            short_slot_retention_h=short_slot_retention_h,
+            protected_ids=prune_ctx["protected_ids"],
+            active_ids=active,
+            unresolved_parent_ids=prune_ctx["unresolved_parent_ids"],
+            latest_applied_autofix_by_scope=latest_applied_autofix,
+        )
+        if ok and ts is not None:
+            did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
+            candidates.append((ts, did))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return [did for _, did in candidates[:cap]], prune_ctx
+
+

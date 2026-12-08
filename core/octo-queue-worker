@@ -17,33 +17,23 @@ STORE_BIN, POST_CARD_BIN = str(CORE_DIR / "octo-store"), str(CORE_DIR / "octo-po
 LEASE_TTL_S, HEARTBEAT_INTERVAL_S, MAX_SAFE_RETRIES = 180, 60, 2
 LANE_DEFAULT_TIMEOUT = {"fast": 90, "slow": 960}
 POLL_INTERVAL_S = {"fast": 5.0, "slow": 10.0}
-REAPER_INTERVAL_S = 30.0
+REAPER_INTERVAL_S, PRUNE_INTERVAL_S, DEFAULT_QUEUE_RETENTION_H, DEFAULT_SHORT_SLOT_RETENTION_H, PRUNE_BATCH_CAP = 30.0, 21600.0, 336, 48, 25
 VALID_OUTCOMES = ("GREEN", "NEEDS_OWNER", "RED")
 
 
-def now_utc() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def iso_utc(dt: datetime | None = None) -> str:
-    return (dt or now_utc()).strftime("%Y-%m-%dT%H:%M:%SZ")
-
+def now_utc() -> datetime: return datetime.now(timezone.utc)
+def iso_utc(dt: datetime | None = None) -> str: return (dt or now_utc()).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def parse_iso(val: str | None) -> datetime | None:
-    if not val:
-        return None
+    if not val: return None
     try:
         dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
-
+    except ValueError: return None
 
 def load_config() -> dict[str, Any]:
-    try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.is_file() else {}
-    except Exception:
-        return {}
+    try: return json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.is_file() else {}
+    except Exception: return {}
 
 
 class StoreClient:
@@ -61,8 +51,7 @@ class StoreClient:
 
     def list_col(self, col: str, *filters: str) -> list[dict[str, Any]] | None:
         rc, out, _ = self._run("list", col, *filters)
-        if rc != 0:
-            return None
+        if rc != 0: return None
         docs: list[dict[str, Any]] = []
         for line in out.splitlines():
             if line.strip():
@@ -75,14 +64,10 @@ class StoreClient:
         try: return json.loads(out) if rc == 0 and out.strip() else None
         except Exception: return None
 
-    def set_doc(self, path: str, data: dict[str, Any]) -> bool:
-        return self._run("set", path, json.dumps(data, ensure_ascii=False))[0] == 0
-
-    def update_doc(self, path: str, data: dict[str, Any]) -> bool:
-        return self._run("update", path, json.dumps(data, ensure_ascii=False))[0] == 0
-
-    def notify(self, title: str, body: str) -> None:
-        self._run("notify", title[:100], body[:240], timeout=15)
+    def set_doc(self, path: str, data: dict[str, Any]) -> bool: return self._run("set", path, json.dumps(data, ensure_ascii=False))[0] == 0
+    def update_doc(self, path: str, data: dict[str, Any]) -> bool: return self._run("update", path, json.dumps(data, ensure_ascii=False))[0] == 0
+    def delete_doc(self, path: str) -> bool: return self._run("delete", path)[0] == 0
+    def notify(self, title: str, body: str) -> None: self._run("notify", title[:100], body[:240], timeout=15)
 
     def post_card(self, card_id: str, card: dict[str, Any], allow_alarm: bool = False) -> bool:
         cmd = [POST_CARD_BIN, card_id, "-"] + (["--allow-alarm", "--no-ai"] if allow_alarm else [])
@@ -98,18 +83,14 @@ class StoreClient:
 
 def is_cmd_allowed(argv: list[str], allowed_prefixes: list[str]) -> bool:
     """Strict path-boundary allowlist: prevents sibling-dir bypasses & `..` traversal."""
-    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
-        return False
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv): return False
     exe_res = pathlib.Path(argv[0]).expanduser().resolve(strict=False)
     for raw_pref in allowed_prefixes:
-        if not raw_pref:
-            continue
+        if not raw_pref: continue
         expanded = pathlib.Path(raw_pref).expanduser()
         if str(raw_pref).endswith(os.sep) or expanded.is_dir():
-            if exe_res.is_relative_to(expanded.resolve(strict=False)):
-                return True
-        elif exe_res.parent == expanded.parent.resolve(strict=False) and exe_res.name.startswith(expanded.name):
-            return True
+            if exe_res.is_relative_to(expanded.resolve(strict=False)): return True
+        elif exe_res.parent == expanded.parent.resolve(strict=False) and exe_res.name.startswith(expanded.name): return True
     return False
 
 
@@ -162,6 +143,10 @@ class QueueProcessor:
         self.lease_ttl_s, self.heartbeat_s, self.clock = lease_ttl_s, heartbeat_s, clock
         self._lock, self._status_lock, self._stop_event = threading.Lock(), threading.Lock(), threading.Event()
         self._graceful_reload = False
+        self._last_prune_mono = -1e9
+        self.prune_interval_s = max(60.0, float(self.core_cfg.get("queue_prune_interval_s") or PRUNE_INTERVAL_S))
+        self.queue_retention_h = max(168, int(self.core_cfg.get("queue_retention_hours") or DEFAULT_QUEUE_RETENTION_H))
+        self.short_slot_retention_h = max(24, int(self.core_cfg.get("queue_short_slot_retention_hours") or DEFAULT_SHORT_SLOT_RETENTION_H))
         self._active_resources: set[str] = set()
         self._active_jobs: set[str] = set()
         self.allowed_prefixes = list(self.core_cfg.get("allowed_cmd_prefixes") or [
@@ -520,6 +505,27 @@ class QueueProcessor:
                 continue
             self.enqueue_job({**sp, "idempotency_key": doc_id, "run_at": self._now_iso()})
 
+    def prune_old_terminal_jobs(self, *, force: bool = False) -> int:
+        """Delete aged-out terminal queue docs via octo_kernel rules with live pre-delete TOCTOU re-check."""
+        now_m = time.monotonic()
+        if not force and (now_m - self._last_prune_mono) < self.prune_interval_s: return 0
+        stops = self._active_stops()
+        if stops is None or octo_kernel.is_stopped(stops, "all"): return 0
+        docs = self.store.list_col("queue")
+        if docs is None: return 0
+        protected = {"per-card-actions", "per-goal-autofix-watch"} | {f"per-{str(s.get('job_key') or '').strip()}" for s in (self.core_cfg.get("periodic_jobs") or []) if isinstance(s, dict) and str(s.get("job_key") or "").strip()}
+        with self._lock: active = set(self._active_jobs)
+        ids, pctx = octo_kernel.prunable_queue_doc_ids(docs, now_dt=self.clock(), retention_h=self.queue_retention_h, short_slot_retention_h=self.short_slot_retention_h, protected_ids=protected, active_ids=active, limit=PRUNE_BATCH_CAP)
+        deleted = 0
+        for did in ids:
+            if self._stop_event.is_set(): return deleted
+            with self._lock: cur_active = set(self._active_jobs)
+            if did in cur_active: continue
+            ok, _ = octo_kernel.is_prunable_queue_doc(self.store.get_doc(f"queue/{did}"), now_dt=self.clock(), retention_h=self.queue_retention_h, short_slot_retention_h=self.short_slot_retention_h, active_ids=cur_active, **pctx)
+            if ok and self.store.delete_doc(f"queue/{did}"): deleted += 1
+        if len(ids) < PRUNE_BATCH_CAP or deleted == 0: self._last_prune_mono = now_m
+        return deleted
+
     def publish_queue_status(self) -> bool:
         """Publish live running/queued/RED snapshot to system/queue_status (merge-only, thread-safe, non-throwing)."""
         try:
@@ -535,23 +541,19 @@ class QueueProcessor:
                     "fehler": len(active_red), "failed_queue": len(active_red),
                     "failed_ids": [str(d.get("id") or d.get("idempotency_key") or "") for d in active_red[:20]],
                 })
-        except Exception:
-            return False
+        except Exception: return False
 
     def step_lane(self, lane: str) -> str | None:
         job = self.claim_next(lane)
         if not job: return None
-        res = self.execute_job(job, lane)
-        self.publish_queue_status()
+        res = self.execute_job(job, lane); self.publish_queue_status()
         if self._graceful_reload: self._stop_event.set()
         return res
 
     def run_once(self) -> dict[str, Any]:
-        reaped = self.reap_expired_leases()
-        self.ensure_periodic_jobs()
+        reaped = self.reap_expired_leases(); self.ensure_periodic_jobs()
         out = {"reaped": reaped, "fast": self.step_lane("fast"), "slow": self.step_lane("slow")}
-        self.publish_queue_status()
-        return out
+        self.publish_queue_status(); return out
 
     def run_daemon(self) -> int:
         signal.signal(signal.SIGTERM, lambda *_: self._stop_event.set())
@@ -561,18 +563,14 @@ class QueueProcessor:
                 try:
                     if not self.step_lane(lane): self._stop_event.wait(POLL_INTERVAL_S[lane])
                 except Exception as e:
-                    print(f"[octo-queue-worker/{lane}] err: {e}", file=sys.stderr)
-                    self._stop_event.wait(POLL_INTERVAL_S[lane])
+                    print(f"[octo-queue-worker/{lane}] err: {e}", file=sys.stderr); self._stop_event.wait(POLL_INTERVAL_S[lane])
         threads = [threading.Thread(target=_lane_loop, args=(ln,), name=f"lane-{ln}", daemon=True) for ln in ("fast", "slow")]
         for t in threads: t.start()
         while not self._stop_event.is_set():
-            try:
-                self.reap_expired_leases(); self.ensure_periodic_jobs(); self.publish_queue_status()
-            except Exception as e:
-                print(f"[octo-queue-worker/reaper] err: {e}", file=sys.stderr)
+            try: self.reap_expired_leases(); self.ensure_periodic_jobs(); self.publish_queue_status(); self.prune_old_terminal_jobs()
+            except Exception as e: print(f"[octo-queue-worker/reaper] err: {e}", file=sys.stderr)
             self._stop_event.wait(REAPER_INTERVAL_S)
-        join_timeout = 95.0 if self._graceful_reload else 5.0
-        for t in threads: t.join(timeout=join_timeout)
+        for t in threads: t.join(timeout=95.0 if self._graceful_reload else 5.0)
         return 0
 
 def _parse_job_stdout(out: str) -> dict[str, Any]:
@@ -585,16 +583,12 @@ def _parse_job_stdout(out: str) -> dict[str, Any]:
             except Exception: pass
     return {}
 
-
 def main() -> int:
     ap = argparse.ArgumentParser(description="Octo 2-lane queue processor daemon")
     ap.add_argument("--once", action="store_true", help="Run one reaper + fast + slow pass and exit")
     proc = QueueProcessor(StoreClient(), load_config())
     if ap.parse_args().once:
-        print(json.dumps(proc.run_once(), ensure_ascii=False))
-        return 0
+        print(json.dumps(proc.run_once(), ensure_ascii=False)); return 0
     return proc.run_daemon()
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == "__main__": raise SystemExit(main())

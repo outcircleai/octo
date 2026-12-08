@@ -71,6 +71,10 @@ class InMemoryStore:
         cur.update(data)
         return True
 
+    def delete_doc(self, path: str) -> bool:
+        col, did = path.split("/", 1)
+        return self.cols.get(col, {}).pop(did, None) is not None
+
     def notify(self, title: str, body: str) -> None:
         self.notifications.append((title, body))
 
@@ -1026,6 +1030,84 @@ class TestQueueDaemonPhase1(unittest.TestCase):
                 })
                 self.assertEqual(proc.step_lane("fast"), "GREEN")
                 self.assertEqual(store.get_doc("queue/per-demo-slo")["status"], "RED", f"{meta_id} must not nudge")
+
+    def test_prune_old_terminal_jobs_respects_safety_and_retention(self):
+        t0 = datetime(2026, 12, 8, 17, 0, 0, tzinfo=timezone.utc)
+        old_3d = "2026-12-05T10:00:00Z"    # 79h old (>48h short slot, <14d generic)
+        old_20d = "2026-11-18T10:00:00Z"   # 20d old (>14d generic)
+        mid_ts = "2026-12-07T10:00:00Z"    # 31h old (<48h)
+        fut_ts = "2026-12-10T08:00:00Z"
+        store = InMemoryStore()
+        # Prunable short-slot docs (>48h) + old generic doc (>14d, not newest in scope)
+        store.set_doc("queue/ops-watch-2026-12-05-10", {"id": "ops-watch-2026-12-05-10", "scope": "ops", "status": "GREEN", "updated_at": old_3d})
+        store.set_doc("queue/recheck-demo-2026120510", {"id": "recheck-demo-2026120510", "scope": "demo", "status": "acknowledged", "updated_at": old_3d})
+        store.set_doc("queue/per-card-actions-59876128", {"id": "per-card-actions-59876128", "scope": "all", "job_key": "card-actions", "status": "acknowledged", "updated_at": old_3d})
+        store.set_doc("queue/old-generic-done", {"id": "old-generic-done", "scope": "ops", "status": "done", "updated_at": old_20d})
+        # Newer terminal doc in scopes ops/demo/all so newest-per-scope guard doesn't block above
+        store.set_doc("queue/ops-watch-2026-12-08-16", {"id": "ops-watch-2026-12-08-16", "scope": "ops", "status": "GREEN", "updated_at": "2026-12-08T16:00:00Z"})
+        store.set_doc("queue/per-card-actions", {"id": "per-card-actions", "scope": "all", "job_key": "card-actions", "status": "GREEN", "updated_at": "2026-12-08T16:59:00Z"})
+        store.set_doc("queue/per-demo-slo", {"id": "per-demo-slo", "scope": "demo", "job_key": "demo-slo", "status": "GREEN", "updated_at": "2026-12-08T16:59:00Z"})
+        # Blocker 1: GREEN rec-<parent>-1 MUST NOT be pruned while parent deadline RED exists (even >20d old)
+        store.set_doc("queue/deadline-job-1", {"id": "deadline-job-1", "scope": "demo", "status": "RED", "deadline_at": old_20d, "updated_at": old_20d})
+        store.set_doc("queue/rec-deadline-job-1-1", {"id": "rec-deadline-job-1-1", "scope": "demo", "status": "GREEN", "updated_at": old_20d})
+        # Blocker 2: autofix-* SHA-convergence/owner-reject docs MUST NOT be pruned without newer autofix_applied:
+        store.set_doc("queue/autofix-demo-2026111810", {"id": "autofix-demo-2026111810", "scope": "demo", "status": "GREEN", "summary": "closed_by_owner_reject", "updated_at": old_20d})
+        store.set_doc("queue/autofix-demo-2026111811", {"id": "autofix-demo-2026111811", "scope": "demo", "status": "GREEN", "summary": "autofix_aborted:stagnant [sha:abc]", "updated_at": old_20d})
+        # Blocker 3: Weekly / multi-day idempotency docs MUST NOT be pruned after 3d (79h < 14d)
+        store.set_doc("queue/seo-weekly-2026-W50", {"id": "seo-weekly-2026-W50", "scope": "seo", "status": "GREEN", "updated_at": old_3d})
+        store.set_doc("queue/agentic-reddit-w50-2026-12-05-10", {"id": "agentic-reddit-w50-2026-12-05-10", "scope": "agentic", "status": "GREEN", "updated_at": old_3d})
+        # Other protected states: recent short-slot, RED, NEEDS_OWNER, queued, running, in_flight, future run_at, no-ts, newer started_at
+        store.set_doc("queue/ops-watch-2026-12-07-10", {"id": "ops-watch-2026-12-07-10", "scope": "ops", "status": "GREEN", "updated_at": mid_ts})
+        store.set_doc("queue/old-needs-owner", {"id": "old-needs-owner", "scope": "ops", "status": "NEEDS_OWNER", "updated_at": old_20d})
+        store.set_doc("queue/old-queued", {"id": "old-queued", "scope": "ops", "status": "queued", "run_at": fut_ts, "updated_at": old_20d})
+        store.set_doc("queue/old-running", {"id": "old-running", "scope": "ops", "status": "running", "updated_at": old_20d})
+        store.set_doc("queue/old-inflight", {"id": "old-inflight", "scope": "ops", "status": "GREEN", "in_flight": True, "updated_at": old_20d})
+        store.set_doc("queue/old-future-green", {"id": "old-future-green", "scope": "ops", "status": "GREEN", "run_at": fut_ts, "updated_at": old_20d})
+        store.set_doc("queue/old-no-ts", {"id": "old-no-ts", "scope": "ops", "status": "GREEN"})
+        store.set_doc("queue/ops-watch-2026-12-05-09", {"id": "ops-watch-2026-12-05-09", "scope": "ops", "status": "GREEN", "updated_at": old_3d, "started_at": mid_ts})
+
+        proc = self._make_proc(store, t0)
+        # 1) Fail-closed under global NOT-AUS or unreadable stopps
+        store.fail_stopps = True
+        self.assertEqual(proc.prune_old_terminal_jobs(force=True), 0)
+        store.fail_stopps = False
+        store.set_doc("stopps/global", {"aktiv": True, "name": "all"})
+        self.assertEqual(proc.prune_old_terminal_jobs(force=True), 0)
+        store.set_doc("stopps/global", {"aktiv": False, "name": "all"})
+
+        # 2) Prunes exactly the 4 safe candidates; preserves every protected doc
+        deleted = proc.prune_old_terminal_jobs()
+        self.assertEqual(deleted, 4)
+        for gone in ("ops-watch-2026-12-05-10", "recheck-demo-2026120510", "per-card-actions-59876128", "old-generic-done"):
+            self.assertNotIn(gone, store.cols["queue"])
+        for kept in (
+            "per-card-actions", "per-demo-slo", "deadline-job-1", "rec-deadline-job-1-1",
+            "autofix-demo-2026111810", "autofix-demo-2026111811",
+            "seo-weekly-2026-W50", "agentic-reddit-w50-2026-12-05-10",
+            "ops-watch-2026-12-07-10", "old-needs-owner", "old-queued", "old-running",
+            "old-inflight", "old-future-green", "old-no-ts", "ops-watch-2026-12-05-09",
+        ):
+            self.assertIn(kept, store.cols["queue"], f"{kept} must be protected")
+
+        # 3) Blocker 4 (TOCTOU): if a candidate is re-queued concurrently before delete, live re-check skips it
+        store.set_doc("queue/ops-watch-2026-12-05-08", {"id": "ops-watch-2026-12-05-08", "scope": "ops", "status": "GREEN", "updated_at": old_3d})
+        orig_get = store.get_doc
+        def racing_get(path: str):
+            if path == "queue/ops-watch-2026-12-05-08":
+                store.cols["queue"]["ops-watch-2026-12-05-08"]["status"] = "queued"
+            return orig_get(path)
+        store.get_doc = racing_get
+        self.assertEqual(proc.prune_old_terminal_jobs(force=True), 0)
+        self.assertEqual(store.cols["queue"]["ops-watch-2026-12-05-08"]["status"], "queued")
+        store.get_doc = orig_get
+
+        # 4) Clamps generic retention >= 168h (7d) and short-slot >= 24h even if misconfigured smaller
+        ids_w, _ = self.qw.octo_kernel.prunable_queue_doc_ids(
+            [{"id": "seo-weekly-2026-W50", "scope": "seo", "status": "GREEN", "updated_at": "2026-12-02T17:00:00Z"},
+             {"id": "seo-weekly-2026-W51", "scope": "seo", "status": "GREEN", "updated_at": "2026-12-08T16:00:00Z"}],
+            now_dt=t0, retention_h=1,
+        )
+        self.assertEqual(ids_w, [])
 
 
 if __name__ == "__main__":
