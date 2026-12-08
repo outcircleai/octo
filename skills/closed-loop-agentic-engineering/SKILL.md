@@ -29,6 +29,7 @@ Battle-tested methodology for autonomous yet auditable engineering projects — 
    - Run **Coarse → Medium → Fine** with `>= 2.0x` node growth per stage (e.g. C3D10 tetrahedral elements in Gmsh + CalculiX).
    - Report both `ΔT_max` and `Δσ_p99` across refinement stages.
    - Disclose local stress singularities (re-entrant corners, bolt head edges) transparently instead of hiding them.
+   - **No Unconverged Delta Claims:** If `convergence_pass == false` on any loop, forbid reporting loop-to-loop `%` stress/thermal reductions as verified design gains in summaries, demos, or posts.
 
 5. **Independent Read-Only Blind-Review (Pattern #12)**
    - Launch a **separate read-only reviewer agent** with zero builder chat history.
@@ -41,7 +42,7 @@ Battle-tested methodology for autonomous yet auditable engineering projects — 
 
 7. **v2 Anti-Gaming Verifier Rules (Hardened Closed-Loop Standard)**
    - **Hash Spec + Test Suite Together & Isolate Writes:** Treat `gates/*.py` as a *second spec*. Compute SHA-256 hashes over both `spec.json` and the deterministic test suite via an external harness, and run the worker with **read-only** access (or a separate verifier sandbox/user) so it cannot weaken or regenerate checks.
-   - **Known-Bad Fixture Proof:** Before accepting any `PASS`, prove the test suite can fail by running it against a known-bad fixture.
+   - **Known-Bad Fixture Proof:** Before accepting any `PASS`, prove the test suite can fail by running an automated `pytest` negative-test suite against synthetic known-bad fixtures (e.g., tampered SHA-256, under-sized wall, non-convergent mesh) — relying only on real failed runs is not sufficient.
    - **Visible Suite vs. Rotated Hidden Holdout ("Spent" Rule):** Use the visible test suite for worker iteration/learning and a separate **hidden holdout** purely for measurement (returning only coarse property-level failure signals). The moment a hidden check directly shapes a fix, treat it as **spent** — promote it into the visible suite and rotate a fresh check into the holdout.
    - **Ratchet + Fresh Perturbation (No Knife-Edge Passes):** Every shortcut caught by the blind reviewer becomes permanent deterministic check `N+1`. To prevent knife-edge optimization (e.g., `+0.012 °C` margin), re-test the final candidate under fresh per-run **perturbations** (slightly worse ambient/boundary tolerances) rather than only a static safety band.
    - **Non-Physics / Business Output Checks:** For fuzzier text/business/ad tasks, keep deterministic scripts strictly on mechanically verifiable **output facts** (required fields, source-traceable numbers/dates, pixel/safe-zone geometry, zero invented names/citations) and leave judgment calls to the read-only blind reviewer.

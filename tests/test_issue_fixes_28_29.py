@@ -265,6 +265,71 @@ class TestIssue29InboxZeroClosedLoop(unittest.TestCase):
             self.assertEqual(data["skipped_replied_count"], 2)
             self.assertEqual(data["skipped_seen_count"], 5)
 
+    def test_process_other_card_runs_explicit_button_action_even_with_queue_job_id(self):
+        ca = _load("ca_29_ba_test", "core/octo-card-actions")
+        archived: list[tuple[str, str, str]] = []
+        paused: list[str] = []
+        tafel_calls: list[tuple[str, ...]] = []
+
+        def fake_archive(msg_id, thread_id="", label=""):
+            archived.append((msg_id, thread_id, label))
+            return f"archived:{msg_id}"
+
+        def fake_tafel(*args):
+            tafel_calls.append(args)
+            if args[:2] == ("get", "queue/q-note-2"):
+                return (0, json.dumps({"id": "q-note-2", "status": "GREEN"}), "")
+            if args[:2] == ("set", "stopps/mail-triage"):
+                paused.append(args[2])
+                return (0, "ok", "")
+            return (0, "ok", "")
+
+        check_card = {
+            "id": "check-note-q-note-2",
+            "arm": "Ops",
+            "quelle": "card-note-result",
+            "queue_job_id": "q-note-2",
+            "msg_id": "m2",
+            "thread_id": "t2",
+            "ergebnis": "archivieren",
+            "karte": {
+                "knoepfe": ["archivieren", "erledigt"],
+                "button_actions": {
+                    "archivieren": {"type": "archive", "label": "Agent/Admin"},
+                    "erledigt": {"type": "dismiss"},
+                },
+            },
+        }
+        stuck_card = {
+            "id": "stuck-note-q-note-2",
+            "arm": "mail-triage",
+            "quelle": "card-note-stuck-followup",
+            "queue_job_id": "q-note-2",
+            "no_dismiss": True,
+            "stuck_goal": "mail-triage",
+            "ergebnis": "pause_goal",
+            "karte": {
+                "knoepfe": ["ja", "pause_goal"],
+                "no_dismiss": True,
+                "button_actions": {
+                    "ja": {"type": "execute_plan", "arm": "mail-triage", "task": "Fix"},
+                    "pause_goal": {"type": "pause_goal", "scope": "mail-triage", "arm": "mail-triage"},
+                },
+            },
+        }
+        with mock.patch.object(ca, "archive_mail_thread", side_effect=fake_archive), \
+             mock.patch.object(ca, "tafel", side_effect=fake_tafel), \
+             mock.patch.object(ca, "log_feedback"):
+            res_arch = ca.process_other_card(check_card)
+            res_pause = ca.process_other_card(stuck_card)
+
+        self.assertEqual(archived, [("m2", "t2", "Agent/Admin")])
+        self.assertIn("archived:m2", res_arch)
+        self.assertNotIn("queue_outcome", res_arch)
+        self.assertEqual(len(paused), 1)
+        self.assertNotIn("queue_outcome", res_pause)
+        self.assertFalse(any(c[:2] == ("get", "queue/q-note-2") for c in tafel_calls))
+
 
 if __name__ == "__main__":
     unittest.main()
