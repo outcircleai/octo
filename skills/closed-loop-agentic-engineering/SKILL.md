@@ -12,12 +12,13 @@ Battle-tested methodology for autonomous yet auditable engineering projects — 
 1. **SHA-256 Spec-Freeze Before First Sketch**
    - Write frozen requirements (`spec.json`) before creating any CAD geometry and compute its SHA-256 hash.
    - Record a `SPEC_FREEZE` event in the append-only Flight Recorder.
-   - **Never silently relax a requirement.** If physics hits a hard wall, stop, document the trade-off, and require an explicit owner decision (`HUMAN_DECISION` + new `SPEC_FREEZE` Engineering Change Request / ECR).
+   - **Never silently relax a requirement.** If physics hits a hard wall, stop, emit a machine-checkable `HARD_REFUSAL` record (`scripts/flight_recorder.py refusal ...` with `spec_sha256`, failing `bound`, `measured` vs. `required`, `loop` count, and raw solver artifact hashes), document the trade-off, and require an explicit owner decision (`HUMAN_DECISION` + new `SPEC_FREEZE` Engineering Change Request / ECR).
 
 2. **Real Associative CAD Only (FreeCAD `PartDesign::Body`)**
    - Every sketch must be fully constrained (`DOF = 0`).
    - Run a **live-recompute mutation test** (perturb a driving parameter, recompute, assert geometry updates cleanly without topological breakage, restore).
    - Run a **B-Rep collision / interference check** asserting `0.00 mm³` unintended overlap.
+   - **Mid-Loop Meshing / Dirty-Topology Recovery:** Mutate CAD parameters only inside explicit geometric bounds, checkpoint the last valid CAD/mesh state, and on a Gmsh/B-Rep dirty-topology failure roll back to the last valid geometry instead of tweaking blindly; cap consecutive meshing failures (e.g. `<= 2` retries) and emit a `HARD_REFUSAL` if topology stays broken.
 
 3. **Zero-Tensile-Glue Contact Gate (CalculiX `*CONTACT PAIR`)**
    - Coupled thermal/structural assemblies must never rely on accidental tensile adhesion across unbonded interfaces.
@@ -41,10 +42,11 @@ Battle-tested methodology for autonomous yet auditable engineering projects — 
    - Compute **net active time via interval union** so overlapping wrappers never double-count and idle wall-clock gaps are excluded. See `references/flight_recorder.md`.
 
 7. **v2 Anti-Gaming Verifier Rules (Hardened Closed-Loop Standard)**
-   - **Hash Spec + Test Suite Together & Isolate Writes:** Treat `gates/*.py` as a *second spec*. Compute SHA-256 hashes over both `spec.json` and the deterministic test suite via an external harness, and run the worker with **read-only** access (or a separate verifier sandbox/user) so it cannot weaken or regenerate checks.
+   - **Hash Spec + Test Suite Together & Isolate Writes:** Treat `gates/*.py` as a *second spec*. Compute SHA-256 hashes over both `spec.json` and the deterministic test suite via `scripts/flight_recorder.py freeze-spec --spec spec.json --gates gates/ --log flight_recorder.jsonl` (re-check with `verify-freeze`), and run the worker with **read-only** access (or a separate verifier sandbox/user) so it cannot weaken or regenerate checks.
    - **Known-Bad Fixture Proof:** Before accepting any `PASS`, prove the test suite can fail by running an automated `pytest` negative-test suite against synthetic known-bad fixtures (e.g., tampered SHA-256, under-sized wall, non-convergent mesh) — relying only on real failed runs is not sufficient.
    - **Visible Suite vs. Rotated Hidden Holdout ("Spent" Rule):** Use the visible test suite for worker iteration/learning and a separate **hidden holdout** purely for measurement (returning only coarse property-level failure signals). The moment a hidden check directly shapes a fix, treat it as **spent** — promote it into the visible suite and rotate a fresh check into the holdout.
    - **Ratchet + Fresh Perturbation (No Knife-Edge Passes):** Every shortcut caught by the blind reviewer becomes permanent deterministic check `N+1`. To prevent knife-edge optimization (e.g., `+0.012 °C` margin), re-test the final candidate under fresh per-run **perturbations** (slightly worse ambient/boundary tolerances) rather than only a static safety band.
+   - **Self-Contained Refusal Records (Auditable Hard Stops):** Whenever the loop aborts as unsolvable inside the frozen spec, attach a standalone `HARD_REFUSAL` record (`scripts/flight_recorder.py refusal --log flight_recorder.jsonl --loop <n> --bound <name> --measured <val> --required <threshold> --artifact <raw_solver_output> --out refusal_record.json`) carrying the spec hash, unmet bound, loop count, and hashed solver artifacts so the refusal can be re-checked independently later.
    - **Non-Physics / Business Output Checks:** For fuzzier text/business/ad tasks, keep deterministic scripts strictly on mechanically verifiable **output facts** (required fields, source-traceable numbers/dates, pixel/safe-zone geometry, zero invented names/citations) and leave judgment calls to the read-only blind reviewer.
 
 ## Recommended Project Layout
@@ -62,7 +64,7 @@ Battle-tested methodology for autonomous yet auditable engineering projects — 
 ## Standard Execution Loop
 
 1. **Check / Install OSS Stack:** Run `scripts/install_oss_stack.sh --check` (or install FreeCAD, Gmsh, CalculiX `ccx`, Blender, and Python scientific deps with 0 EUR license cost).
-2. **Freeze Spec:** Create `spec.json` and log `SPEC_FREEZE` with `scripts/flight_recorder.py freeze-spec --spec spec.json --log flight_recorder.jsonl`.
+2. **Freeze Spec + Gates:** Create `spec.json` and `gates/`, then log `SPEC_FREEZE` with `scripts/flight_recorder.py freeze-spec --spec spec.json --gates gates/ --log flight_recorder.jsonl` (verify integrity before accepting any pass via `verify-freeze`).
 3. **Parametric CAD + Mutation Gate:** Build associative `PartDesign::Body`, assert `DOF = 0`, mutation recompute, and `0.00 mm³` interference.
 4. **Multiphysics FEM + Contact Gate:** Mesh with Gmsh, solve with CalculiX (`*HEAT TRANSFER` → `*STATIC` with `*CONTACT PAIR`), and assert zero-tensile-glue + conservative HTC (VDI Wärmeatlas G1).
 5. **3-Stage Convergence (ASME V&V 20):** Run Coarse → Medium → Fine and log `ΔT_max` / `Δσ_p99`.

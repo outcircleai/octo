@@ -22,7 +22,8 @@ Each line is a self-contained JSON object:
 
 | Event | Purpose | Required `meta` Fields |
 |---|---|---|
-| `SPEC_FREEZE` | Cryptographic lock of `spec.json` before CAD/FEM | `spec_path`, `sha256`, `version` |
+| `SPEC_FREEZE` | Cryptographic lock of `spec.json` (and optional `gates/`) before CAD/FEM | `spec_path`, `sha256`, `version` (+ optional `gates_sha256`, `bundle_sha256`) |
+| `HARD_REFUSAL` | Self-contained, re-checkable hard stop when a spec bound cannot be met | `spec_sha256`, `loop`, `bound`, `measured`, `required` (+ optional `bundle_sha256`, `reason`, `artifacts`) |
 | `HUMAN_DECISION` | Explicit owner approval for any spec relaxation / ECR | `ecr_id`, `decision`, `rationale` |
 | `GATE_RESULT` | Pass/fail record of CAD, contact, or convergence gates | `gate`, `passed`, `metrics` |
 | `BLIND_REVIEW` | Pattern #12 independent review verdict | `score`, `p0_count`, `verdict` |
