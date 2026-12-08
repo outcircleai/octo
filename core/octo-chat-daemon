@@ -322,8 +322,9 @@ def _finalize_card_note_outcome(
             "no_dismiss": True,
             "stuck_goal": stuck_goal,
             "parent_card_id": src_cid,
+            "parent_queue_job_id": c_qid,
             "thread_id": c_thread,
-            "queue_job_id": c_qid,
+            "queue_job_id": "",
             "karte": {
                 "typ": "text",
                 "text": body[:2000],
@@ -403,7 +404,8 @@ def _finalize_card_note_outcome(
             "quelle": "card-note-result",
             "msg_id": msg_id,
             "thread_id": mail_thread_id,
-            "queue_job_id": qid,
+            "parent_queue_job_id": qid,
+            "queue_job_id": "",
             "karte": {
                 "typ": "text",
                 "text": raw_ans.strip()[:2000],

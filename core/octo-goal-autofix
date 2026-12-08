@@ -1288,14 +1288,22 @@ def run_watch(
                 if not _has_open_card_for_scope(open_cards_cache, scope, scoped_jids):
                     jid = str(doc.get("id") or doc.get("job_key") or "unknown")
                     reason = str(doc.get("summary") or doc.get("reason") or "RED")[:240]
+                    prev_proposal = ""
+                    br_parts = str(block_reason or "").split(":")
+                    if len(br_parts) >= 3:
+                        prev_doc = next((q for q in queue_docs if str(q.get("id") or "") == br_parts[2]), None)
+                        if isinstance(prev_doc, dict):
+                            prev_proposal = _parse_owner_escalation_detail(str(prev_doc.get("summary") or ""))["proposal"]
+                    watch_detail = (
+                        f"WARUM: {reason}\n"
+                        f"NACHWEIS: Job `{jid}` steht auf RED (Autofix pausiert: `{block_reason}`)."
+                        + (f"\nVORSCHLAG: {prev_proposal}" if prev_proposal else "")
+                    )
                     esc = _build_owner_escalation_result(
                         scope=scope,
                         job_id=jid,
                         reason=reason,
-                        detail=(
-                            f"Closed-Loop-Heal angehalten ({block_reason}) und keine offene STUCK-Karte auf 1. AKTIONEN. "
-                            f"Bitte Vorschlag ausführen, im Chat klären oder Goal pausieren."
-                        ),
+                        detail=watch_detail,
                         kind="watch_stuck_guard",
                         scope_sha=scope_sha,
                         now_dt=now_dt,

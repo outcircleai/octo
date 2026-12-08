@@ -151,6 +151,8 @@ class TestStuckGoalRecard(unittest.TestCase):
         self.assertEqual(card["status"], "offen")
         self.assertTrue(card["no_dismiss"])
         self.assertEqual(card["stuck_goal"], "demo-goal")
+        self.assertEqual(card["queue_job_id"], "")
+        self.assertEqual(card["parent_queue_job_id"], "q-note-1")
         self.assertEqual(card["karte"]["knoepfe"], ["ja", "pause_goal"])
         self.assertIn("cancelled_by_user", card["karte"]["text"])
 

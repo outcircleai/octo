@@ -697,22 +697,30 @@ class TestGoalAutofix(unittest.TestCase):
                         return list(self._stops)
                     return list(self._cards)
 
-            # 1) No open card -> watch MUST emit non-dismissable STUCK card with deterministic card_id
+            # 1) No open card -> watch MUST emit non-dismissable STUCK card with deterministic card_id and plain-text cause
             r_missing = MOD.run_watch(_StoreWithCards([]), self.now, repo_dir=repo, cfg_path=cfg)
             self.assertEqual(r_missing["outcome"], "NEEDS_OWNER")
             self.assertTrue(r_missing["post_card"])
             self.assertEqual(r_missing["card"]["card_id"], "stuck-demo-goal")
             self.assertTrue(r_missing["card"]["no_dismiss"])
             self.assertEqual(r_missing["card"]["stuck_goal"], "demo-goal")
+            self.assertIn("still red", r_missing["card"]["karte"]["text"])
 
-            # 2) Autofix already NEEDS_OWNER but card missing -> watch MUST still emit STUCK card
+            # 2) Autofix already NEEDS_OWNER with proposal -> watch MUST emit STUCK card preserving reason and proposal
             qdocs_no = [
                 qdocs[0],
-                {"id": "autofix-demo-goal-2026120513", "job_key": "goal-autofix", "scope": "demo-goal", "status": "NEEDS_OWNER", "summary": f"owner_needed [sha:{head[:8]}]", "ctx": {"base_sha": head}, "started_at": ts},
+                {
+                    "id": "autofix-demo-goal-2026120513", "job_key": "goal-autofix", "scope": "demo-goal",
+                    "status": "NEEDS_OWNER",
+                    "summary": f"owner_decision_required[sha:{head[:8]}]:demo-goal:OWNER_DECISION_REQUIRED:\nVORSCHLAG: Archivieren und Goal pruefen",
+                    "ctx": {"base_sha": head}, "started_at": ts,
+                },
             ]
             r_no_missing = MOD.run_watch(_StoreWithCards([], docs=qdocs_no), self.now, repo_dir=repo, cfg_path=cfg)
             self.assertEqual(r_no_missing["outcome"], "NEEDS_OWNER")
             self.assertEqual(r_no_missing["card"]["card_id"], "stuck-demo-goal")
+            self.assertIn("still red", r_no_missing["card"]["karte"]["text"])
+            self.assertIn("Archivieren und Goal pruefen", r_no_missing["card"]["karte"]["text"])
 
             # 3) Paused goal (stopps/demo-goal aktiv=True) -> MUST skip without re-posting STUCK card
             r_paused = MOD.run_watch(
