@@ -239,6 +239,41 @@ class TestOctoKernel(unittest.TestCase):
             # 4) missing action returns None (backwards compatible)
             self.assertIsNone(mod.execute_button_action({"id": "legacy-1", "karte": {}}, "ja"))
 
+            # 5) run_goal_cmd enqueues owner_approved cmd job strictly under OCTO_HOME/goals/*/job.py
+            goal_job = str((mod.OCTO_HOME / "goals" / "demo-goal" / "job.py").resolve(strict=False))
+            card_cmd = {
+                "id": "demo-li-card-1",
+                "arm": "Content",
+                "scope": "demo-goal",
+                "karte": {
+                    "button_actions": {
+                        "ja": {
+                            "type": "run_goal_cmd",
+                            "arm": "Content",
+                            "job_key": "demo-buffer",
+                            "action_class": "external",
+                            "retry_mode": "safe_auto",  # must be forced to no_auto_retry for external!
+                            "cmd": [goal_job, "--task", "buffer-push", "--card-id", "{card_id}"],
+                        }
+                    }
+                },
+            }
+            res_cmd = mod.execute_button_action(card_cmd, "ja")
+            self.assertIn("run_goal_cmd->queue->q-cmd-", res_cmd)
+            cmd_doc = json.loads([a[2] for a in tafel_writes if a[0] == "set" and a[1].startswith("queue/q-cmd-")][-1])
+            self.assertTrue(cmd_doc["owner_approved"])
+            self.assertEqual(cmd_doc["action_class"], "external")
+            self.assertEqual(cmd_doc["retry_mode"], "no_auto_retry")
+            self.assertEqual(cmd_doc["cmd"][-1], "demo-li-card-1")
+
+            # 6) run_goal_cmd rejects arbitrary binaries and path traversal
+            for bad_cmd in (["/bin/sh", "-c", "id"], [str(mod.OCTO_HOME / "goals" / ".." / "evil" / "job.py")], [str(mod.OCTO_HOME / "goals" / "demo-goal" / "other.py")]):
+                bad_card = {
+                    "id": "bad-cmd-1",
+                    "karte": {"button_actions": {"ja": {"type": "run_goal_cmd", "cmd": bad_cmd}}},
+                }
+                self.assertEqual(mod.execute_button_action(bad_card, "ja"), "invalid_goal_cmd")
+
     def test_chat_daemon_record_chat_learning(self):
         import importlib.machinery
         import importlib.util

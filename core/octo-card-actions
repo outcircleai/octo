@@ -465,6 +465,7 @@ def execute_button_action(m: dict, choice: str) -> str | None:
 
     Supported action types:
     - `run_check` / `execute_plan`: enqueue real agent execution in `queue/*` -> posts result card
+    - `run_goal_cmd`: enqueue an owner-approved goal `job.py` command directly in `queue/*`
     - `snooze`: schedule reminder (`status="scheduled"`, `run_at`) in `queue/*` + archive mail thread
     - `archive`: archive entire mail thread (or mark done)
     - `learn_rule`: save explicit rule immediately (effective click #1)
@@ -516,6 +517,70 @@ def execute_button_action(m: dict, choice: str) -> str | None:
             parts.append(archive_mail_thread(msg_id, label=str(spec.get("label") or "Agent/Admin"), thread_id=thread_id))
         out = _with_rule(parts)
         log_feedback(f"CARD ACTION [{cid}] ({choice}/{atype}) -> {out}")
+        return out
+
+    if atype == "run_goal_cmd":
+        reset_stopps_cache()
+        stops = active_stopps()
+        scope_val = str(m.get("scope") or arm).strip()
+        check_scopes = [sc for sc in (job_key.lower(), scope_val.lower(), arm.lower(), "all") if sc]
+        for sc in check_scopes:
+            if octo_kernel.is_stopped(stops, sc):
+                return f"blocked_by_stopp:{sc}"
+        raw_cmd = spec.get("cmd")
+        if not isinstance(raw_cmd, list) or not raw_cmd or not all(isinstance(x, str) and x.strip() for x in raw_cmd):
+            return "invalid_goal_cmd"
+        exe_path = pathlib.Path(raw_cmd[0]).expanduser()
+        if ".." in exe_path.parts:
+            return "invalid_goal_cmd"
+        goals_root = (OCTO_HOME / "goals").resolve(strict=False)
+        exe_res = exe_path.resolve(strict=False)
+        if exe_res.name != "job.py" or not exe_res.is_relative_to(goals_root):
+            return "invalid_goal_cmd"
+        cmd = [str(exe_res)] + [arg.replace("{card_id}", cid) for arg in raw_cmd[1:]]
+        action_class = str(spec.get("action_class") or "external").strip().lower()
+        if action_class not in ("external", "destructive", "reversible", "self_heal"):
+            action_class = "external"
+        req_retry = str(spec.get("retry_mode") or "no_auto_retry").strip().lower()
+        retry_mode = "no_auto_retry" if action_class in ("external", "destructive") else (
+            "safe_auto" if req_retry == "safe_auto" else "no_auto_retry"
+        )
+        lane = str(spec.get("lane") or "fast").strip().lower()
+        if lane not in ("fast", "slow"):
+            lane = "fast"
+        try:
+            timeout_s = max(30, min(int(spec.get("timeout_s") or 120), 300))
+        except Exception:
+            timeout_s = 120
+        key_src = f"{cid}|{choice}|{json.dumps(cmd, ensure_ascii=False)}".encode("utf-8")
+        qid = f"q-cmd-{hashlib.sha256(key_src).hexdigest()[:12]}"
+        now_s = now_iso()
+        rc_c, _, err_c = tafel("set", f"queue/{qid}", json.dumps({
+            "id": qid,
+            "idempotency_key": qid,
+            "type": "cmd",
+            "status": "queued",
+            "lane": lane,
+            "priority": 1,
+            "run_at": now_s,
+            "resource": str(spec.get("resource") or "").strip(),
+            "retry_mode": retry_mode,
+            "action_class": action_class,
+            "attempt": 0,
+            "in_flight": False,
+            "owner_approved": True,
+            "scope": scope_val or "all",
+            "job_key": job_key or cid,
+            "cmd": cmd,
+            "ctx": {"card_id": cid, "choice": choice},
+            "timeout_s": timeout_s,
+            "created_at": now_s,
+            "updated_at": now_s,
+        }, ensure_ascii=False))
+        if rc_c != 0:
+            raise RuntimeError(f"tafel set queue/{qid} failed (rc={rc_c}): {err_c[:120]}")
+        out = _with_rule([f"run_goal_cmd->queue->{qid}"])
+        log_feedback(f"CARD CMD [{cid}] ({choice}) -> {out}")
         return out
 
     if atype == "snooze":
@@ -966,7 +1031,14 @@ def process_other_card(m: dict) -> str:
         log_feedback(f"CARD BLOCKED DISMISS [{cid}] ({ergebnis}) -> no_dismiss")
         return "blocked_no_dismiss"
 
-    if m.get("queue_job_id"):
+    erg_l = ergebnis.strip().lower()
+    ba = (m.get("karte") or {}).get("button_actions") or m.get("button_actions")
+    has_explicit_ba = isinstance(ba, dict) and isinstance(
+        ba.get(erg_l) or (ba.get("ja") if erg_l in ("approve", "done") and "ja" in ba else None),
+        dict,
+    )
+
+    if m.get("queue_job_id") and not has_explicit_ba:
         qjid = str(m["queue_job_id"]).strip()
         if not _SAFE_QID_RE.match(qjid) or ".." in qjid:
             raise RuntimeError(f"invalid queue_job_id: {qjid[:60]}")
@@ -975,7 +1047,6 @@ def process_other_card(m: dict) -> str:
             raise RuntimeError(f"tafel get queue/{qjid} failed (rc={rc_q}): {err_q[:120]}")
         qjob = json.loads(out_q)
         qjob.setdefault("id", qjid)
-        erg_l = ergebnis.strip().lower()
         knoepfe = [str(k).strip().lower() for k in ((m.get("karte") or {}).get("knoepfe") or [])]
         no_approve = bool(m.get("no_approve")) or (
             bool(knoepfe) and not any(k in ("ja", "approve", "freigeben") for k in knoepfe)
@@ -1000,7 +1071,7 @@ def process_other_card(m: dict) -> str:
         if res:
             actions.append(res)
 
-    ba_res = execute_button_action(m, ergebnis.lower())
+    ba_res = execute_button_action(m, erg_l)
     if ba_res is not None:
         actions.append(ba_res)
 
