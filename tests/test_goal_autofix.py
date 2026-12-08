@@ -872,6 +872,156 @@ class TestGoalAutofix(unittest.TestCase):
             }]
             self.assertEqual(MOD.find_hard_red_goals(with_rec, self.now, repo_dir=repo), [])
 
+    def test_stale_slo_red_rechecks_and_needs_owner_tracks_head_sha(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _arch, cfg = _init_temp_repo(pathlib.Path(td))
+            old_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+            # Configure safe_auto + self_heal periodic SLO spec (mirrors real production SLOs)
+            cfg_data = json.loads(cfg.read_text(encoding="utf-8"))
+            cfg_data["core"]["periodic_jobs"][0]["retry_mode"] = "safe_auto"
+            cfg_data["core"]["periodic_jobs"][0]["action_class"] = "self_heal"
+            cfg.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+            # Make a new commit on goals/demo-goal with a controlled commit timestamp inside [slo_ts, self.now]
+            (repo / "goals" / "demo-goal" / "job.py").write_text("def value():\n    return 42\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            commit_env = {
+                **dict(subprocess.os.environ),
+                "GIT_AUTHOR_DATE": "2026-12-05T13:45:00Z",
+                "GIT_COMMITTER_DATE": "2026-12-05T13:45:00Z",
+            }
+            subprocess.run(["git", "commit", "-q", "-m", "fix goal"], cwd=repo, env=commit_env, check=True)
+            new_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            self.assertNotEqual(old_head, new_head)
+
+            # 1) Old NEEDS_OWNER autofix from superseded commit no longer poisons new HEAD,
+            #    while same-HEAD or SHA-less NEEDS_OWNER still blocks fail-closed.
+            old_no_doc = {
+                "id": "autofix-demo-goal-2026120512", "job_key": "goal-autofix", "scope": "demo-goal",
+                "status": "NEEDS_OWNER", "summary": f"owner_decision_required[sha:{old_head[:8]}]:old",
+                "ctx": {"base_sha": old_head}, "updated_at": "2026-12-05T13:10:00Z",
+            }
+            ok_new, reason_new = MOD.check_autofix_rate_limits(
+                [old_no_doc], scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=new_head,
+            )
+            self.assertTrue(ok_new, reason_new)
+            ok_same, reason_same = MOD.check_autofix_rate_limits(
+                [old_no_doc], scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=old_head,
+            )
+            self.assertFalse(ok_same)
+            self.assertIn("autofix_needs_owner:demo-goal", reason_same)
+            ok_legacy, reason_legacy = MOD.check_autofix_rate_limits(
+                [{**old_no_doc, "summary": "owner_decision_required:legacy", "ctx": {}}],
+                scope="demo-goal", self_id="", now_dt=self.now, current_head_sha=new_head,
+            )
+            self.assertFalse(ok_legacy)
+            self.assertIn("autofix_needs_owner:demo-goal", reason_legacy)
+
+            class _WatchStore:
+                def __init__(self, docs):
+                    self._docs = docs
+                def list_col(self, col, *filters):
+                    return list(self._docs) if col == "queue" else []
+
+            # 2) Stale per-demo-slo RED (13:05) + newer GREEN job (13:33) + same-HEAD NEEDS_OWNER:
+            #    run_watch MUST enqueue fresh recheck-* instead of spawning zombie STUCK card!
+            same_head_no = {
+                "id": "autofix-demo-goal-2026120513", "job_key": "goal-autofix", "scope": "demo-goal",
+                "status": "NEEDS_OWNER", "summary": f"owner_decision_required[sha:{new_head[:8]}]:wait",
+                "ctx": {"base_sha": new_head}, "updated_at": "2026-12-05T13:20:00Z",
+            }
+            stale_slo = {
+                "id": "per-demo-goal-slo", "job_key": "demo-goal-slo", "scope": "demo-goal",
+                "status": "RED", "summary": "old failure", "priority": 1, "updated_at": "2026-12-05T13:05:00Z",
+            }
+            newer_green = {
+                "id": "demo-publish-2026-12-05", "job_key": "demo-publish", "scope": "demo-goal",
+                "status": "GREEN", "summary": "published", "updated_at": "2026-12-05T13:33:00Z",
+            }
+            r_stale_green = MOD.run_watch(
+                _WatchStore([stale_slo, newer_green, same_head_no]),
+                self.now, repo_dir=repo, cfg_path=cfg,
+            )
+            self.assertEqual(r_stale_green["outcome"], "GREEN")
+            self.assertIn("enqueued_stale_slo_recheck:recheck-demo-goal-", r_stale_green["summary"])
+            self.assertFalse(r_stale_green.get("post_card", False))
+            self.assertEqual(r_stale_green["follow_ups"][0]["job_key"], "demo-goal-slo")
+
+            # 3) Stale per-demo-slo RED (13:05) superseded only by newer commit on goals/demo-goal (13:45) -> recheck!
+            r_stale_commit = MOD.run_watch(
+                _WatchStore([stale_slo, old_no_doc]),
+                self.now, repo_dir=repo, cfg_path=cfg,
+            )
+            self.assertEqual(r_stale_commit["outcome"], "GREEN")
+            self.assertIn("enqueued_stale_slo_recheck:recheck-demo-goal-", r_stale_commit["summary"])
+
+            # 4) Pending recheck already QUEUED -> wait cleanly without duplicate recheck or STUCK card
+            queued_recheck = {
+                "id": "recheck-demo-goal-pending", "job_key": "demo-goal-slo", "scope": "demo-goal",
+                "status": "queued", "run_at": "2026-12-05T13:59:00Z",
+            }
+            r_pending = MOD.run_watch(
+                _WatchStore([stale_slo, newer_green, same_head_no, queued_recheck]),
+                self.now, repo_dir=repo, cfg_path=cfg,
+            )
+            self.assertEqual(r_pending["outcome"], "GREEN")
+            self.assertIn("watch_paused_waiting_owner", r_pending["summary"])
+
+            # 5) Once a fresh recheck AFTER both GREEN job (13:33) and commit (13:45) STILL returns RED (13:55),
+            #    run_watch escalates normally to STUCK card (no infinite recheck loop!).
+            fresh_red_recheck = {
+                "id": "recheck-demo-goal-fresh", "job_key": "demo-goal-slo", "scope": "demo-goal",
+                "status": "RED", "summary": "still broken after fix", "priority": 1, "updated_at": "2026-12-05T13:55:00Z",
+            }
+            r_confirmed_red = MOD.run_watch(
+                _WatchStore([stale_slo, newer_green, same_head_no, fresh_red_recheck]),
+                self.now, repo_dir=repo, cfg_path=cfg,
+            )
+            self.assertEqual(r_confirmed_red["outcome"], "NEEDS_OWNER")
+            self.assertTrue(r_confirmed_red["post_card"])
+            self.assertEqual(r_confirmed_red["card"]["card_id"], "stuck-demo-goal")
+
+            # 6) Retired/unknown job_key MUST NOT fall back to specs[0] (prevents wrong-job_key recheck loop)
+            retired_slo = {
+                "id": "per-retired-slo", "job_key": "retired-slo", "scope": "demo-goal",
+                "status": "RED", "summary": "retired check", "priority": 1, "updated_at": "2026-12-05T13:05:00Z",
+            }
+            r_retired = MOD.run_watch(
+                _WatchStore([retired_slo, newer_green, same_head_no]),
+                self.now, repo_dir=repo, cfg_path=cfg,
+            )
+            self.assertEqual(r_retired["outcome"], "NEEDS_OWNER")
+            self.assertNotIn("enqueued_stale_slo_recheck", r_retired["summary"])
+
+            # 7) Cross-scope non-starvation: stale prio-1 SLO in demo-goal MUST NOT starve real prio-2 RED in other-goal
+            (repo / "goals" / "other-goal").mkdir(parents=True, exist_ok=True)
+            (repo / "goals" / "other-goal" / "job.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+            other_red = {
+                "id": "other-task-1", "job_key": "other-task", "scope": "other-goal",
+                "status": "RED", "summary": "real crash", "priority": 2, "updated_at": "2026-12-05T13:50:00Z",
+            }
+            r_both = MOD.run_watch(
+                _WatchStore([stale_slo, newer_green, same_head_no, other_red]),
+                self.now, repo_dir=repo, cfg_path=cfg,
+            )
+            self.assertEqual(r_both["outcome"], "GREEN")
+            self.assertIn("enqueued_autofix:autofix-other-goal-", r_both["summary"])
+            fup_ids = [f["idempotency_key"] for f in r_both["follow_ups"]]
+            self.assertTrue(any(fid.startswith("recheck-demo-goal-") for fid in fup_ids), fup_ids)
+            self.assertTrue(any(fid.startswith("autofix-other-goal-") for fid in fup_ids), fup_ids)
+
+            # 8) Policy Gate: non-safe_auto periodic SLO is NEVER auto-enqueued as stale recheck
+            cfg_data["core"]["periodic_jobs"][0]["retry_mode"] = "no_auto_retry"
+            cfg_data["core"]["periodic_jobs"][0]["action_class"] = "external"
+            cfg.write_text(json.dumps(cfg_data), encoding="utf-8")
+            r_unsafe = MOD.run_watch(
+                _WatchStore([stale_slo, newer_green, same_head_no]),
+                self.now, repo_dir=repo, cfg_path=cfg,
+            )
+            self.assertEqual(r_unsafe["outcome"], "NEEDS_OWNER")
+            self.assertNotIn("enqueued_stale_slo_recheck", r_unsafe["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

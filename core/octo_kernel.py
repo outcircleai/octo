@@ -1199,3 +1199,37 @@ def escalate_timeout_to_chat(store: Any, job: dict[str, Any], reason: str, now_s
         now_s=now_s,
         started_at=str(job.get("started_at") or ""),
     )
+
+
+def matching_slo_periodics(
+    job: dict[str, Any],
+    periodic_jobs: Iterable[dict[str, Any]] | None,
+    summary: str = "",
+) -> list[dict[str, Any]]:
+    """Return safe_auto/self_heal periodic SLO specs to nudge after a non-periodic GREEN completion."""
+    if not isinstance(job, dict) or not periodic_jobs:
+        return []
+    jid = str(job.get("id") or job.get("idempotency_key") or "").strip()
+    scope = str(job.get("scope") or "").strip()
+    jtype = str(job.get("type") or "cmd").strip()
+    if not scope or scope.lower() == "all" or jid.startswith("per-"):
+        return []
+    is_applied_autofix = jid.startswith("autofix-") and str(summary or "").startswith("autofix_applied:")
+    if not is_applied_autofix and (jid.startswith(META_JOB_PREFIXES) or jtype in META_JOB_TYPES):
+        return []
+    norm_scope = scope.lower()
+    matched: list[dict[str, Any]] = []
+    for sp in periodic_jobs:
+        if not isinstance(sp, dict):
+            continue
+        if str(sp.get("scope") or "").strip().lower() != norm_scope:
+            continue
+        jk = str(sp.get("job_key") or "").strip()
+        if not jk or not jk.endswith("-slo"):
+            continue
+        if str(sp.get("retry_mode") or "").strip().lower() != "safe_auto":
+            continue
+        if str(sp.get("action_class") or "").strip().lower() != "self_heal":
+            continue
+        matched.append(sp)
+    return matched

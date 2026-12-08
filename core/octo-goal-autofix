@@ -245,6 +245,24 @@ def _head_sha(repo_dir: pathlib.Path, scope: str = "") -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def _head_commit_ts(repo_dir: pathlib.Path, scope: str = "") -> datetime | None:
+    """UTC commit timestamp of the latest commit touching `goals/<scope>` (None if unavailable)."""
+    s = (scope or "").strip()
+    if not s or not SAFE_SCOPE_RE.match(s):
+        return None
+    r = _git(repo_dir, "log", "-1", "--format=%ct", "--", f"goals/{s}")
+    raw = r.stdout.strip() if r.returncode == 0 else ""
+    if not raw.isdigit():
+        return None
+    return datetime.fromtimestamp(int(raw), tz=timezone.utc)
+
+
+def _is_slo_monitor_doc(doc: dict[str, Any]) -> bool:
+    did = str(doc.get("id") or doc.get("idempotency_key") or "")
+    jk = str(doc.get("job_key") or "")
+    return did.startswith(("per-", "recheck-")) and (did.endswith("-slo") or jk.endswith("-slo"))
+
+
 def _doc_sha_matches(doc: dict[str, Any], current_head_sha: str) -> bool:
     head = (current_head_sha or "").strip().lower()
     if not head:
@@ -360,21 +378,16 @@ def find_hard_red_goals(
 
     # Prefer concrete failing subtasks over generic periodic SLO symptom monitors (`per-*-slo` / `recheck-*`)
     # within the same scope, even when the SLO monitor has higher priority (e.g. prio 1 vs prio 2 subtask).
-    def _is_slo_symptom(d: dict[str, Any]) -> bool:
-        did = str(d.get("id") or d.get("idempotency_key") or "")
-        jk = str(d.get("job_key") or "")
-        return did.startswith(("per-", "recheck-")) and (did.endswith("-slo") or jk.endswith("-slo"))
-
     scopes_with_concrete_red = {
         str(d.get("scope") or "").strip().lower()
         for d in reds
-        if not _is_slo_symptom(d)
+        if not _is_slo_monitor_doc(d)
     }
 
     def _red_sort_key(d: dict[str, Any]) -> tuple[int, int, int, str, str]:
         did = str(d.get("id") or d.get("idempotency_key") or "")
         scope = str(d.get("scope") or "").strip()
-        is_slo_symptom = 1 if _is_slo_symptom(d) else 0
+        is_slo_symptom = 1 if _is_slo_monitor_doc(d) else 0
         shadowed_slo = 1 if (is_slo_symptom and scope.lower() in scopes_with_concrete_red) else 0
         return (shadowed_slo, int(d.get("priority", 2)), is_slo_symptom, scope, did)
 
@@ -479,13 +492,12 @@ def check_autofix_rate_limits(
             continue
         if status in ("QUEUED", "RUNNING"):
             return False, f"autofix_already_active:{scope}:{did}"
-        if status == "NEEDS_OWNER":
-            return False, f"autofix_needs_owner:{scope}:{did}"
-        if status == "RED":
+        if status in ("NEEDS_OWNER", "RED"):
             raw_sha = str((doc.get("ctx") or {}).get("base_sha") or "").strip()
             has_tag = bool(SUMMARY_SHA_RE.search(str(doc.get("summary") or "")))
             if not head or (not raw_sha and not has_tag) or _doc_sha_matches(doc, head):
-                return False, f"autofix_unacked_red:{scope}:{did}"
+                tag = "autofix_needs_owner" if status == "NEEDS_OWNER" else "autofix_unacked_red"
+                return False, f"{tag}:{scope}:{did}"
         if status == "GREEN" and str(doc.get("summary") or "") == "closed_by_owner_reject":
             if head and _doc_sha_matches(doc, head):
                 return False, f"owner_rejected_on_head:{scope}:{head[:8]}"
@@ -838,15 +850,35 @@ def _trace_lines(queue_docs: list[dict[str, Any]], scope: str, limit: int = 8) -
     ]
 
 
-def _find_scope_recheck_spec(scope: str, cfg_path: pathlib.Path = CONFIG_PATH) -> dict[str, Any] | None:
-    for sp in _load_core_cfg(cfg_path).get("periodic_jobs") or []:
-        if isinstance(sp, dict) and str(sp.get("scope") or "").strip() == scope and sp.get("cmd"):
-            return sp
-    return None
+def _find_scope_recheck_spec(
+    scope: str,
+    cfg_path: pathlib.Path = CONFIG_PATH,
+    job_key: str = "",
+    *,
+    exact_job_key: bool = False,
+) -> dict[str, Any] | None:
+    specs = [
+        sp for sp in (_load_core_cfg(cfg_path).get("periodic_jobs") or [])
+        if isinstance(sp, dict) and str(sp.get("scope") or "").strip() == scope and sp.get("cmd")
+    ]
+    if job_key:
+        for sp in specs:
+            if str(sp.get("job_key") or "").strip() == job_key:
+                return sp
+        if exact_job_key:
+            return None
+    return specs[0] if specs else None
 
 
-def _build_recheck_follow_ups(scope: str, now_dt: datetime, cfg_path: pathlib.Path) -> list[dict[str, Any]]:
-    spec = _find_scope_recheck_spec(scope, cfg_path=cfg_path)
+def _build_recheck_follow_ups(
+    scope: str,
+    now_dt: datetime,
+    cfg_path: pathlib.Path,
+    *,
+    job_key: str = "",
+    exact_job_key: bool = False,
+) -> list[dict[str, Any]]:
+    spec = _find_scope_recheck_spec(scope, cfg_path=cfg_path, job_key=job_key, exact_job_key=exact_job_key)
     if not spec:
         return []
     slot = now_dt.strftime("%Y%m%d%H%M")
@@ -1083,6 +1115,60 @@ def _active_stop_scopes(store: ReadOnlyStore) -> set[str] | None:
     return octo_kernel.active_stopps_from_docs(docs)
 
 
+def _has_pending_slo_recheck(queue_docs: list[dict[str, Any]], scope: str, job_key: str = "") -> bool:
+    norm = (scope or "").strip().lower()
+    want_jk = (job_key or "").strip()
+    for q in queue_docs:
+        if str(q.get("scope") or "").strip().lower() != norm:
+            continue
+        if not _is_slo_monitor_doc(q) or str(q.get("status") or "").upper() not in ("QUEUED", "RUNNING"):
+            continue
+        if want_jk and str(q.get("job_key") or "").strip() != want_jk:
+            continue
+        return True
+    return False
+
+
+def _is_stale_slo_red(
+    doc: dict[str, Any],
+    queue_docs: list[dict[str, Any]],
+    *,
+    scope: str,
+    now_dt: datetime,
+    repo_dir: pathlib.Path,
+) -> bool:
+    """Return True if a periodic SLO RED doc predates newer GREEN progress or a newer commit on goals/<scope>."""
+    if not _is_slo_monitor_doc(doc) or str(doc.get("status") or "").upper() != "RED":
+        return False
+    if str(doc.get("summary") or "").startswith("chronic_flapping "):
+        return False
+    slo_ts = parse_iso(doc.get("updated_at") or doc.get("started_at") or doc.get("run_at"))
+    if slo_ts is None:
+        return False
+    upper_bound = now_dt + timedelta(seconds=60)
+    norm_scope = (scope or "").strip().lower()
+    for q in queue_docs:
+        if str(q.get("scope") or "").strip().lower() != norm_scope:
+            continue
+        qid = str(q.get("id") or q.get("idempotency_key") or "")
+        qtype = str(q.get("type") or "").strip()
+        if (
+            qid.startswith(("per-", "recheck-"))
+            or qid.startswith(octo_kernel.META_JOB_PREFIXES)
+            or qtype in octo_kernel.META_JOB_TYPES
+        ):
+            continue
+        if str(q.get("status") or "").upper() != "GREEN":
+            continue
+        q_ts = parse_iso(q.get("updated_at") or q.get("started_at") or q.get("run_at"))
+        if q_ts is not None and slo_ts < q_ts <= upper_bound:
+            return True
+    commit_ts = _head_commit_ts(repo_dir, scope)
+    if commit_ts is not None and slo_ts < commit_ts <= upper_bound:
+        return True
+    return False
+
+
 def run_watch(
     store: ReadOnlyStore,
     now_dt: datetime,
@@ -1109,11 +1195,44 @@ def run_watch(
         return {"outcome": "RED", "summary": "firestore_read_failed"}
     script_path = str(pathlib.Path(__file__).resolve())
     existing_ids = {str(d.get("id") or d.get("idempotency_key") or "") for d in queue_docs}
+    concrete_red_scopes = {
+        str(d.get("scope") or "").strip().lower()
+        for d in reds
+        if not _is_slo_monitor_doc(d)
+    }
     stuck_candidates: list[tuple[dict[str, Any], str, str]] = []
+    stale_recheck_fups: list[dict[str, Any]] = []
+    seen_recheck_keys: set[tuple[str, str]] = set()
     for doc in reds:
         scope = str(doc.get("scope") or "").strip()
         if octo_kernel.is_stopped(stopped_scopes, scope) or octo_kernel.goal_docs_paused(goals_docs, scope):
             continue
+        if scope.lower() not in concrete_red_scopes and _is_stale_slo_red(
+            doc, queue_docs, scope=scope, now_dt=now_dt, repo_dir=repo_dir,
+        ):
+            doc_jk = str(doc.get("job_key") or "").strip()
+            if doc_jk.endswith("-slo"):
+                if _has_pending_slo_recheck(queue_docs, scope, job_key=doc_jk):
+                    continue
+                recheck_fups = [
+                    f for f in _build_recheck_follow_ups(
+                        scope, now_dt, cfg_path, job_key=doc_jk, exact_job_key=True,
+                    )
+                    if str(f.get("retry_mode") or "").lower() == "safe_auto"
+                    and str(f.get("action_class") or "").lower() == "self_heal"
+                ]
+                if recheck_fups:
+                    dedupe_key = (scope.lower(), doc_jk)
+                    if dedupe_key not in seen_recheck_keys:
+                        recheck_id = str(recheck_fups[0]["idempotency_key"])
+                        if recheck_id in existing_ids:
+                            recheck_id = f"recheck-{scope}-{now_dt.strftime('%Y%m%d%H%M%S')}"
+                            recheck_fups[0]["idempotency_key"] = recheck_id
+                        if recheck_id not in existing_ids:
+                            existing_ids.add(recheck_id)
+                            seen_recheck_keys.add(dedupe_key)
+                            stale_recheck_fups.append(recheck_fups[0])
+                    continue
         scope_sha = _head_sha(repo_dir, scope)
         target_deadline = doc.get("deadline_at") or (doc.get("ctx") or {}).get("deadline_at")
         allowed, block_reason = check_autofix_rate_limits(
@@ -1135,7 +1254,7 @@ def run_watch(
         return {
             "outcome": "GREEN",
             "summary": f"enqueued_autofix:{fix_id} for {jid}",
-            "follow_ups": [{
+            "follow_ups": [*stale_recheck_fups, {
                 "idempotency_key": fix_id,
                 "job_key": "goal-autofix",
                 "type": "goal_autofix",
@@ -1169,7 +1288,7 @@ def run_watch(
                 if not _has_open_card_for_scope(open_cards_cache, scope, scoped_jids):
                     jid = str(doc.get("id") or doc.get("job_key") or "unknown")
                     reason = str(doc.get("summary") or doc.get("reason") or "RED")[:240]
-                    return _build_owner_escalation_result(
+                    esc = _build_owner_escalation_result(
                         scope=scope,
                         job_id=jid,
                         reason=reason,
@@ -1181,6 +1300,16 @@ def run_watch(
                         scope_sha=scope_sha,
                         now_dt=now_dt,
                     )
+                    if stale_recheck_fups:
+                        esc["follow_ups"] = stale_recheck_fups
+                    return esc
+    if stale_recheck_fups:
+        recheck_ids = ",".join(str(f["idempotency_key"]) for f in stale_recheck_fups)
+        return {
+            "outcome": "GREEN",
+            "summary": f"enqueued_stale_slo_recheck:{recheck_ids[:180]}",
+            "follow_ups": stale_recheck_fups,
+        }
     return {"outcome": "GREEN", "summary": f"watch_paused_waiting_owner:{len(reds)}_red_goals"}
 
 

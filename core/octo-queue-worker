@@ -454,14 +454,15 @@ class QueueProcessor:
                     self._enqueue_brain_incident(job, summary)
                 return "RED"
             committed = self.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": summary, "in_flight": False, "updated_at": self._now_iso()})
-            if (
-                committed
-                and bool(parsed.get("restart_worker"))
-                and bool(job.get("owner_approved"))
-                and bool(job.get("allow_worker_restart"))
-                and lane == "slow"
-            ):
-                self._graceful_reload = True
+            if committed:
+                for sp in octo_kernel.matching_slo_periodics(job, self.core_cfg.get("periodic_jobs"), summary):
+                    doc_id = f"per-{str(sp['job_key']).strip()}"
+                    with self._lock:
+                        active = doc_id in self._active_jobs
+                    if not active and isinstance(prev := self.store.get_doc(f"queue/{doc_id}"), dict) and str(prev.get("status") or "").upper() == "RED":
+                        self.enqueue_job({**sp, "idempotency_key": doc_id, "owner_approved": False, "run_at": self._now_iso()})
+                if bool(parsed.get("restart_worker")) and bool(job.get("owner_approved")) and bool(job.get("allow_worker_restart")) and lane == "slow":
+                    self._graceful_reload = True
             return "GREEN"
         finally:
             self._release(jid, res)

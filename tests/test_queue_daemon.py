@@ -958,6 +958,75 @@ class TestQueueDaemonPhase1(unittest.TestCase):
             p3._enqueue_brain_incident({**managed_job, "priority": 0}, "prod_down")
             self.assertIn("brain-inc-sales-hunt-1", s3.cols.get("queue", {}))
 
+    def test_green_completion_nudges_stale_red_periodic_slo(self):
+        t0 = datetime(2026, 12, 8, 8, 33, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            ok_script = pathlib.Path(td) / "ok.py"
+            ok_script.write_text('#!/usr/bin/env python3\nimport json; print(json.dumps({"outcome":"GREEN","summary":"published:clip-1"}))\n')
+            ok_script.chmod(0o755)
+            abort_script = pathlib.Path(td) / "abort.py"
+            abort_script.write_text('#!/usr/bin/env python3\nimport json; print(json.dumps({"outcome":"GREEN","summary":"autofix_aborted:dirty_scope"}))\n')
+            abort_script.chmod(0o755)
+
+            periodic_specs = [
+                {
+                    "job_key": "demo-slo", "scope": "demo-goal", "lane": "fast", "priority": 1,
+                    "interval_s": 3600, "retry_mode": "safe_auto", "action_class": "self_heal",
+                    "cmd": [str(ok_script)],
+                },
+                {
+                    "job_key": "unsafe-slo", "scope": "demo-goal", "lane": "fast", "priority": 1,
+                    "interval_s": 3600, "retry_mode": "no_auto_retry", "action_class": "external",
+                    "cmd": [str(ok_script)],
+                },
+            ]
+            store = InMemoryStore()
+            proc = self.qw.QueueProcessor(
+                store,
+                cfg={"core": {"allowed_cmd_prefixes": [td + "/"], "periodic_jobs": periodic_specs}},
+                clock=lambda: t0,
+            )
+
+            # 1) Stale RED safe_auto periodic SLO is immediately re-queued when a scope job finishes GREEN;
+            #    non-safe_auto periodic SLO is NEVER nudged.
+            store.set_doc("queue/per-demo-slo", {"id": "per-demo-slo", "job_key": "demo-slo", "scope": "demo-goal", "status": "RED", "updated_at": "2026-12-08T08:05:00Z"})
+            store.set_doc("queue/per-unsafe-slo", {"id": "per-unsafe-slo", "job_key": "unsafe-slo", "scope": "demo-goal", "status": "RED", "updated_at": "2026-12-08T08:05:00Z"})
+            proc.enqueue_job({
+                "idempotency_key": "demo-publish-1", "job_key": "demo-publish", "scope": "demo-goal",
+                "lane": "slow", "priority": 1, "action_class": "external", "retry_mode": "no_auto_retry",
+                "owner_approved": True, "cmd": [str(ok_script)],
+            })
+            self.assertEqual(proc.step_lane("slow"), "GREEN")
+            nudged = store.get_doc("queue/per-demo-slo")
+            self.assertEqual(nudged["status"], "queued")
+            self.assertEqual(nudged["run_at"], "2026-12-08T08:33:00Z")
+            self.assertEqual(store.get_doc("queue/per-unsafe-slo")["status"], "RED")
+
+            # 2) Already-GREEN periodic SLO is NOT re-queued on subsequent GREEN completions
+            store.set_doc("queue/per-demo-slo", {"id": "per-demo-slo", "job_key": "demo-slo", "scope": "demo-goal", "status": "GREEN", "updated_at": "2026-12-08T08:33:05Z"})
+            proc.enqueue_job({
+                "idempotency_key": "demo-publish-2", "job_key": "demo-publish", "scope": "demo-goal",
+                "lane": "fast", "priority": 1, "action_class": "self_heal", "retry_mode": "safe_auto",
+                "cmd": [str(ok_script)],
+            })
+            self.assertEqual(proc.step_lane("fast"), "GREEN")
+            self.assertEqual(store.get_doc("queue/per-demo-slo")["status"], "GREEN")
+
+            # 3) Aborted autofix, rec-*, q-note-*, and per-* completions MUST NOT nudge (prevents 60s recovery loop)
+            for meta_id, meta_type, script_path in (
+                ("autofix-demo-goal-1", "goal_autofix", abort_script),
+                ("rec-per-demo-slo-1", "cmd", ok_script),
+                ("q-note-1234", "board_note_task", ok_script),
+            ):
+                store.set_doc("queue/per-demo-slo", {"id": "per-demo-slo", "job_key": "demo-slo", "scope": "demo-goal", "status": "RED", "updated_at": "2026-12-08T08:05:00Z"})
+                proc.enqueue_job({
+                    "idempotency_key": meta_id, "job_key": meta_id, "type": meta_type, "scope": "demo-goal",
+                    "lane": "fast", "priority": 2, "action_class": "self_heal", "retry_mode": "safe_auto",
+                    "cmd": [str(script_path)],
+                })
+                self.assertEqual(proc.step_lane("fast"), "GREEN")
+                self.assertEqual(store.get_doc("queue/per-demo-slo")["status"], "RED", f"{meta_id} must not nudge")
+
 
 if __name__ == "__main__":
     unittest.main()
