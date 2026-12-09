@@ -194,7 +194,7 @@ class TestVmExtensionBackgroundJs(unittest.TestCase):
             "DOM.setFileInputFiles",
             "[contenteditable]:not([contenteditable='false'])",
             "VM-Chrome Befehl Timeout (18s)",
-            "konnte nicht innerhalb 3s geschlossen werden",
+            "konnte nicht innerhalb 4s geschlossen werden",
             "fetchWithTimeout",
             "AbortController",
             "lastPollBeat",
