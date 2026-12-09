@@ -523,9 +523,17 @@ class QueueProcessor:
             with self._status_lock:
                 running, queued, red = self.store.list_col("queue", "status=running"), self.store.list_col("queue", "status=queued"), self.store.list_col("queue", "status=RED")
                 if running is None or queued is None or red is None: return False
-                recheck_jks = {str(d.get("job_key") or "").strip() for d in red if not str(d.get("id") or "").startswith("per-") and (str(d.get("id") or "").startswith("recheck-") or str(d.get("job_key") or "").endswith("-slo"))}
+                now_dt = self.clock()
+                active_red_raw = [d for d in red if octo_kernel.is_active_queue_red(d, now_dt=now_dt)]
+                recheck_jks = {str(d.get("job_key") or "").strip() for d in active_red_raw if not str(d.get("id") or d.get("idempotency_key") or "").startswith("per-") and (str(d.get("id") or d.get("idempotency_key") or "").startswith("recheck-") or str(d.get("job_key") or "").endswith("-slo"))}
                 periodics = [p for jk in recheck_jks if jk and octo_kernel.is_safe_doc_id(f"per-{jk}") and isinstance(p := self.store.get_doc(f"queue/per-{jk}"), dict)]
-                active_red = octo_kernel.active_red_jobs(red, now_dt=self.clock(), resolved_periodics=periodics)
+                slot_jks = {str(d.get("job_key") or "").strip() for d in active_red_raw if octo_kernel.is_supersedable_safe_auto_slot(d)}
+                resolved_docs: list[dict[str, Any]] = []
+                for jk in sorted(slot_jks):
+                    if jk and octo_kernel.is_safe_doc_id(jk):
+                        sibs = self.store.list_col("queue", f"job_key={jk}") or []
+                        resolved_docs.extend(d for d in sibs if str(d.get("status") or "").strip().upper() == "GREEN")
+                active_red = octo_kernel.active_red_jobs(active_red_raw, now_dt=now_dt, resolved_periodics=periodics, resolved_docs=resolved_docs)
                 run_list = [{"id": str(d.get("id") or d.get("idempotency_key") or ""), "scope": str(d.get("scope") or ""),
                              "lane": str(d.get("lane") or ""), "job_key": str(d.get("job_key") or ""),
                              "started_at": str(d.get("started_at") or d.get("updated_at") or "")} for d in running[:20]]

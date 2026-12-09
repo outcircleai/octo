@@ -868,14 +868,68 @@ def _is_superseded_slo_recheck(
     return per_ts >= red_ts
 
 
+def is_supersedable_safe_auto_slot(doc: dict[str, Any]) -> bool:
+    """Return True iff `doc` is an eligible non-blocker safe_auto slot doc that a strictly newer GREEN sibling may supersede."""
+    if not isinstance(doc, dict):
+        return False
+    did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
+    jk = str(doc.get("job_key") or "").strip()
+    doc_scope = str(doc.get("scope") or "").strip().lower()
+    if not did or not jk or not doc_scope:
+        return False
+    if did.startswith(("per-", "recheck-")) or jk.endswith("-slo"):
+        return False
+    if did.startswith(META_JOB_PREFIXES) or str(doc.get("type") or "").strip() in META_JOB_TYPES:
+        return False
+    if str(doc.get("retry_mode") or "").strip().lower() != "safe_auto":
+        return False
+    if str(doc.get("action_class") or "").strip().lower() in ("external", "destructive"):
+        return False
+    # Never hide unconditional blockers (Principles 3 & 7).
+    if _is_deadline_red(doc) or _is_in_flight_failure(doc):
+        return False
+    ctx = doc.get("ctx") if isinstance(doc.get("ctx"), dict) else {}
+    if doc.get("max_age_min") is not None or ctx.get("max_age_min") is not None:
+        return False
+    raw_prio = doc.get("priority")
+    if raw_prio is not None:
+        try:
+            if int(raw_prio) == 0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def _is_superseded_safe_auto_slot(
+    doc: dict[str, Any],
+    latest_green_by_scope_jk: dict[tuple[str, str], tuple[datetime, str]],
+) -> bool:
+    """Return True iff a non-blocker safe_auto slot RED is superseded by a strictly newer GREEN run of the same (scope, job_key)."""
+    if not latest_green_by_scope_jk or not is_supersedable_safe_auto_slot(doc):
+        return False
+    did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
+    jk = str(doc.get("job_key") or "").strip()
+    doc_scope = str(doc.get("scope") or "").strip().lower()
+    red_ts = _doc_latest_ts(doc)
+    if red_ts is None:
+        return False
+    best = latest_green_by_scope_jk.get((doc_scope, jk))
+    if best is None:
+        return False
+    best_ts, best_id = best
+    return best_id != did and best_ts > red_ts
+
+
 def active_red_jobs(
     red_docs: Iterable[dict[str, Any]],
     *,
     now_dt: datetime | None = None,
     window_h: int = 24,
     resolved_periodics: Iterable[dict[str, Any]] | None = None,
+    resolved_docs: Iterable[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Filter RED docs via `is_active_queue_red` (excluding SLO rechecks superseded by a newer GREEN canonical `per-*`) and sort newest-first."""
+    """Filter RED docs via `is_active_queue_red` (excluding superseded SLO rechecks & safe_auto slot runs) and sort newest-first."""
     epoch0 = datetime(1970, 1, 1, tzinfo=timezone.utc)
     periodic_by_jk: dict[str, dict[str, Any]] = {}
     for pdoc in (resolved_periodics or ()):
@@ -885,10 +939,30 @@ def active_red_jobs(
         pjk = str(pdoc.get("job_key") or (pid[4:] if pid.startswith("per-") else "")).strip()
         if pid.startswith("per-") and pjk and pid == f"per-{pjk}":
             periodic_by_jk[pjk] = pdoc
+    # Strictly GREEN only (never ACKNOWLEDGED — acking one historical RED must never mask a newer RED).
+    latest_green_by_scope_jk: dict[tuple[str, str], tuple[datetime, str]] = {}
+    for rdoc in (resolved_docs or ()):
+        if not isinstance(rdoc, dict):
+            continue
+        if str(rdoc.get("status") or "").strip().upper() != "GREEN":
+            continue
+        rid = str(rdoc.get("id") or rdoc.get("idempotency_key") or "").strip()
+        rjk = str(rdoc.get("job_key") or "").strip()
+        rscope = str(rdoc.get("scope") or "").strip().lower()
+        if not rid or not rjk or not rscope or rid.startswith(META_JOB_PREFIXES) or str(rdoc.get("type") or "").strip() in META_JOB_TYPES:
+            continue
+        rts = _doc_latest_ts(rdoc)
+        if rts is None:
+            continue
+        key = (rscope, rjk)
+        prev = latest_green_by_scope_jk.get(key)
+        if prev is None or (rts, rid) > prev:
+            latest_green_by_scope_jk[key] = (rts, rid)
     active = [
         d for d in red_docs
         if is_active_queue_red(d, now_dt=now_dt, window_h=window_h)
         and not _is_superseded_slo_recheck(d, periodic_by_jk)
+        and not _is_superseded_safe_auto_slot(d, latest_green_by_scope_jk)
     ]
     active.sort(
         key=lambda d: (

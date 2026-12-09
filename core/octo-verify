@@ -322,7 +322,13 @@ def evaluate_live_invariants(
         q for q in queue_docs
         if isinstance(q, dict) and str(q.get("id") or q.get("idempotency_key") or "").startswith("per-")
     ]
-    active_reds = octo_kernel.active_red_jobs(red_docs, now_dt=ref_now, resolved_periodics=periodics)
+    resolved_docs = [
+        q for q in queue_docs
+        if isinstance(q, dict) and str(q.get("status") or "").strip().upper() == "GREEN"
+    ]
+    active_reds = octo_kernel.active_red_jobs(
+        red_docs, now_dt=ref_now, resolved_periodics=periodics, resolved_docs=resolved_docs,
+    )
     if active_reds:
         red_ids = ",".join(str(d.get("id") or d.get("idempotency_key")) for d in active_reds[:5])
         violations.append(f"active_red_jobs({len(active_reds)}): {red_ids}")

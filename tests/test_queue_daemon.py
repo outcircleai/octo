@@ -1152,6 +1152,49 @@ class TestQueueDaemonPhase1(unittest.TestCase):
         self.assertEqual(karte["button_labels"]["ja"], "↻ Erneut ausführen")
         self.assertIn("startet den Auftrag noch einmal", karte["click_effect"])
 
+    def test_publish_queue_status_excludes_safe_auto_slots_superseded_by_newer_green(self):
+        t0 = datetime(2026, 12, 9, 6, 0, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        # Two older safe_auto slot REDs superseded by a newer GREEN run of the exact same (scope, job_key)
+        store.set_doc("queue/slot-chunk-1000", {"id": "slot-chunk-1000", "job_key": "demo-chunk", "scope": "demo", "status": "RED", "retry_mode": "safe_auto", "action_class": "self_heal", "priority": 2, "updated_at": "2026-12-08T10:00:00Z"})
+        store.set_doc("queue/slot-chunk-1400", {"id": "slot-chunk-1400", "job_key": "demo-chunk", "scope": "demo", "status": "RED", "retry_mode": "safe_auto", "action_class": "self_heal", "priority": 2, "updated_at": "2026-12-08T14:00:00Z"})
+        store.set_doc("queue/slot-chunk-1420", {"id": "slot-chunk-1420", "job_key": "demo-chunk", "scope": "demo", "status": "GREEN", "retry_mode": "safe_auto", "action_class": "self_heal", "priority": 2, "updated_at": "2026-12-08T14:20:00Z"})
+        # Must STAY active: newer RED after the GREEN run
+        store.set_doc("queue/slot-chunk-1500", {"id": "slot-chunk-1500", "job_key": "demo-chunk", "scope": "demo", "status": "RED", "retry_mode": "safe_auto", "priority": 2, "updated_at": "2026-12-08T15:00:00Z"})
+        # Must STAY active: no_auto_retry RED even if newer GREEN exists
+        store.set_doc("queue/slot-chunk-noretry", {"id": "slot-chunk-noretry", "job_key": "demo-chunk", "scope": "demo", "status": "RED", "retry_mode": "no_auto_retry", "priority": 2, "updated_at": "2026-12-08T11:00:00Z"})
+        # Must STAY active: external action_class RED
+        store.set_doc("queue/slot-chunk-ext", {"id": "slot-chunk-ext", "job_key": "demo-chunk", "scope": "demo", "status": "RED", "retry_mode": "safe_auto", "action_class": "external", "priority": 2, "updated_at": "2026-12-08T11:00:00Z"})
+        # Must STAY active: event-SLA (max_age_min) RED (Principle 3)
+        store.set_doc("queue/slot-chunk-sla", {"id": "slot-chunk-sla", "job_key": "demo-chunk", "scope": "demo", "status": "RED", "retry_mode": "safe_auto", "max_age_min": 60, "priority": 2, "updated_at": "2026-12-08T11:00:00Z"})
+        # Must STAY active: deadline_at RED (Principle 3)
+        store.set_doc("queue/slot-chunk-dl", {"id": "slot-chunk-dl", "job_key": "demo-chunk", "scope": "demo", "status": "RED", "retry_mode": "safe_auto", "deadline_at": "2026-12-08T11:00:00Z", "updated_at": "2026-12-08T11:05:00Z"})
+        # Must STAY active: in_flight failure (Principle 7)
+        store.set_doc("queue/slot-chunk-inflight", {"id": "slot-chunk-inflight", "job_key": "demo-chunk", "scope": "demo", "status": "RED", "retry_mode": "safe_auto", "in_flight": True, "updated_at": "2026-12-08T11:00:00Z"})
+        # Must STAY active: acknowledging an older slot doc at a later updated_at must NOT mask an unacknowledged RED
+        store.set_doc("queue/ack-chunk-1000", {"id": "ack-chunk-1000", "job_key": "ack-chunk", "scope": "demo", "status": "acknowledged", "retry_mode": "safe_auto", "updated_at": "2026-12-08T13:00:00Z"})
+        store.set_doc("queue/ack-chunk-1200", {"id": "ack-chunk-1200", "job_key": "ack-chunk", "scope": "demo", "status": "RED", "retry_mode": "safe_auto", "priority": 2, "updated_at": "2026-12-08T12:00:00Z"})
+        # Aged-out (>24h) historical RED must NOT trigger a job_key sibling query
+        store.set_doc("queue/old-slot-1000", {"id": "old-slot-1000", "job_key": "old-chunk", "scope": "demo", "status": "RED", "retry_mode": "safe_auto", "priority": 2, "updated_at": "2026-12-06T10:00:00Z"})
+
+        list_calls = []
+        orig_list_col = store.list_col
+        def _spy_list_col(col, *filters):
+            list_calls.append((col, filters))
+            return orig_list_col(col, *filters)
+        store.list_col = _spy_list_col
+
+        proc = self._make_proc(store, t0)
+        self.assertTrue(proc.publish_queue_status())
+        qs = store.get_doc("system/queue_status")
+        self.assertNotIn("slot-chunk-1000", qs["failed_ids"])
+        self.assertNotIn("slot-chunk-1400", qs["failed_ids"])
+        self.assertNotIn("old-slot-1000", qs["failed_ids"])
+        for must_keep in ("slot-chunk-1500", "slot-chunk-noretry", "slot-chunk-ext", "slot-chunk-sla", "slot-chunk-dl", "slot-chunk-inflight", "ack-chunk-1200"):
+            self.assertIn(must_keep, qs["failed_ids"], f"{must_keep} must remain active")
+        self.assertEqual(qs["fehler"], 7)
+        self.assertNotIn(("queue", ("job_key=old-chunk",)), list_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

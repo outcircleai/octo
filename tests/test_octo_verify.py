@@ -203,10 +203,94 @@ class TestLiveInvariantsGate(unittest.TestCase):
             "job_key": "sales-hunt",
             "scope": "sales-outreach",
             "status": "RED",
+            "retry_mode": "safe_auto",
             "updated_at": self.iso_5m_ago,
         })
         v2 = OV.evaluate_live_invariants(goals, qdocs, cards, qs, now_dt=self.now, path_exists=lambda _: True)
         self.assertTrue(any("active_red_jobs(1): sales-hunt-2026-12-08-1400" in x for x in v2), v2)
+
+    def test_superseded_safe_auto_slot_red_ignored_but_blockers_stay_active(self):
+        goals, qdocs, cards, qs = self._clean_fixture()
+        # Older safe_auto slot RED superseded by newer GREEN run of same (scope, job_key) -> ignored
+        qdocs.extend([
+            {
+                "id": "batch-chunk-2026-12-08-1000",
+                "job_key": "batch-chunk",
+                "scope": "mail-triage",
+                "status": "RED",
+                "retry_mode": "safe_auto",
+                "action_class": "self_heal",
+                "priority": 2,
+                "updated_at": self.iso_1h_ago,
+            },
+            {
+                "id": "batch-chunk-2026-12-08-1100",
+                "job_key": "batch-chunk",
+                "scope": "mail-triage",
+                "status": "GREEN",
+                "retry_mode": "safe_auto",
+                "updated_at": self.iso_5m_ago,
+            },
+        ])
+        v = OV.evaluate_live_invariants(goals, qdocs, cards, qs, now_dt=self.now, path_exists=lambda _: True)
+        self.assertEqual(v, [])
+
+        # Unconditional blockers / no_auto_retry / external / cross-scope / ACKNOWLEDGED / empty-scope must NEVER be superseded
+        qdocs.extend([
+            {
+                "id": "batch-chunk-no-retry",
+                "job_key": "batch-chunk",
+                "scope": "mail-triage",
+                "status": "RED",
+                "retry_mode": "no_auto_retry",
+                "updated_at": self.iso_1h_ago,
+            },
+            {
+                "id": "batch-chunk-p0",
+                "job_key": "batch-chunk",
+                "scope": "mail-triage",
+                "status": "RED",
+                "retry_mode": "safe_auto",
+                "priority": 0,
+                "updated_at": self.iso_1h_ago,
+            },
+            {
+                "id": "batch-chunk-other-scope",
+                "job_key": "batch-chunk",
+                "scope": "other-goal",
+                "status": "RED",
+                "retry_mode": "safe_auto",
+                "updated_at": self.iso_1h_ago,
+            },
+            {
+                "id": "batch-chunk-no-scope",
+                "job_key": "batch-chunk",
+                "scope": "",
+                "status": "RED",
+                "retry_mode": "safe_auto",
+                "updated_at": self.iso_1h_ago,
+            },
+            {
+                "id": "ack-only-1000",
+                "job_key": "ack-only-chunk",
+                "scope": "mail-triage",
+                "status": "acknowledged",
+                "retry_mode": "safe_auto",
+                "updated_at": self.iso_5m_ago,
+            },
+            {
+                "id": "ack-only-1200",
+                "job_key": "ack-only-chunk",
+                "scope": "mail-triage",
+                "status": "RED",
+                "retry_mode": "safe_auto",
+                "updated_at": self.iso_1h_ago,
+            },
+        ])
+        v2 = OV.evaluate_live_invariants(goals, qdocs, cards, qs, now_dt=self.now, path_exists=lambda _: True)
+        self.assertEqual(len(v2), 1)
+        for must_keep in ("batch-chunk-no-retry", "batch-chunk-p0", "batch-chunk-other-scope", "batch-chunk-no-scope", "ack-only-1200"):
+            self.assertIn(must_keep, v2[0])
 
     def test_expired_and_missing_running_lease_detected(self):
         goals, qdocs, cards, qs = self._clean_fixture()
