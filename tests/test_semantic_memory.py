@@ -223,14 +223,18 @@ class TestChatDaemonMemoryIntegration(unittest.TestCase):
         self.assertIn("LANGZEITGEDÄCHTNIS (Tier-0 Index", fresh)
         self.assertIn("octo-store get memory/<topic>", fresh)
         self.assertIn("<MEMORY>", fresh)
+        for token in ("Topic-Konvention", "`owner`", "`project-<slug>`", "`contacts`", "`infra`", "`decisions`", "Single Source of Truth"):
+            self.assertIn(token, fresh)
 
         ro = build_prompt("Prüfe Karte", {}, has_session=False, att_paths=[], readonly=True, memory_index="- contacts (1): alice_role")
         self.assertIn("LANGZEITGEDÄCHTNIS (Tier-0 Index", ro)
         self.assertIn("keine `<DRAFT>`, `<CARD>`, `<LEARN>`, `<MEMORY>`", ro)
         self.assertNotIn("LANGZEITGEDÄCHTNIS (FAKTEN — STRENG GETRENNT", ro)
+        self.assertNotIn("Topic-Konvention", ro)
 
         cont_same = build_prompt("Weiter", {}, has_session=True, att_paths=[], memory_delta="")
         self.assertNotIn("LANGZEITGEDÄCHTNIS", cont_same)
+        self.assertNotIn("Topic-Konvention", cont_same)
 
         cont_delta = build_prompt("Weiter", {}, has_session=True, att_paths=[], memory_delta="- projects (1): app_url")
         self.assertIn("LANGZEITGEDÄCHTNIS AKTUALISIERT", cont_delta)

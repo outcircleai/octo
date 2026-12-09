@@ -1415,6 +1415,15 @@ def build_prompt(
             "- `<LEARN>` = Verhaltensregeln („Wenn X, dann Y“). `<MEMORY>` = dauerhafte Fakten, Kontakte, Projektstände oder Pointer (IDs/Pfade/Links).\n"
             "- Wenn der Nutzer dauerhafte Fakten nennt oder dich bittet, etwas langfristig zu merken/zu löschen, hänge am Ende deiner Antwort an (max. 5 pro Turn):\n"
             '  `<MEMORY>{"op":"set|delete","topic":"<slug>","key":"<snake_key>","value":"<kurzer Fakt>","summary":"<optional 1-Zeilen-Thema>"}</MEMORY>`\n'
+            "- Erst wiederverwenden, dann neu anlegen: Zuerst den Tier-0-Index prüfen (bei bestehenden Topics mit `+N` Keys oder Unsicherheit vorher `octo-store get memory/<topic>` lesen) und vorhandene Topics/Keys aktualisieren statt Duplikate anzulegen.\n"
+            "- Topic-Konvention (schlank halten, max. 40 Topics): "
+            "`owner` (Präferenzen, Zeitzone, Arbeitsstil, No-Gos) · "
+            "`project-<slug>` (Projektstand, Architektur-Pointer, Preise) · "
+            "`contacts` (wichtige Partner/Berater/Kern-Kontakte — nie Massen-Kontakte/Leads) · "
+            "`infra` (Accounts, Domains, IDs, Tool-Pointer — niemals Secrets) · "
+            "`decisions` (bewusste Grundsatzentscheidungen + kurze Begründung).\n"
+            "- Single Source of Truth: Niemals Daten spiegeln, die bereits in `goals/*`, `rules/*`, `queue/*` oder externen Systemen/CRMs liegen (höchstens Pointer/IDs speichern).\n"
+            "- `summary` nur beim Anlegen eines neuen Topics setzen (kurz halten, damit der Tier-0-Index kompakt bleibt).\n"
             "- Niemals direkt über `octo-store` schreiben — der Daemon bündelt alle `<MEMORY>`-Vorschläge in 1 1-Klick-Freigabekarte (`memory_update`).\n"
         )
         if "meeting" in ENABLED_MODULES:
