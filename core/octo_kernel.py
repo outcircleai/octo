@@ -807,7 +807,7 @@ def merge_periodic_last_outcome(key: str, doc: dict[str, Any], existing: dict[st
     if prev_st in _PERIODIC_TERMINAL_OUTCOMES:
         doc["last_outcome"] = prev_st
         doc["last_summary"] = str(existing.get("summary") or existing.get("reason") or existing.get("last_summary") or "")
-        doc["last_outcome_at"] = str(existing.get("updated_at") or existing.get("last_outcome_at") or "")
+        doc["last_outcome_at"] = str(existing.get("updated_at") or existing.get("started_at") or existing.get("run_at") or existing.get("last_outcome_at") or "")
     elif prev_last in _PERIODIC_TERMINAL_OUTCOMES:
         doc["last_outcome"] = prev_last
         doc["last_summary"] = str(existing.get("last_summary") or "")
@@ -891,6 +891,34 @@ def effective_periodic_status(doc: dict[str, Any]) -> str:
     return st
 
 
+def effective_periodic_ts(doc: dict[str, Any], *, prefer_updated: bool = False) -> datetime | None:
+    """Return timestamp of the effective outcome for a doc (`last_outcome_at` while `per-*` is QUEUED/RUNNING)."""
+    if not isinstance(doc, dict):
+        return None
+    st = str(doc.get("status") or "").strip().upper()
+    did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
+    if did.startswith("per-") and st in ("QUEUED", "RUNNING"):
+        last_oc = str(doc.get("last_outcome") or "").strip().upper()
+        if last_oc in _PERIODIC_TERMINAL_OUTCOMES:
+            return _parse_iso_utc(doc.get("last_outcome_at"))
+    if prefer_updated:
+        return _parse_iso_utc(doc.get("updated_at") or doc.get("started_at") or doc.get("run_at") or doc.get("created_at"))
+    return _parse_iso_utc(doc.get("started_at") or doc.get("run_at") or doc.get("updated_at") or doc.get("created_at"))
+
+
+def effective_periodic_summary(doc: dict[str, Any]) -> str:
+    """Return effective outcome summary/reason (falling back to `last_summary` on re-queued `per-*`)."""
+    if not isinstance(doc, dict):
+        return ""
+    s = str(doc.get("summary") or doc.get("reason") or "").strip()
+    if s:
+        return s
+    did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
+    if did.startswith("per-"):
+        return str(doc.get("last_summary") or "").strip()
+    return ""
+
+
 def is_active_queue_red(doc: dict[str, Any], *, now_dt: datetime | None = None, window_h: int = 24) -> bool:
     """Return True if a RED queue doc (or a re-queued `per-*` with `last_outcome=RED`) is active (Principles 3 & 7).
 
@@ -965,7 +993,7 @@ def _is_superseded_slo_recheck(
     if doc_scope and per_scope and doc_scope != per_scope:
         return False
     red_ts = _doc_latest_ts(doc)
-    per_ts = _parse_iso_utc(per.get("updated_at") or per.get("started_at") or per.get("run_at") or per.get("created_at"))
+    per_ts = effective_periodic_ts(per, prefer_updated=True)
     if red_ts is None or per_ts is None:
         return False
     return per_ts >= red_ts
@@ -1180,7 +1208,7 @@ def unresolved_group_reds(
         eff_st = effective_periodic_status(raw)
         if eff_st not in ("GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"):
             continue
-        ts = _parse_iso_utc(raw.get("started_at") or raw.get("run_at") or raw.get("updated_at") or raw.get("created_at"))
+        ts = effective_periodic_ts(raw)
         upd_ts = _parse_iso_utc(raw.get("updated_at"))
         recency = max(t for t in (ts, upd_ts) if t is not None) if (ts or upd_ts) else None
         is_per = did.startswith("per-")
@@ -1213,17 +1241,16 @@ def unresolved_group_reds(
                     out.append(prev_doc)
                     seen_ids.add(prev_id)
                 break
-        # Non-supersedable REDs (external, no_auto_retry, deadline, in_flight, prio=0) are never masked by newer GREENs.
-        if latest_st != "ACKNOWLEDGED":
-            for _, rts, did, doc, st in runs[:-1]:
-                if st != "RED" or did in seen_ids or did.startswith("per-"):
-                    continue
-                if not _is_non_supersedable_external_red(doc):
-                    continue
-                if _is_recovered_by_green_rec(did, rts, green_rec_parents):
-                    continue
-                out.append(doc)
-                seen_ids.add(did)
+        # Non-supersedable REDs (external, no_auto_retry, deadline, in_flight, prio=0) are never masked by newer GREEN or sibling ACKNOWLEDGED.
+        for _, rts, did, doc, st in runs[:-1]:
+            if st != "RED" or did in seen_ids or did.startswith("per-"):
+                continue
+            if not _is_non_supersedable_external_red(doc):
+                continue
+            if _is_recovered_by_green_rec(did, rts, green_rec_parents):
+                continue
+            out.append(doc)
+            seen_ids.add(did)
     return out
 
 
@@ -1349,7 +1376,7 @@ def is_scope_unresolved(
         st = str(raw.get("status") or "").strip().upper()
         if not st or st in ("ARCHIVED", "DONE"):
             continue
-        run_ts = _parse_iso_utc(raw.get("started_at") or raw.get("run_at") or raw.get("updated_at") or raw.get("created_at"))
+        run_ts = effective_periodic_ts(raw)
         # Unconditional blockers (Principle 3 & 7): never shadowed by newer sibling runs or aged out by window_h.
         if st == "NEEDS_OWNER" and _is_in_flight_failure(raw):
             return True
@@ -1378,9 +1405,17 @@ def is_scope_unresolved(
             if not group_is_periodic and st not in _NON_PERIODIC_OUTCOME_STATES:
                 continue
             keep_for_red_rec = did in red_rec_parents and not _is_recovered_by_green_rec(did, run_ts_raw, green_rec_parents)
+            keep_for_p0 = False
+            if st in _UNRESOLVED_HARD_STATES:
+                raw_prio = doc.get("priority")
+                try:
+                    keep_for_p0 = raw_prio is not None and int(raw_prio) == 0 and not _is_recovered_by_green_rec(did, run_ts_raw, green_rec_parents)
+                except (TypeError, ValueError):
+                    pass
             if (
                 not group_is_periodic
                 and not keep_for_red_rec
+                and not keep_for_p0
                 and recency_ts is not None
                 and recency_ts < cutoff
             ):
@@ -1397,34 +1432,35 @@ def is_scope_unresolved(
             if latest_st not in ("GREEN", "ACKNOWLEDGED"):
                 return True
             saw_resolved_evidence = True
-        elif latest_st in _UNRESOLVED_HARD_STATES:
-            if _is_recovered_by_green_rec(latest_id, latest_ts_raw, green_rec_parents):
-                saw_resolved_evidence = True
-                continue
-            return True
-        elif latest_st == "NEEDS_OWNER":
-            # Routine 1-click card must never hide a preceding recent unrecovered RED on the same job_key (Principle 3).
-            for _, prev_ts_raw, prev_id, prev_doc, _ in reversed(filtered_runs[:-1]):
+        else:
+            # Principle 3 & 7: an earlier unrecovered external/no_auto_retry/deadline/in_flight/prio=0 RED
+            # must NEVER be masked by a newer GREEN, ACKNOWLEDGED, NEEDS_OWNER, or recovered sibling RED.
+            for _, prev_ts_raw, prev_id, prev_doc, _ in filtered_runs[:-1]:
                 prev_st = str(prev_doc.get("status") or "").strip().upper()
-                if prev_st == "NEEDS_OWNER":
+                if prev_st not in _UNRESOLVED_HARD_STATES:
                     continue
-                if prev_st in _UNRESOLVED_HARD_STATES and not _is_recovered_by_green_rec(prev_id, prev_ts_raw, green_rec_parents):
-                    return True
-                break
-            continue
-        elif latest_st in ("GREEN", "ACKNOWLEDGED"):
-            # Principle 3 & 7: a newer GREEN run must NEVER mask an earlier unrecovered external/no_auto_retry RED.
-            if latest_st == "GREEN":
-                for _, prev_ts_raw, prev_id, prev_doc, _ in filtered_runs[:-1]:
+                if not _is_non_supersedable_external_red(prev_doc):
+                    continue
+                if _is_recovered_by_green_rec(prev_id, prev_ts_raw, green_rec_parents):
+                    continue
+                return True
+            if latest_st in _UNRESOLVED_HARD_STATES:
+                if _is_recovered_by_green_rec(latest_id, latest_ts_raw, green_rec_parents):
+                    saw_resolved_evidence = True
+                    continue
+                return True
+            elif latest_st == "NEEDS_OWNER":
+                # Routine 1-click card must never hide a preceding recent unrecovered RED on the same job_key (Principle 3).
+                for _, prev_ts_raw, prev_id, prev_doc, _ in reversed(filtered_runs[:-1]):
                     prev_st = str(prev_doc.get("status") or "").strip().upper()
-                    if prev_st not in _UNRESOLVED_HARD_STATES:
+                    if prev_st == "NEEDS_OWNER":
                         continue
-                    if not _is_non_supersedable_external_red(prev_doc):
-                        continue
-                    if _is_recovered_by_green_rec(prev_id, prev_ts_raw, green_rec_parents):
-                        continue
-                    return True
-            saw_resolved_evidence = True
+                    if prev_st in _UNRESOLVED_HARD_STATES and not _is_recovered_by_green_rec(prev_id, prev_ts_raw, green_rec_parents):
+                        return True
+                    break
+                continue
+            elif latest_st in ("GREEN", "ACKNOWLEDGED"):
+                saw_resolved_evidence = True
 
         # Align with octo-goal-autofix chronic_flapping (>=3/5 post-fix/post-ack hard failures within window_h):
         # only reset pre-fix flapping once a real post-fix GREEN run has actually executed (Principle 4).
@@ -1726,8 +1762,8 @@ def prunable_queue_doc_ids(
             prev_t = latest_terminal_by_scope.get(scope)
             if prev_t is None or (ts, did) > prev_t:
                 latest_terminal_by_scope[scope] = (ts, did)
-            # Protect the newest GREEN per (scope, job_key) so pruning never resurrects an older unpruned RED.
-            if st == "GREEN" and jk:
+            # Protect the newest non-meta GREEN per (scope, job_key) so pruning never resurrects an older unpruned RED.
+            if st == "GREEN" and jk and not did.startswith(META_JOB_PREFIXES) and str(doc.get("type") or "").strip() not in META_JOB_TYPES:
                 prev_g = latest_green_by_scope_jk.get((scope, jk))
                 if prev_g is None or (ts, did) > prev_g:
                     latest_green_by_scope_jk[(scope, jk)] = (ts, did)

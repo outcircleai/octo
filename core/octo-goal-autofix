@@ -316,7 +316,7 @@ def find_hard_red_goals(
         eff_status = octo_kernel.effective_periodic_status(doc)
         if eff_status not in ("GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"):
             continue
-        ts = parse_iso(doc.get("started_at") or doc.get("run_at") or doc.get("updated_at"))
+        ts = octo_kernel.effective_periodic_ts(doc)
         if ts is None or ts < cutoff:
             continue
         key = str(doc.get("job_key") or did)
@@ -334,7 +334,7 @@ def find_hard_red_goals(
             return False
         did = str(doc.get("id") or doc.get("idempotency_key") or "")
         job_key = str(doc.get("job_key") or "")
-        summary = str(doc.get("summary") or doc.get("reason") or "")
+        summary = octo_kernel.effective_periodic_summary(doc)
         # Do not re-trigger code autofix on non-crashing SLO symptom monitors explicitly waiting out a cooldown.
         is_slo_monitor = did.startswith(("per-", "recheck-")) or job_key.endswith("-slo")
         if is_slo_monitor and not CRASH_RE.search(summary) and COOLDOWN_RE.search(summary):
@@ -500,6 +500,10 @@ def check_autofix_rate_limits(
             if status == "QUEUED" and not did.startswith("per-"):
                 run_at_dt = parse_iso(doc.get("run_at"))
                 if run_at_dt is None or run_at_dt <= cycle_horizon:
+                    return False, f"scope_job_in_flight:{scope}:{did}"
+            if status == "QUEUED" and did.startswith("per-"):
+                run_at_dt = parse_iso(doc.get("run_at"))
+                if run_at_dt is not None and run_at_dt <= now_dt + timedelta(seconds=60):
                     return False, f"scope_job_in_flight:{scope}:{did}"
             continue
         if status in ("QUEUED", "RUNNING"):
@@ -1108,11 +1112,11 @@ def _is_stale_slo_red(
     repo_dir: pathlib.Path,
 ) -> bool:
     """Return True if a periodic SLO RED doc predates newer GREEN progress or a newer commit on goals/<scope>."""
-    if not _is_slo_monitor_doc(doc) or str(doc.get("status") or "").upper() != "RED":
+    if not _is_slo_monitor_doc(doc) or octo_kernel.effective_periodic_status(doc) != "RED":
         return False
-    if str(doc.get("summary") or "").startswith("chronic_flapping "):
+    if octo_kernel.effective_periodic_summary(doc).startswith("chronic_flapping "):
         return False
-    slo_ts = parse_iso(doc.get("updated_at") or doc.get("started_at") or doc.get("run_at"))
+    slo_ts = octo_kernel.effective_periodic_ts(doc, prefer_updated=True)
     if slo_ts is None:
         return False
     upper_bound = now_dt + timedelta(seconds=60)
@@ -1200,7 +1204,7 @@ def run_watch(
                 stuck_candidates.append((doc, scope_sha, block_reason))
             continue
         jid = str(doc.get("id") or doc.get("job_key") or "unknown")
-        reason = str(doc.get("summary") or doc.get("reason") or "RED")[:240]
+        reason = (octo_kernel.effective_periodic_summary(doc) or "RED")[:240]
         slot = now_dt.strftime("%Y%m%d%H")
         if f"autofix-{scope}-{slot}" in existing_ids:
             slot = now_dt.strftime("%Y%m%d%H%M")

@@ -83,6 +83,7 @@ class TestV3ArchitectureInvariants(unittest.TestCase):
         cls.qw = _load("qw_v3", "core/octo-queue-worker")
         cls.ca = _load("ca_v3", "core/octo-card-actions")
         cls.bo = _load("bo_v3", "core/octo-brain-oversight")
+        cls.af = _load("af_v3", "core/octo-goal-autofix")
 
     def test_periodic_preserves_last_outcome_across_requeue_and_keeps_red_visible(self):
         now_dt = datetime(2026, 12, 9, 14, 0, 0, tzinfo=timezone.utc)
@@ -203,6 +204,148 @@ class TestV3ArchitectureInvariants(unittest.TestCase):
     def test_board_core_excludes_goal_rows_from_err_timers(self):
         js = (ROOT / "board" / "static" / "board-core.js").read_text(encoding="utf-8")
         self.assertIn('e.status === "fehler" && e.typ !== "goal"', js)
+
+    def test_requeued_periodic_uses_last_outcome_at_no_time_travel(self):
+        """Blocker #1: re-queued per-* must NOT time-travel stale GREEN over newer RED or pre-fix RED past autofix_applied."""
+        now_dt = datetime(2026, 12, 9, 13, 10, 0, tzinfo=timezone.utc)
+        # Case A: stale GREEN at 12:00 re-queued at 13:00 MUST NOT mask a 12:30 sibling RED
+        per_green = {
+            "id": "per-demo-slo", "job_key": "demo-slo", "scope": "demo",
+            "status": "queued", "run_at": "2026-12-09T13:00:00Z", "updated_at": "2026-12-09T13:00:00Z",
+            "last_outcome": "GREEN", "last_outcome_at": "2026-12-09T12:00:00Z",
+        }
+        sib_red = {
+            "id": "recheck-demo-1230", "job_key": "demo-slo", "scope": "demo",
+            "status": "RED", "started_at": "2026-12-09T12:30:00Z", "updated_at": "2026-12-09T12:30:00Z",
+        }
+        self.assertEqual([d["id"] for d in octo_kernel.active_red_jobs([sib_red], resolved_docs=[per_green], now_dt=now_dt)], ["recheck-demo-1230"])
+        self.assertTrue(octo_kernel.is_scope_unresolved([per_green, sib_red], "demo", now_dt=now_dt))
+        self.assertEqual([d["id"] for d in octo_kernel.unresolved_group_reds([per_green, sib_red], now_dt=now_dt)], ["recheck-demo-1230"])
+
+        # Case B: pre-fix RED (13:00) nudged after autofix_applied (13:05:00) at 13:05:01 MUST NOT trigger duplicate autofix
+        per_red = {
+            "id": "per-demo-slo", "job_key": "demo-slo", "scope": "demo",
+            "status": "queued", "run_at": "2026-12-09T13:05:01Z", "updated_at": "2026-12-09T13:05:01Z",
+            "last_outcome": "RED", "last_outcome_at": "2026-12-09T13:00:00Z", "last_summary": "pre-fix failure",
+        }
+        applied = {
+            "id": "autofix-demo-1305", "job_key": "goal-autofix", "type": "goal_autofix", "scope": "demo",
+            "status": "GREEN", "summary": "autofix_applied:abc1234", "updated_at": "2026-12-09T13:05:00Z",
+        }
+        with mock.patch.object(self.af, "is_valid_goal_scope", return_value=True):
+            reds = self.af.find_hard_red_goals([per_red, applied], now_dt, repo_dir=ROOT, window_h=24)
+        self.assertEqual(reds, [])
+        # Also rate-limit blocks while due nudged per-* is queued
+        allowed, reason = self.af.check_autofix_rate_limits([per_red], scope="demo", self_id="", now_dt=datetime(2026, 12, 9, 13, 5, 2, tzinfo=timezone.utc))
+        self.assertFalse(allowed)
+        self.assertIn("scope_job_in_flight:demo:per-demo-slo", reason)
+
+    def test_nudge_refreshes_live_stops_and_honors_doc_id_mismatch_pause_and_goal_paused_token(self):
+        """Blocker #2: worker must refresh stopps/* post-exec, honor goals/* where doc_id != scope, and card-actions must ignore goal_paused:."""
+        now_dt = datetime(2026, 12, 9, 14, 0, 0, tzinfo=timezone.utc)
+        per_spec = {
+            "job_key": "demo-slo", "scope": "demo", "lane": "fast", "priority": 1,
+            "retry_mode": "safe_auto", "action_class": "self_heal", "cmd": ["/bin/true"],
+        }
+        store = FakeStore({
+            "queue/per-demo-slo": {
+                "idempotency_key": "per-demo-slo", "job_key": "demo-slo", "scope": "demo",
+                "status": "RED", "summary": "broken", "updated_at": "2026-12-09T13:00:00Z",
+            },
+            # Goal doc ID differs from scope and is paused
+            "goals/g-custom-id": {"scope": "demo", "enabled": False},
+        })
+        proc = self.qw.QueueProcessor(store, {"core": {"periodic_jobs": [per_spec], "allowed_cmd_prefixes": ["/bin/"]}}, clock=lambda: now_dt)
+        self.assertEqual(proc._nudge_slo_periodics([per_spec], explicit_nudge=True), [])
+
+        # Unpause goal, then write stopps/demo DURING command execution -> stale pre-exec stops must NOT bypass NOT-AUS
+        store.update_doc("goals/g-custom-id", {"enabled": True})
+        def _exec_and_activate_stop(job, lane):
+            store.set_doc("stopps/demo", {"aktiv": True, "scope": "demo"})
+            return 0, json.dumps({"outcome": "GREEN", "summary": "done", "nudge_scopes": ["demo"]}), ""
+        with mock.patch.object(proc, "_exec_cmd_with_heartbeat", side_effect=_exec_and_activate_stop):
+            job = {"id": "per-card-actions", "job_key": "card-actions", "scope": "all", "lane": "fast", "priority": 1, "retry_mode": "safe_auto", "action_class": "self_heal", "cmd": ["/bin/true"]}
+            self.assertEqual(proc.execute_job(job, "fast"), "GREEN")
+        self.assertEqual(store.get_doc("queue/per-demo-slo")["status"], "RED")
+
+        # card-actions must NOT emit nudge scope for goal_paused: or buffer_err:
+        self.assertEqual(self.ca._sync_nudge_scope_for_card({"id": "c1", "scope": "demo"}, "goal_paused:demo;ack_queue->x"), "")
+        self.assertEqual(self.ca._sync_nudge_scope_for_card({"id": "c2", "scope": "demo"}, "buffer_err:timeout"), "")
+
+    def test_sibling_acknowledged_never_hides_earlier_unacked_external_red(self):
+        """Blocker #3: acknowledging sibling post-2 must NOT hide earlier unacknowledged non-supersedable RED post-1."""
+        now_dt = datetime(2026, 12, 9, 14, 0, 0, tzinfo=timezone.utc)
+        docs = [
+            {
+                "id": "post-1", "job_key": "demo-publish", "scope": "demo",
+                "status": "RED", "retry_mode": "no_auto_retry", "action_class": "external",
+                "started_at": "2026-12-09T12:00:00Z", "updated_at": "2026-12-09T12:00:00Z",
+            },
+            {
+                "id": "post-2", "job_key": "demo-publish", "scope": "demo",
+                "status": "ACKNOWLEDGED", "retry_mode": "no_auto_retry", "action_class": "external",
+                "started_at": "2026-12-09T13:00:00Z", "updated_at": "2026-12-09T13:00:00Z",
+            },
+        ]
+        self.assertTrue(octo_kernel.is_scope_unresolved(docs, "demo", now_dt=now_dt))
+        self.assertEqual([d["id"] for d in octo_kernel.unresolved_group_reds(docs, now_dt=now_dt)], ["post-1"])
+        # Once post-1 itself is acknowledged, scope resolves cleanly
+        docs[0]["status"] = "ACKNOWLEDGED"
+        self.assertFalse(octo_kernel.is_scope_unresolved(docs, "demo", now_dt=now_dt))
+        self.assertEqual(octo_kernel.unresolved_group_reds(docs, now_dt=now_dt), [])
+
+    def test_needs_owner_and_recovered_sibling_never_mask_earlier_unacked_external_red(self):
+        """Round 2 Blocker: NEEDS_OWNER or rec-recovered sibling must NOT mask earlier unacked external/no_auto_retry RED."""
+        now_dt = datetime(2026, 12, 9, 14, 0, 0, tzinfo=timezone.utc)
+        per_green = {
+            "id": "per-demo-slo", "job_key": "demo-slo", "scope": "demo",
+            "status": "GREEN", "started_at": "2026-12-09T13:50:00Z", "updated_at": "2026-12-09T13:50:00Z",
+        }
+        post1_red = {
+            "id": "post-1", "job_key": "demo-publish", "scope": "demo",
+            "status": "RED", "retry_mode": "no_auto_retry", "action_class": "external",
+            "started_at": "2026-12-09T12:00:00Z", "updated_at": "2026-12-09T12:00:00Z",
+        }
+        # Scenario A: post-1 (RED) -> post-2 (GREEN) -> post-3 (NEEDS_OWNER)
+        docs_a = [
+            per_green,
+            dict(post1_red),
+            {
+                "id": "post-2", "job_key": "demo-publish", "scope": "demo",
+                "status": "GREEN", "retry_mode": "no_auto_retry", "action_class": "external",
+                "started_at": "2026-12-09T12:30:00Z", "updated_at": "2026-12-09T12:30:00Z",
+            },
+            {
+                "id": "post-3", "job_key": "demo-publish", "scope": "demo",
+                "status": "NEEDS_OWNER", "retry_mode": "no_auto_retry", "action_class": "external",
+                "started_at": "2026-12-09T13:00:00Z", "updated_at": "2026-12-09T13:00:00Z",
+            },
+        ]
+        self.assertTrue(octo_kernel.is_scope_unresolved(docs_a, "demo", now_dt=now_dt))
+        self.assertEqual([d["id"] for d in octo_kernel.unresolved_group_reds(docs_a, now_dt=now_dt)], ["post-1"])
+
+        # Scenario B: post-1 (RED) -> post-2 (RED recovered by rec-post-2-1 GREEN)
+        docs_b = [
+            per_green,
+            dict(post1_red),
+            {
+                "id": "post-2", "job_key": "demo-publish", "scope": "demo",
+                "status": "RED", "retry_mode": "no_auto_retry", "action_class": "external",
+                "started_at": "2026-12-09T13:00:00Z", "updated_at": "2026-12-09T13:00:00Z",
+            },
+            {
+                "id": "rec-post-2-1", "job_key": "demo-publish", "scope": "demo",
+                "status": "GREEN", "started_at": "2026-12-09T13:05:00Z", "updated_at": "2026-12-09T13:05:00Z",
+            },
+        ]
+        self.assertTrue(octo_kernel.is_scope_unresolved(docs_b, "demo", now_dt=now_dt))
+        self.assertEqual([d["id"] for d in octo_kernel.unresolved_group_reds(docs_b, now_dt=now_dt)], ["post-1"])
+
+        # Once post-1 itself is acknowledged, both scenarios resolve cleanly
+        docs_a[1]["status"] = "ACKNOWLEDGED"
+        docs_b[1]["status"] = "ACKNOWLEDGED"
+        self.assertFalse(octo_kernel.is_scope_unresolved(docs_a, "demo", now_dt=now_dt))
+        self.assertFalse(octo_kernel.is_scope_unresolved(docs_b, "demo", now_dt=now_dt))
 
 
 if __name__ == "__main__":

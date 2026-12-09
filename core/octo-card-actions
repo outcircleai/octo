@@ -1327,8 +1327,8 @@ def _sync_nudge_scope_for_card(m: dict, res: str) -> str:
     if not res_s:
         return ""
     low = res_s.lower()
-    # Never nudge on pause/stop, blocked, no-op, or async queue-enqueue outcomes (async jobs nudge when they finish).
-    if any(tok in low for tok in ("pause_goal", "blocked_", "noop_no_action", "queue_outcome:", "run_goal_cmd->", "enqueue_job->")):
+    # Never nudge on pause/stop, blocked, error, no-op, or async queue-enqueue outcomes (async jobs nudge when they finish).
+    if any(tok in low for tok in ("pause_goal", "goal_paused:", "blocked_", "noop_no_action", "queue_outcome:", "run_goal_cmd->", "enqueue_job->", "buffer_err:", "buffer_blocked:", "buffer_tools_missing", "gmail_draft_err:", "gmail_draft_blocked:")):
         return ""
     cid = str(m.get("id") or "").strip()
     if cid.startswith("mail-train-"):

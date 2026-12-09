@@ -192,12 +192,14 @@ class QueueProcessor:
     def _nudge_slo_periodics(self, specs: list[dict[str, Any]], *, stops: set[str] | None = None, source_job: dict[str, Any] | None = None, explicit_nudge: bool = False) -> list[str]:
         eff_stops = stops if stops is not None else self._active_stops()
         if not specs or eff_stops is None or octo_kernel.is_stopped(eff_stops, "all"): return []
+        goals_docs = self.store.list_col("goals")
+        if goals_docs is None: return []
         nudged, paused = [], {}
         for sp in specs:
             jk, sc = str(sp.get("job_key") or "").strip(), str(sp.get("scope") or "").strip()
             if not jk or not sc or octo_kernel.is_stopped(eff_stops, sc) or octo_kernel.is_stopped(eff_stops, jk): continue
             if sc.lower() not in paused:
-                paused[sc.lower()] = octo_kernel.goal_docs_paused(self.store.get_doc(f"goals/{sc}") if octo_kernel.is_safe_doc_id(sc) else None, sc)
+                paused[sc.lower()] = octo_kernel.goal_docs_paused(goals_docs, sc)
             if paused[sc.lower()]: continue
             doc_id = f"per-{jk}"
             with self._lock:
@@ -372,8 +374,8 @@ class QueueProcessor:
             hb_stop.set()
             t.join(timeout=1.0)
 
-    def _nudge_explicit(self, scopes: list[str], stops: set[str] | None, job: dict[str, Any]) -> None:
-        if scopes: self._nudge_slo_periodics(octo_kernel.slo_periodics_for_scopes(scopes, self.core_cfg.get("periodic_jobs")), stops=stops, source_job=job, explicit_nudge=True)
+    def _nudge_explicit(self, scopes: list[str], job: dict[str, Any]) -> None:
+        if scopes: self._nudge_slo_periodics(octo_kernel.slo_periodics_for_scopes(scopes, self.core_cfg.get("periodic_jobs")), source_job=job, explicit_nudge=True)
 
     def execute_job(self, job: dict[str, Any], lane: str) -> str:
         jid, res = str(job.get("id") or ""), str(job.get("resource") or "").strip()
@@ -411,7 +413,7 @@ class QueueProcessor:
             explicit_nudges = [str(s).strip() for s in (parsed.get("nudge_scopes") or []) if str(s or "").strip()] if isinstance(parsed.get("nudge_scopes"), list) else []
             is_timeout = (rc == 124) or (outcome == "RED" and bool(parsed.get("timeout")))
             if rc != 0 or outcome not in VALID_OUTCOMES:
-                self._nudge_explicit(explicit_nudges, stops, job)
+                self._nudge_explicit(explicit_nudges, job)
                 if bool(job.get("in_flight")):
                     self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": f"failed_in_flight:{summary}", "updated_at": self._now_iso()})
                     self._post_needs_owner(job, summary, is_in_flight_stop=True)
@@ -429,11 +431,11 @@ class QueueProcessor:
             if outcome == "NEEDS_OWNER":
                 self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": summary, "in_flight": False, "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "NEEDS_OWNER", summary, now_s)})
                 if parsed.get("post_card", True): self._post_needs_owner(job, summary, parsed.get("card") if isinstance(parsed.get("card"), dict) else None)
-                self._nudge_explicit(explicit_nudges, stops, job)
+                self._nudge_explicit(explicit_nudges, job)
                 return "NEEDS_OWNER"
             if outcome == "RED":
                 self.store.update_doc(f"queue/{jid}", {"status": "RED", "summary": summary, "in_flight": False, "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "RED", summary, now_s)})
-                if rc == 0: self._nudge_explicit(explicit_nudges, stops, job)
+                if rc == 0: self._nudge_explicit(explicit_nudges, job)
                 prio = int(job.get("priority", 2))
                 if prio == 0: self.store.notify(f"RED: {job_key}", summary)
                 rec, rec_enqueued = (job.get("ctx") or {}).get("recovery"), False
@@ -448,8 +450,8 @@ class QueueProcessor:
             committed = self.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": summary, "in_flight": False, "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "GREEN", summary, now_s)})
             if committed:
                 matched = octo_kernel.matching_slo_periodics(job, self.core_cfg.get("periodic_jobs"), summary)
-                if matched: self._nudge_slo_periodics(matched, stops=stops, source_job=job, explicit_nudge=False)
-                self._nudge_explicit(explicit_nudges, stops, job)
+                if matched: self._nudge_slo_periodics(matched, source_job=job, explicit_nudge=False)
+                self._nudge_explicit(explicit_nudges, job)
                 if bool(parsed.get("restart_worker")) and bool(job.get("owner_approved")) and bool(job.get("allow_worker_restart")) and lane == "slow": self._graceful_reload = True
             return "GREEN"
         finally:
