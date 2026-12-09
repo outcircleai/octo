@@ -349,11 +349,9 @@ class TestGoalAutofix(unittest.TestCase):
             self.assertTrue((repo / "README.txt").is_file())
             committed_files = subprocess.run(["git", "show", "--name-only", "--pretty="], cwd=repo, capture_output=True, text=True, check=True).stdout.splitlines()
             self.assertEqual(committed_files, ["goals/demo-goal/job.py"])
-            # Recheck follow-up preserves exact Policy Gate class
-            fups = res.get("follow_ups") or []
-            self.assertEqual(len(fups), 1)
-            self.assertEqual(fups[0]["retry_mode"], "no_auto_retry")
-            self.assertEqual(fups[0]["action_class"], "external")
+            # No recheck-* tombstone minted; worker nudges canonical per-*-slo via nudge_scopes
+            self.assertEqual(res.get("follow_ups"), [])
+            self.assertEqual(res.get("nudge_scopes"), ["demo-goal"])
 
     def test_self_heal_attempt_2_fixes_test_and_nogo(self):
         with tempfile.TemporaryDirectory() as td:
@@ -933,7 +931,7 @@ class TestGoalAutofix(unittest.TestCase):
                     return list(self._docs) if col == "queue" else []
 
             # 2) Stale per-demo-slo RED (13:05) + newer GREEN job (13:33) + same-HEAD NEEDS_OWNER:
-            #    run_watch MUST enqueue fresh recheck-* instead of spawning zombie STUCK card!
+            #    run_watch MUST nudge canonical per-demo-goal-slo via nudge_scopes (never mint recheck-* tombstones or zombie STUCK card)!
             same_head_no = {
                 "id": "autofix-demo-goal-2026120513", "job_key": "goal-autofix", "scope": "demo-goal",
                 "status": "NEEDS_OWNER", "summary": f"owner_decision_required[sha:{new_head[:8]}]:wait",
@@ -952,17 +950,19 @@ class TestGoalAutofix(unittest.TestCase):
                 self.now, repo_dir=repo, cfg_path=cfg,
             )
             self.assertEqual(r_stale_green["outcome"], "GREEN")
-            self.assertIn("enqueued_stale_slo_recheck:recheck-demo-goal-", r_stale_green["summary"])
+            self.assertIn("nudged_stale_slo:demo-goal", r_stale_green["summary"])
             self.assertFalse(r_stale_green.get("post_card", False))
-            self.assertEqual(r_stale_green["follow_ups"][0]["job_key"], "demo-goal-slo")
+            self.assertEqual(r_stale_green.get("nudge_scopes"), ["demo-goal"])
+            self.assertFalse(r_stale_green.get("follow_ups"))
 
-            # 3) Stale per-demo-slo RED (13:05) superseded only by newer commit on goals/demo-goal (13:45) -> recheck!
+            # 3) Stale per-demo-slo RED (13:05) superseded only by newer commit on goals/demo-goal (13:45) -> nudge!
             r_stale_commit = MOD.run_watch(
                 _WatchStore([stale_slo, old_no_doc]),
                 self.now, repo_dir=repo, cfg_path=cfg,
             )
             self.assertEqual(r_stale_commit["outcome"], "GREEN")
-            self.assertIn("enqueued_stale_slo_recheck:recheck-demo-goal-", r_stale_commit["summary"])
+            self.assertIn("nudged_stale_slo:demo-goal", r_stale_commit["summary"])
+            self.assertEqual(r_stale_commit.get("nudge_scopes"), ["demo-goal"])
 
             # 4) Pending recheck already QUEUED -> wait cleanly without duplicate recheck or STUCK card
             queued_recheck = {
@@ -1016,7 +1016,8 @@ class TestGoalAutofix(unittest.TestCase):
             self.assertEqual(r_both["outcome"], "GREEN")
             self.assertIn("enqueued_autofix:autofix-other-goal-", r_both["summary"])
             fup_ids = [f["idempotency_key"] for f in r_both["follow_ups"]]
-            self.assertTrue(any(fid.startswith("recheck-demo-goal-") for fid in fup_ids), fup_ids)
+            self.assertEqual(r_both.get("nudge_scopes"), ["demo-goal"])
+            self.assertFalse(any(fid.startswith("recheck-") for fid in fup_ids), fup_ids)
             self.assertTrue(any(fid.startswith("autofix-other-goal-") for fid in fup_ids), fup_ids)
 
             # 8) Policy Gate: non-safe_auto periodic SLO is NEVER auto-enqueued as stale recheck

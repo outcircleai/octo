@@ -1146,7 +1146,8 @@ async function loadAll(){
 
   // TAB 4: SYSTEM & INSIGHTS (3 honest system KPIs — zero duplicates from GOALS!)
   const allTimers = Array.isArray(schedDoc?.eintraege) ? schedDoc.eintraege : [];
-  const errTimers = allTimers.filter(e => e.status === "fehler").length;
+  // Exclude goal rows (`typ === "goal"`) already represented in `system/queue_status.fehler` to prevent double-counting.
+  const errTimers = allTimers.filter(e => e.status === "fehler" && e.typ !== "goal").length;
   const evalChecks = Array.isArray(evalsDoc?.checks) ? evalsDoc.checks : [];
   const evalPassed = evalsDoc?.passed ?? evalChecks.filter(c => c.pass).length;
   const evalTotal = evalsDoc?.total ?? evalChecks.length;

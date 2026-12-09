@@ -228,33 +228,21 @@ def find_unresolved_reds(
     stuck_scopes: set[str] | None = None,
     acked_job_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return latest RED docs per job_key within window_h (excluding already-escalated/diagnosed jobs, managed non-autofix goals, open STUCK scopes, and ephemeral chat/card jobs)."""
+    """Return unresolved RED docs via shared `octo_kernel.unresolved_group_reds` (excluding diagnosed, acked, open STUCK, and managed non-autofix scopes)."""
     cutoff = now_dt - timedelta(hours=window_h)
     managed = {s.strip().lower() for s in (managed_scopes or set()) if s}
     stuck = {s.strip().lower() for s in (stuck_scopes or set()) if s}
     acked = {s.strip() for s in (acked_job_ids or set()) if s}
     diagnosed = _diagnosed_job_ids(queue_docs, cutoff)
-    latest_by_key: dict[str, tuple[datetime, dict[str, Any]]] = {}
-    for doc in queue_docs:
-        did = str(doc.get("id") or doc.get("idempotency_key") or "")
-        jk = str(doc.get("job_key") or "")
-        dtype = str(doc.get("type") or "")
-        if not did or did.startswith(_EPHEMERAL_PREFIXES) or jk.startswith(_EPHEMERAL_PREFIXES) or dtype == "brain_oversight":
-            continue
-        status = str(doc.get("status") or "").upper()
-        if status not in ("GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"):
-            continue
-        ts = parse_iso(doc.get("started_at") or doc.get("run_at") or doc.get("updated_at"))
-        if ts is None or ts < cutoff:
-            continue
-        key = jk or did
-        prev = latest_by_key.get(key)
-        if prev is None or ts >= prev[0]:
-            latest_by_key[key] = (ts, doc)
+    grouped_reds = octo_kernel.unresolved_group_reds(
+        queue_docs,
+        now_dt=now_dt,
+        window_h=window_h,
+        exclude_prefixes=_EPHEMERAL_PREFIXES,
+        exclude_types=frozenset({"brain_oversight"}),
+    )
     reds: list[dict[str, Any]] = []
-    for _, doc in latest_by_key.values():
-        if str(doc.get("status") or "").upper() != "RED":
-            continue
+    for doc in grouped_reds:
         did = str(doc.get("id") or doc.get("idempotency_key") or "")
         dtype = str(doc.get("type") or "")
         prio = int(doc.get("priority", 2))

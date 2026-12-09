@@ -985,7 +985,10 @@ def acknowledge_queue_failures(m: dict, ergebnis: str) -> str | None:
         raw_ids.extend(str(x).strip() for x in m["ack_queue_ids"])
     if cid.startswith("alert-queue-fail-"):
         raw_ids.append(cid.removeprefix("alert-queue-fail-").strip())
-    qids = [q for q in dict.fromkeys(raw_ids) if q and ".." not in q and _SAFE_QID_RE.match(q)]
+    qids = [
+        q for q in dict.fromkeys(raw_ids)
+        if q and not q.startswith("per-") and ".." not in q and _SAFE_QID_RE.match(q)
+    ]
     if not qids:
         return None
     card_created_dt = _parse_iso_dt(str(m.get("erstellt") or ""))
@@ -1297,18 +1300,62 @@ def _auto_close_resolved_stuck_cards() -> tuple[int, int]:
     return closed, errors
 
 
+def _resolve_card_scope(m: dict) -> str:
+    """Resolve explicit goal scope on a card (or fallback via linked queue_job_id)."""
+    k = m.get("karte") if isinstance(m.get("karte"), dict) else {}
+    explicit = str(m.get("scope") or k.get("scope") or "").strip()
+    if explicit and explicit.lower() != "all":
+        return explicit
+    qjid = str(m.get("queue_job_id") or "").strip()
+    if qjid and ".." not in qjid and _SAFE_QID_RE.match(qjid):
+        rc_q, out_q, _ = tafel("get", f"queue/{qjid}")
+        if rc_q == 0 and out_q.strip():
+            try:
+                qdoc = json.loads(out_q)
+                if isinstance(qdoc, dict):
+                    qscope = str(qdoc.get("scope") or "").strip()
+                    if qscope and qscope.lower() != "all":
+                        return qscope
+            except Exception:
+                pass
+    return ""
+
+
+def _sync_nudge_scope_for_card(m: dict, res: str) -> str:
+    """Return goal scope to re-verify ONLY after a synchronous real-world card mutation."""
+    res_s = str(res or "").strip()
+    if not res_s:
+        return ""
+    low = res_s.lower()
+    # Never nudge on pause/stop, blocked, no-op, or async queue-enqueue outcomes (async jobs nudge when they finish).
+    if any(tok in low for tok in ("pause_goal", "blocked_", "noop_no_action", "queue_outcome:", "run_goal_cmd->", "enqueue_job->")):
+        return ""
+    cid = str(m.get("id") or "").strip()
+    if cid.startswith("mail-train-"):
+        if any(tok in low for tok in ("archived", "confirmed_in_inbox", "gmail_draft", "mail_")):
+            return _resolve_card_scope(m) or "mail-triage"
+        return ""
+    if "buffer_" in low:
+        return _resolve_card_scope(m)
+    scope = _resolve_card_scope(m)
+    if scope and any(tok in low for tok in ("ack_queue->", "gmail_draft", "publish_queue->")):
+        return scope
+    return ""
+
+
 def run_card_actions_once() -> dict:
     """Process decided board cards (meldungen/*) and [TRAINING] chat messages once."""
     reset_stopps_cache()
     if is_emergency_stopped():
-        return {"outcome": "GREEN", "summary": "NOT-AUS active, card actions paused", "processed": 0, "errors": 0}
+        return {"outcome": "GREEN", "summary": "NOT-AUS active, card actions paused", "processed": 0, "errors": 0, "nudge_scopes": []}
     processed = 0
     errors = 0
+    nudge_scopes: set[str] = set()
     cutoff_iso = str(CORE_CFG.get("history_cutoff_iso") or (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"))
     _since_iso = max(cutoff_iso, (datetime.now(timezone.utc) - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ"))
     recent_m = list_col("meldungen", f"entschieden>={_since_iso}", fail_none=True)
     if recent_m is None:
-        return {"outcome": "RED", "summary": "Firestore meldungen read failed", "processed": 0, "errors": 1}
+        return {"outcome": "RED", "summary": "Firestore meldungen read failed", "processed": 0, "errors": 1, "nudge_scopes": []}
 
     if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "run_private_pre_cycle"):
         try:
@@ -1333,6 +1380,9 @@ def run_card_actions_once() -> dict:
                 priv_res = PRIVATE_HOOKS.handle_private_decided_card(m, _helpers())
                 if priv_res is not None:
                     tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": priv_res}, ensure_ascii=False))
+                    ns = _sync_nudge_scope_for_card(m, str(priv_res))
+                    if ns:
+                        nudge_scopes.add(ns)
                     processed += 1
                     continue
             except Exception as e:
@@ -1347,6 +1397,9 @@ def run_card_actions_once() -> dict:
                 u_rc, _, u_err = tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": res}, ensure_ascii=False))
             if u_rc != 0:
                 raise RuntimeError(f"tafel update meldungen/{cid} failed (rc={u_rc}): {u_err[:120]}")
+            ns = _sync_nudge_scope_for_card(m, str(res))
+            if ns:
+                nudge_scopes.add(ns)
             processed += 1
         except Exception as e:
             errors += 1
@@ -1367,7 +1420,13 @@ def run_card_actions_once() -> dict:
     errors += ac_errors
 
     outcome = "RED" if errors > 0 else "GREEN"
-    return {"outcome": outcome, "summary": f"card-actions processed={processed} errors={errors}", "processed": processed, "errors": errors}
+    return {
+        "outcome": outcome,
+        "summary": f"card-actions processed={processed} errors={errors}",
+        "processed": processed,
+        "errors": errors,
+        "nudge_scopes": sorted(nudge_scopes),
+    }
 
 
 def _is_not_found(out: str, err: str) -> bool:

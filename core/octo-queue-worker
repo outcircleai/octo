@@ -106,7 +106,9 @@ def apply_card_outcome(store: StoreClient, job: dict[str, Any], outcome: str, fe
     }
     def _must(ok: bool, msg: str) -> None:
         if not ok: raise RuntimeError(msg)
+    is_per = jid.startswith("per-")
     if oc == "reject":
+        if is_per: return "PER_PROTECTED"
         _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": "closed_by_owner_reject", "updated_at": now_s}), f"update queue/{jid} failed")
         return "GREEN"
     if oc == "approve":
@@ -116,19 +118,18 @@ def apply_card_outcome(store: StoreClient, job: dict[str, Any], outcome: str, fe
             "retry_mode": job.get("retry_mode") or "no_auto_retry", "action_class": job.get("action_class") or "external",
             "owner_approved": True, "cmd": ctx.get("approve_cmd") or job.get("cmd") or [], "ctx": ctx,
         }), f"set queue/{fid} failed")
-        _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": f"approved->{fid}", "updated_at": now_s}), f"update queue/{jid} failed")
+        if not is_per: _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": f"approved->{fid}", "updated_at": now_s}), f"update queue/{jid} failed")
         return fid
     if oc == "revise":
         rid = str(ctx.get("revise_job_id") or f"{jid}-rev-{int(time.time())}")
-        ctx["owner_feedback"] = feedback
-        has_rev_cmd = bool(ctx.get("revise_cmd"))
+        ctx["owner_feedback"], has_rev_cmd = feedback, bool(ctx.get("revise_cmd"))
         _must(store.set_doc(f"queue/{rid}", {
             **base, "idempotency_key": rid, "status": "queued", "run_at": now_s,
             "retry_mode": "safe_auto" if has_rev_cmd else str(job.get("retry_mode") or "no_auto_retry"),
             "action_class": "self_heal" if has_rev_cmd else str(job.get("action_class") or "external"),
             "owner_approved": False, "cmd": ctx.get("revise_cmd") or job.get("cmd") or [], "ctx": ctx,
         }), f"set queue/{rid} failed")
-        _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": f"revise->{rid}", "updated_at": now_s}), f"update queue/{jid} failed")
+        if not is_per: _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": f"revise->{rid}", "updated_at": now_s}), f"update queue/{jid} failed")
         return rid
     raise ValueError(f"unsupported card outcome: {outcome}")
 
@@ -168,11 +169,11 @@ class QueueProcessor:
             for r in docs
         )
 
-    def enqueue_job(self, job: dict[str, Any], *, overwrite: bool = True) -> str:
+    def enqueue_job(self, job: dict[str, Any], *, overwrite: bool = True, prev_doc: dict[str, Any] | None = None) -> str:
         key = str(job.get("idempotency_key") or job.get("id") or f"q-{int(time.time() * 1000)}")
-        if not overwrite and self.store.get_doc(f"queue/{key}") is not None:
-            return key
-        doc = {
+        existing = prev_doc if isinstance(prev_doc, dict) else (self.store.get_doc(f"queue/{key}") if (not overwrite or key.startswith("per-")) else None)
+        if not overwrite and existing is not None: return key
+        doc = octo_kernel.merge_periodic_last_outcome(key, {
             "idempotency_key": key, "status": "queued", "lane": str(job.get("lane") or "fast"),
             "priority": int(job.get("priority", 2)), "run_at": str(job.get("run_at") or self._now_iso()),
             "resource": str(job.get("resource") or ""), "retry_mode": str(job.get("retry_mode") or "no_auto_retry"),
@@ -181,12 +182,35 @@ class QueueProcessor:
             "cmd": list(job.get("cmd") or []), "ctx": dict(job.get("ctx") or {}),
             "type": str(job.get("type") or "cmd"), "job_key": str(job.get("job_key") or key),
             "scope": str(job.get("scope") or job.get("arm") or "all"), "updated_at": self._now_iso(),
-        }
+        }, existing)
         if job.get("deadline_at"): doc["deadline_at"] = str(job["deadline_at"])
         if job.get("timeout_s"): doc["timeout_s"] = int(job["timeout_s"])
         if job.get("allow_worker_restart") and doc["owner_approved"]: doc["allow_worker_restart"] = True
         self.store.set_doc(f"queue/{key}", doc)
         return key
+
+    def _nudge_slo_periodics(self, specs: list[dict[str, Any]], *, stops: set[str] | None = None, source_job: dict[str, Any] | None = None, explicit_nudge: bool = False) -> list[str]:
+        eff_stops = stops if stops is not None else self._active_stops()
+        if not specs or eff_stops is None or octo_kernel.is_stopped(eff_stops, "all"): return []
+        nudged, paused = [], {}
+        for sp in specs:
+            jk, sc = str(sp.get("job_key") or "").strip(), str(sp.get("scope") or "").strip()
+            if not jk or not sc or octo_kernel.is_stopped(eff_stops, sc) or octo_kernel.is_stopped(eff_stops, jk): continue
+            if sc.lower() not in paused:
+                paused[sc.lower()] = octo_kernel.goal_docs_paused(self.store.get_doc(f"goals/{sc}") if octo_kernel.is_safe_doc_id(sc) else None, sc)
+            if paused[sc.lower()]: continue
+            doc_id = f"per-{jk}"
+            with self._lock:
+                if doc_id in self._active_jobs: continue
+                self._active_jobs.add(doc_id)
+            try:
+                prev = self.store.get_doc(f"queue/{doc_id}")
+                if octo_kernel.should_nudge_periodic_doc(doc_id, prev, source_job=source_job, explicit_nudge=explicit_nudge):
+                    self.enqueue_job({**sp, "idempotency_key": doc_id, "owner_approved": False, "run_at": self._now_iso()}, prev_doc=prev)
+                    nudged.append(doc_id)
+            finally:
+                with self._lock: self._active_jobs.discard(doc_id)
+        return nudged
 
     def _post_needs_owner(self, job: dict[str, Any], reason: str, card_override: dict[str, Any] | None = None, *, is_in_flight_stop: bool = False) -> None:
         jid, now_s = str(job.get("id") or job.get("idempotency_key") or "job"), self._now_iso()
@@ -194,18 +218,12 @@ class QueueProcessor:
         if self.escalate_to_chat and octo_kernel.is_dismiss_only_card(card):
             return octo_kernel.escalate_needs_owner_to_chat(self.store, job, card, default_text, now_s)
         ex, no_dis = self.store.get_doc(f"meldungen/{cid}"), bool(card.get("no_dismiss") or card.get("stuck_goal") or (isinstance(card.get("karte"), dict) and card["karte"].get("no_dismiss")))
-        if isinstance(ex, dict) and (ex.get("status") == "offen" or (not no_dis and card.get("queue_job_id") == "" and str(ex.get("erstellt") or "")[:10] == now_s[:10])):
-            return
+        if isinstance(ex, dict) and (ex.get("status") == "offen" or (not no_dis and card.get("queue_job_id") == "" and str(ex.get("erstellt") or "")[:10] == now_s[:10])): return
         self.store.post_card(cid, card, allow_alarm=True)
         deadline_at = parse_iso(job.get("deadline_at"))
         if deadline_at:
             lead_min = int((job.get("ctx") or {}).get("escalation_lead_min") or 30)
-            self.enqueue_job({
-                "idempotency_key": f"deadline-{jid}", "type": "deadline_alert", "lane": "fast", "priority": 0,
-                "run_at": iso_utc(deadline_at - timedelta(minutes=lead_min)), "retry_mode": "safe_auto",
-                "action_class": "self_heal", "scope": str(job.get("scope") or "all"),
-                "ctx": {"target_job_id": jid, "card_id": cid, "deadline_at": iso_utc(deadline_at)},
-            })
+            self.enqueue_job({"idempotency_key": f"deadline-{jid}", "type": "deadline_alert", "lane": "fast", "priority": 0, "run_at": iso_utc(deadline_at - timedelta(minutes=lead_min)), "retry_mode": "safe_auto", "action_class": "self_heal", "scope": str(job.get("scope") or "all"), "ctx": {"target_job_id": jid, "card_id": cid, "deadline_at": iso_utc(deadline_at)}})
 
     def _workspace_dir(self) -> pathlib.Path:
         raw = os.environ.get("OCTO_WORKSPACE", "").strip() or str(self.core_cfg.get("workspace_dir") or "").strip() or os.environ.get("OCTO_HOME", "").strip() or str(HOME / ".local/share/octo/workspace")
@@ -254,7 +272,7 @@ class QueueProcessor:
                     "reason": "lease_expired_requeued", "updated_at": now_s,
                 })
             else:
-                self.store.update_doc(f"queue/{jid}", {"status": "RED", "reason": "lease_expired", "updated_at": now_s})
+                self.store.update_doc(f"queue/{jid}", {"status": "RED", "reason": "lease_expired", "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "RED", "lease_expired", now_s)})
                 if int(job.get("priority", 2)) == 0:
                     self.store.notify(f"RED: {jid}", "Lease abgelaufen nach Retry-Limit")
                 if not self._post_timeout_escalation(job, "lease_expired (Crash/Timeout nach Retry-Limit)"):
@@ -354,6 +372,9 @@ class QueueProcessor:
             hb_stop.set()
             t.join(timeout=1.0)
 
+    def _nudge_explicit(self, scopes: list[str], stops: set[str] | None, job: dict[str, Any]) -> None:
+        if scopes: self._nudge_slo_periodics(octo_kernel.slo_periodics_for_scopes(scopes, self.core_cfg.get("periodic_jobs")), stops=stops, source_job=job, explicit_nudge=True)
+
     def execute_job(self, job: dict[str, Any], lane: str) -> str:
         jid, res = str(job.get("id") or ""), str(job.get("resource") or "").strip()
         try:
@@ -368,10 +389,7 @@ class QueueProcessor:
                 self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"emergency_stop:{scope}", "updated_at": self._now_iso()})
                 return "DENY"
             if not bool(job.get("owner_approved")):
-                dec = octo_kernel.decide(
-                    job_key, action_class, stops=stops, scope=scope,
-                    has_explicit_rule=self._has_confirmed_rule(job_key), retry_mode=retry_mode,
-                )
+                dec = octo_kernel.decide(job_key, action_class, stops=stops, scope=scope, has_explicit_rule=self._has_confirmed_rule(job_key), retry_mode=retry_mode)
                 if dec.mode == "DENY":
                     self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": dec.reason, "updated_at": self._now_iso()})
                     return "DENY"
@@ -390,79 +408,63 @@ class QueueProcessor:
                 rc, out, err = self._exec_cmd_with_heartbeat(job, lane)
                 parsed = _parse_job_stdout(out)
             outcome, summary, attempt = str(parsed.get("outcome") or "").upper(), str(parsed.get("summary") or err or f"rc={rc}")[:300], int(job.get("attempt") or 0)
+            explicit_nudges = [str(s).strip() for s in (parsed.get("nudge_scopes") or []) if str(s or "").strip()] if isinstance(parsed.get("nudge_scopes"), list) else []
             is_timeout = (rc == 124) or (outcome == "RED" and bool(parsed.get("timeout")))
             if rc != 0 or outcome not in VALID_OUTCOMES:
+                self._nudge_explicit(explicit_nudges, stops, job)
                 if bool(job.get("in_flight")):
                     self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": f"failed_in_flight:{summary}", "updated_at": self._now_iso()})
                     self._post_needs_owner(job, summary, is_in_flight_stop=True)
                     return "NEEDS_OWNER"
                 if retry_mode == "safe_auto" and attempt < MAX_SAFE_RETRIES:
-                    self.store.update_doc(f"queue/{jid}", {
-                        "status": "queued", "attempt": attempt + 1, "lease_until": "",
-                        "run_at": iso_utc(self.clock() + timedelta(seconds=60 * (attempt + 1))),
-                        "reason": f"transient_retry:{summary}", "updated_at": self._now_iso(),
-                    })
+                    self.store.update_doc(f"queue/{jid}", {"status": "queued", "attempt": attempt + 1, "lease_until": "", "run_at": iso_utc(self.clock() + timedelta(seconds=60 * (attempt + 1))), "reason": f"transient_retry:{summary}", "updated_at": self._now_iso()})
                     return "RETRY"
                 outcome = "RED"
             else:
                 for fup in (parsed.get("follow_ups") or []):
                     if isinstance(fup, dict):
-                        self.enqueue_job({**fup, "owner_approved": False, "scope": str(fup.get("scope") or scope)}, overwrite=False)
+                        fup_ctx = {**(fup.get("ctx") or {}), **({"created_by_periodic": jid} if jid.startswith("per-") else {})}
+                        self.enqueue_job({**fup, "ctx": fup_ctx, "owner_approved": False, "scope": str(fup.get("scope") or scope)}, overwrite=False)
+            now_s = self._now_iso()
             if outcome == "NEEDS_OWNER":
-                self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": summary, "in_flight": False, "updated_at": self._now_iso()})
-                if parsed.get("post_card", True):
-                    self._post_needs_owner(job, summary, parsed.get("card") if isinstance(parsed.get("card"), dict) else None)
+                self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": summary, "in_flight": False, "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "NEEDS_OWNER", summary, now_s)})
+                if parsed.get("post_card", True): self._post_needs_owner(job, summary, parsed.get("card") if isinstance(parsed.get("card"), dict) else None)
+                self._nudge_explicit(explicit_nudges, stops, job)
                 return "NEEDS_OWNER"
             if outcome == "RED":
-                self.store.update_doc(f"queue/{jid}", {"status": "RED", "summary": summary, "in_flight": False, "updated_at": self._now_iso()})
+                self.store.update_doc(f"queue/{jid}", {"status": "RED", "summary": summary, "in_flight": False, "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "RED", summary, now_s)})
+                if rc == 0: self._nudge_explicit(explicit_nudges, stops, job)
                 prio = int(job.get("priority", 2))
-                if prio == 0:
-                    self.store.notify(f"RED: {job_key}", summary)
+                if prio == 0: self.store.notify(f"RED: {job_key}", summary)
                 rec, rec_enqueued = (job.get("ctx") or {}).get("recovery"), False
                 if isinstance(rec, dict):
                     rec_mode = str(rec.get("retry_mode") or "no_auto_retry").lower()
                     if (rec_mode == "safe_auto" and attempt < MAX_SAFE_RETRIES) or (rec_mode != "safe_auto" and attempt == 0):
-                        backoff_at = iso_utc(self.clock() + timedelta(seconds=60 * (attempt + 1))) if rec_mode == "safe_auto" else self._now_iso()
+                        backoff_at = iso_utc(self.clock() + timedelta(seconds=60 * (attempt + 1))) if rec_mode == "safe_auto" else now_s
                         self.enqueue_job({**rec, "idempotency_key": f"rec-{jid}-{attempt + 1}", "attempt": attempt + 1, "retry_mode": rec_mode, "owner_approved": False, "scope": str(rec.get("scope") or scope), "run_at": backoff_at})
                         rec_enqueued = True
-                escalated = self._post_timeout_escalation(job, summary) if is_timeout else False
-                if not escalated and (prio == 0 or not rec_enqueued):
-                    self._enqueue_brain_incident(job, summary)
+                if not (self._post_timeout_escalation(job, summary) if is_timeout else False) and (prio == 0 or not rec_enqueued): self._enqueue_brain_incident(job, summary)
                 return "RED"
-            committed = self.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": summary, "in_flight": False, "updated_at": self._now_iso()})
+            committed = self.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": summary, "in_flight": False, "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "GREEN", summary, now_s)})
             if committed:
-                for sp in octo_kernel.matching_slo_periodics(job, self.core_cfg.get("periodic_jobs"), summary):
-                    doc_id = f"per-{str(sp['job_key']).strip()}"
-                    with self._lock:
-                        active = doc_id in self._active_jobs
-                    if not active and isinstance(prev := self.store.get_doc(f"queue/{doc_id}"), dict) and str(prev.get("status") or "").upper() == "RED":
-                        self.enqueue_job({**sp, "idempotency_key": doc_id, "owner_approved": False, "run_at": self._now_iso()})
-                if bool(parsed.get("restart_worker")) and bool(job.get("owner_approved")) and bool(job.get("allow_worker_restart")) and lane == "slow":
-                    self._graceful_reload = True
+                matched = octo_kernel.matching_slo_periodics(job, self.core_cfg.get("periodic_jobs"), summary)
+                if matched: self._nudge_slo_periodics(matched, stops=stops, source_job=job, explicit_nudge=False)
+                self._nudge_explicit(explicit_nudges, stops, job)
+                if bool(parsed.get("restart_worker")) and bool(job.get("owner_approved")) and bool(job.get("allow_worker_restart")) and lane == "slow": self._graceful_reload = True
             return "GREEN"
         finally:
             self._release(jid, res)
 
     def _enqueue_brain_incident(self, job: dict[str, Any], reason: str, *, force_prio0: bool = False) -> None:
-        if not self.core_cfg.get("brain_oversight_enabled", True):
-            return
-        brain_bin = CORE_DIR / "octo-brain-oversight"
-        jid = str(job.get("id") or job.get("idempotency_key") or "")
-        if not jid or not brain_bin.is_file() or jid.startswith("brain-") or str(job.get("type") or "") == "brain_oversight":
-            return
+        if not self.core_cfg.get("brain_oversight_enabled", True): return
+        brain_bin, jid = CORE_DIR / "octo-brain-oversight", str(job.get("id") or job.get("idempotency_key") or "")
+        if not jid or not brain_bin.is_file() or jid.startswith("brain-") or str(job.get("type") or "") == "brain_oversight": return
         prio, scope, now_dt = (0 if force_prio0 else int(job.get("priority", 2))), str(job.get("scope") or "all"), self.clock()
-        if prio != 0 and str(job.get("type") or "") != "goal_autofix" and not jid.startswith("autofix-") and self._is_autofix_managed(scope):
-            return
+        if prio != 0 and str(job.get("type") or "") != "goal_autofix" and not jid.startswith("autofix-") and self._is_autofix_managed(scope): return
         safe_scope = re.sub(r"[^a-z0-9_-]+", "-", scope.lower()).strip("-") or "all"
         safe_jid = re.sub(r"[^a-z0-9_-]+", "-", jid.lower()).strip("-") or "job"
         inc_key = f"brain-inc-{safe_jid}" if prio == 0 else f"brain-red-{safe_scope}-{now_dt.strftime('%Y%m%d%H')}"
-        self.enqueue_job({
-            "idempotency_key": inc_key, "job_key": "brain-incident", "type": "brain_oversight",
-            "lane": "fast", "priority": 0 if prio == 0 else 1, "retry_mode": "safe_auto",
-            "action_class": "self_heal", "scope": scope, "owner_approved": False,
-            "cmd": [str(brain_bin), "--mode", "incident", "--job-id", jid, "--scope", scope, "--priority", str(prio), "--reason", str(reason)[:240]],
-            "ctx": {"target_job_id": jid, "target_scope": scope, "reason": str(reason)[:240]},
-        }, overwrite=False)
+        self.enqueue_job({"idempotency_key": inc_key, "job_key": "brain-incident", "type": "brain_oversight", "lane": "fast", "priority": 0 if prio == 0 else 1, "retry_mode": "safe_auto", "action_class": "self_heal", "scope": scope, "owner_approved": False, "cmd": [str(brain_bin), "--mode", "incident", "--job-id", jid, "--scope", scope, "--priority", str(prio), "--reason", str(reason)[:240]], "ctx": {"target_job_id": jid, "target_scope": scope, "reason": str(reason)[:240]}}, overwrite=False)
 
     def ensure_periodic_jobs(self) -> None:
         stops = self._active_stops()
@@ -494,7 +496,7 @@ class QueueProcessor:
             prev_ts = parse_iso(prev.get("updated_at")) if isinstance(prev, dict) else None
             if prev_ts is not None and (now_dt - prev_ts).total_seconds() < interval_s:
                 continue
-            self.enqueue_job({**sp, "idempotency_key": doc_id, "run_at": self._now_iso()})
+            self.enqueue_job({**sp, "idempotency_key": doc_id, "run_at": self._now_iso()}, prev_doc=prev)
 
     def prune_old_terminal_jobs(self, *, force: bool = False) -> int:
         """Delete aged-out terminal queue docs via octo_kernel rules with live pre-delete TOCTOU re-check."""
@@ -524,15 +526,11 @@ class QueueProcessor:
                 running, queued, red = self.store.list_col("queue", "status=running"), self.store.list_col("queue", "status=queued"), self.store.list_col("queue", "status=RED")
                 if running is None or queued is None or red is None: return False
                 now_dt = self.clock()
-                active_red_raw = [d for d in red if octo_kernel.is_active_queue_red(d, now_dt=now_dt)]
+                active_red_raw = octo_kernel.collect_red_candidates(red, running, queued, now_dt=now_dt)
                 recheck_jks = {str(d.get("job_key") or "").strip() for d in active_red_raw if not str(d.get("id") or d.get("idempotency_key") or "").startswith("per-") and (str(d.get("id") or d.get("idempotency_key") or "").startswith("recheck-") or str(d.get("job_key") or "").endswith("-slo"))}
                 periodics = [p for jk in recheck_jks if jk and octo_kernel.is_safe_doc_id(f"per-{jk}") and isinstance(p := self.store.get_doc(f"queue/per-{jk}"), dict)]
                 slot_jks = {str(d.get("job_key") or "").strip() for d in active_red_raw if octo_kernel.is_supersedable_safe_auto_slot(d)}
-                resolved_docs: list[dict[str, Any]] = []
-                for jk in sorted(slot_jks):
-                    if jk and octo_kernel.is_safe_doc_id(jk):
-                        sibs = self.store.list_col("queue", f"job_key={jk}") or []
-                        resolved_docs.extend(d for d in sibs if str(d.get("status") or "").strip().upper() == "GREEN")
+                resolved_docs = [d for jk in sorted(slot_jks) if jk and octo_kernel.is_safe_doc_id(jk) for d in (self.store.list_col("queue", f"job_key={jk}") or []) if str(d.get("status") or "").strip().upper() == "GREEN"]
                 active_red = octo_kernel.active_red_jobs(active_red_raw, now_dt=now_dt, resolved_periodics=periodics, resolved_docs=resolved_docs)
                 run_list = [{"id": str(d.get("id") or d.get("idempotency_key") or ""), "scope": str(d.get("scope") or ""),
                              "lane": str(d.get("lane") or ""), "job_key": str(d.get("job_key") or ""),

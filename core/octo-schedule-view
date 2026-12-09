@@ -318,8 +318,16 @@ def list_goals() -> list:
             next_iso = ""
             next_ts_us = 0
         else:
-            p_status = str(primary.get("status") or "").upper()
-            p_summary = str(primary.get("summary") or primary.get("reason") or "").strip()
+            p_raw_status = str(primary.get("status") or "").upper()
+            p_last_oc = str(primary.get("last_outcome") or "").upper()
+            p_status = (
+                p_last_oc
+                if primary_doc_id.startswith("per-")
+                and p_raw_status in ("QUEUED", "RUNNING")
+                and p_last_oc in ("GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED")
+                else p_raw_status
+            )
+            p_summary = str(primary.get("summary") or primary.get("reason") or primary.get("last_summary") or "").strip()
             if p_status == "DENIED":
                 dot, status, phase = "🔴", "fehler", "escalated"
                 zweck = f"Gestoppt/Blockiert: {p_summary}" if p_summary else "Gestoppt/Blockiert (DENIED)"

@@ -788,8 +788,111 @@ def _is_overdue_deadline(doc: dict[str, Any], ref_now: datetime) -> bool:
     return dl is not None and dl <= ref_now
 
 
+_PERIODIC_TERMINAL_OUTCOMES = frozenset({"GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"})
+
+
+def periodic_outcome_fields(jid: str, outcome: str, summary: str, now_s: str) -> dict[str, Any]:
+    """Return `last_outcome` metadata fields for canonical `per-*` queue docs."""
+    if not str(jid or "").startswith("per-"):
+        return {}
+    return {"last_outcome": outcome, "last_summary": summary, "last_outcome_at": now_s}
+
+
+def merge_periodic_last_outcome(key: str, doc: dict[str, Any], existing: dict[str, Any] | None) -> dict[str, Any]:
+    """Preserve `last_outcome` fields on canonical `per-*` docs across re-queues (no mid-tick amnesia)."""
+    if not str(key or "").startswith("per-") or not isinstance(existing, dict):
+        return doc
+    prev_st = str(existing.get("status") or "").strip().upper()
+    prev_last = str(existing.get("last_outcome") or "").strip().upper()
+    if prev_st in _PERIODIC_TERMINAL_OUTCOMES:
+        doc["last_outcome"] = prev_st
+        doc["last_summary"] = str(existing.get("summary") or existing.get("reason") or existing.get("last_summary") or "")
+        doc["last_outcome_at"] = str(existing.get("updated_at") or existing.get("last_outcome_at") or "")
+    elif prev_last in _PERIODIC_TERMINAL_OUTCOMES:
+        doc["last_outcome"] = prev_last
+        doc["last_summary"] = str(existing.get("last_summary") or "")
+        doc["last_outcome_at"] = str(existing.get("last_outcome_at") or "")
+    return doc
+
+
+def should_nudge_periodic_doc(
+    doc_id: str,
+    prev: dict[str, Any] | None,
+    *,
+    source_job: dict[str, Any] | None = None,
+    explicit_nudge: bool = False,
+) -> bool:
+    """Return True iff canonical `per-*` doc `prev` may safely be nudged now."""
+    if not isinstance(prev, dict):
+        return False
+    raw_st = str(prev.get("status") or "").strip().upper()
+    if raw_st in ("QUEUED", "RUNNING"):
+        return False
+    eff_st = effective_periodic_status(prev)
+    if eff_st not in ("RED", "NEEDS_OWNER"):
+        return False
+    if eff_st == "NEEDS_OWNER" and not explicit_nudge and isinstance(source_job, dict):
+        src_ctx = source_job.get("ctx") if isinstance(source_job.get("ctx"), dict) else {}
+        if str(src_ctx.get("created_by_periodic") or "").strip() == doc_id and not bool(source_job.get("owner_approved")):
+            return False
+    return True
+
+
+def _is_non_supersedable_external_red(doc: dict[str, Any]) -> bool:
+    """Return True iff a RED doc is an explicit external/destructive/no_auto_retry or unconditional blocker."""
+    if not isinstance(doc, dict):
+        return False
+    if _is_deadline_red(doc) or _is_in_flight_failure(doc):
+        return True
+    raw_prio = doc.get("priority")
+    if raw_prio is not None:
+        try:
+            if int(raw_prio) == 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    if str(doc.get("action_class") or "").strip().lower() in ("external", "destructive"):
+        return True
+    if str(doc.get("retry_mode") or "").strip().lower() == "no_auto_retry":
+        return True
+    return False
+
+
+def collect_red_candidates(
+    red: Iterable[dict[str, Any]],
+    running: Iterable[dict[str, Any]],
+    queued: Iterable[dict[str, Any]],
+    *,
+    now_dt: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Combine `status=RED` docs with running/queued canonical `per-*` docs whose `last_outcome` is RED."""
+    candidates = [d for d in red if isinstance(d, dict)]
+    seen = {str(d.get("id") or d.get("idempotency_key") or "") for d in candidates}
+    for d in (*running, *queued):
+        if not isinstance(d, dict):
+            continue
+        did = str(d.get("id") or d.get("idempotency_key") or "")
+        if did.startswith("per-") and did not in seen and effective_periodic_status(d) == "RED":
+            candidates.append(d)
+            seen.add(did)
+    return [d for d in candidates if is_active_queue_red(d, now_dt=now_dt)]
+
+
+def effective_periodic_status(doc: dict[str, Any]) -> str:
+    """Return effective status for a canonical `per-*` doc, preserving `last_outcome` while QUEUED/RUNNING."""
+    if not isinstance(doc, dict):
+        return ""
+    st = str(doc.get("status") or "").strip().upper()
+    did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
+    if did.startswith("per-") and st in ("QUEUED", "RUNNING"):
+        last_oc = str(doc.get("last_outcome") or "").strip().upper()
+        if last_oc in _PERIODIC_TERMINAL_OUTCOMES:
+            return last_oc
+    return st
+
+
 def is_active_queue_red(doc: dict[str, Any], *, now_dt: datetime | None = None, window_h: int = 24) -> bool:
-    """Return True if a RED queue doc is still active for status reporting (Principles 3 & 7).
+    """Return True if a RED queue doc (or a re-queued `per-*` with `last_outcome=RED`) is active (Principles 3 & 7).
 
     Always keeps (never aged out):
     - deadline RED docs (`deadline_at` / `deadline_imminent`) and event-SLA docs (`max_age_min`);
@@ -800,7 +903,7 @@ def is_active_queue_red(doc: dict[str, Any], *, now_dt: datetime | None = None, 
     - any RED doc within `window_h` (default 24h).
     Excludes aged-out (>window_h) non-SLO/non-deadline historical RED docs from live error counts.
     """
-    if not isinstance(doc, dict) or str(doc.get("status") or "").strip().upper() != "RED":
+    if not isinstance(doc, dict) or effective_periodic_status(doc) != "RED":
         return False
     ctx = doc.get("ctx") if isinstance(doc.get("ctx"), dict) else {}
     if _is_deadline_red(doc) or _is_in_flight_failure(doc):
@@ -855,7 +958,7 @@ def _is_superseded_slo_recheck(
     per = periodic_by_jk.get(jk)
     if not isinstance(per, dict):
         return False
-    if str(per.get("status") or "").strip().upper() not in ("GREEN", "ACKNOWLEDGED"):
+    if str(per.get("status") or "").strip().upper() not in ("GREEN", "ACKNOWLEDGED") and effective_periodic_status(per) not in ("GREEN", "ACKNOWLEDGED"):
         return False
     doc_scope = str(doc.get("scope") or "").strip().lower()
     per_scope = str(per.get("scope") or "").strip().lower()
@@ -983,6 +1086,145 @@ def _is_recovered_by_green_rec(
         return False
     rec_ts = green_rec_parents[doc_id]
     return rec_ts is None or run_ts_raw is None or rec_ts >= run_ts_raw
+
+
+def detect_chronic_flapping(
+    runs: list[tuple[datetime, datetime | None, str, dict[str, Any], datetime | None]],
+    *,
+    cutoff: datetime,
+    latest_applied_ts: datetime | None = None,
+    green_rec_parents: dict[str, datetime | None] | None = None,
+    require_post_fix_green: bool = True,
+) -> list[dict[str, Any]]:
+    """Return actionable RED docs in the trailing flap window if chronic flapping (>=3/5) is active."""
+    if not runs:
+        return []
+    green_recs = green_rec_parents or {}
+    _, latest_ts_raw, _, latest_doc, _ = runs[-1]
+    if str(latest_doc.get("status") or "").strip().upper() != "GREEN":
+        return []
+    apply_fix_cutoff = latest_applied_ts is not None and (
+        not require_post_fix_green
+        or (latest_ts_raw is not None and latest_ts_raw > latest_applied_ts)
+    )
+    post_fix = [
+        item for item in runs
+        if str(item[3].get("status") or "").strip().upper() in _NON_PERIODIC_OUTCOME_STATES
+        and (item[4] is None or item[4] >= cutoff)
+        and (not apply_fix_cutoff or item[1] is None or item[1] > latest_applied_ts)
+    ]
+    last_ack_idx = -1
+    for idx, (_, _, _, d, _) in enumerate(post_fix):
+        if str(d.get("status") or "").strip().upper() in ("ACKNOWLEDGED", "NEEDS_OWNER"):
+            last_ack_idx = idx
+    if last_ack_idx >= 0:
+        post_fix = post_fix[last_ack_idx + 1:]
+    recent = post_fix[-FLAP_WINDOW_RUNS:]
+    flap_reds = [
+        d for _, rts, did, d, _ in recent
+        if str(d.get("status") or "").strip().upper() in _UNRESOLVED_HARD_STATES
+        and not _is_recovered_by_green_rec(did, rts, green_recs)
+    ]
+    return flap_reds if len(flap_reds) >= FLAP_MIN_REDS else []
+
+
+def unresolved_group_reds(
+    queue_docs: Iterable[dict[str, Any]],
+    *,
+    now_dt: datetime | None = None,
+    window_h: int = 24,
+    exclude_prefixes: tuple[str, ...] = (),
+    exclude_types: frozenset[str] | set[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Canonical grouped RED resolver shared by Brain oversight and queue diagnostics.
+
+    Groups eligible docs by `(scope, job_key)`:
+    - Canonical `per-*` uses `effective_periodic_status` (never drops RED mid-requeue).
+    - Non-supersedable REDs (`external`, `no_auto_retry`, `deadline_at`, `in_flight`, `prio=0`)
+      are never masked by a newer sibling GREEN.
+    - A newer `NEEDS_OWNER` never hides an earlier unrecovered RED on the same `(scope, job_key)`.
+    - REDs recovered by a newer GREEN `rec-<id>-*` are excluded.
+    """
+    ref_now = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    ref_now = ref_now.replace(tzinfo=timezone.utc) if ref_now.tzinfo is None else ref_now.astimezone(timezone.utc)
+    cutoff = ref_now - timedelta(hours=window_h)
+    epoch0 = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+    docs = [d for d in queue_docs if isinstance(d, dict)]
+    green_rec_parents: dict[str, datetime | None] = {}
+    for raw in docs:
+        did = str(raw.get("id") or raw.get("idempotency_key") or "").strip()
+        if not did.startswith("rec-"):
+            continue
+        if str(raw.get("status") or "").strip().upper() != "GREEN":
+            continue
+        parts = did.rsplit("-", 1)
+        if len(parts) == 2 and parts[0].startswith("rec-"):
+            pid = parts[0][4:]
+            rts = _parse_iso_utc(raw.get("updated_at") or raw.get("started_at") or raw.get("run_at"))
+            prev_g = green_rec_parents.get(pid)
+            if pid not in green_rec_parents or (rts is not None and (prev_g is None or rts > prev_g)):
+                green_rec_parents[pid] = rts
+
+    groups: dict[tuple[str, str], list[tuple[datetime, datetime | None, str, dict[str, Any], str]]] = {}
+    for raw in docs:
+        did = str(raw.get("id") or raw.get("idempotency_key") or "").strip()
+        jk = str(raw.get("job_key") or did).strip() or did
+        dtype = str(raw.get("type") or "").strip()
+        if not did:
+            continue
+        if exclude_prefixes and (did.startswith(exclude_prefixes) or jk.startswith(exclude_prefixes)):
+            continue
+        if exclude_types and dtype in exclude_types:
+            continue
+        eff_st = effective_periodic_status(raw)
+        if eff_st not in ("GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"):
+            continue
+        ts = _parse_iso_utc(raw.get("started_at") or raw.get("run_at") or raw.get("updated_at") or raw.get("created_at"))
+        upd_ts = _parse_iso_utc(raw.get("updated_at"))
+        recency = max(t for t in (ts, upd_ts) if t is not None) if (ts or upd_ts) else None
+        is_per = did.startswith("per-")
+        if not is_per and not _is_deadline_red(raw) and not _is_in_flight_failure(raw):
+            raw_prio = raw.get("priority")
+            is_p0 = False
+            try:
+                is_p0 = raw_prio is not None and int(raw_prio) == 0
+            except (TypeError, ValueError):
+                pass
+            if not is_p0 and (recency is None or recency < cutoff):
+                continue
+        scope = str(raw.get("scope") or "").strip().lower()
+        groups.setdefault((scope, jk), []).append((ts if ts is not None else epoch0, ts, did, raw, eff_st))
+
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for runs in groups.values():
+        runs.sort(key=lambda item: (item[0], item[2]))
+        _, latest_ts, latest_id, latest_doc, latest_st = runs[-1]
+        if latest_st == "RED":
+            if not _is_recovered_by_green_rec(latest_id, latest_ts, green_rec_parents):
+                out.append(latest_doc)
+                seen_ids.add(latest_id)
+        elif latest_st == "NEEDS_OWNER":
+            for _, prev_ts, prev_id, prev_doc, prev_st in reversed(runs[:-1]):
+                if prev_st == "NEEDS_OWNER":
+                    continue
+                if prev_st == "RED" and not _is_recovered_by_green_rec(prev_id, prev_ts, green_rec_parents):
+                    out.append(prev_doc)
+                    seen_ids.add(prev_id)
+                break
+        # Non-supersedable REDs (external, no_auto_retry, deadline, in_flight, prio=0) are never masked by newer GREENs.
+        if latest_st != "ACKNOWLEDGED":
+            for _, rts, did, doc, st in runs[:-1]:
+                if st != "RED" or did in seen_ids or did.startswith("per-"):
+                    continue
+                if not _is_non_supersedable_external_red(doc):
+                    continue
+                if _is_recovered_by_green_rec(did, rts, green_rec_parents):
+                    continue
+                out.append(doc)
+                seen_ids.add(did)
+    return out
 
 
 def goal_docs_paused(goal_docs: dict[str, Any] | list[dict[str, Any]] | None, scope: str) -> bool:
@@ -1149,7 +1391,7 @@ def is_scope_unresolved(
         saw_any_active_group = True
         filtered_runs.sort(key=lambda item: (item[0], item[2]))
         _, latest_ts_raw, latest_id, latest_doc, _ = filtered_runs[-1]
-        latest_st = str(latest_doc.get("status") or "").strip().upper()
+        latest_st = effective_periodic_status(latest_doc) if group_is_periodic else str(latest_doc.get("status") or "").strip().upper()
 
         if group_is_periodic:
             if latest_st not in ("GREEN", "ACKNOWLEDGED"):
@@ -1171,36 +1413,29 @@ def is_scope_unresolved(
                 break
             continue
         elif latest_st in ("GREEN", "ACKNOWLEDGED"):
+            # Principle 3 & 7: a newer GREEN run must NEVER mask an earlier unrecovered external/no_auto_retry RED.
+            if latest_st == "GREEN":
+                for _, prev_ts_raw, prev_id, prev_doc, _ in filtered_runs[:-1]:
+                    prev_st = str(prev_doc.get("status") or "").strip().upper()
+                    if prev_st not in _UNRESOLVED_HARD_STATES:
+                        continue
+                    if not _is_non_supersedable_external_red(prev_doc):
+                        continue
+                    if _is_recovered_by_green_rec(prev_id, prev_ts_raw, green_rec_parents):
+                        continue
+                    return True
             saw_resolved_evidence = True
 
         # Align with octo-goal-autofix chronic_flapping (>=3/5 post-fix/post-ack hard failures within window_h):
         # only reset pre-fix flapping once a real post-fix GREEN run has actually executed (Principle 4).
-        if latest_st == "GREEN":
-            apply_fix_cutoff = (
-                latest_applied_ts is not None
-                and latest_ts_raw is not None
-                and latest_ts_raw > latest_applied_ts
-            )
-            post_fix = [
-                item for item in filtered_runs
-                if str(item[3].get("status") or "").strip().upper() in _NON_PERIODIC_OUTCOME_STATES
-                and (item[4] is None or item[4] >= cutoff)
-                and (not apply_fix_cutoff or item[1] is None or item[1] > latest_applied_ts)
-            ]
-            last_ack_idx = -1
-            for idx, (_, _, _, d, _) in enumerate(post_fix):
-                if str(d.get("status") or "").strip().upper() in ("ACKNOWLEDGED", "NEEDS_OWNER"):
-                    last_ack_idx = idx
-            if last_ack_idx >= 0:
-                post_fix = post_fix[last_ack_idx + 1:]
-            recent = post_fix[-FLAP_WINDOW_RUNS:]
-            flap_reds = [
-                d for _, rts, did, d, _ in recent
-                if str(d.get("status") or "").strip().upper() in _UNRESOLVED_HARD_STATES
-                and not _is_recovered_by_green_rec(did, rts, green_rec_parents)
-            ]
-            if len(flap_reds) >= FLAP_MIN_REDS:
-                return True
+        if latest_st == "GREEN" and detect_chronic_flapping(
+            filtered_runs,
+            cutoff=cutoff,
+            latest_applied_ts=latest_applied_ts,
+            green_rec_parents=green_rec_parents,
+            require_post_fix_green=True,
+        ):
+            return True
 
     if not saw_any_active_group:
         return True
@@ -1327,6 +1562,35 @@ def escalate_timeout_to_chat(store: Any, job: dict[str, Any], reason: str, now_s
     )
 
 
+def slo_periodics_for_scopes(
+    scopes: Iterable[str],
+    periodic_jobs: Iterable[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Return safe_auto/self_heal periodic `-slo` specs matching any of `scopes`."""
+    if not periodic_jobs:
+        return []
+    want = {str(s or "").strip().lower() for s in scopes if str(s or "").strip() and str(s or "").strip().lower() != "all"}
+    if not want:
+        return []
+    matched: list[dict[str, Any]] = []
+    seen_jks: set[str] = set()
+    for sp in periodic_jobs:
+        if not isinstance(sp, dict):
+            continue
+        if str(sp.get("scope") or "").strip().lower() not in want:
+            continue
+        jk = str(sp.get("job_key") or "").strip()
+        if not jk or not jk.endswith("-slo") or jk in seen_jks:
+            continue
+        if str(sp.get("retry_mode") or "").strip().lower() != "safe_auto":
+            continue
+        if str(sp.get("action_class") or "").strip().lower() != "self_heal":
+            continue
+        seen_jks.add(jk)
+        matched.append(sp)
+    return matched
+
+
 def matching_slo_periodics(
     job: dict[str, Any],
     periodic_jobs: Iterable[dict[str, Any]] | None,
@@ -1343,22 +1607,7 @@ def matching_slo_periodics(
     is_applied_autofix = jid.startswith("autofix-") and str(summary or "").startswith("autofix_applied:")
     if not is_applied_autofix and (jid.startswith(META_JOB_PREFIXES) or jtype in META_JOB_TYPES):
         return []
-    norm_scope = scope.lower()
-    matched: list[dict[str, Any]] = []
-    for sp in periodic_jobs:
-        if not isinstance(sp, dict):
-            continue
-        if str(sp.get("scope") or "").strip().lower() != norm_scope:
-            continue
-        jk = str(sp.get("job_key") or "").strip()
-        if not jk or not jk.endswith("-slo"):
-            continue
-        if str(sp.get("retry_mode") or "").strip().lower() != "safe_auto":
-            continue
-        if str(sp.get("action_class") or "").strip().lower() != "self_heal":
-            continue
-        matched.append(sp)
-    return matched
+    return slo_periodics_for_scopes([scope], periodic_jobs)
 
 
 PRUNABLE_QUEUE_STATES = frozenset({"GREEN", "acknowledged", "done"})
@@ -1460,6 +1709,7 @@ def prunable_queue_doc_ids(
     unresolved_parents: set[str] = set()
     latest_applied_autofix: dict[str, datetime] = {}
     latest_terminal_by_scope: dict[str, tuple[datetime, str]] = {}
+    latest_green_by_scope_jk: dict[tuple[str, str], tuple[datetime, str]] = {}
     for doc in docs:
         did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
         if not did:
@@ -1471,18 +1721,25 @@ def prunable_queue_doc_ids(
         ts = _doc_latest_ts(doc)
         ctx = doc.get("ctx") if isinstance(doc.get("ctx"), dict) else {}
         scope = str(doc.get("scope") or ctx.get("target_scope") or "").strip().lower()
+        jk = str(doc.get("job_key") or "").strip()
         if scope and ts is not None:
             prev_t = latest_terminal_by_scope.get(scope)
             if prev_t is None or (ts, did) > prev_t:
                 latest_terminal_by_scope[scope] = (ts, did)
+            # Protect the newest GREEN per (scope, job_key) so pruning never resurrects an older unpruned RED.
+            if st == "GREEN" and jk:
+                prev_g = latest_green_by_scope_jk.get((scope, jk))
+                if prev_g is None or (ts, did) > prev_g:
+                    latest_green_by_scope_jk[(scope, jk)] = (ts, did)
         if did.startswith("autofix-") and st == "GREEN" and str(doc.get("summary") or "").startswith("autofix_applied:"):
             if scope and ts is not None:
                 prev_a = latest_applied_autofix.get(scope)
                 if prev_a is None or ts > prev_a:
                     latest_applied_autofix[scope] = ts
 
-    # Keep at least the single newest terminal doc per scope so dashboards never drop to setup_pending.
+    # Keep at least the single newest terminal doc per scope and newest GREEN per (scope, job_key).
     protected |= {did for _, did in latest_terminal_by_scope.values()}
+    protected |= {did for _, did in latest_green_by_scope_jk.values()}
     prune_ctx = {
         "protected_ids": frozenset(protected),
         "unresolved_parent_ids": frozenset(unresolved_parents),
@@ -1555,7 +1812,7 @@ def build_needs_owner_card(
             "warum": clean_reason[:160], "haengt_daran": f"Queue-Job {jid}",
         }
     for k, v in {
-        "arm": str(job.get("scope") or "Octo"), "thema": default_thema[:110],
+        "arm": str(job.get("scope") or "Octo"), "scope": str(job.get("scope") or ""), "thema": default_thema[:110],
         "status": "offen", "braucht": "klick", "erstellt": now_s, "quelle": "queue-worker", "queue_job_id": jid,
         "karte": default_karte,
     }.items():

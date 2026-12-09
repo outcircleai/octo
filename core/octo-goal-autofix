@@ -313,7 +313,8 @@ def find_hard_red_goals(
             continue
         if str(doc.get("type") or "") in octo_kernel.META_JOB_TYPES:
             continue
-        if str(doc.get("status") or "").upper() not in ("GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"):
+        eff_status = octo_kernel.effective_periodic_status(doc)
+        if eff_status not in ("GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"):
             continue
         ts = parse_iso(doc.get("started_at") or doc.get("run_at") or doc.get("updated_at"))
         if ts is None or ts < cutoff:
@@ -322,7 +323,7 @@ def find_hard_red_goals(
         runs_by_key.setdefault(key, []).append((ts, did, doc))
 
     def _is_actionable_red(ts: datetime, doc: dict[str, Any]) -> bool:
-        if str(doc.get("status") or "").upper() != "RED":
+        if octo_kernel.effective_periodic_status(doc) != "RED":
             return False
         scope = str(doc.get("scope") or "").strip()
         if not is_valid_goal_scope(scope, repo_dir=repo_dir):
@@ -343,11 +344,20 @@ def find_hard_red_goals(
             return False
         return True
 
+    green_rec_parents: dict[str, datetime | None] = {}
+    for pid, recs in rec_by_parent.items():
+        for r in recs:
+            if str(r.get("status") or "").upper() == "GREEN":
+                rts = parse_iso(r.get("updated_at") or r.get("started_at") or r.get("run_at"))
+                prev_g = green_rec_parents.get(pid)
+                if pid not in green_rec_parents or (rts is not None and (prev_g is None or rts > prev_g)):
+                    green_rec_parents[pid] = rts
+
     reds: list[dict[str, Any]] = []
     for runs in runs_by_key.values():
         runs.sort(key=lambda item: (item[0], item[1]))
         latest_ts, _, latest_doc = runs[-1]
-        latest_status = str(latest_doc.get("status") or "").upper()
+        latest_status = octo_kernel.effective_periodic_status(latest_doc)
         if latest_status == "RED":
             if _is_actionable_red(latest_ts, latest_doc):
                 reds.append(latest_doc)
@@ -358,21 +368,23 @@ def find_hard_red_goals(
         if not is_valid_goal_scope(scope, repo_dir=repo_dir):
             continue
         applied_ts = latest_applied_by_scope.get(scope.lower())
-        post_fix = [item for item in runs if applied_ts is None or item[0] > applied_ts]
-        # Respect owner acknowledgment / escalation boundaries inside the window.
-        last_ack_idx = -1
-        for idx, (_, _, d) in enumerate(post_fix):
-            if str(d.get("status") or "").upper() in ("ACKNOWLEDGED", "NEEDS_OWNER"):
-                last_ack_idx = idx
-        if last_ack_idx >= 0:
-            post_fix = post_fix[last_ack_idx + 1:]
-        recent = post_fix[-FLAP_WINDOW_RUNS:]
-        actionable_reds = [(t, d) for t, _, d in recent if _is_actionable_red(t, d)]
+        kernel_runs = [(t, t, did, d, t) for t, did, d in runs]
+        flap_candidates = octo_kernel.detect_chronic_flapping(
+            kernel_runs,
+            cutoff=cutoff,
+            latest_applied_ts=applied_ts,
+            green_rec_parents=green_rec_parents,
+            require_post_fix_green=False,
+        )
+        actionable_reds = [
+            d for d in flap_candidates
+            if _is_actionable_red(parse_iso(d.get("started_at") or d.get("run_at") or d.get("updated_at")) or now_dt, d)
+        ]
         if len(actionable_reds) >= FLAP_MIN_REDS:
-            _, flap_doc = actionable_reds[-1]
+            flap_doc = actionable_reds[-1]
             copy_doc = dict(flap_doc)
             orig_summary = str(copy_doc.get("summary") or copy_doc.get("reason") or "").strip()
-            prefix = f"chronic_flapping ({len(actionable_reds)}/{len(recent)} RED)"
+            prefix = f"chronic_flapping ({len(actionable_reds)}/{min(len(runs), FLAP_WINDOW_RUNS)} RED)"
             copy_doc["summary"] = f"{prefix}: {orig_summary}" if orig_summary else prefix
             reds.append(copy_doc)
 
@@ -850,55 +862,13 @@ def _trace_lines(queue_docs: list[dict[str, Any]], scope: str, limit: int = 8) -
     ]
 
 
-def _find_scope_recheck_spec(
-    scope: str,
-    cfg_path: pathlib.Path = CONFIG_PATH,
-    job_key: str = "",
-    *,
-    exact_job_key: bool = False,
-) -> dict[str, Any] | None:
-    specs = [
-        sp for sp in (_load_core_cfg(cfg_path).get("periodic_jobs") or [])
-        if isinstance(sp, dict) and str(sp.get("scope") or "").strip() == scope and sp.get("cmd")
-    ]
+def _has_slo_periodic_for_scope(scope: str, cfg_path: pathlib.Path, *, job_key: str = "") -> bool:
+    specs = octo_kernel.slo_periodics_for_scopes([scope], _load_core_cfg(cfg_path).get("periodic_jobs"))
+    if not specs:
+        return False
     if job_key:
-        for sp in specs:
-            if str(sp.get("job_key") or "").strip() == job_key:
-                return sp
-        if exact_job_key:
-            return None
-    return specs[0] if specs else None
-
-
-def _build_recheck_follow_ups(
-    scope: str,
-    now_dt: datetime,
-    cfg_path: pathlib.Path,
-    *,
-    job_key: str = "",
-    exact_job_key: bool = False,
-) -> list[dict[str, Any]]:
-    spec = _find_scope_recheck_spec(scope, cfg_path=cfg_path, job_key=job_key, exact_job_key=exact_job_key)
-    if not spec:
-        return []
-    slot = now_dt.strftime("%Y%m%d%H%M")
-    fup: dict[str, Any] = {
-        "idempotency_key": f"recheck-{scope}-{slot}",
-        "job_key": str(spec.get("job_key") or f"{scope}-slo"),
-        "lane": str(spec.get("lane") or "fast"),
-        "priority": 1,
-        "resource": str(spec.get("resource") or ""),
-        "retry_mode": str(spec.get("retry_mode") or "no_auto_retry"),
-        "action_class": str(spec.get("action_class") or "external"),
-        "scope": scope,
-        "cmd": list(spec["cmd"]),
-        "ctx": dict(spec.get("ctx") or {}),
-    }
-    if spec.get("timeout_s"):
-        fup["timeout_s"] = int(spec["timeout_s"])
-    if spec.get("type"):
-        fup["type"] = str(spec["type"])
-    return [fup]
+        return any(str(sp.get("job_key") or "").strip() == job_key for sp in specs)
+    return True
 
 
 def _sanitize_card_md(text: str) -> str:
@@ -1201,8 +1171,8 @@ def run_watch(
         if not _is_slo_monitor_doc(d)
     }
     stuck_candidates: list[tuple[dict[str, Any], str, str]] = []
-    stale_recheck_fups: list[dict[str, Any]] = []
-    seen_recheck_keys: set[tuple[str, str]] = set()
+    stale_nudge_scopes: list[str] = []
+    seen_nudge_scopes: set[str] = set()
     for doc in reds:
         scope = str(doc.get("scope") or "").strip()
         if octo_kernel.is_stopped(stopped_scopes, scope) or octo_kernel.goal_docs_paused(goals_docs, scope):
@@ -1214,24 +1184,10 @@ def run_watch(
             if doc_jk.endswith("-slo"):
                 if _has_pending_slo_recheck(queue_docs, scope, job_key=doc_jk):
                     continue
-                recheck_fups = [
-                    f for f in _build_recheck_follow_ups(
-                        scope, now_dt, cfg_path, job_key=doc_jk, exact_job_key=True,
-                    )
-                    if str(f.get("retry_mode") or "").lower() == "safe_auto"
-                    and str(f.get("action_class") or "").lower() == "self_heal"
-                ]
-                if recheck_fups:
-                    dedupe_key = (scope.lower(), doc_jk)
-                    if dedupe_key not in seen_recheck_keys:
-                        recheck_id = str(recheck_fups[0]["idempotency_key"])
-                        if recheck_id in existing_ids:
-                            recheck_id = f"recheck-{scope}-{now_dt.strftime('%Y%m%d%H%M%S')}"
-                            recheck_fups[0]["idempotency_key"] = recheck_id
-                        if recheck_id not in existing_ids:
-                            existing_ids.add(recheck_id)
-                            seen_recheck_keys.add(dedupe_key)
-                            stale_recheck_fups.append(recheck_fups[0])
+                if _has_slo_periodic_for_scope(scope, cfg_path, job_key=doc_jk):
+                    if scope.lower() not in seen_nudge_scopes:
+                        seen_nudge_scopes.add(scope.lower())
+                        stale_nudge_scopes.append(scope)
                     continue
         scope_sha = _head_sha(repo_dir, scope)
         target_deadline = doc.get("deadline_at") or (doc.get("ctx") or {}).get("deadline_at")
@@ -1251,10 +1207,10 @@ def run_watch(
         if f"autofix-{scope}-{slot}" in existing_ids:
             slot = now_dt.strftime("%Y%m%d%H%M%S")
         fix_id = f"autofix-{scope}-{slot}"
-        return {
+        out_res: dict[str, Any] = {
             "outcome": "GREEN",
             "summary": f"enqueued_autofix:{fix_id} for {jid}",
-            "follow_ups": [*stale_recheck_fups, {
+            "follow_ups": [{
                 "idempotency_key": fix_id,
                 "job_key": "goal-autofix",
                 "type": "goal_autofix",
@@ -1274,6 +1230,9 @@ def run_watch(
                 },
             }],
         }
+        if stale_nudge_scopes:
+            out_res["nudge_scopes"] = stale_nudge_scopes
+        return out_res
     # Invariant: no terminal STUCK goal (unless paused via stopps/*) may sit without an open STUCK card.
     if stuck_candidates:
         open_cards_cache = store.list_col("meldungen", "status=offen")
@@ -1308,15 +1267,14 @@ def run_watch(
                         scope_sha=scope_sha,
                         now_dt=now_dt,
                     )
-                    if stale_recheck_fups:
-                        esc["follow_ups"] = stale_recheck_fups
+                    if stale_nudge_scopes:
+                        esc["nudge_scopes"] = stale_nudge_scopes
                     return esc
-    if stale_recheck_fups:
-        recheck_ids = ",".join(str(f["idempotency_key"]) for f in stale_recheck_fups)
+    if stale_nudge_scopes:
         return {
             "outcome": "GREEN",
-            "summary": f"enqueued_stale_slo_recheck:{recheck_ids[:180]}",
-            "follow_ups": stale_recheck_fups,
+            "summary": f"nudged_stale_slo:{','.join(stale_nudge_scopes)[:180]}",
+            "nudge_scopes": stale_nudge_scopes,
         }
     return {"outcome": "GREEN", "summary": f"watch_paused_waiting_owner:{len(reds)}_red_goals"}
 
@@ -1609,7 +1567,8 @@ def run_fix(
         return {
             "outcome": "GREEN",
             "summary": f"autofix_applied:{scope}:{new_sha} ({len(files)} files, {total_lines} lines | {test_summary})",
-            "follow_ups": _build_recheck_follow_ups(scope, now_dt, cfg_path),
+            "follow_ups": [],
+            "nudge_scopes": [scope],
         }
     finally:
         if not committed:
