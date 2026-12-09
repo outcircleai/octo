@@ -15,7 +15,7 @@
   --yellow:#b45309;--red:#e30613;
   --shell-shadow:6px 6px 0 #111111;
   --card-shadow:4px 4px 0 rgba(17,17,17,.08);
-  --btn-primary-bg:#e30613;--btn-primary-fg:#ffffff;
+  --btn-primary-bg:#111111;--btn-primary-fg:#ffffff;
   --tab-active-bg:#111111;--tab-active-fg:#ffffff;
   --radius:0px;
   --font:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
@@ -40,7 +40,7 @@ html[data-theme="dark"]{
   --green:#22c55e;--green-bg:rgba(34,197,94,.12);--green-border:rgba(34,197,94,.35);
   --yellow:#f59e0b;--red:#ef4444;
   --shell-shadow:none;--card-shadow:none;
-  --btn-primary-bg:#e30613;--btn-primary-fg:#ffffff;
+  --btn-primary-bg:#f3f5f8;--btn-primary-fg:#0d0f12;
   --tab-active-bg:#f3f5f8;--tab-active-fg:#0d0f12;
   --radius:2px;
 }
@@ -48,23 +48,6 @@ html[data-theme="dark"]{
 html,body{margin:0;padding:0;background:var(--bg);background-image:var(--bg-grad);background-attachment:fixed;color:var(--fg);font-family:var(--font);font-size:15px;line-height:1.45;-webkit-font-smoothing:antialiased;height:100dvh;overflow:hidden}
 .page-wrap{max-width:860px;margin:0 auto;padding:10px 12px;height:100dvh;overflow:hidden;display:flex;flex-direction:column}
 .cockpit{border:2px solid var(--ink);background:var(--bg);box-shadow:var(--shell-shadow);border-radius:var(--radius);flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column}
-@media (max-width:640px){.page-wrap{padding:0}.cockpit{border:0;box-shadow:none}}
-@media (min-width:1024px){
-  .page-wrap{max-width:none;width:100%;padding:4px 8px}
-  main{display:grid !important;grid-template-columns:minmax(0,0.85fr) minmax(50vw,1.15fr);grid-template-rows:minmax(0,1fr);align-items:stretch;gap:0;padding:0 !important;transition:grid-template-columns .18s ease}
-  main.chat-wide{grid-template-columns:minmax(0,0.5fr) minmax(65vw,1.5fr)}
-  #tab-heute,#tab-business,#tab-radar{grid-column:1;grid-row:1;height:100%;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:16px 18px}
-  #tab-chat{grid-column:2;grid-row:1;display:flex !important;flex-direction:column;height:100%;min-height:0;overflow:hidden;border-left:2px solid var(--line);padding:6px 12px 8px;gap:6px}
-  #tab-chat .chat-log{flex:1;overflow-y:auto;overscroll-behavior:contain;min-height:0;padding-right:4px}
-  nav.tabs button[data-tab="chat"]{display:none}
-  nav.tabs{grid-template-columns:repeat(3,1fr)}
-}
-@media (max-width:1023px){
-  main{padding:0 !important;gap:0 !important}
-  #tab-heute:not([hidden]),#tab-business:not([hidden]),#tab-radar:not([hidden]){flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:14px 12px}
-  #tab-chat:not([hidden]){flex:1;min-height:0;overflow:hidden;padding:10px 12px;gap:8px}
-  #tab-chat .chat-log{flex:1;overflow-y:auto;overscroll-behavior:contain;min-height:0;padding-right:2px}
-}
 
 /* TOP BAR */
 header{flex:none;z-index:20;background:var(--card)}
@@ -76,36 +59,54 @@ header{flex:none;z-index:20;background:var(--card)}
 .live-pill{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;font-family:var(--mono);font-size:10.5px;font-weight:800;background:var(--green-bg);color:var(--green);border:1px solid var(--green-border)}
 .live-dot{width:6px;height:6px;border-radius:50%;background:var(--green);animation:pulse 2s infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
-.hdr-right{display:flex;align-items:center;gap:8px;font-family:var(--mono);font-size:11px;color:var(--muted)}
-.hdr-meta{display:none}
-@media (min-width:680px){.hdr-meta{display:inline}}
+.hdr-right{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px;min-width:0;max-width:100%;font-family:var(--mono);font-size:11px;color:var(--muted)}
+#hdr-running{max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .theme-btn{border:1px solid var(--line);background:var(--surface);color:var(--fg);padding:3px 7px;font-size:11.5px;font-weight:700;cursor:pointer;border-radius:var(--radius)}
 .lang-sw{display:inline-flex;border:1px solid var(--line);font-family:var(--mono);font-size:10.5px}
 .lang-sw button{border:0;background:var(--surface);color:var(--muted);padding:3px 6px;font-weight:700;cursor:pointer}
 .lang-sw button.active{background:var(--ink);color:var(--card)}
-.stop-btn{border:0;background:var(--red);color:#fff;padding:4px 10px;font-family:var(--mono);font-size:11px;font-weight:800;letter-spacing:.06em;cursor:pointer;border-radius:var(--radius)}
+.stop-btn{border:0;background:var(--red);color:#fff;padding:4px 10px;font-family:var(--mono);font-size:11px;font-weight:800;letter-spacing:.06em;cursor:pointer;border-radius:var(--radius);flex:none}
 .stop-btn:hover{opacity:.9}
 
-/* 4-TAB BAR (1:1 SWISS BLOCK TABS) */
-nav.tabs{display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--line);background:var(--card)}
+/* TAB BAR (SWISS BLOCK TABS — LEFT PANEL ON DESKTOP, FULL WIDTH ON MOBILE) */
+nav.tabs{flex:none;display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--line);background:var(--card)}
 nav.tabs button{background:transparent;border:0;border-right:1px solid var(--line);color:var(--muted);padding:7px 6px;font-family:var(--mono);font-size:11.5px;font-weight:800;letter-spacing:.03em;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:5px;transition:background .15s,color .15s}
 nav.tabs button:last-child{border-right:0}
 nav.tabs button[aria-selected="true"]{background:var(--tab-active-bg);color:var(--tab-active-fg)}
 .pill{background:var(--red);color:#fff;font-size:10px;font-weight:800;padding:1px 6px;border-radius:var(--radius)}
 
-/* SUB-BAR KPI STRIP */
-.subbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;padding:4px 14px;background:var(--surface);border-bottom:1px solid var(--line);font-family:var(--mono);font-size:11px;color:var(--muted)}
-.subbar-pills{display:flex;flex-wrap:wrap;gap:6px}
-.sub-chip{background:var(--card);border:1px solid var(--line);padding:1px 7px;color:var(--fg);font-weight:600}
-body.chat-focus .subbar,body.chat-focus footer{display:none}
+/* TOPBAR STATUS CHIPS */
+.sub-chip{background:var(--surface);border:1px solid var(--line);padding:2px 7px;color:var(--fg);font-family:var(--mono);font-size:11px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:4px}
+.sub-chip:hover{border-color:var(--ink)}
+.sub-chip[hidden]{display:none}
+body.chat-focus footer{display:none}
 .sub-chip b{color:var(--fg)}
+.sub-chip.accent{border-color:var(--red);background:#fef2f2}
 .sub-chip.accent b{color:var(--red)}
+html[data-theme="dark"] .sub-chip.accent,html[data-theme="cyberpunk"] .sub-chip.accent{background:rgba(239,68,68,.16)}
 
 /* MAIN */
 main{flex:1;min-height:0;overflow:hidden;padding:18px 16px;display:flex;flex-direction:column;gap:16px}
 .panel{display:flex;flex-direction:column;gap:16px}
 .panel[hidden]{display:none}
 .section-title{font-family:var(--mono);font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin-top:4px}
+@media (max-width:640px){.page-wrap{padding:0}.cockpit{border:0;box-shadow:none}}
+@media (min-width:1024px){
+  .page-wrap{max-width:none;width:100%;padding:4px 8px}
+  main{display:grid !important;grid-template-columns:minmax(0,0.85fr) minmax(50vw,1.15fr);grid-template-rows:auto minmax(0,1fr);align-items:stretch;gap:0;padding:0 !important;transition:grid-template-columns .18s ease}
+  main.chat-wide{grid-template-columns:minmax(0,0.5fr) minmax(65vw,1.5fr)}
+  nav.tabs{grid-column:1;grid-row:1;grid-template-columns:repeat(3,1fr)}
+  #tab-heute,#tab-business,#tab-radar{grid-column:1;grid-row:2;height:100%;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:16px 18px}
+  #tab-chat{grid-column:2;grid-row:1 / -1;display:flex !important;flex-direction:column;height:100%;min-height:0;overflow:hidden;border-left:2px solid var(--line);padding:6px 12px 8px;gap:6px}
+  #tab-chat .chat-log{flex:1;overflow-y:auto;overscroll-behavior:contain;min-height:0;padding-right:4px}
+  nav.tabs button[data-tab="chat"]{display:none}
+}
+@media (max-width:1023px){
+  main{padding:0 !important;gap:0 !important}
+  #tab-heute:not([hidden]),#tab-business:not([hidden]),#tab-radar:not([hidden]){flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:14px 12px}
+  #tab-chat:not([hidden]){flex:1;min-height:0;overflow:hidden;padding:10px 12px;gap:8px}
+  #tab-chat .chat-log{flex:1;overflow-y:auto;overscroll-behavior:contain;min-height:0;padding-right:2px}
+}
 
 /* SWISS DECISION CARD (1:1 BOARD-DEMO LOOK) */
 .card{background:var(--card);border:1.5px solid var(--ink);padding:18px 20px;display:flex;flex-direction:column;gap:12px;box-shadow:var(--card-shadow);border-radius:var(--radius);transition:transform .16s ease,opacity .18s ease,box-shadow .16s ease}
@@ -141,7 +142,7 @@ html[data-theme="dark"] .zone.blau,html[data-theme="cyberpunk"] .zone.blau{backg
 .rule-input:focus{border-color:var(--ink);outline:none}
 .ctx-selected{outline:2px solid var(--red) !important;outline-offset:2px}
 .ctx-clickable,article.card,#register-list>details,#campaigns-wrap>.role-card,#done-list>div,#feedback-wrap,.kpi-box,#radar-health,#radar-autonomy>details,#sched-list>div,#radar-connectors{cursor:pointer}
-.live-toast{position:fixed;left:18px;bottom:18px;z-index:50;max-width:420px;background:var(--ink);color:var(--card);border:2px solid var(--ink);padding:10px 14px;font-family:var(--mono);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.22);display:flex;align-items:center;gap:10px;border-radius:var(--radius)}
+.live-toast{position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:50;max-width:min(440px,calc(100vw - 24px));background:var(--ink);color:var(--card);border:2px solid var(--ink);padding:9px 14px;font-family:var(--mono);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.22);display:flex;align-items:center;gap:10px;border-radius:var(--radius)}
 .live-toast.err{background:#b91c1c;color:#fff;border-color:#7f1d1d}
 .live-toast.ok{background:#14532d;color:#fff;border-color:#166534}
 .live-toast[hidden]{display:none}
@@ -166,6 +167,8 @@ button.btn,a.btn{border:1.5px solid var(--ink);background:transparent;color:var(
 button.btn:hover,a.btn:hover{background:var(--ink);color:var(--card)}
 button.btn.primary,a.btn.primary{background:var(--btn-primary-bg);border-color:var(--btn-primary-bg);color:var(--btn-primary-fg)}
 button.btn.primary:hover,a.btn.primary:hover{opacity:.9;background:var(--btn-primary-bg);color:var(--btn-primary-fg)}
+button.btn.danger,a.btn.danger{background:var(--red);border-color:var(--red);color:#fff}
+button.btn.danger:hover,a.btn.danger:hover{opacity:.9;background:var(--red);color:#fff}
 button.btn.small,a.btn.small{padding:7px 12px;font-size:12px}
 .reject-link{margin-left:auto;background:none;border:0;font-family:var(--mono);font-size:12px;color:var(--muted);cursor:pointer;padding:6px 4px}
 .reject-link:hover{color:var(--red)}
@@ -176,9 +179,9 @@ button.btn.small,a.btn.small{padding:7px 12px;font-size:12px}
 .empty span{font-size:13.5px;color:var(--fg)}
 
 /* KPI GRID & ROLE CARDS */
-.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
-.kpi-box{background:var(--card);border:1.5px solid var(--ink);padding:14px 12px;box-shadow:var(--card-shadow)}
-.kpi-box b{display:block;font-size:22px;font-weight:900;font-family:var(--mono);color:var(--fg);line-height:1.1}
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.kpi-box{background:var(--card);border:1.5px solid var(--ink);padding:12px 12px;box-shadow:var(--card-shadow);min-width:0;overflow:hidden}
+.kpi-box b{display:block;font-size:clamp(16px,1.45vw,21px);font-weight:900;font-family:var(--mono);color:var(--fg);line-height:1.15;overflow-wrap:anywhere}
 .kpi-box small{display:block;margin-top:4px;color:var(--muted);font-size:11.5px;font-family:var(--mono)}
 .role-card{background:var(--card);border:1.5px solid var(--ink);padding:14px 16px;display:flex;flex-direction:column;gap:10px;box-shadow:var(--card-shadow);min-width:0;max-width:100%}
 .role-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
@@ -328,7 +331,9 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
       </div>
       <div class="hdr-right">
         <a id="nav-meeting-btn" href="/meeting" hidden style="font-family:var(--mono);font-size:11px;font-weight:800;padding:4px 9px;border:1.5px solid var(--ink);border-radius:5px;text-decoration:none;color:var(--ink);background:var(--card)" title="Live-Companion öffnen">🎙️ Meeting</a>
-        <span class="hdr-meta" id="hdr-meta">Modell: Gemini (wechselbar)</span>
+        <span class="sub-chip" id="hdr-running" hidden onclick="document.querySelector('nav.tabs button[data-tab=&quot;business&quot;]')?.click()"></span>
+        <span class="sub-chip" id="hdr-usage" onclick="openUsageRadar()" title="KI-Kontingent, Vorausrechnung &amp; Kosten öffnen">🟢 <b>—</b></span>
+        <span id="last-sync" role="button" tabindex="0" title="Klick für sofortigen Sync">Sync: —</span>
         <div class="lang-sw" role="group" aria-label="Language">
           <button type="button" data-set-lang="en">EN</button>
           <button type="button" data-set-lang="de" class="active">DE</button>
@@ -340,25 +345,19 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
       <div style="font-family:var(--mono);font-size:12px;font-weight:800;color:var(--red)">🛑 KANAL-SPERRE (SOFORT-STOPP)</div>
       <div id="kill-drawer-active" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center" hidden></div>
       <div id="kill-drawer-btns" style="display:flex;flex-wrap:wrap;gap:8px">
-        <button class="btn small primary" type="button" data-stop-name="all" data-stop-label="Alle Aktionen">🛑 Alle Aktionen</button>
+        <button class="btn small danger" type="button" data-stop-name="all" data-stop-label="Alle Aktionen">🛑 Alle Aktionen</button>
         <button class="btn small" type="button" data-close-kill="1">✕</button>
       </div>
-    </div>
-    <nav class="tabs" role="tablist">
-      <button role="tab" data-tab="heute" aria-selected="true"><span id="t-tab-1">1. AKTIONEN</span> <span class="pill" id="open-count" hidden>0</span></button>
-      <button role="tab" data-tab="business" aria-selected="false" id="t-tab-2">2. GOALS</button>
-      <button role="tab" data-tab="chat" aria-selected="false" id="t-tab-3">3. CHAT</button>
-      <button role="tab" data-tab="radar" aria-selected="false" id="t-tab-4">4. RADAR</button>
-    </nav>
-    <div class="subbar">
-      <div class="subbar-pills" id="subbar-pills">
-        <span class="sub-chip">Lade Live-Status…</span>
-      </div>
-      <span id="last-sync" role="button" tabindex="0" title="Klick für sofortigen Sync">Sync: —</span>
     </div>
   </header>
 
   <main>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="heute" aria-selected="true"><span id="t-tab-1">AKTIONEN</span> <span class="pill" id="open-count" hidden>0</span></button>
+      <button role="tab" data-tab="business" aria-selected="false" id="t-tab-2">GOALS</button>
+      <button role="tab" data-tab="chat" aria-selected="false" id="t-tab-3">CHAT</button>
+      <button role="tab" data-tab="radar" aria-selected="false" id="t-tab-4">SYSTEM</button>
+    </nav>
     <!-- TAB 1: AKTIONEN -->
     <section class="panel" id="tab-heute">
       <div id="cards-wrap"><div class="role-card">Lade offene Aktionen…</div></div>
@@ -556,9 +555,8 @@ footer a{color:var(--fg);text-decoration:underline;margin-left:10px}
 const $ = s => document.querySelector(s);
 const I18N = {
   de: {
-    meta: "Modell: Gemini (wechselbar)",
-    stop: "NOT-AUS", tab1: "1. AKTIONEN", tab2: "2. GOALS", tab3: "3. CHAT", tab4: "4. RADAR",
-    open: "Offen", jobs: "Bereiche", fixed: "Fixkosten", doneLog: "Erledigt (Log)",
+    stop: "NOT-AUS", tab1: "AKTIONEN", tab2: "GOALS", tab3: "CHAT", tab4: "SYSTEM",
+    open: "Offen", jobs: "Goals", fixed: "Fixkosten", doneLog: "Erledigt (Log)",
     inboxTitle: "✓ INBOX ZERO — ALLE BEREICHE GRÜN",
     inboxSub: n => `Aktuell wartet keine Aktion auf dich. Alle ${n} Aufgaben-Bereiche laufen im Deckel.`,
     zeroBadge: "0 OFFEN", draftCheck: "Entwurfs-Prüfung", decision: "Entscheidung",
@@ -573,9 +571,8 @@ const I18N = {
     stages: { active:"Aktiv", allein:"Autonom", probe:"1-Klick", schatten:"Shadow", bei_dir:"Manuell", aus:"Pausiert", ungestuft:"Offen" },
   },
   en: {
-    meta: "Model: Gemini (swappable)",
-    stop: "KILL SWITCH", tab1: "1. ACTIONS", tab2: "2. GOALS", tab3: "3. CHAT", tab4: "4. RADAR",
-    open: "Open", jobs: "Areas", fixed: "Fixed", doneLog: "Done (Log)",
+    stop: "KILL SWITCH", tab1: "ACTIONS", tab2: "GOALS", tab3: "CHAT", tab4: "SYSTEM",
+    open: "Open", jobs: "Goals", fixed: "Fixed", doneLog: "Done (Log)",
     inboxTitle: "✓ INBOX ZERO — ALL AREAS GREEN",
     inboxSub: n => `No action waiting on you right now. All ${n} areas are running within cap.`,
     zeroBadge: "0 OPEN", draftCheck: "Draft review", decision: "Action",
@@ -598,7 +595,7 @@ function applyLang(l){
   localStorage.setItem("octo_lang", curLang);
   document.documentElement.lang = curLang;
   const t = T();
-  $("#hdr-meta").textContent = t.meta;
+  if($("#hdr-meta")) $("#hdr-meta").textContent = t.meta || "";
   $("#stop-btn").textContent = t.stop;
   $("#t-tab-1").textContent = t.tab1;
   $("#t-tab-2").textContent = t.tab2;
@@ -691,8 +688,6 @@ function unwrapList(raw){
   return arr.map(x => (x && typeof x === "object" && x.data && typeof x.data === "object") ? {id: x.id, ...x.data} : x);
 }
 
-let regStageFilter = "active";
-let lastRegister = null;
 let lastQueueStatus = null;
 let lastAutonomy = null;
 let schedFilter = "all";
@@ -771,6 +766,19 @@ function renderSchedule(){
        </div>`
     : `<div style="font-size:13px;color:var(--muted)">${curLang==="en"?"No mail check recorded yet.":"Noch kein Mail-Lauf protokolliert."}</div>`;
 
+  const sysErrRows = [...workers, ...daemons].filter(e => e.status === "fehler");
+  const sysErrHtml = sysErrRows.length
+    ? `<div style="border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:4px;min-width:0">
+        ${sysErrRows.map(e => {
+          const fullText = `${e.titel || e.id}: ${e.zweck || e.rolle || "Fehler"}`;
+          return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;min-width:0">
+            <span title="${esc(fullText)}" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--red)"><b>⚠️ ${esc(e.titel || e.id)}:</b> ${esc(e.zweck || e.rolle || "")}</span>
+            <span class="zone rot" style="flex:none;font-size:9.5px;padding:1px 5px">SYSTEM-FEHLER</span>
+          </div>`;
+        }).join("")}
+      </div>`
+    : "";
+
   const goalsBarHtml = goals.length
     ? `<div style="border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:4px;min-width:0">
         ${goals.map(g => {
@@ -821,6 +829,7 @@ function renderSchedule(){
   }
   $("#feedback-wrap").innerHTML = `
     ${mailHtml}
+    ${sysErrHtml}
     ${goalsBarHtml}
     <div style="border-top:1px solid var(--line);padding-top:8px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;font-size:12.5px;color:var(--muted)">
       <span><b>${goals.length}</b> ${curLang==="en"?"goals":"Ziele"} · <span style="opacity:.85">${workers.length} Worker · ${daemons.length} Daemon${daemons.length===1?"":"s"}${waitCnt?` · ${waitCnt} wartet`:""} · ${errCnt} ${curLang==="en"?"errors":"Fehler"}</span></span>
@@ -869,11 +878,6 @@ function renderSchedule(){
   }).join("") || `<div style="border-top:0;color:var(--muted)">—</div>`;
 }
 function setSchedFilter(k){ schedFilter = k; renderSchedule(); }
-
-const STAGE_NAMES = {
-  de: ["Manuell", "Training (1-Klick)", "1-Klick", "Autopilot"],
-  en: ["Manual", "Training (1-Click)", "1-Click", "Autopilot"],
-};
 
 function liveAreas(){
   const entries = Array.isArray(lastSchedule?.eintraege) ? lastSchedule.eintraege : [];
@@ -936,12 +940,19 @@ function renderRegister(){
     ? areas.filter(a => !(a.rolle === "General" && !a.goal && a.workers.every(w => w.typ === "daemon")))
     : areas;
 
+  const regEl = $("#register-list");
+  const openRegKeys = new Set(
+    (regEl && typeof regEl.querySelectorAll === "function")
+      ? Array.from(regEl.querySelectorAll("details[open][data-ctx-id]")).map(d => d.dataset.ctxId)
+      : []
+  );
+
   if(!visibleAreas.length){
-    $("#register-list").innerHTML = onboardingHtml;
+    regEl.innerHTML = onboardingHtml;
     return;
   }
 
-  $("#register-list").innerHTML = onboardingHtml + visibleAreas.map(a => {
+  regEl.innerHTML = onboardingHtml + visibleAreas.map(a => {
     const badgeCls = a.errCount ? "rot" : (a.waitCount ? "gelb" : "gruen");
     const workerCnt = a.workers.filter(w => w.typ !== "daemon").length;
     const daemonCnt = a.workers.filter(w => w.typ === "daemon").length;
@@ -979,6 +990,10 @@ function renderRegister(){
     })();
     const goalLine = a.goal
       ? `<div style="margin-top:4px;font-size:12.5px;color:var(--fg)"><b>${esc(a.goal.titel || "")}</b> <span style="color:var(--muted)">— ${esc(a.goal.zweck || "")}</span></div>`
+      : "";
+    const failedWorkers = a.workers.filter(w => w.status === "fehler");
+    const workerErrSummaryHtml = failedWorkers.length
+      ? failedWorkers.map(w => `<div style="margin-top:3px;font-size:12px;color:var(--red)"><b>⚠️ ${esc(w.titel || w.id)}</b>${w.zweck ? ` — ${esc(w.zweck)}` : ""}</div>`).join("")
       : "";
     const goalTraceHtml = (() => {
       if(!a.goal) return "";
@@ -1040,8 +1055,9 @@ function renderRegister(){
         </div>
       </div>`;
     }).join("");
+    const detCtxId = `area-${a.rolle}`;
     return `
-      <details class="ctx-clickable" data-ctx-id="area-${esc(a.rolle)}" style="border-top:1px solid var(--line);padding-top:10px">
+      <details class="ctx-clickable" data-ctx-id="${esc(detCtxId)}" ${openRegKeys.has(detCtxId) ? "open" : ""} style="border-top:1px solid var(--line);padding-top:10px">
         <summary style="cursor:pointer;list-style:none">
           <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px">
             <div style="min-width:0">
@@ -1054,6 +1070,7 @@ function renderRegister(){
             <span class="zone ${badgeCls}">${esc(statusTxt)} ▾</span>
           </div>
           ${goalLine}
+          ${workerErrSummaryHtml}
         </summary>
         <div style="margin-top:8px;padding:10px 12px;background:var(--bg);border-left:3px solid var(--ink);display:grid;gap:6px">
           ${goalTraceHtml}
@@ -1063,7 +1080,6 @@ function renderRegister(){
       </details>`;
   }).join("");
 }
-function setRegFilter(k){ regStageFilter = k; renderRegister(); }
 
 function computeBizKpis(kamp, t){
   const allNums = [];
@@ -1138,9 +1154,8 @@ async function loadAll(){
   const normMod = s => String(s || "").toLowerCase().replace(/-/g, "_");
   const modKnown = window.__enabledMods instanceof Set;
   const wantMod = m => !modKnown || window.__enabledMods.has(normMod(m));
-  const [meldRaw, kartenRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg, stoppsRaw, connectorsDoc, appsDoc, updateDoc] = await Promise.all([
+  const [meldRaw, gesch, evalsDoc, threadsDoc, activeThreadDoc, schedDoc, queueDoc, autoDoc, toastDoc, crmDoc, svcDoc, calDoc, chatCfg, rulesDoc, jobRulesDoc, usageDoc, usageLimitsDoc, boardCfg, stoppsRaw, connectorsDoc, appsDoc, updateDoc] = await Promise.all([
     getJson("/api/c/meldungen?order=erstellt&dir=desc&limit=120"),
-    getJson("/api/c/karten?order=erstellt&dir=desc&limit=40"),
     (wantMod("business") || wantMod("kpis") || wantMod("campaigns")) ? getJson("/api/d/system/geschaeft") : Promise.resolve(null),
     getJson("/api/d/system/evals_status"),
     getJson("/api/chat/threads"),
@@ -1168,11 +1183,10 @@ async function loadAll(){
     const mtgBtn = $("#nav-meeting-btn");
     if(mtgBtn) mtgBtn.hidden = !window.__enabledMods.has("meeting");
   }
-  const jobsDoc = null, zielDoc = null, regDoc = null;
   if(boardCfg && Array.isArray(boardCfg.stopps) && boardCfg.stopps.length){
     const kd = $("#kill-drawer-btns");
     if(kd){
-      kd.innerHTML = boardCfg.stopps.map(s => `<button class="btn small ${s.name==='all'?'primary':''}" type="button" data-stop-name="${esc(s.name)}" data-stop-label="${esc(s.label)}">🛑 ${esc(s.label)}</button>`).join("")
+      kd.innerHTML = boardCfg.stopps.map(s => `<button class="btn small ${s.name==='all'?'danger':''}" type="button" data-stop-name="${esc(s.name)}" data-stop-label="${esc(s.label)}">🛑 ${esc(s.label)}</button>`).join("")
         + `<button class="btn small" type="button" data-close-kill="1">✕</button>`;
     }
   }
@@ -1201,7 +1215,6 @@ async function loadAll(){
   }
   syncChatConfig(chatCfg);
   renderLiveToast(toastDoc);
-  lastRegister = regDoc;
   lastQueueStatus = queueDoc;
   lastAutonomy = autoDoc;
   window.__jobRulesMap = (jobRulesDoc && jobRulesDoc.jobs) || {};
@@ -1230,24 +1243,24 @@ async function loadAll(){
   const uHl = usageDoc?.headline;
   const uZone = usageDoc?.zone || "green";
   const uDot = uZone === "red" ? "🔴" : (uZone === "yellow" ? "🟡" : "🟢");
-  const uChipCls = uZone === "red" ? "accent" : "";
-  const uChipTxt = uHl
-    ? (uZone === "red" && uHl.hours_to_empty != null
-        ? `${uDot} Kontingent: <b>leer in ${esc(fmtHoursLeft(uHl.hours_to_empty))}</b>`
-        : `${uDot} Kontingent: <b>${Math.round(Number(uHl.remaining_pct || 0))}% übrig</b>`)
-    : `🟢 Kontingent: <b>—</b>`;
+  const uEl = $("#hdr-usage");
+  if(uEl){
+    uEl.className = "sub-chip" + (uZone === "red" ? " accent" : "");
+    uEl.innerHTML = uHl
+      ? (uZone === "red" && uHl.hours_to_empty != null
+          ? `${uDot} <b>leer in ${esc(fmtHoursLeft(uHl.hours_to_empty))}</b>`
+          : `${uDot} <b>${Math.round(Number(uHl.remaining_pct || 0))}%</b>`)
+      : `🟢 <b>—</b>`;
+  }
   const liveRunning = Array.isArray(queueDoc?.running) ? queueDoc.running : [];
-  const runningPillHtml = liveRunning.length
-    ? `<span class="sub-chip" style="border-color:var(--ink);cursor:pointer" onclick="document.querySelector('nav.tabs button[data-tab=&quot;business&quot;]')?.click()" title="${esc(liveRunning.map(j => `${j.id} [${j.scope || j.lane || "fast"}]`).join(" · "))}">⚙️ ${curLang==="en"?"Running":"Läuft"}: <b>${liveRunning.length}</b> (${esc(liveRunning[0].id)})</span>`
-    : "";
-  $("#subbar-pills").innerHTML = `
-    <span class="sub-chip ${totalOpen?'accent':''}">${esc(t.open)}: <b>${esc(totalOpen)}</b></span>
-    ${runningPillHtml}
-    <span class="sub-chip">${esc(t.jobs)}: <b>${esc(activeJobsCount)}</b></span>
-    <span class="sub-chip">${curLang==="en"?"Training":"Training"}: <b>${esc(queueDoc?.golden_tests ?? 0)}</b></span>
-    <span class="sub-chip">${esc(t.doneLog)}: <b>${esc(doneMeld.length)}</b></span>
-    <span class="sub-chip ${uChipCls}" style="cursor:pointer" onclick="openUsageRadar()" title="KI-Kontingent, Vorausrechnung & Kosten öffnen">${uChipTxt}</span>
-  `;
+  const runEl = $("#hdr-running");
+  if(runEl){
+    runEl.hidden = liveRunning.length === 0;
+    if(liveRunning.length){
+      runEl.title = liveRunning.map(j => `${j.id} [${j.scope || j.lane || "fast"}]`).join(" · ");
+      runEl.innerHTML = `⚙️ <b>${liveRunning.length}</b> ${esc(liveRunning[0].id)}`;
+    }
+  }
 
   // TAB 1: AKTIONEN / ACTIONS
   if(!totalOpen){
@@ -1479,9 +1492,9 @@ async function loadAll(){
   const enabledMods = new Set(Array.isArray(boardCfg?.enabled_modules) ? boardCfg.enabled_modules : []);
   const kamp = gesch?.kampagnen || [];
   const { rev, revSub, revTitle, replies, repLabel, repTitle } = computeBizKpis(kamp, t);
-  const fixMatch = svcDoc && typeof svcDoc.total_net_mo === "string" ? svcDoc.total_net_mo.match(/€[\d.,]+(?:\/Mo)?/) : null;
+  const fixMatch = svcDoc && typeof svcDoc.total_net_mo === "string" ? svcDoc.total_net_mo.match(/€[\d.,]+/) : null;
   const realFixMo = (svcDoc && svcDoc.total_monthly_net != null)
-    ? `€${Number(svcDoc.total_monthly_net).toFixed(2).replace(".", ",")}/Mo`
+    ? `€${Number(svcDoc.total_monthly_net).toFixed(2).replace(".", ",")}`
     : (fixMatch ? fixMatch[0] : "—");
   const u7 = usageDoc?.totals?.["7d"];
   const agentBilled7 = u7 ? Number(u7.usd_billed || 0) : 0;
@@ -1647,11 +1660,14 @@ async function loadAll(){
     if(m.frage) archivedBubbles.push(`<div class="msg owner"><small>${curLang==="en"?"You":"Du"}${ts?` · ${esc(ts)}`:""}</small>${esc(m.frage)}</div>`);
     if(m.antwort) archivedBubbles.push(`<div class="msg brain"><small>${esc(m.arm||"Brain")}${ts?` · ${esc(ts)}`:""}</small><div class="chat-md">${renderChatMd(m.antwort)}</div></div>`);
   });
-  const archiveHtml = archivedBubbles.length
-    ? `<details class="box"><summary style="font-size:12px">🗂️ Archivierte Topic-Chats anzeigen (${archivedBubbles.length})</summary><div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;opacity:.9">${archivedBubbles.join("")}</div></details>`
-    : `<div class="role-card" style="font-size:12.5px;color:var(--muted)">Keine archivierten Topic-Chats.</div>`;
   const archEl = $("#radar-chat-archive");
-  if(archEl) archEl.innerHTML = archiveHtml;
+  if(archEl){
+    const wasArchOpen = Boolean(archEl.querySelector("details[open]"));
+    const archiveHtml = archivedBubbles.length
+      ? `<details class="box" ${wasArchOpen ? "open" : ""}><summary style="font-size:12px">🗂️ Archivierte Topic-Chats anzeigen (${archivedBubbles.length})</summary><div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;opacity:.9">${archivedBubbles.join("")}</div></details>`
+      : `<div class="role-card" style="font-size:12.5px;color:var(--muted)">Keine archivierten Topic-Chats.</div>`;
+    archEl.innerHTML = archiveHtml;
+  }
 
   // TAB 4: RADAR & INSIGHTS (100% real live Firestore data — zero hardcoded fake numbers!)
   const allTimers = Array.isArray(schedDoc?.eintraege) ? schedDoc.eintraege : [];
@@ -1832,11 +1848,11 @@ async function loadAll(){
     connRows.innerHTML = rows.join("");
   }
 
-  // Single Source of Truth: Earned Autonomy lives directly inside each Goal in Tab 2 (BUSINESS).
-  // Tab 4 (RADAR) shows only the clean Learned Rules memory (no duplicate 32/5 bars!).
+  // Single Source of Truth: Earned Autonomy lives directly inside each Goal in Tab 2 (GOALS).
+  // Tab SYSTEM shows only the clean Learned Rules memory (no duplicate 32/5 bars!).
   const autoIntro = `<div style="font-size:12.5px;color:var(--muted);padding-bottom:6px">${curLang==="en"
-    ? "<b>1 Unified Model (Goals → Autonomy):</b> Every Goal's live Human-in-the-Loop / On-the-Loop status and active boundaries live directly under <b>2. BUSINESS</b>."
-    : "<b>Ein einziges Modell (Goals → Autonomie):</b> Status (Human-in-the-Loop / On-the-Loop), Live-Timeline und aktive Grenzen hängen jetzt direkt an jedem Goal unter <b>2. BUSINESS</b>."}</div>`;
+    ? "<b>1 Unified Model (Goals → Autonomy):</b> Every Goal's live Human-in-the-Loop / On-the-Loop status and active boundaries live directly under <b>GOALS</b>."
+    : "<b>Ein einziges Modell (Goals → Autonomie):</b> Status (Human-in-the-Loop / On-the-Loop), Live-Timeline und aktive Grenzen hängen direkt an jedem Goal unter <b>GOALS</b>."}</div>`;
   const autoRowsHtml = "";
 
   const learnedList = Array.isArray(rulesDoc?.rules) ? rulesDoc.rules : [];
@@ -2141,7 +2157,7 @@ function cardEffectSummary(m){
   }
   if(m.draft_to) parts.push(`✉️ Gmail-Entwurf an ${m.draft_to} speichern (sendet nicht automatisch)`);
   if(m.buffer_push) parts.push("📅 Beitrag direkt in Buffer einplanen");
-  if(q === "marketing-draft") parts.push("🗓️ Beitrag in 2. BUSINESS → Geplante Beiträge eintragen");
+  if(q === "marketing-draft") parts.push("🗓️ Beitrag in GOALS → Geplante Beiträge eintragen");
   if(q === "chat-task-proposal") parts.push("⚙️ Automatischen Queue-Auftrag starten");
   if(id.startsWith("mail-train-")) parts.push("📥 E-Mail in Gmail archivieren/labeln");
   if(id.startsWith("li-invite-")) parts.push("✓ Lead im CRM als 'Invited' verbuchen");
@@ -2668,7 +2684,7 @@ function renderChatLog(forceScroll){
       if(m.card_suggestion && m.card_suggestion.thema){
         const csid = m.id || ("cs-" + Math.random().toString(36).slice(2));
         window.__chatCardSugs[csid] = m.card_suggestion;
-        sugHtml += `<div style="margin-top:8px;padding:8px;background:var(--surface);border:1.5px solid var(--ink);font-size:12.5px"><b>📌 Karten-Vorschlag: ${esc(m.card_suggestion.thema)}</b><div class="chat-md card-md-muted" style="margin-top:4px">${renderChatMd((m.card_suggestion.text||"").slice(0,320))}</div><div style="margin-top:6px"><button type="button" class="btn small primary" data-create-card="${esc(csid)}">📌 Auf 1. AKTIONEN legen</button></div></div>`;
+        sugHtml += `<div style="margin-top:8px;padding:8px;background:var(--surface);border:1.5px solid var(--ink);font-size:12.5px"><b>📌 Karten-Vorschlag: ${esc(m.card_suggestion.thema)}</b><div class="chat-md card-md-muted" style="margin-top:4px">${renderChatMd((m.card_suggestion.text||"").slice(0,320))}</div><div style="margin-top:6px"><button type="button" class="btn small primary" data-create-card="${esc(csid)}">📌 Auf AKTIONEN legen</button></div></div>`;
       }
       const traceHtml = renderTraceBar(m.trace, m.checks, false);
       const footHtml = renderMsgFooter(m, false);
@@ -3218,7 +3234,10 @@ document.addEventListener("keydown", (e) => {
     $("#chat-input")?.focus();
     return;
   }
-  const tabMap = {"1":"heute", "2":"business", "3":"chat", "4":"radar"};
+  const chatTabHidden = document.querySelector('nav.tabs button[data-tab="chat"]')?.offsetParent === null;
+  const tabMap = chatTabHidden
+    ? {"1":"heute", "2":"business", "3":"radar", "4":"radar"}
+    : {"1":"heute", "2":"business", "3":"chat", "4":"radar"};
   if(tabMap[e.key]){
     const btn = document.querySelector(`nav.tabs button[data-tab="${tabMap[e.key]}"]`);
     if(btn && btn.offsetParent !== null) btn.click();
