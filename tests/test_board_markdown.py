@@ -9,7 +9,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-BOARD_HTML = Path(__file__).resolve().parent.parent / "board" / "static" / "board.html"
+BOARD_STATIC = Path(__file__).resolve().parent.parent / "board" / "static"
+BOARD_HTML = BOARD_STATIC / "board.html"
+BOARD_CSS = BOARD_STATIC / "board.css"
+BOARD_CORE_JS = BOARD_STATIC / "board-core.js"
+BOARD_CHAT_JS = BOARD_STATIC / "board-chat.js"
 
 
 def _extract_js_function(source: str, name: str) -> str:
@@ -39,7 +43,12 @@ def _find_node() -> str | None:
 class TestBoardUniversalMarkdown(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.html = BOARD_HTML.read_text(encoding="utf-8")
+        cls.html = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in (BOARD_HTML, BOARD_CSS, BOARD_CORE_JS, BOARD_CHAT_JS)
+        )
+        cls.core_js = BOARD_CORE_JS.read_text(encoding="utf-8")
+        cls.chat_js = BOARD_CHAT_JS.read_text(encoding="utf-8")
 
     def test_all_card_types_use_render_chat_md(self) -> None:
         # Type 1 (mail-triage summaryLine)
@@ -60,23 +69,19 @@ class TestBoardUniversalMarkdown(unittest.TestCase):
         node = _find_node()
         self.assertIsNotNone(node, "node binary not found in PATH or ~/.nvm")
 
-        # 1) Full inline <script> syntax check
-        scripts = re.findall(r"<script(?:\s[^>]*)?>([\s\S]*?)</script>", self.html)
-        inline_js = "\n".join(s for s in scripts if s.strip())
-        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8") as tf:
-            tf.write(inline_js)
-            tf.flush()
+        # 1) Full JS syntax check across split board scripts (board-core.js + board-chat.js)
+        for js_path in (BOARD_CORE_JS, BOARD_CHAT_JS):
             chk = subprocess.run(
-                [node, "--check", tf.name],
+                [node, "--check", str(js_path)],
                 text=True,
                 capture_output=True,
                 check=False,
             )
-        self.assertEqual(chk.returncode, 0, f"board.html JS syntax error:\n{chk.stderr}")
+            self.assertEqual(chk.returncode, 0, f"{js_path.name} JS syntax error:\n{chk.stderr}")
 
         # 2) Behavioral & XSS tests against real esc() + renderChatMd()
-        esc_fn = _extract_js_function(self.html, "esc")
-        md_fn = _extract_js_function(self.html, "renderChatMd")
+        esc_fn = _extract_js_function(self.core_js, "esc")
+        md_fn = _extract_js_function(self.chat_js, "renderChatMd")
 
         cases = {
             "xss_script": "<script>alert(1)</script> **bold**",

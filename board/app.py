@@ -400,16 +400,7 @@ def _trim_title(text, limit=32):
     return cut.rstrip(".,;:!?-") + "…"
 
 
-@app.route("/api/chat/threads")
-def api_chat_threads():
-    """Return all active (non-archived) chat threads across the full chat collection,
-    sorted by latest activity — immune to any global message limit and synced across devices."""
-    need_auth()
-    key = "/api/chat/threads"
-    hit = CACHE.get(key)
-    if hit is not None:
-        return polled(*hit)
-
+def _fetch_chat_threads():
     titles_snap = db.document("system/chat_thread_titles").get()
     custom_titles = (titles_snap.to_dict() or {}) if titles_snap.exists else {}
 
@@ -515,24 +506,10 @@ def api_chat_threads():
             "antwort": str(full.get("antwort") or "")[:800],
             "arm": full.get("arm") or full.get("von") or m.get("arm") or m.get("von") or "Brain",
         })
-
-    hit = pack({"threads": threads, "archived": archived_preview})
-    CACHE.put(key, hit, 90)
-    return polled(*hit)
+    return {"threads": threads, "archived": archived_preview}
 
 
-@app.route("/api/chat/thread/<tid>")
-def api_chat_thread(tid):
-    """Return all non-archived messages for one specific thread_id (chronological)."""
-    need_auth()
-    tid = str(tid or "").strip()[:64]
-    if not tid or "/" in tid or ".." in tid:
-        abort(400)
-    key = "/api/chat/thread/" + tid
-    hit = CACHE.get(key)
-    if hit is not None:
-        return polled(*hit)
-
+def _fetch_chat_thread(tid):
     docs = []
     if tid == "default":
         for s in db.collection("chat").stream():
@@ -550,9 +527,36 @@ def api_chat_thread(tid):
                 continue
             d["id"] = s.id
             docs.append(d)
-
     docs.sort(key=lambda m: str(m.get("zeit") or m.get("antwort_zeit") or m.get("erstellt") or m.get("id") or ""))
-    hit = pack({"thread_id": tid, "docs": docs[-250:]})
+    return {"thread_id": tid, "docs": docs[-250:]}
+
+
+@app.route("/api/chat/threads")
+def api_chat_threads():
+    """Return all active (non-archived) chat threads across the full chat collection,
+    sorted by latest activity — immune to any global message limit and synced across devices."""
+    need_auth()
+    key = "/api/chat/threads"
+    hit = CACHE.get(key)
+    if hit is not None:
+        return polled(*hit)
+    hit = pack(_fetch_chat_threads())
+    CACHE.put(key, hit, 90)
+    return polled(*hit)
+
+
+@app.route("/api/chat/thread/<tid>")
+def api_chat_thread(tid):
+    """Return all non-archived messages for one specific thread_id (chronological)."""
+    need_auth()
+    tid = str(tid or "").strip()[:64]
+    if not tid or "/" in tid or ".." in tid:
+        abort(400)
+    key = "/api/chat/thread/" + tid
+    hit = CACHE.get(key)
+    if hit is not None:
+        return polled(*hit)
+    hit = pack(_fetch_chat_thread(tid))
     CACHE.put(key, hit, readcache.ttl_for("c/chat"))
     return polled(*hit)
 
@@ -640,6 +644,85 @@ _ALLOWED_APP_IDS = {a["id"] for a in APP_CATALOG}
 def api_board_config():
     need_auth()
     return jsonify(stopps=STOPPS_CFG, enabled_modules=ENABLED_MODULES, available_apps=APP_CATALOG)
+
+
+_BOOTSTRAP_CORE_SYSTEM_DOCS = (
+    "evals_status",
+    "zeitplan",
+    "queue_status",
+    "autonomy",
+    "live_toast",
+    "chat_config",
+    "learned_rules",
+    "job_rules",
+    "usage",
+    "usage_limits",
+    "connectors",
+    "apps",
+    "update_status",
+)
+
+
+def _fetch_bootstrap_shared():
+    """Shared non-thread snapshot cached independently so per-thread bootstrap polls do not re-read Firestore."""
+    shared_key = "__bootstrap_shared__"
+    shared = CACHE.get(shared_key)
+    if shared is not None:
+        return shared
+
+    enabled_norm = {m.lower().replace("-", "_") for m in ENABLED_MODULES}
+    sys_names = list(_BOOTSTRAP_CORE_SYSTEM_DOCS)
+    if enabled_norm & {"business", "kpis", "campaigns"}:
+        sys_names.append("geschaeft")
+    if "crm" in enabled_norm:
+        sys_names.append("crm_pipeline")
+    if "services" in enabled_norm:
+        sys_names.append("services_costs")
+    if "content_calendar" in enabled_norm:
+        sys_names.append("content_calendar")
+
+    sys_docs = {name: None for name in sys_names}
+    refs = [db.document("system/" + name) for name in sys_names]
+    if hasattr(db, "get_all"):
+        snaps = db.get_all(refs)
+    else:
+        snaps = [r.get() for r in refs]
+    for snap in snaps:
+        if getattr(snap, "exists", False) and getattr(snap, "id", None) in sys_docs:
+            sys_docs[snap.id] = snap.to_dict()
+
+    meld_q = db.collection("meldungen").order_by("erstellt", direction=firestore.Query.DESCENDING).limit(120)
+    shared = {
+        "board_config": {"stopps": STOPPS_CFG, "enabled_modules": ENABLED_MODULES, "available_apps": APP_CATALOG},
+        "meldungen": rows(meld_q),
+        "stopps": rows(db.collection("stopps").limit(500)),
+        "chat_threads": _fetch_chat_threads(),
+        "system": sys_docs,
+    }
+    CACHE.put(shared_key, shared, 60)
+    return shared
+
+
+@app.route("/api/bootstrap")
+def api_bootstrap():
+    """Single batched board snapshot (replaces ~22 parallel polling requests with 1 ETag-cached call)."""
+    need_auth()
+    tid = str(request.args.get("thread") or "default").strip()[:64]
+    if not tid or "/" in tid or ".." in tid:
+        abort(400)
+    key = f"/api/bootstrap?thread={tid}"
+    hit = CACHE.get(key)
+    if hit is not None:
+        return polled(*hit)
+
+    shared = _fetch_bootstrap_shared()
+    payload = {
+        **shared,
+        "active_thread": _fetch_chat_thread(tid),
+    }
+    hit = pack(payload)
+    CACHE.put(key, hit, 15)
+    return polled(*hit)
 
 
 @app.route("/api/apps/toggle", methods=["POST"])
@@ -1137,6 +1220,30 @@ def stt_js():
     r = send_from_directory(ROOT, "stt.js")
     r.headers["Content-Type"] = "application/javascript"
     r.headers["Cache-Control"] = "public, max-age=86400"
+    return r
+
+
+@app.route("/board.css")
+def board_css():
+    r = send_from_directory(ROOT, "board.css")
+    r.headers["Content-Type"] = "text/css; charset=utf-8"
+    r.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
+    return r
+
+
+@app.route("/board-core.js")
+def board_core_js():
+    r = send_from_directory(ROOT, "board-core.js")
+    r.headers["Content-Type"] = "application/javascript; charset=utf-8"
+    r.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
+    return r
+
+
+@app.route("/board-chat.js")
+def board_chat_js():
+    r = send_from_directory(ROOT, "board-chat.js")
+    r.headers["Content-Type"] = "application/javascript; charset=utf-8"
+    r.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
     return r
 
 

@@ -335,13 +335,102 @@ class TestBoardAppSmoke(unittest.TestCase):
             self.mod.db.document = orig_doc
             self.mod.db.collection = orig_col
 
+    def test_api_bootstrap_and_split_assets(self):
+        """GET /api/bootstrap enforces auth, maps db.get_all by snap.id, honors ETag/304, and split assets revalidate."""
+        # 1) Unauthenticated -> 401
+        r_unauth = self.client.get("/api/bootstrap")
+        self.assertEqual(r_unauth.status_code, 401)
+
+        # 2) Authenticated + out-of-order db.get_all snaps + meldungen/stopps
+        self.client.set_cookie(self.mod.COOKIE, self.mod.sign("owner@example.com"))
+        self.mod.CACHE.clear()
+        orig_get_all = getattr(self.mod.db, "get_all", None)
+        orig_doc = self.mod.db.document
+        orig_col = self.mod.db.collection
+        try:
+            snaps = [
+                mock.MagicMock(id="zeitplan", exists=True, to_dict=mock.MagicMock(return_value={"eintraege": []})),
+                mock.MagicMock(id="evals_status", exists=True, to_dict=mock.MagicMock(return_value={"passed": 6, "total": 6})),
+            ]
+            self.mod.db.get_all = mock.MagicMock(return_value=snaps)
+            self.mod.db.document = mock.MagicMock(
+                side_effect=lambda path: mock.MagicMock(get=mock.MagicMock(return_value=mock.MagicMock(exists=False, to_dict=mock.MagicMock(return_value={}))))
+            )
+            m_doc = mock.MagicMock(id="card-1")
+            m_doc.to_dict.return_value = {"status": "erledigt", "thema": "Done card", "signiert": True}
+            s_doc = mock.MagicMock(id="all-old")
+            s_doc.to_dict.return_value = {"name": "all", "aufgehoben": True, "aktiv": False}
+
+            def fake_col(name):
+                c = mock.MagicMock()
+                if name == "meldungen":
+                    c.order_by.return_value.limit.return_value.stream.return_value = [m_doc]
+                elif name == "stopps":
+                    c.limit.return_value.stream.return_value = [s_doc]
+                elif name == "chat":
+                    c.select.return_value.stream.return_value = []
+                    c.stream.return_value = []
+                else:
+                    c.stream.return_value = []
+                return c
+
+            self.mod.db.collection = fake_col
+
+            r_bad = self.client.get("/api/bootstrap?thread=../etc")
+            self.assertEqual(r_bad.status_code, 400)
+
+            r = self.client.get("/api/bootstrap?thread=default")
+            self.assertEqual(r.status_code, 200)
+            data = r.get_json()
+            self.assertEqual(data["system"]["evals_status"]["passed"], 6)
+            self.assertEqual(data["system"]["zeitplan"]["eintraege"], [])
+            self.assertEqual(data["meldungen"][0]["id"], "card-1")
+            self.assertEqual(data["stopps"][0]["id"], "all-old")
+            etag = r.headers.get("ETag")
+            self.assertTrue(etag)
+            self.assertEqual(r.headers.get("Cache-Control"), "no-store")
+
+            r304 = self.client.get("/api/bootstrap?thread=default", headers={"If-None-Match": etag})
+            self.assertEqual(r304.status_code, 304)
+
+            # 3) Split static assets served with revalidation Cache-Control
+            for route in ("/board.css", "/board-core.js", "/board-chat.js"):
+                ra = self.client.get(route)
+                self.assertEqual(ra.status_code, 200, route)
+                self.assertIn("max-age=0", ra.headers.get("Cache-Control", ""), route)
+                self.assertIn("must-revalidate", ra.headers.get("Cache-Control", ""), route)
+        finally:
+            if orig_get_all is None:
+                try:
+                    delattr(self.mod.db, "get_all")
+                except Exception:
+                    pass
+            else:
+                self.mod.db.get_all = orig_get_all
+            self.mod.db.document = orig_doc
+            self.mod.db.collection = orig_col
+
 
 class TestFrontendHardeningInvariants(unittest.TestCase):
-    """Static regression checks for board.html & meeting.html security and bug fixes."""
+    """Static regression checks for split board assets & meeting.html security and bug fixes."""
 
     def test_frontend_xss_and_broken_handler_invariants(self):
-        board_html = (REPO / "board" / "static" / "board.html").read_text(encoding="utf-8")
-        meeting_html = (REPO / "board" / "static" / "meeting.html").read_text(encoding="utf-8")
+        board_static = REPO / "board" / "static"
+        board_markup = (board_static / "board.html").read_text(encoding="utf-8")
+        board_html = "\n".join(
+            (board_static / name).read_text(encoding="utf-8")
+            for name in ("board.html", "board.css", "board-core.js", "board-chat.js")
+        )
+        meeting_html = (board_static / "meeting.html").read_text(encoding="utf-8")
+        app_py = (REPO / "board" / "app.py").read_text(encoding="utf-8")
+
+        # Split assets properly wired & served with revalidation
+        for asset in ("/board.css", "/board-core.js", "/board-chat.js"):
+            self.assertIn(asset, board_markup)
+            self.assertIn(f'@app.route("{asset}")', app_py)
+        self.assertIn('@app.route("/api/bootstrap")', app_py)
+        self.assertIn("/api/bootstrap?thread=", board_html)
+        self.assertIn("sys_docs[snap.id] = snap.to_dict()", app_py)
 
         # F1: No inline onclick string interpolation for releaseStop / selectChatCtx / toggleOctoApp
         self.assertNotIn("onclick=\"releaseStop(", board_html)
@@ -368,6 +457,60 @@ class TestFrontendHardeningInvariants(unittest.TestCase):
         # Queue-worker cards must show real click effect instead of "Nur Quittung/Notiz" fallback
         self.assertIn("m.karte && m.karte.click_effect", board_html)
         self.assertIn("m.queue_job_id && !m.no_approve", board_html)
+
+    def test_unwrap_list_flattens_bootstrap_array_and_docs_shapes(self):
+        """Behavioral contract test: unwrapList must flatten [{id, data}] arrays returned by /api/bootstrap."""
+        import json
+        import re
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            nvm_nodes = sorted(pathlib.Path.home().glob(".nvm/versions/node/*/bin/node"), reverse=True)
+            node = str(nvm_nodes[0]) if nvm_nodes else None
+        self.assertIsNotNone(node, "node binary not found")
+
+        core_js = (REPO / "board" / "static" / "board-core.js").read_text(encoding="utf-8")
+        m = re.search(r"^function unwrapList\s*\([^)]*\)\s*\{[\s\S]*?^\}", core_js, re.MULTILINE)
+        self.assertIsNotNone(m, "unwrapList function not found in board-core.js")
+
+        script = (
+            m.group(0)
+            + "\n"
+            + """
+const bootMeld = [
+  { id: "m1", data: { status: "erledigt", thema: "Old done card", signiert: true } },
+  { id: "m2", data: { status: "offen", thema: "Signed card", signiert: true } },
+];
+const bootStopps = [
+  { id: "all-old", data: { name: "all", aufgehoben: true, aktiv: false } },
+  { id: "all-live", data: { name: "all", aktiv: true } },
+];
+const wrapped = { docs: [{ id: "m3", data: { status: "offen", thema: "Legacy wrapped" } }] };
+const alreadyFlat = [{ id: "m4", status: "offen", thema: "Already flat" }];
+console.log(JSON.stringify({
+  meld: unwrapList(bootMeld),
+  stopps: unwrapList(bootStopps),
+  wrapped: unwrapList(wrapped),
+  flat: unwrapList(alreadyFlat),
+}));
+"""
+        )
+        proc = subprocess.run([node, "-e", script], text=True, capture_output=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+
+        # Bootstrap array of {id, data} MUST be flattened so status/signiert/aufgehoben are top-level
+        self.assertEqual(out["meld"][0]["id"], "m1")
+        self.assertEqual(out["meld"][0]["status"], "erledigt")
+        self.assertTrue(out["meld"][1]["signiert"])
+        self.assertEqual(out["stopps"][0]["name"], "all")
+        self.assertTrue(out["stopps"][0]["aufgehoben"])
+        self.assertFalse(out["stopps"][0]["aktiv"])
+        self.assertTrue(out["stopps"][1]["aktiv"])
+        self.assertEqual(out["wrapped"][0]["thema"], "Legacy wrapped")
+        self.assertEqual(out["flat"][0]["thema"], "Already flat")
 
 
 if __name__ == "__main__":

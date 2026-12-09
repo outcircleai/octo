@@ -77,6 +77,8 @@ class TestOssClean(unittest.TestCase):
             REPO / "board/app.py",
             REPO / "config/octo.example.json",
             *sorted(p for p in (REPO / "board/static").glob("*.html") if p.name != "index.html"),
+            *sorted(p for p in (REPO / "board/static").glob("*.css")),
+            *sorted(p for p in (REPO / "board/static").glob("*.js") if p.name != "mermaid.min.js"),
             *sorted(p for p in (REPO / "core").glob("octo-*") if p.name != "octo-guard"),
         ]
         hits = []

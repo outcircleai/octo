@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-BOARD_HTML = REPO / "board" / "static" / "board.html"
+BOARD_CORE_JS = REPO / "board" / "static" / "board-core.js"
 
 
 def _load_schedule_view():
@@ -144,7 +144,7 @@ class TestIssue32BoardScheduleUi(unittest.TestCase):
     def test_board_tabs_1_2_and_4_render_v3_goal_next_runs(self):
         node = _find_node()
         self.assertIsNotNone(node, "node binary not found")
-        html = BOARD_HTML.read_text(encoding="utf-8")
+        html = BOARD_CORE_JS.read_text(encoding="utf-8")
         fn_render_sched = _extract_js_function(html, "renderSchedule")
         fn_live_areas = _extract_js_function(html, "liveAreas")
         fn_render_reg = _extract_js_function(html, "renderRegister")

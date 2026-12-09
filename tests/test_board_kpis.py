@@ -8,13 +8,13 @@ import subprocess
 import unittest
 from pathlib import Path
 
-BOARD_HTML = Path(__file__).resolve().parent.parent / "board" / "static" / "board.html"
+BOARD_CORE_JS = Path(__file__).resolve().parent.parent / "board" / "static" / "board-core.js"
 
 
 def _extract_js_function(source: str, name: str) -> str:
     m = re.search(rf"^function {re.escape(name)}\s*\([^)]*\)\s*\{{", source, re.MULTILINE)
     if not m:
-        raise AssertionError(f"Function {name} not found in board.html")
+        raise AssertionError(f"Function {name} not found in board-core.js")
     end_m = re.search(r"^\}", source[m.end() :], re.MULTILINE)
     if not end_m:
         raise AssertionError(f"Unclosed top-level function {name}")
@@ -33,7 +33,7 @@ class TestBoardBizKpis(unittest.TestCase):
     def test_compute_biz_kpis_honesty_and_month_rollover(self) -> None:
         node = _find_node()
         self.assertIsNotNone(node, "node binary not found")
-        html = BOARD_HTML.read_text(encoding="utf-8")
+        html = BOARD_CORE_JS.read_text(encoding="utf-8")
         fn = _extract_js_function(html, "computeBizKpis")
 
         t_de = {
