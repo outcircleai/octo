@@ -1838,6 +1838,138 @@ function makeReactDom() {
         self.assertEqual(reopen_body["status"], "offen")
         self.assertIs(reopen_body["applied"], False)
 
+    def test_vm_extension_close_disarms_beforeunload_before_remove(self) -> None:
+        import glob
+        import shutil
+        import subprocess
+        nvm_nodes = sorted(glob.glob(str(pathlib.Path.home() / ".nvm/versions/node/*/bin/node")), reverse=True)
+        node_bin = shutil.which("node") or (nvm_nodes[0] if nvm_nodes else "")
+        if not node_bin or not pathlib.Path(node_bin).is_file():
+            self.skipTest("node not installed")
+        vm_bg = REPO / "modules/chrome-bridge/vm-extension/background.js"
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const code = fs.readFileSync(process.argv[1], "utf8")
+  .replace(/pollLoop\(\);\s*$/, "globalThis.__handleCmd = handleCmd; globalThis.__setCfg = (c) => { CFG = c; };");
+
+(async () => {
+  // Case A: Page.close resolves immediately, beforeunload fires 25ms later, tab closes ONLY when accepted
+  {
+    let openTabs = new Map([[7, { id: 7, url: "https://example.test/upload" }]]);
+    const removedListeners = new Set();
+    const dbgListeners = new Set();
+    let attached = false;
+    let dialogAccepted = false;
+    let detachedBeforeDialog = false;
+
+    const sandbox = {
+      Set, Map, Array, Object, String, Number, Boolean, JSON, Math, Date, RegExp, Error, Promise, URL,
+      setTimeout, clearTimeout,
+      fetch: async () => ({ ok: false }),
+      chrome: {
+        alarms: { create() {}, onAlarm: { addListener() {} } },
+        runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} }, getURL: (p) => p },
+        tabs: {
+          get: async (id) => {
+            if (!openTabs.has(id)) throw new Error("No tab with id: " + id);
+            return openTabs.get(id);
+          },
+          remove: async (id) => { openTabs.delete(id); },
+          onRemoved: {
+            addListener: (fn) => removedListeners.add(fn),
+            removeListener: (fn) => removedListeners.delete(fn),
+          },
+        },
+        debugger: {
+          attach: async () => { attached = true; },
+          detach: async () => { attached = false; },
+          onEvent: {
+            addListener: (fn) => dbgListeners.add(fn),
+            removeListener: (fn) => dbgListeners.delete(fn),
+          },
+          sendCommand: async (dbg, method, params) => {
+            if (method === "Page.enable") return {};
+            if (method === "Page.close") {
+              setTimeout(() => {
+                if (!attached || dbgListeners.size === 0) {
+                  detachedBeforeDialog = true;
+                  return;
+                }
+                for (const fn of [...dbgListeners]) fn({ tabId: dbg.tabId }, "Page.javascriptDialogOpening", { type: "beforeunload" });
+              }, 25);
+              return {}; // Resolves immediately like real Chromium CDP!
+            }
+            if (method === "Page.handleJavaScriptDialog") {
+              assert.strictEqual(params.accept, true);
+              dialogAccepted = true;
+              openTabs.delete(dbg.tabId);
+              for (const fn of [...removedListeners]) fn(dbg.tabId);
+              return {};
+            }
+            return {};
+          },
+        },
+      },
+    };
+    vm.runInNewContext(code, sandbox);
+    sandbox.__setCfg({ bridgeUrl: "http://127.0.0.1:8792", token: "t", allowlist: ["example.test"] });
+    const res = await sandbox.__handleCmd({ type: "close", tab_id: 7 });
+    assert.strictEqual(detachedBeforeDialog, false, "Debugger detached before beforeunload fired");
+    assert.strictEqual(dialogAccepted, true, "beforeunload dialog was not accepted");
+    assert.strictEqual(res.ok, true, "close should succeed: " + JSON.stringify(res));
+    assert.strictEqual(res.closed, 7);
+    assert.strictEqual(attached, false, "Debugger should detach cleanly in finally");
+    assert.strictEqual(dbgListeners.size, 0);
+  }
+
+  // Case B: Fast close rejects Page.close with "Detached while handling command" after tab is already gone
+  {
+    const openTabs = new Map([[8, { id: 8, url: "https://example.test/clean" }]]);
+    const sandbox = {
+      Set, Map, Array, Object, String, Number, Boolean, JSON, Math, Date, RegExp, Error, Promise, URL,
+      setTimeout, clearTimeout,
+      fetch: async () => ({ ok: false }),
+      chrome: {
+        alarms: { create() {}, onAlarm: { addListener() {} } },
+        runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} }, getURL: (p) => p },
+        tabs: {
+          get: async (id) => {
+            if (!openTabs.has(id)) throw new Error("No tab with id: " + id);
+            return openTabs.get(id);
+          },
+          remove: async (id) => { throw new Error("No tab with id: " + id); },
+          onRemoved: { addListener() {}, removeListener() {} },
+        },
+        debugger: {
+          attach: async () => {},
+          detach: async () => { throw new Error("Not attached"); },
+          onEvent: { addListener() {}, removeListener() {} },
+          sendCommand: async (dbg, method) => {
+            if (method === "Page.close") {
+              openTabs.delete(dbg.tabId);
+              throw new Error("Detached while handling command.");
+            }
+            return {};
+          },
+        },
+      },
+    };
+    vm.runInNewContext(code, sandbox);
+    sandbox.__setCfg({ bridgeUrl: "http://127.0.0.1:8792", token: "t", allowlist: ["example.test"] });
+    const res = await sandbox.__handleCmd({ type: "close", tab_id: 8 });
+    assert.strictEqual(res.ok, true, "Fast close must not false-error: " + JSON.stringify(res));
+    assert.strictEqual(res.closed, 8);
+  }
+  console.log("ALL_CLOSE_BEFOREUNLOAD_TESTS_OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = subprocess.run([node_bin, "-e", harness, str(vm_bg)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(res.returncode, 0, f"VM extension close tests failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+        self.assertIn("ALL_CLOSE_BEFOREUNLOAD_TESTS_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

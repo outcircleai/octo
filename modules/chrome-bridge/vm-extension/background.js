@@ -2,7 +2,7 @@
 // Talks strictly to 127.0.0.1:8792 using the local token baked into vm_config.json (chmod 600).
 // Enforces domain allowlist, blocks password/OTP/card fields, and blocks destructive/unapproved actions.
 
-const EXT_VERSION = "2.0.0";
+const EXT_VERSION = "2.0.1";
 let CFG = { bridgeUrl: "http://127.0.0.1:8792", token: "", allowlist: [] };
 let polling = false;
 let cmdInFlight = false;
@@ -739,24 +739,112 @@ async function handleCmd(cmd) {
     if (!isHostAllowed(tab.url || "") && !MANAGED_TABS.has(tab.id)) {
       return { ok: false, error: `Schließen verweigert: Tab nicht auf Allowlist (${tab.url || ""})` };
     }
-    // Never deadlock pollLoop if the tab triggers a native beforeunload dialog
+    // Use CDP Page.javascriptDialogOpening auto-accept when closing allowlisted tabs so native
+    // beforeunload ("Leave site?") dialogs are dismissed cleanly instead of deadlocking Chrome.
+    // Wait for chrome.tabs.onRemoved BEFORE detaching the debugger so beforeunload is always caught.
+    const dbg = { tabId: tab.id };
+    let attached = false;
+    let onDbgEvent = null;
+    let onTabRemoved = null;
     let closeTimer;
-    const outcome = await Promise.race([
-      chrome.tabs.remove(tab.id).then(
-        () => ({ status: "closed" }),
-        (err) => ({ status: "error", error: String((err && err.message) || err) }),
-      ),
-      new Promise((r) => {
-        closeTimer = setTimeout(() => r({ status: "timeout" }), 3000);
-      }),
-    ]);
-    clearTimeout(closeTimer);
+    let outcome;
+    try {
+      let resolveRemoved;
+      const removedPromise = new Promise((r) => { resolveRemoved = r; });
+      onTabRemoved = (removedId) => {
+        if (removedId === tab.id) resolveRemoved({ status: "closed" });
+      };
+      if (chrome.tabs && chrome.tabs.onRemoved) {
+        chrome.tabs.onRemoved.addListener(onTabRemoved);
+      }
+
+      if (isHostAllowed(tab.url || "")) {
+        try {
+          await chrome.debugger.attach(dbg, "1.3");
+          attached = true;
+          activeDebuggerTabId = tab.id;
+          onDbgEvent = (source, method) => {
+            if (source.tabId === tab.id && method === "Page.javascriptDialogOpening") {
+              chrome.debugger.sendCommand(dbg, "Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
+            }
+          };
+          chrome.debugger.onEvent.addListener(onDbgEvent);
+          await chrome.debugger.sendCommand(dbg, "Page.enable");
+        } catch (_) {
+          if (onDbgEvent) {
+            try { chrome.debugger.onEvent.removeListener(onDbgEvent); } catch (_) {}
+            onDbgEvent = null;
+          }
+          if (attached) {
+            try { await chrome.debugger.detach(dbg); } catch (_) {}
+            attached = false;
+            if (activeDebuggerTabId === tab.id) activeDebuggerTabId = null;
+          }
+        }
+      }
+
+      const verifyGone = async (err) => {
+        try {
+          await chrome.tabs.get(tab.id);
+          return { status: "error", error: String((err && err.message) || err) };
+        } catch (_) {
+          return { status: "closed" };
+        }
+      };
+
+      const closePromise = (async () => {
+        if (attached) {
+          try {
+            await chrome.debugger.sendCommand(dbg, "Page.close");
+          } catch (err) {
+            const gone = await verifyGone(err);
+            if (gone.status === "closed") return gone;
+            try {
+              await chrome.tabs.remove(tab.id);
+              return { status: "closed" };
+            } catch (err2) {
+              return await verifyGone(err2);
+            }
+          }
+          // Page.close initiates closure asynchronously; wait until tab is truly removed (or gone).
+          const alreadyGone = await verifyGone(null);
+          if (alreadyGone.status === "closed") return alreadyGone;
+          return await removedPromise;
+        }
+        try {
+          await chrome.tabs.remove(tab.id);
+          return { status: "closed" };
+        } catch (err) {
+          return await verifyGone(err);
+        }
+      })();
+
+      outcome = await Promise.race([
+        closePromise,
+        removedPromise,
+        new Promise((r) => {
+          closeTimer = setTimeout(() => r({ status: "timeout" }), 4000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(closeTimer);
+      if (onTabRemoved && chrome.tabs && chrome.tabs.onRemoved) {
+        try { chrome.tabs.onRemoved.removeListener(onTabRemoved); } catch (_) {}
+      }
+      if (onDbgEvent) {
+        try { chrome.debugger.onEvent.removeListener(onDbgEvent); } catch (_) {}
+      }
+      if (attached) {
+        try { await chrome.debugger.detach(dbg); } catch (_) {}
+        if (activeDebuggerTabId === tab.id) activeDebuggerTabId = null;
+      }
+    }
     if (outcome.status === "closed") {
       MANAGED_TABS.delete(tab.id);
       return { ok: true, closed: tab.id };
     }
     if (outcome.status === "timeout") {
-      return { ok: false, error: `Tab ${tab.id} konnte nicht innerhalb 3s geschlossen werden (Dialog offen?)` };
+      return { ok: false, error: `Tab ${tab.id} konnte nicht innerhalb 4s geschlossen werden (Dialog offen?)` };
     }
     return { ok: false, error: `Tab ${tab.id} schließen fehlgeschlagen: ${outcome.error}` };
   }
