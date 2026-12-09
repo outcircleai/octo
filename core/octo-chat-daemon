@@ -133,11 +133,11 @@ CARD_NOTE_SANDBOX_HINT = (
     "`~/.config/octo/*` (`vm-chrome-allowlist.json`, `rules.md`, `profil.md`, `config.json`, `secrets/*`), "
     "`~/.ssh/*`, `/etc/*` oder andere Pfade außerhalb des Workspaces! Ein solcher Aufruf bricht den gesamten Turn sofort ab (`auto-denied`).\n"
     "- Erlaubte Read-Only-CLI-Tools:\n"
-    "  - Firestore/Board: `octo-store list <collection>` (z. B. `meldungen`, `queue`, `goals`, `rules`) oder `octo-store get <collection>/<doc_id>` (IMMER mit Collection-/Pfad-Argument!).\n"
+    "  - Firestore/Board: `octo-store list <collection>` (z. B. `meldungen`, `queue`, `goals`, `rules`, `memory`) oder `octo-store get <collection>/<doc_id>` (IMMER mit Collection-/Pfad-Argument!).\n"
     "  - E-Mail: `octo-mail read <id>`, `octo-mail thread <thread_id>`, `octo-mail list -q \"<query>\"`, `octo-mail search \"<query>\"`, `octo-mail labels`.\n"
     "  - Kalender: `octo-calendar list ...` (nur lesend).\n"
     "  - VM-Chrome (nur lesend): `octo-chrome-ctl status`, `octo-chrome-ctl tabs`, `octo-chrome-ctl snapshot`.\n"
-    "- Keine Dateien schreiben/ändern, keine `<DRAFT>`, `<CARD>`, `<LEARN>`, `<MEETING>` oder `<TASK>`-Tags ausgeben — "
+    "- Keine Dateien schreiben/ändern, keine `<DRAFT>`, `<CARD>`, `<LEARN>`, `<MEMORY>`, `<MEETING>` oder `<TASK>`-Tags ausgeben — "
     "liefere direkt eine konkrete, vollständige Analyse + klare Handlungsempfehlung im Chat.\n"
 )
 
@@ -544,6 +544,7 @@ IN_FLIGHT: set[str] = set()
 ACTIVE_PROCS: dict[str, subprocess.Popen] = {}
 CANCELLED_IDS: set[str] = set()
 THREAD_LOCKS: dict[str, threading.Lock] = {}
+THREAD_MEMORY_HASH: dict[str, str] = {}
 LOCK = threading.Lock()
 _STORAGE_BUCKET = None
 
@@ -1269,6 +1270,36 @@ def load_recent_thread_history(
     return trimmed
 
 
+def _load_octo_kernel():
+    _core_dir = str(pathlib.Path(__file__).resolve().parent)
+    if _core_dir not in sys.path:
+        sys.path.insert(0, _core_dir)
+    import octo_kernel
+    return octo_kernel
+
+
+def load_memory_index(db: Optional[firestore.Client]) -> tuple[str, str, bool]:
+    """Read Firestore memory/* directly (never local disk) and build bounded Tier-0 index + hash.
+
+    Returns (index_text, index_hash, loaded_ok). On transient Firestore error, loaded_ok is False
+    so callers never mistake a read failure for an emptied memory collection.
+    """
+    if db is None:
+        return "", "", False
+    try:
+        octo_kernel = _load_octo_kernel()
+        docs: list[dict] = []
+        for snap in db.collection("memory").stream():
+            d = snap.to_dict() or {}
+            d["id"] = snap.id
+            docs.append(d)
+        idx, digest = octo_kernel.build_memory_index(docs)
+        return idx, digest, True
+    except Exception as e:
+        print(f"[octo-chat-daemon] memory index load warn: {e}", file=sys.stderr, flush=True)
+        return "", "", False
+
+
 def build_prompt(
     frage: str,
     c: dict,
@@ -1278,6 +1309,8 @@ def build_prompt(
     thread_history: Optional[list[dict]] = None,
     *,
     readonly: bool = False,
+    memory_index: str = "",
+    memory_delta: str = "",
 ) -> str:
     card_id = (c.get("card_id") or "").strip()
     card_thema = (c.get("card_thema") or "").strip()
@@ -1311,7 +1344,13 @@ def build_prompt(
 
     if has_session:
         # Continuing an existing persistent session: keep prompt lean & crisp!
-        return f"{ctx_block}{crm_block}{att_block}\nNutzer (im Octo Board-Chat):\n{frage}\n"
+        mem_delta_block = (
+            f"\n--- LANGZEITGEDÄCHTNIS AKTUALISIERT (Details: `octo-store get memory/<topic>`) ---\n"
+            f"{memory_delta}\n--- ENDE ---\n"
+            if memory_delta
+            else ""
+        )
+        return f"{mem_delta_block}{ctx_block}{crm_block}{att_block}\nNutzer (im Octo Board-Chat):\n{frage}\n"
 
     style_hint = ""
     if STYLE_GUIDE_FILE.exists():
@@ -1350,6 +1389,7 @@ def build_prompt(
     )
     goal_wizard_hint = ""
     learning_hint = ""
+    memory_write_hint = ""
     meeting_hint = ""
     vm_chrome_hint = ""
     sandbox_hint = ""
@@ -1370,6 +1410,13 @@ def build_prompt(
             "`<LEARN>{\"job\":\"<job_key oder general>\",\"when\":\"<Auslöser/Situation>\",\"then\":\"<Gewünschte Behandlung>\",\"correction\":true}</LEARN>`.\n"
             "- Der Daemon legt daraus eine 1-Klick-Freigabekarte (`learn_rule`) im Board an — erst nach Owner-Klick wird die Regel aktiv (Prompt-Injection-Schutz).\n"
         )
+        memory_write_hint = (
+            "\nLANGZEITGEDÄCHTNIS (FAKTEN — STRENG GETRENNT VON `<LEARN>`-REGELN):\n"
+            "- `<LEARN>` = Verhaltensregeln („Wenn X, dann Y“). `<MEMORY>` = dauerhafte Fakten, Kontakte, Projektstände oder Pointer (IDs/Pfade/Links).\n"
+            "- Wenn der Nutzer dauerhafte Fakten nennt oder dich bittet, etwas langfristig zu merken/zu löschen, hänge am Ende deiner Antwort an (max. 5 pro Turn):\n"
+            '  `<MEMORY>{"op":"set|delete","topic":"<slug>","key":"<snake_key>","value":"<kurzer Fakt>","summary":"<optional 1-Zeilen-Thema>"}</MEMORY>`\n'
+            "- Niemals direkt über `octo-store` schreiben — der Daemon bündelt alle `<MEMORY>`-Vorschläge in 1 1-Klick-Freigabekarte (`memory_update`).\n"
+        )
         if "meeting" in ENABLED_MODULES:
             meeting_hint = (
                 "\nMEETING-MODUL VORLADEN (opt-in aktiv):\n"
@@ -1382,6 +1429,13 @@ def build_prompt(
         vm_skill = pathlib.Path(__file__).resolve().parents[1] / "modules/chrome-bridge/SKILL.md"
         if vm_tok.is_file() and vm_skill.is_file():
             vm_chrome_hint = "\n" + vm_skill.read_text(encoding="utf-8").strip() + "\n"
+    mem_block = ""
+    if memory_index:
+        mem_block = (
+            "\n--- LANGZEITGEDÄCHTNIS (Tier-0 Index — Details bei Bedarf per `octo-store get memory/<topic>` abrufen) ---\n"
+            f"{memory_index}\n"
+            "--- ENDE LANGZEITGEDÄCHTNIS ---\n"
+        )
     hist_block = ""
     if thread_history:
         h_lines = []
@@ -1397,7 +1451,7 @@ def build_prompt(
                 + "\n--- ENDE VERLAUF ---\n"
             )
     return (
-        f"{persona}{formatting_hint}{sandbox_hint}{goal_wizard_hint}{learning_hint}{meeting_hint}{vm_chrome_hint}{style_hint}{err_hint}{ctx_block}{crm_block}{att_block}{hist_block}\n"
+        f"{persona}{formatting_hint}{sandbox_hint}{goal_wizard_hint}{learning_hint}{memory_write_hint}{meeting_hint}{vm_chrome_hint}{style_hint}{mem_block}{err_hint}{ctx_block}{crm_block}{att_block}{hist_block}\n"
         f"Aktuelle Nachricht im Octo Board-Chat:\n{frage}\n"
     )
 
@@ -1412,21 +1466,107 @@ def _infer_job_key_for_chat(card_id: str, explicit_job: str = "") -> str:
     return "general"
 
 
-def _parse_existing_learned_rules() -> list[dict]:
-    if LEARNED_RULES_JSON.exists():
-        try:
-            data = json.loads(LEARNED_RULES_JSON.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return [r for r in data if isinstance(r, dict) and r.get("when") and r.get("then")]
-        except Exception:
-            pass
-    out: list[dict] = []
-    if LEARNED_RULES_FILE.exists():
-        for ln in LEARNED_RULES_FILE.read_text(encoding="utf-8").splitlines():
-            m = re.match(r"^- \*\*(?:\[([a-z0-9-]+)\]\s*)?WENN:\*\*\s*(.+?)\s*→\s*\*\*DANN:\*\*\s*(.+)$", ln.strip())
-            if m:
-                out.append({"job": (m.group(1) or "general").strip(), "when": m.group(2).strip(), "then": m.group(3).strip()})
-    return out
+def propose_memory_update_card(
+    db: firestore.Client,
+    ops: list[dict[str, str]],
+    chat_id: str,
+    frage: str,
+) -> str:
+    """Bundle validated <MEMORY> ops into 1 1-click Board approval card (never writes memory/* directly)."""
+    if not ops:
+        return ""
+    import hashlib
+    octo_kernel = _load_octo_kernel()
+
+    topic_cache: dict[str, dict] = {}
+    enriched_ops: list[dict] = []
+    for item in ops:
+        topic = item["topic"]
+        key = item["key"]
+        op = item["op"]
+        if topic not in topic_cache:
+            try:
+                snap = db.collection("memory").document(topic).get()
+                topic_cache[topic] = (snap.to_dict() or {}) if getattr(snap, "exists", False) else {}
+            except Exception as e:
+                print(f"[octo-chat-daemon] memory read warn ({topic}): {e}", file=sys.stderr, flush=True)
+                topic_cache[topic] = {}
+        doc = topic_cache[topic]
+        field = octo_kernel.memory_field_name(key)
+        raw_entry = doc.get(field) if isinstance(doc, dict) else None
+        is_active = isinstance(raw_entry, dict) and not raw_entry.get("deleted") and bool(str(raw_entry.get("value") or "").strip())
+        old_val = octo_kernel.sanitize_memory_text(raw_entry.get("value")) if is_active else ""
+        base_hash = octo_kernel.memory_entry_hash(raw_entry if isinstance(raw_entry, dict) else None)
+        if op == "set" and is_active and old_val == item["value"]:
+            if not item.get("summary") or item["summary"] == str(doc.get("summary") or "").strip():
+                continue
+        if op == "delete" and not is_active:
+            continue
+        enriched_ops.append({
+            "op": op,
+            "topic": topic,
+            "key": key,
+            "value": item["value"],
+            "summary": item.get("summary") or "",
+            "old_value": old_val,
+            "base_hash": base_hash,
+        })
+
+    if not enriched_ops:
+        return ""
+
+    before_txt, after_txt = octo_kernel.format_memory_diff(enriched_ops)
+    ts = now_iso()
+    sig_src = json.dumps(enriched_ops, sort_keys=True, ensure_ascii=False)
+    short_sig = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:8]
+    cid = f"mem-{int(time.time() * 1000)}-{short_sig}"
+    topics_lbl = ", ".join(sorted({o["topic"] for o in enriched_ops}))
+    n_ops = len(enriched_ops)
+    thema = f"Gedächtnis aktualisieren ({topics_lbl}): {n_ops} {'Eintrag' if n_ops == 1 else 'Einträge'}"
+    summary_lines = [
+        f"- `{o['topic']}.{o['key']}`: "
+        + (f"~~{o['old_value']}~~ → **(gelöscht)**" if o["op"] == "delete" else (f"{o['old_value']} → **{o['value']}**" if o["old_value"] else f"**{o['value']}**"))
+        for o in enriched_ops
+    ]
+    card = {
+        "id": cid,
+        "arm": "Gedächtnis",
+        "thema": thema[:110],
+        "status": "offen",
+        "braucht": "klick",
+        "erstellt": ts,
+        "quelle": "chat-memory-proposal",
+        "source_chat_id": chat_id,
+        "karte": {
+            "typ": "memory",
+            "vorschlag": f"{n_ops} {'Fakt' if n_ops == 1 else 'Fakten'} ins Langzeitgedächtnis übernehmen?",
+            "text": "\n".join(summary_lines) + f"\n\nAuslöser im Chat: {(frage or '')[:220]}",
+            "proof": {"type": "diff", "before": before_txt, "after": after_txt},
+            "knoepfe": ["ja", "verwerfen"],
+            "button_labels": {"ja": "✓ Merken", "verwerfen": "✗ Verwerfen"},
+            "click_effect": "✓ Merken speichert in Firestore memory/* · ✗ Verwerfen ändert nichts",
+            "button_actions": {
+                "ja": {
+                    "type": "memory_update",
+                    "label": "Merken",
+                    "chat_id": chat_id,
+                    "ops": enriched_ops,
+                },
+                "verwerfen": {
+                    "type": "dismiss",
+                    "label": "Verwerfen",
+                },
+            },
+            "warum": "Langzeitgedächtnis-Änderungen aus dem Chat erfordern explizite 1-Klick-Freigabe (Prompt-Injection-Schutz).",
+            "haengt_daran": "Ohne Klick bleibt Firestore `memory/*` unverändert.",
+        },
+    }
+    try:
+        db.collection("meldungen").document(cid).set(card)
+    except Exception as e:
+        print(f"[octo-chat-daemon] memory_update card write warn: {e}", file=sys.stderr, flush=True)
+        return ""
+    return f"🧠 **Gedächtnis-Vorschlag als 1-Klick-Karte angelegt (`{cid}`, `{topics_lbl}`, {n_ops} {'Eintrag' if n_ops == 1 else 'Einträge'})** — erst nach deinem Klick auf **✓ Merken** aktiv."
 
 
 def _append_golden_record(rec: dict) -> None:
@@ -1626,10 +1766,19 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
             att_paths = download_attachments(c.get("attachments") or [])
             silent_errors = load_recent_silent_errors(db, limit=5) if not session_id else []
             thread_history = load_recent_thread_history(db, thread_id, exclude_doc_id=doc_id, limit=6) if not session_id else []
+            mem_index, mem_hash, mem_ok = load_memory_index(db)
+            mem_delta = ""
+            if session_id and mem_ok:
+                with LOCK:
+                    prev_mem_hash = THREAD_MEMORY_HASH.get(thread_id)
+                if prev_mem_hash != mem_hash:
+                    mem_delta = mem_index or ("(Langzeitgedächtnis ist jetzt leer)" if prev_mem_hash else "")
             prompt = build_prompt(
                 frage, c, has_session=bool(session_id), att_paths=att_paths,
                 silent_errors=silent_errors, thread_history=thread_history,
                 readonly=is_card_note,
+                memory_index="" if session_id else mem_index,
+                memory_delta=mem_delta,
             )
 
             ts_start = now_iso()
@@ -1696,6 +1845,7 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 prompt_fresh = build_prompt(
                     frage, c, has_session=False, att_paths=att_paths,
                     silent_errors=silent_errors, thread_history=thread_history,
+                    memory_index=mem_index,
                 )
                 res = ADAPTER.run_turn(doc_id, prompt_fresh, None, model, effort, on_progress, readonly=is_card_note)
                 if res.get("session_id") and not is_card_note:
@@ -1787,9 +1937,18 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                         "owner_message": frage[:500],
                     })
 
+            octo_kernel = _load_octo_kernel()
+            memory_note = ""
+            if not is_card_note:
+                mem_ops = octo_kernel.extract_memory_ops(raw_ans)
+                if mem_ops:
+                    memory_note = propose_memory_update_card(db, mem_ops, doc_id, frage)
+            raw_ans = octo_kernel.strip_xml_tag(raw_ans, "MEMORY")
+
             raw_ans = rewrite_local_images(raw_ans)
-            if learned_notes:
-                raw_ans = (raw_ans + "\n\n" + "\n".join(learned_notes)).strip()
+            extra_notes = list(learned_notes) + ([memory_note] if memory_note else [])
+            if extra_notes:
+                raw_ans = (raw_ans + "\n\n" + "\n".join(extra_notes)).strip()
             ans = raw_ans[:24000] or f"Konnte gerade keine Antwort erzeugen ({res.get('error') or 'Timeout'}) — bitte kurz wiederholen."
             trace_final = res.get("trace") or []
             u_final = res.get("usage") or {}
@@ -1818,11 +1977,16 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 err_s = str(res.get("error") or "").strip()
                 _notify_card_note_done(doc_id, frage, failed=bool(err_s or not raw_ans))
                 _finalize_card_note_outcome(db, doc_id, c, raw_ans, err_s)
+            if not is_card_note and thread_id and mem_ok and raw_ans:
+                with LOCK:
+                    THREAD_MEMORY_HASH[thread_id] = mem_hash
             u = res.get("usage") or {}
             max_sess_tok = int(CORE_CFG.get("max_session_tokens") or 1_500_000)
             if max_sess_tok > 0 and int(u.get("total_tokens") or 0) >= max_sess_tok and thread_id:
                 try:
                     db.document("system/chat_sessions").update({thread_id: firestore.DELETE_FIELD, "updated_at": now_iso()})
+                    with LOCK:
+                        THREAD_MEMORY_HASH.pop(thread_id, None)
                     print(f"[octo-chat-daemon] auto-reset bloated session for thread '{thread_id}' ({u.get('total_tokens')} >= {max_sess_tok} tok)", flush=True)
                 except Exception:
                     pass

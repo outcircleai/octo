@@ -111,13 +111,27 @@ def _ensure_venv() -> pathlib.Path:
 
 def _ensure_agy_settings(ws_dir: pathlib.Path) -> None:
     ws_dir.mkdir(parents=True, exist_ok=True)
+    store_write_denies = [
+        "command(octo-store set)",
+        "command(octo-store update)",
+        "command(octo-store delete)",
+        "command(octo-store notify)",
+        "command(octo-store push-bild)",
+        "command(tafel set)",
+        "command(tafel update)",
+        "command(tafel delete)",
+    ]
     q_set = ws_dir / "queue-agy-settings.json"
     if not q_set.exists():
         q_set.write_text(json.dumps({
             "allowNonWorkspaceAccess": True,
             "permissions": {
-                "allow": ["command(*)"],
-                "deny": ["command(rm)", "command(rmdir)", "command(sudo)", "command(ssh)", "command(dd)", "command(mkfs)", "command(git push)"],
+                "allow": ["read_file", "read_file(*)", "command(*)"],
+                "deny": [
+                    "command(rm)", "command(rmdir)", "command(sudo)", "command(ssh)",
+                    "command(dd)", "command(mkfs)", "command(git push)",
+                    *store_write_denies,
+                ],
             },
         }, indent=2) + "\n", encoding="utf-8")
     d_set = ws_dir / "deep-agy-settings.json"
@@ -126,7 +140,11 @@ def _ensure_agy_settings(ws_dir: pathlib.Path) -> None:
             "allowNonWorkspaceAccess": True,
             "permissions": {
                 "allow": ["command(*)"],
-                "deny": ["command(rm)", "command(rmdir)", "command(sudo)", "command(ssh)", "command(dd)", "command(mkfs)"],
+                "deny": [
+                    "command(rm)", "command(rmdir)", "command(sudo)", "command(ssh)",
+                    "command(dd)", "command(mkfs)",
+                    *store_write_denies,
+                ],
             },
         }, indent=2) + "\n", encoding="utf-8")
 

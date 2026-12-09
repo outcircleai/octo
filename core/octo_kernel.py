@@ -1856,4 +1856,222 @@ def build_needs_owner_card(
     return cid, card, default_text
 
 
+# ---------------------------------------------------------------------------
+# Runner-Agnostic Long-Term Semantic Memory Primitives (Firestore memory/*)
+# ---------------------------------------------------------------------------
+
+MEMORY_TOPIC_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+MEMORY_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,63}$")
+MEMORY_RESERVED_TOPICS = frozenset({"index", "readme"})
+MEMORY_ENTRY_PREFIX = "e_"
+MAX_MEMORY_TOPICS = 40
+MAX_MEMORY_ENTRIES_PER_TOPIC = 50
+MAX_MEMORY_VALUE_LEN = 500
+MAX_MEMORY_SUMMARY_LEN = 120
+MAX_MEMORY_OPS_PER_TURN = 5
+MAX_MEMORY_INDEX_LINES = 80
+MAX_MEMORY_INDEX_BYTES = 2048
+
+
+def _xml_tag_outside_code_re(tag: str) -> re.Pattern[str]:
+    """Single-pass left-to-right tokenizer: code spans win when starting first; otherwise <TAG>...</TAG> matches atomically (preserving inner backticks)."""
+    return re.compile(rf"```.*?```|`[^`\n]+`|(<{re.escape(tag)}>(.*?)</{re.escape(tag)}>)", re.S)
+
+
+def is_valid_memory_topic(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    t = raw.strip()
+    return bool(t and t not in MEMORY_RESERVED_TOPICS and MEMORY_TOPIC_RE.fullmatch(t))
+
+
+def is_valid_memory_key(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    k = raw.strip()
+    return bool(k and MEMORY_KEY_RE.fullmatch(k))
+
+
+def memory_field_name(key: str) -> str:
+    if not is_valid_memory_key(key):
+        raise ValueError(f"invalid memory key: {key!r}")
+    return f"{MEMORY_ENTRY_PREFIX}{key.strip()}"
+
+
+def sanitize_memory_text(raw: Any, *, max_len: int = MAX_MEMORY_VALUE_LEN) -> str:
+    """Normalize memory text to a bounded single-line string free of control chars."""
+    s = str(raw or "").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
+    s = " ".join(s.split()).strip()
+    return truncate_at_word(s, max_len=max_len) if s else ""
+
+
+def memory_active_entries(doc: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Return active (non-tombstoned) {key: entry_dict} from a Firestore memory/<topic> doc."""
+    if not isinstance(doc, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for field, val in doc.items():
+        if not isinstance(field, str) or not field.startswith(MEMORY_ENTRY_PREFIX):
+            continue
+        key = field[len(MEMORY_ENTRY_PREFIX):]
+        if not is_valid_memory_key(key) or not isinstance(val, dict):
+            continue
+        if val.get("deleted"):
+            continue
+        txt = sanitize_memory_text(val.get("value"), max_len=MAX_MEMORY_VALUE_LEN)
+        if not txt:
+            continue
+        out[key] = {
+            "value": txt,
+            "updated": str(val.get("updated") or "")[:32],
+            "chat_id": str(val.get("chat_id") or "")[:64],
+            "card_id": str(val.get("card_id") or "")[:80],
+        }
+    return dict(sorted(out.items()))
+
+
+def memory_entry_hash(entry: dict[str, Any] | None) -> str:
+    """Deterministic content hash for stale-base protection (absent/deleted vs active value)."""
+    if not isinstance(entry, dict) or entry.get("deleted"):
+        payload = "absent"
+    else:
+        val = sanitize_memory_text(entry.get("value"), max_len=MAX_MEMORY_VALUE_LEN)
+        payload = f"active|{val}" if val else "absent"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def strip_xml_tag(text: str, tag: str) -> str:
+    """Remove all <TAG>...</TAG> blocks outside Markdown fenced/inline code spans (preserving inner backticks inside removed tags and code examples)."""
+    if not text:
+        return ""
+    pat = _xml_tag_outside_code_re(tag)
+    return pat.sub(lambda m: "" if m.group(1) is not None else m.group(0), text).strip()
+
+
+def extract_memory_ops(
+    raw_text: str,
+    *,
+    max_ops: int = MAX_MEMORY_OPS_PER_TURN,
+) -> list[dict[str, str]]:
+    """Parse validated <MEMORY>{...}</MEMORY> tags outside Markdown code blocks.
+
+    Supports only `op` in ("set", "delete"). Deduplicates by (topic, key) (last wins)
+    and enforces a hard cap per turn.
+    """
+    if not raw_text:
+        return []
+    pat = _xml_tag_outside_code_re("MEMORY")
+    dedup: dict[tuple[str, str], dict[str, str]] = {}
+    order: list[tuple[str, str]] = []
+    for m in pat.finditer(raw_text):
+        inner = m.group(2)
+        if inner is None:
+            continue
+        try:
+            obj = json.loads(inner.strip())
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        op = str(obj.get("op") or "").strip().lower()
+        topic = str(obj.get("topic") or "").strip().lower()
+        key = str(obj.get("key") or "").strip().lower()
+        if op not in ("set", "delete"):
+            continue
+        if not is_valid_memory_topic(topic) or not is_valid_memory_key(key):
+            continue
+        summary = sanitize_memory_text(obj.get("summary"), max_len=MAX_MEMORY_SUMMARY_LEN)
+        if op == "set":
+            val = sanitize_memory_text(obj.get("value"), max_len=MAX_MEMORY_VALUE_LEN)
+            if not val:
+                continue
+        else:
+            val = ""
+        pair = (topic, key)
+        if pair not in dedup:
+            if len(order) >= max(1, int(max_ops)):
+                continue
+            order.append(pair)
+        dedup[pair] = {
+            "op": op,
+            "topic": topic,
+            "key": key,
+            "value": val,
+            "summary": summary,
+        }
+    return [dedup[pair] for pair in order]
+
+
+def build_memory_index(
+    topic_docs: Iterable[dict[str, Any]],
+    *,
+    max_lines: int = MAX_MEMORY_INDEX_LINES,
+    max_bytes: int = MAX_MEMORY_INDEX_BYTES,
+) -> tuple[str, str]:
+    """Deterministically render a bounded Tier-0 index + hash from Firestore memory/* docs."""
+    rows: list[tuple[str, str]] = []
+    for doc in topic_docs:
+        if not isinstance(doc, dict):
+            continue
+        topic = str(doc.get("id") or doc.get("topic") or "").strip().lower()
+        if not is_valid_memory_topic(topic):
+            continue
+        active = memory_active_entries(doc)
+        if not active:
+            continue
+        summary = sanitize_memory_text(doc.get("summary"), max_len=MAX_MEMORY_SUMMARY_LEN)
+        keys = list(active.keys())
+        key_preview = ", ".join(keys[:6]) + (f", +{len(keys) - 6}" if len(keys) > 6 else "")
+        if summary:
+            line = f"- {topic} ({len(active)}): {summary} [{key_preview}]"
+        else:
+            line = f"- {topic} ({len(active)}): {key_preview}"
+        rows.append((topic, truncate_at_word(line, max_len=160)))
+    if not rows:
+        return "", ""
+    rows.sort(key=lambda r: r[0])
+
+    line_cap = max(2, int(max_lines))
+    byte_cap = max(128, int(max_bytes))
+    lines: list[str] = []
+    used_bytes = 0
+    for idx, (_, line) in enumerate(rows):
+        remaining = len(rows) - idx
+        overflow_note = f"... (+{remaining} weitere Topics; `octo-store list memory`)"
+        overflow_bytes = len(overflow_note.encode("utf-8")) + 1
+        line_bytes = len(line.encode("utf-8")) + (1 if lines else 0)
+        needs_reserve = remaining > 1
+        reserve_lines = 1 if needs_reserve else 0
+        reserve_bytes = overflow_bytes if needs_reserve else 0
+        if len(lines) + 1 + reserve_lines > line_cap or used_bytes + line_bytes + reserve_bytes > byte_cap:
+            lines.append(overflow_note)
+            break
+        lines.append(line)
+        used_bytes += line_bytes
+
+    text = "\n".join(lines).strip()
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else ""
+    return text, digest
+
+
+def format_memory_diff(ops: Iterable[dict[str, Any]]) -> tuple[str, str]:
+    """Render before/after diff strings for Board UI `karte.proof = {type:'diff', before, after}`."""
+    before_lines: list[str] = []
+    after_lines: list[str] = []
+    for item in ops:
+        topic = str(item.get("topic") or "")
+        key = str(item.get("key") or "")
+        op = str(item.get("op") or "set")
+        old_val = str(item.get("old_value") or "").strip()
+        new_val = str(item.get("value") or "").strip()
+        before_lines.append(f"{topic}.{key} = {old_val if old_val else '(nicht vorhanden)'}")
+        if op == "delete":
+            after_lines.append(f"{topic}.{key} = (gelöscht)")
+        else:
+            after_lines.append(f"{topic}.{key} = {new_val}")
+    return "\n".join(before_lines), "\n".join(after_lines)
+
+
+
 

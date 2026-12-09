@@ -460,6 +460,133 @@ def _is_valid_no_dismiss_choice(m: dict, choice: str) -> bool:
     return c in allowed
 
 
+def apply_memory_update(m: dict, spec: dict) -> str:
+    """Apply an owner-approved `memory_update` card atomically per topic to Firestore `memory/<topic>`.
+
+    Enforces fail-closed NOT-AUS (`all` + `memory`), strict schema validation, stale-base protection,
+    topic/entry caps (`index_full` / `topic_full`), and per-card retry idempotency.
+    """
+    cid = str(m.get("id") or "").strip()
+    stops = active_stopps(force_refresh=True)
+    if octo_kernel.is_stopped(stops, "all") or octo_kernel.is_stopped(stops, "memory"):
+        log_feedback(f"CARD MEMORY BLOCKED NOT-AUS [{cid}]")
+        return "blocked_not_aus"
+
+    raw_ops = spec.get("ops")
+    if not isinstance(raw_ops, list) or not raw_ops or len(raw_ops) > octo_kernel.MAX_MEMORY_OPS_PER_TURN:
+        log_feedback(f"CARD MEMORY ABORT [{cid}] -> invalid_spec")
+        return "memory_aborted:invalid_spec"
+
+    validated_ops: list[dict] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for item in raw_ops:
+        if not isinstance(item, dict):
+            return "memory_aborted:invalid_spec"
+        op = str(item.get("op") or "").strip().lower()
+        topic = str(item.get("topic") or "").strip().lower()
+        key = str(item.get("key") or "").strip().lower()
+        base_hash = str(item.get("base_hash") or "").strip()
+        summary = octo_kernel.sanitize_memory_text(item.get("summary"), max_len=octo_kernel.MAX_MEMORY_SUMMARY_LEN)
+        if op not in ("set", "delete") or not octo_kernel.is_valid_memory_topic(topic) or not octo_kernel.is_valid_memory_key(key) or not base_hash:
+            return "memory_aborted:invalid_spec"
+        val = octo_kernel.sanitize_memory_text(item.get("value"), max_len=octo_kernel.MAX_MEMORY_VALUE_LEN) if op == "set" else ""
+        if op == "set" and not val:
+            return "memory_aborted:invalid_spec"
+        pair = (topic, key)
+        if pair in seen_pairs:
+            return "memory_aborted:invalid_spec"
+        seen_pairs.add(pair)
+        validated_ops.append({
+            "op": op,
+            "topic": topic,
+            "key": key,
+            "value": val,
+            "summary": summary,
+            "base_hash": base_hash,
+        })
+
+    # Pre-flight phase: read all referenced topic docs & validate stale_base + caps BEFORE any write.
+    topic_docs: dict[str, dict] = {}
+    topics_ordered = sorted({o["topic"] for o in validated_ops})
+    for topic in topics_ordered:
+        rc_g, out_g, err_g = tafel("get", f"memory/{topic}")
+        if rc_g == 0 and out_g.strip():
+            topic_docs[topic] = json.loads(out_g)
+        elif _is_not_found(out_g, err_g):
+            topic_docs[topic] = {}
+        else:
+            raise RuntimeError(f"tafel get memory/{topic} failed (rc={rc_g}): {err_g[:120]}")
+
+    new_active_topics: set[str] = set()
+    by_topic_pending: dict[str, list[dict]] = {}
+    already_applied = 0
+    for topic in topics_ordered:
+        doc = topic_docs[topic]
+        active_keys = set(octo_kernel.memory_active_entries(doc).keys())
+        was_empty_topic = not active_keys
+        for o in [x for x in validated_ops if x["topic"] == topic]:
+            field = octo_kernel.memory_field_name(o["key"])
+            cur_entry = doc.get(field) if isinstance(doc.get(field), dict) else None
+            cur_hash = octo_kernel.memory_entry_hash(cur_entry)
+            target_stub = {"deleted": True} if o["op"] == "delete" else {"deleted": False, "value": o["value"]}
+            target_hash = octo_kernel.memory_entry_hash(target_stub)
+            if cid and isinstance(cur_entry, dict) and str(cur_entry.get("card_id") or "") == cid and cur_hash == target_hash:
+                already_applied += 1
+                continue
+            if cur_hash != o["base_hash"]:
+                log_feedback(f"CARD MEMORY ABORT [{cid}] -> stale_base({topic}.{o['key']})")
+                return f"memory_aborted:stale_base({topic}.{o['key']})"
+            if o["op"] == "set":
+                active_keys.add(o["key"])
+            else:
+                active_keys.discard(o["key"])
+            by_topic_pending.setdefault(topic, []).append(o)
+        if len(active_keys) > octo_kernel.MAX_MEMORY_ENTRIES_PER_TOPIC:
+            log_feedback(f"CARD MEMORY ABORT [{cid}] -> topic_full({topic})")
+            return f"memory_aborted:topic_full({topic})"
+        if was_empty_topic and active_keys:
+            new_active_topics.add(topic)
+
+    if new_active_topics:
+        all_mem = list_col("memory", fail_none=True)
+        if all_mem is None:
+            raise RuntimeError("tafel list memory failed during index_full check")
+        existing_active = sum(1 for d in all_mem if octo_kernel.memory_active_entries(d))
+        if existing_active + len(new_active_topics) > octo_kernel.MAX_MEMORY_TOPICS:
+            log_feedback(f"CARD MEMORY ABORT [{cid}] -> index_full")
+            return "memory_aborted:index_full"
+
+    if not by_topic_pending:
+        log_feedback(f"CARD MEMORY [{cid}] -> memory_already_applied({already_applied})")
+        return f"memory_already_applied({already_applied})"
+
+    ts = now_iso()
+    today = ts[:10]
+    chat_id = str(spec.get("chat_id") or m.get("source_chat_id") or "").strip()[:64]
+    written = 0
+    for topic, pending in by_topic_pending.items():
+        patch: dict[str, object] = {"topic": topic, "updated_at": ts}
+        for o in pending:
+            field = octo_kernel.memory_field_name(o["key"])
+            patch[field] = {
+                "value": "" if o["op"] == "delete" else o["value"],
+                "deleted": o["op"] == "delete",
+                "updated": today,
+                "chat_id": chat_id,
+                "card_id": cid,
+            }
+            if o.get("summary"):
+                patch["summary"] = o["summary"]
+            written += 1
+        rc_u, _, err_u = tafel("update", f"memory/{topic}", json.dumps(patch, ensure_ascii=False))
+        if rc_u != 0:
+            raise RuntimeError(f"tafel update memory/{topic} failed (rc={rc_u}): {err_u[:120]}")
+
+    LEDGER.append_event("memory_updated", {"card_id": cid, "written": written, "topics": sorted(by_topic_pending.keys())})
+    log_feedback(f"CARD MEMORY [{cid}] -> memory_saved({written})")
+    return f"memory_saved({written})"
+
+
 def execute_button_action(m: dict, choice: str) -> str | None:
     """Generic executable click-action dispatcher for ALL cards (`button_actions[choice]`).
 
@@ -641,6 +768,9 @@ def execute_button_action(m: dict, choice: str) -> str | None:
         rl = _apply_learn_rule_flag(m, spec_forced, choice)
         log_feedback(f"CARD RULE [{cid}] -> {rl or 'rule_empty'}")
         return rl or "rule_empty"
+
+    if atype == "memory_update":
+        return apply_memory_update(m, spec)
 
     if atype == "pause_goal":
         target_scope = str(spec.get("scope") or m.get("stuck_goal") or arm).strip()
@@ -1100,7 +1230,7 @@ def process_other_card(m: dict) -> str:
     card_thread_id = str(m.get("thread_id") or (m.get("karte") or {}).get("thread_id") or "").strip()
     card_job_key = str(m.get("job_key") or (m.get("karte") or {}).get("job_key") or "").strip()
 
-    if notiz and not notiz.startswith("REGEL:") and ergebnis.lower() != "auto_resolved":
+    if notiz and not notiz.startswith("REGEL:") and ergebnis.lower() != "auto_resolved" and m.get("quelle") != "chat-memory-proposal":
         qref = enqueue_bus_task(
             arm, f"Board-Kommentar zu '{thema}' ({ergebnis}): {notiz}",
             card_id=cid, card_thema=thema,
@@ -1118,7 +1248,7 @@ def process_other_card(m: dict) -> str:
         log_feedback(f"CHAT TASK APPROVED [{cid}] -> {qref}")
         actions.append(qref)
 
-    if m.get("quelle") not in ("dead-mans-switch", "queue-worker", "brain-oversight") and not cid.startswith("qcard-timeout-"):
+    if m.get("quelle") not in ("dead-mans-switch", "queue-worker", "brain-oversight", "chat-memory-proposal") and not cid.startswith("qcard-timeout-"):
         job_key = autonomy_key_for_card(m)
         k_obj = m.get("karte") or {}
         is_approve = ergebnis.lower() not in REJECT_CHOICES
@@ -1391,8 +1521,9 @@ def run_card_actions_once() -> dict:
                 continue
         try:
             res = process_mail_card(m) if cid.startswith("mail-train-") else process_other_card(m)
-            if "blocked_no_dismiss" in str(res):
-                u_rc, _, u_err = tafel("update", f"meldungen/{cid}", json.dumps({"status": "offen", "ergebnis": "", "applied": False, "applied_result": "blocked_no_dismiss"}, ensure_ascii=False))
+            if "blocked_no_dismiss" in str(res) or "blocked_not_aus" in str(res):
+                blk = "blocked_not_aus" if "blocked_not_aus" in str(res) else "blocked_no_dismiss"
+                u_rc, _, u_err = tafel("update", f"meldungen/{cid}", json.dumps({"status": "offen", "ergebnis": "", "applied": False, "applied_result": blk}, ensure_ascii=False))
             else:
                 u_rc, _, u_err = tafel("update", f"meldungen/{cid}", json.dumps({"applied": True, "applied_at": now_iso(), "applied_result": res}, ensure_ascii=False))
             if u_rc != 0:
