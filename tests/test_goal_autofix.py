@@ -88,8 +88,28 @@ class TestGoalAutofix(unittest.TestCase):
         self.assertTrue(fixer_cfg["allowNonWorkspaceAccess"])
         self.assertIn("command(*)", fixer_cfg["permissions"]["allow"])
         self.assertNotIn("command(*)", fixer_cfg["permissions"]["deny"])
-        for hard_ban in ("command(rm)", "command(sudo)", "command(git push)", "command(octo-mail)", "command(octo-store)"):
+        for hard_ban in (
+            "command(rm)",
+            "command(sudo)",
+            "command(git push)",
+            "command(octo-mail)",
+            "command(octo-store set)",
+            "command(octo-store update)",
+            "command(octo-store delete)",
+            "command(octo-store notify)",
+            "command(octo-store push-bild)",
+            "command(tafel set)",
+            "command(tafel update)",
+            "command(tafel delete)",
+            "command(tafel notify)",
+            "command(tafel push-bild)",
+        ):
             self.assertIn(hard_ban, fixer_cfg["permissions"]["deny"])
+        # Read-only octo-store get/list must remain available for live diagnosis (same as Chat).
+        self.assertNotIn("command(octo-store)", fixer_cfg["permissions"]["deny"])
+        self.assertNotIn("command(tafel)", fixer_cfg["permissions"]["deny"])
+        self.assertEqual(MOD.DEFAULT_EFFORT, "high")
+        self.assertEqual(MOD.REVIEWER_EFFORT, "medium")
 
         rev_cfg = json.loads(MOD.REVIEWER_SETTINGS)
         self.assertFalse(rev_cfg["allowNonWorkspaceAccess"])
@@ -103,6 +123,27 @@ class TestGoalAutofix(unittest.TestCase):
         self.assertNotIn('"--sandbox"', src)
         self.assertNotIn("worktree", src.lower().split('"""', 2)[-1])
         self.assertNotIn('"apply"', src)
+
+    def test_run_agy_forwards_effort_and_print_timeout(self):
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        with mock.patch.object(MOD.shutil, "which", return_value="/usr/bin/agy"), \
+             mock.patch.object(MOD.pathlib.Path, "is_file", return_value=True), \
+             mock.patch.object(MOD.subprocess, "run", side_effect=fake_run):
+            rc, out, err = MOD._run_agy("hi", cwd=pathlib.Path("/tmp"), settings="{}", timeout_s=600, mode="accept-edits")
+            rc2, _, _ = MOD._run_agy("rev", cwd=pathlib.Path("/tmp"), settings="{}", timeout_s=150, effort=MOD.REVIEWER_EFFORT)
+        self.assertEqual((rc, out, err), (0, "ok", ""))
+        self.assertEqual(rc2, 0)
+        cmd = seen_cmds[0]
+        self.assertEqual(cmd[cmd.index("--effort") + 1], MOD.DEFAULT_EFFORT)
+        self.assertEqual(cmd[cmd.index("--print-timeout") + 1], "585s")
+        cmd2 = seen_cmds[1]
+        self.assertEqual(cmd2[cmd2.index("--effort") + 1], MOD.REVIEWER_EFFORT)
+        self.assertEqual(cmd2[cmd2.index("--print-timeout") + 1], "135s")
 
     def test_path_allowlist_and_diff_guard(self):
         self.assertTrue(MOD.is_path_allowed_for_scope("goals/demo-goal/job.py", "demo-goal")[0])
