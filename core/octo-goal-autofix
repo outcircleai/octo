@@ -92,6 +92,10 @@ VERDICT_NOGO_RE = re.compile(r"VERDICT\s*:\s*NO-?GO", re.IGNORECASE)
 SUMMARY_SHA_RE = re.compile(r"\[sha:([0-9a-f]{7,40})\]", re.IGNORECASE)
 COOLDOWN_RE = re.compile(r"\b[a-z0-9_]*cooldown(?:_[a-z0-9_]+)?\b", re.IGNORECASE)
 CRASH_RE = re.compile(r"\b(?:traceback|exception|[a-z0-9_]*error)\b", re.IGNORECASE)
+HARD_CRASH_RE = re.compile(
+    r"\b(?:traceback|exception|[a-z0-9_]*error|timeout|timed[_ ]out|sigterm|sigkill|(?:[a-z0-9_]+_)?rc=(?:1|124|137|143))\b",
+    re.IGNORECASE,
+)
 
 SECRET_PATTERNS = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
@@ -366,12 +370,33 @@ def find_hard_red_goals(
                     green_rec_parents[pid] = rts
 
     reds: list[dict[str, Any]] = []
+    deferred_variance_by_scope: dict[str, datetime] = {}
     for runs in runs_by_key.values():
         runs.sort(key=lambda item: (item[0], item[1]))
         latest_ts, _, latest_doc = runs[-1]
         latest_status = octo_kernel.effective_periodic_status(latest_doc)
         if latest_status == "RED":
             if _is_actionable_red(latest_ts, latest_doc):
+                raw_min_reds = (latest_doc.get("ctx") or {}).get("autofix_min_reds")
+                try:
+                    min_reds = max(1, min(10, int(raw_min_reds or 1)))
+                except (TypeError, ValueError):
+                    min_reds = 1
+                latest_summary = octo_kernel.effective_periodic_summary(latest_doc)
+                if min_reds > 1 and not HARD_CRASH_RE.search(latest_summary):
+                    trailing_reds = 0
+                    for r_ts, _, r_doc in reversed(runs):
+                        if not _is_actionable_red(r_ts, r_doc):
+                            break
+                        trailing_reds += 1
+                    if trailing_reds < min_reds:
+                        sc_low = str(latest_doc.get("scope") or "").strip().lower()
+                        if sc_low:
+                            def_ts = octo_kernel.effective_periodic_ts(latest_doc, prefer_updated=True) or latest_ts
+                            prev_d = deferred_variance_by_scope.get(sc_low)
+                            if prev_d is None or def_ts > prev_d:
+                                deferred_variance_by_scope[sc_low] = def_ts
+                        continue
                 reds.append(latest_doc)
             continue
         if latest_status != "GREEN":
@@ -399,6 +424,26 @@ def find_hard_red_goals(
             prefix = f"chronic_flapping ({len(actionable_reds)}/{min(len(runs), FLAP_WINDOW_RUNS)} RED)"
             copy_doc["summary"] = f"{prefix}: {orig_summary}" if orig_summary else prefix
             reds.append(copy_doc)
+
+    # Do not let an older non-crashing SLO symptom monitor bypass a subtask that is
+    # still within its declared `ctx.autofix_min_reds` variance threshold.
+    if deferred_variance_by_scope:
+        filtered_reds: list[dict[str, Any]] = []
+        for d in reds:
+            if _is_slo_monitor_doc(d):
+                sc_low = str(d.get("scope") or "").strip().lower()
+                def_ts = deferred_variance_by_scope.get(sc_low)
+                slo_summary = octo_kernel.effective_periodic_summary(d)
+                slo_ts = octo_kernel.effective_periodic_ts(d, prefer_updated=True)
+                if (
+                    def_ts is not None
+                    and slo_ts is not None
+                    and slo_ts <= def_ts
+                    and not HARD_CRASH_RE.search(slo_summary)
+                ):
+                    continue
+            filtered_reds.append(d)
+        reds = filtered_reds
 
     # Prefer concrete failing subtasks over generic periodic SLO symptom monitors (`per-*-slo` / `recheck-*`)
     # within the same scope, even when the SLO monitor has higher priority (e.g. prio 1 vs prio 2 subtask).

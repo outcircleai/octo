@@ -341,6 +341,62 @@ class TestGoalAutofix(unittest.TestCase):
                 ["demo-enrich-1", "per-demo-goal-slo"],
             )
 
+    def test_find_hard_red_goals_respects_ctx_autofix_min_reds_and_bypasses_on_crash(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = _init_temp_repo(pathlib.Path(td))
+            t = lambda mins: (self.now - dt.timedelta(minutes=mins)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            slo_old = {
+                "id": "per-demo-goal-slo", "job_key": "demo-slo", "scope": "demo-goal",
+                "status": "RED", "priority": 1, "started_at": t(45), "updated_at": t(44),
+                "summary": "supply_low: 7/15 ready",
+            }
+            run1 = {
+                "id": "demo-chunk-1", "job_key": "demo-chunk", "scope": "demo-goal",
+                "status": "RED", "priority": 2, "started_at": t(40), "updated_at": t(30),
+                "summary": "chunk rc=2: zero_yield=0",
+                "ctx": {"autofix_min_reds": 3},
+            }
+            run2 = {
+                "id": "demo-chunk-2", "job_key": "demo-chunk", "scope": "demo-goal",
+                "status": "RED", "priority": 2, "started_at": t(25), "updated_at": t(15),
+                "summary": "chunk rc=2: zero_yield=0",
+                "ctx": {"autofix_min_reds": 3},
+            }
+            run3 = {
+                "id": "demo-chunk-3", "job_key": "demo-chunk", "scope": "demo-goal",
+                "status": "RED", "priority": 2, "started_at": t(12), "updated_at": t(5),
+                "summary": "chunk rc=2: zero_yield=0",
+                "ctx": {"autofix_min_reds": 3},
+            }
+
+            # 1 or 2 non-crashing REDs below ctx.autofix_min_reds=3: suppressed (+ older non-crashing SLO suppressed)
+            self.assertEqual(MOD.find_hard_red_goals([slo_old, run1], self.now, repo_dir=repo), [])
+            self.assertEqual(MOD.find_hard_red_goals([slo_old, run1, run2], self.now, repo_dir=repo), [])
+
+            # 3rd consecutive non-crashing RED meets threshold -> triggers on subtask
+            reds3 = MOD.find_hard_red_goals([slo_old, run1, run2, run3], self.now, repo_dir=repo)
+            self.assertEqual([r["id"] for r in reds3], ["demo-chunk-3", "per-demo-goal-slo"])
+
+            # Applied autofix resets trailing RED count: 1 post-fix non-crashing RED stays deferred
+            applied = {
+                "id": "autofix-demo-goal-1", "scope": "demo-goal", "status": "GREEN",
+                "updated_at": t(14), "summary": "autofix_applied:demo-goal:abc1234",
+            }
+            self.assertEqual(MOD.find_hard_red_goals([run1, run2, applied, run3], self.now, repo_dir=repo), [])
+
+            # Any real crash/timeout/rc=1 bypasses autofix_min_reds immediately on run #1
+            for crash_sum in ("chunk rc=1: fatal", "TimeoutError: hung", "command timeout after 900s", "chunk rc=2: step_rc=124"):
+                crash_run = dict(run1, summary=crash_sum)
+                reds_crash = MOD.find_hard_red_goals([slo_old, crash_run], self.now, repo_dir=repo)
+                self.assertEqual([r["id"] for r in reds_crash], ["demo-chunk-1", "per-demo-goal-slo"])
+
+            # A crashing SLO monitor is never masked by a deferred subtask
+            slo_crash = dict(slo_old, summary="KeyError: 'supply_floor'")
+            self.assertEqual(
+                [r["id"] for r in MOD.find_hard_red_goals([slo_crash, run1], self.now, repo_dir=repo)],
+                ["per-demo-goal-slo"],
+            )
+
     def test_watch_enqueues_clean_fix_job_without_branch_or_apply(self):
         with tempfile.TemporaryDirectory() as td:
             repo, _, cfg = _init_temp_repo(pathlib.Path(td))
