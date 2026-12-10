@@ -1143,6 +1143,7 @@ def acknowledge_queue_failures(m: dict, ergebnis: str) -> str | None:
             continue
         rc_u, _, _ = tafel("update", f"queue/{qid}", json.dumps({
             "status": "acknowledged",
+            "in_flight": False,
             "acknowledged_at": ts,
             "resolved_note": f"acknowledged via board card {cid}",
             "updated_at": ts,

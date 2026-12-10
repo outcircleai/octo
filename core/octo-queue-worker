@@ -109,7 +109,7 @@ def apply_card_outcome(store: StoreClient, job: dict[str, Any], outcome: str, fe
     is_per = jid.startswith("per-")
     if oc == "reject":
         if is_per: return "PER_PROTECTED"
-        _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": "closed_by_owner_reject", "updated_at": now_s}), f"update queue/{jid} failed")
+        _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "in_flight": False, "summary": "closed_by_owner_reject", "updated_at": now_s}), f"update queue/{jid} failed")
         return "GREEN"
     if oc == "approve":
         fid = str(ctx.get("approve_job_id") or f"{jid}-approved")
@@ -118,7 +118,7 @@ def apply_card_outcome(store: StoreClient, job: dict[str, Any], outcome: str, fe
             "retry_mode": job.get("retry_mode") or "no_auto_retry", "action_class": job.get("action_class") or "external",
             "owner_approved": True, "cmd": ctx.get("approve_cmd") or job.get("cmd") or [], "ctx": ctx,
         }), f"set queue/{fid} failed")
-        if not is_per: _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": f"approved->{fid}", "updated_at": now_s}), f"update queue/{jid} failed")
+        if not is_per: _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "in_flight": False, "summary": f"approved->{fid}", "updated_at": now_s}), f"update queue/{jid} failed")
         return fid
     if oc == "revise":
         rid = str(ctx.get("revise_job_id") or f"{jid}-rev-{int(time.time())}")
@@ -129,7 +129,7 @@ def apply_card_outcome(store: StoreClient, job: dict[str, Any], outcome: str, fe
             "action_class": "self_heal" if has_rev_cmd else str(job.get("action_class") or "external"),
             "owner_approved": False, "cmd": ctx.get("revise_cmd") or job.get("cmd") or [], "ctx": ctx,
         }), f"set queue/{rid} failed")
-        if not is_per: _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": f"revise->{rid}", "updated_at": now_s}), f"update queue/{jid} failed")
+        if not is_per: _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "in_flight": False, "summary": f"revise->{rid}", "updated_at": now_s}), f"update queue/{jid} failed")
         return rid
     raise ValueError(f"unsupported card outcome: {outcome}")
 

@@ -1195,6 +1195,19 @@ class TestQueueDaemonPhase1(unittest.TestCase):
         self.assertEqual(qs["fehler"], 7)
         self.assertNotIn(("queue", ("job_key=old-chunk",)), list_calls)
 
+    def test_apply_card_outcome_clears_in_flight_on_closed_jobs(self):
+        store = InMemoryStore()
+        for jid, action in (("inf-rej", "reject"), ("inf-app", "approve"), ("inf-rev", "revise")):
+            store.set_doc(f"queue/{jid}", {
+                "id": jid, "lane": "slow", "scope": "demo", "job_key": "demo-pub",
+                "status": "NEEDS_OWNER", "in_flight": True, "action_class": "external",
+                "retry_mode": "no_auto_retry", "cmd": ["/bin/echo", "x"],
+            })
+            self.qw.apply_card_outcome(store, store.get_doc(f"queue/{jid}"), action, feedback="fix" if action == "revise" else "")
+            doc = store.get_doc(f"queue/{jid}")
+            self.assertEqual(doc["status"], "GREEN")
+            self.assertFalse(doc["in_flight"], f"{action} must clear in_flight on closed parent job")
+
 
 if __name__ == "__main__":
     unittest.main()
