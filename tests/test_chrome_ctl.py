@@ -228,6 +228,8 @@ let lastCreatedOpts = null;
 let lastRemovedId = null;
 let execCalls = [];
 let redirectAfterClick = false;
+let dbgAttached = false;
+let dbgCmds = [];
 
 const chromeMock = {
   runtime: {
@@ -274,6 +276,10 @@ const chromeMock = {
         tabsState.set(target.tabId, { id: target.tabId, active: true, title: 'Off', url: 'https://evil.other.example/login' });
         return [{ result: { ok: true, steps: [{ ok: true, clicked: 'Link' }] } }];
       }
+      if (func.name === 'domFindCenterFn') {
+        const yCoord = dbgAttached ? 612 : 650;
+        return [{ result: { ok: true, x: 380, y: yCoord, label: 'Post' } }];
+      }
       if (func.name === 'domSnapshotFn') {
         return [{ result: { url: tabsState.get(target.tabId).url, title: 'OK', headings: [], elements: [], text: 'hi' } }];
       }
@@ -281,9 +287,9 @@ const chromeMock = {
     },
   },
   debugger: {
-    attach: async () => {},
-    detach: async () => {},
-    sendCommand: async () => ({}),
+    attach: async () => { dbgAttached = true; },
+    detach: async () => { dbgAttached = false; },
+    sendCommand: async (_dbg, method, params) => { dbgCmds.push({ method, params }); return {}; },
   },
 };
 
@@ -533,6 +539,19 @@ const exports = vm.runInContext(`
   }
   assert.strictEqual(exports.fillValuesMatch('hello   world\n', 'hello world', ''), true);
   assert.strictEqual(exports.fillValuesMatch('different', 'hello world', ''), false);
+
+  // 9) native-click re-measures center coords AFTER debugger.attach so infobar/reflow shift cannot miss the button
+  execCalls = [];
+  dbgCmds = [];
+  dbgAttached = false;
+  const ncRes = await exports.handleCmd({ type: 'native-click', tab_id: 20, id: 'o26', allow_approved_action: true });
+  assert.strictEqual(ncRes.ok, true);
+  assert.strictEqual(execCalls.filter((c) => c.fnName === 'domFindCenterFn').length, 2, 'must re-query center after attach');
+  const mouseEvents = dbgCmds.filter((c) => c.method === 'Input.dispatchMouseEvent');
+  assert.strictEqual(mouseEvents.length, 3);
+  assert.ok(mouseEvents.every((e) => e.params.x === 380 && e.params.y === 612), 'must click post-attach shifted y=612, not pre-attach y=650');
+  assert.strictEqual(ncRes.steps[0].y, 612);
+  assert.strictEqual(dbgAttached, false);
 
   console.log('OK');
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -2,7 +2,7 @@
 // Talks strictly to 127.0.0.1:8792 using the local token baked into vm_config.json (chmod 600).
 // Enforces domain allowlist, blocks password/OTP/card fields, and blocks destructive/unapproved actions.
 
-const EXT_VERSION = "2.0.1";
+const EXT_VERSION = "2.0.2";
 let CFG = { bridgeUrl: "http://127.0.0.1:8792", token: "", allowlist: [] };
 let polling = false;
 let cmdInFlight = false;
@@ -464,21 +464,33 @@ function domFindCenterFn(target, byText, hardRxSource, neverRxSource, allowAppro
 }
 
 async function nativeClickTab(tabId, target, byText, allowApproved) {
-  const [{ result: info }] = await chrome.scripting.executeScript({
+  const [{ result: preInfo }] = await chrome.scripting.executeScript({
     target: { tabId },
     func: domFindCenterFn,
     args: [target, !!byText, HARD_BOUNDARY_RX.source, NEVER_ALLOW_RX.source, !!allowApproved],
   });
-  if (!info || !info.ok) return info || { ok: false, error: "Element-Suche fehlgeschlagen" };
+  if (!preInfo || !preInfo.ok) return preInfo || { ok: false, error: "Element-Suche fehlgeschlagen" };
+  let clickInfo = null;
   const dbg = { tabId };
   let attached = false;
   try {
     await chrome.debugger.attach(dbg, "1.3");
     attached = true;
     activeDebuggerTabId = tabId;
-    await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mouseMoved", x: info.x, y: info.y });
-    await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mousePressed", x: info.x, y: info.y, button: "left", clickCount: 1 });
-    await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mouseReleased", x: info.x, y: info.y, button: "left", clickCount: 1 });
+    // Wait briefly for debugger infobar & scrollIntoView reflow to settle, then re-verify allowlist & coords.
+    await new Promise((r) => setTimeout(r, 80));
+    const allowedMid = await ensureTabAllowed(tabId);
+    if (!allowedMid.ok) return allowedMid;
+    const [{ result: fresh }] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: domFindCenterFn,
+      args: [target, !!byText, HARD_BOUNDARY_RX.source, NEVER_ALLOW_RX.source, !!allowApproved],
+    });
+    if (!fresh || !fresh.ok) return fresh || { ok: false, error: "Element nach Debugger-Attach nicht mehr sichtbar" };
+    clickInfo = fresh;
+    await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mouseMoved", x: clickInfo.x, y: clickInfo.y });
+    await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mousePressed", x: clickInfo.x, y: clickInfo.y, button: "left", clickCount: 1 });
+    await chrome.debugger.sendCommand(dbg, "Input.dispatchMouseEvent", { type: "mouseReleased", x: clickInfo.x, y: clickInfo.y, button: "left", clickCount: 1 });
   } finally {
     if (attached) {
       try { await chrome.debugger.detach(dbg); } catch (_) {}
@@ -489,7 +501,7 @@ async function nativeClickTab(tabId, target, byText, allowApproved) {
   const allowedAfter = await ensureTabAllowed(tabId);
   if (!allowedAfter.ok) return allowedAfter;
   const [{ result: snap }] = await chrome.scripting.executeScript({ target: { tabId }, func: domSnapshotFn, args: [false] });
-  return { ok: true, tab_id: tabId, steps: [{ native_clicked: info.label, x: info.x, y: info.y, ok: true }], snapshot: snap };
+  return { ok: true, tab_id: tabId, steps: [{ native_clicked: clickInfo.label, x: clickInfo.x, y: clickInfo.y, ok: true }], snapshot: snap };
 }
 
 function domReadFieldFn(id, doBlur) {
