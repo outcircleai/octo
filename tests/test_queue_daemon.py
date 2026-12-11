@@ -1208,6 +1208,38 @@ class TestQueueDaemonPhase1(unittest.TestCase):
             self.assertEqual(doc["status"], "GREEN")
             self.assertFalse(doc["in_flight"], f"{action} must clear in_flight on closed parent job")
 
+    def test_publish_queue_status_caches_slot_green_lookup_and_skips_rules_for_self_heal(self):
+        t0 = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        store.set_doc("queue/slot-1", {"id": "slot-1", "job_key": "demo-chunk", "scope": "demo", "status": "RED", "retry_mode": "safe_auto", "action_class": "self_heal", "priority": 2, "updated_at": "2026-12-11T10:00:00Z"})
+        store.set_doc("queue/slot-2", {"id": "slot-2", "job_key": "demo-chunk", "scope": "demo", "status": "GREEN", "retry_mode": "safe_auto", "action_class": "self_heal", "priority": 2, "updated_at": "2026-12-11T11:00:00Z"})
+        list_calls = []
+        orig_list = store.list_col
+        def _spy(col, *filters):
+            list_calls.append((col, filters))
+            return orig_list(col, *filters)
+        store.list_col = _spy
+
+        proc = self._make_proc(store, t0)
+        self.assertTrue(proc.publish_queue_status())
+        self.assertTrue(proc.publish_queue_status())
+        jk_calls = [c for c in list_calls if c == ("queue", ("job_key=demo-chunk",))]
+        self.assertEqual(len(jk_calls), 1, "Back-to-back publish_queue_status must reuse cached slot GREEN lookup")
+
+        # self_heal job must not query Firestore rules collection
+        store.set_doc("queue/sh-1", {
+            "id": "sh-1", "job_key": "demo-chunk", "scope": "demo", "lane": "fast", "priority": 1,
+            "status": "queued", "retry_mode": "safe_auto", "action_class": "self_heal",
+            "cmd": ["/bin/sh", "-c", 'echo \'{"outcome":"GREEN","summary":"ok"}\''],
+        })
+        proc.allowed_prefixes = ["/bin/"]
+        list_calls.clear()
+        self.assertEqual(proc.step_lane("fast"), "GREEN")
+        self.assertNotIn(("rules", ()), list_calls, "self_heal must not read rules/*")
+        # GREEN commit for demo-chunk must have invalidated cache -> next publish re-queries once
+        jk_after = [c for c in list_calls if c == ("queue", ("job_key=demo-chunk",))]
+        self.assertGreaterEqual(len(jk_after), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

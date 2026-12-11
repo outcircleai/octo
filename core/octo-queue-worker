@@ -16,8 +16,9 @@ CONFIG_PATH = pathlib.Path(os.environ.get("OCTO_CONFIG", str(HOME / ".config/oct
 STORE_BIN, POST_CARD_BIN = str(CORE_DIR / "octo-store"), str(CORE_DIR / "octo-post-card")
 LEASE_TTL_S, HEARTBEAT_INTERVAL_S, MAX_SAFE_RETRIES = 180, 60, 2
 LANE_DEFAULT_TIMEOUT = {"fast": 90, "slow": 960}
-POLL_INTERVAL_S = {"fast": 5.0, "slow": 10.0}
-REAPER_INTERVAL_S, PRUNE_INTERVAL_S, DEFAULT_QUEUE_RETENTION_H, DEFAULT_SHORT_SLOT_RETENTION_H, PRUNE_BATCH_CAP = 30.0, 21600.0, 336, 48, 25
+POLL_INTERVAL_S = {"fast": 15.0, "slow": 30.0}
+REAPER_INTERVAL_S, PRUNE_INTERVAL_S, DEFAULT_QUEUE_RETENTION_H, DEFAULT_SHORT_SLOT_RETENTION_H, PRUNE_BATCH_CAP = 60.0, 3600.0, 336, 48, 100
+STATUS_PUBLISH_REAPER_MIN_S, SLOT_GREEN_CACHE_TTL_S = 120.0, 120.0
 VALID_OUTCOMES = ("GREEN", "NEEDS_OWNER", "RED")
 
 
@@ -143,8 +144,9 @@ class QueueProcessor:
         self.escalate_to_chat = bool(self.core_cfg.get("escalate_to_chat", False))
         self.lease_ttl_s, self.heartbeat_s, self.clock = lease_ttl_s, heartbeat_s, clock
         self._lock, self._status_lock, self._stop_event = threading.Lock(), threading.Lock(), threading.Event()
-        self._graceful_reload = False
-        self._last_prune_mono = -1e9
+        self._graceful_reload, self._last_prune_mono, self._last_status_mono = False, -1e9, -1e9
+        self._slot_green_cache: dict[str, tuple[datetime, tuple[tuple[str, str], ...], list[dict[str, Any]]]] = {}
+        self._periodic_next_due: dict[str, datetime] = {}
         self.prune_interval_s = max(60.0, float(self.core_cfg.get("queue_prune_interval_s") or PRUNE_INTERVAL_S))
         self.queue_retention_h = max(168, int(self.core_cfg.get("queue_retention_hours") or DEFAULT_QUEUE_RETENTION_H))
         self.short_slot_retention_h = max(24, int(self.core_cfg.get("queue_short_slot_retention_hours") or DEFAULT_SHORT_SLOT_RETENTION_H))
@@ -187,6 +189,7 @@ class QueueProcessor:
         if job.get("timeout_s"): doc["timeout_s"] = int(job["timeout_s"])
         if job.get("allow_worker_restart") and doc["owner_approved"]: doc["allow_worker_restart"] = True
         self.store.set_doc(f"queue/{key}", doc)
+        self._periodic_next_due.pop(key, None)
         return key
 
     def _nudge_slo_periodics(self, specs: list[dict[str, Any]], *, stops: set[str] | None = None, source_job: dict[str, Any] | None = None, explicit_nudge: bool = False) -> list[str]:
@@ -248,49 +251,35 @@ class QueueProcessor:
     def reap_expired_leases(self) -> int:
         """Scan running jobs whose lease_until < now (or missing). Never auto-retry if in_flight == True."""
         running = self.store.list_col("queue", "status=running")
-        if not running:
-            return 0
+        if not running: return 0
         now_dt, now_s, reaped = self.clock(), self._now_iso(), 0
         for job in running:
-            jid = str(job.get("id") or "")
-            lease_dt = parse_iso(job.get("lease_until"))
-            if not jid or (lease_dt is not None and lease_dt >= now_dt):
-                continue
+            jid, lease_dt = str(job.get("id") or ""), parse_iso(job.get("lease_until"))
+            if not jid or (lease_dt is not None and lease_dt >= now_dt): continue
             with self._lock:
-                if jid in self._active_jobs:
-                    continue
+                if jid in self._active_jobs: continue
             reaped += 1
             if bool(job.get("in_flight")):
                 self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": "lease_expired_in_flight", "updated_at": now_s})
                 self._post_needs_owner(job, "Timeout oder Verbindungsabbruch während der Ausführung.", is_in_flight_stop=True)
-                if int(job.get("priority", 2)) == 0:
-                    self.store.notify(f"RED in_flight: {jid}", "Lease abgelaufen bei in_flight=true")
+                if int(job.get("priority", 2)) == 0: self.store.notify(f"RED in_flight: {jid}", "Lease abgelaufen bei in_flight=true")
                 continue
             retry_mode, attempt = str(job.get("retry_mode") or "no_auto_retry").lower(), int(job.get("attempt") or 0)
             if retry_mode == "safe_auto" and attempt < MAX_SAFE_RETRIES:
-                self.store.update_doc(f"queue/{jid}", {
-                    "status": "queued", "attempt": attempt + 1, "lease_until": "",
-                    "run_at": iso_utc(now_dt + timedelta(seconds=60 * (attempt + 1))),
-                    "reason": "lease_expired_requeued", "updated_at": now_s,
-                })
+                self.store.update_doc(f"queue/{jid}", {"status": "queued", "attempt": attempt + 1, "lease_until": "", "run_at": iso_utc(now_dt + timedelta(seconds=60 * (attempt + 1))), "reason": "lease_expired_requeued", "updated_at": now_s})
             else:
                 self.store.update_doc(f"queue/{jid}", {"status": "RED", "reason": "lease_expired", "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "RED", "lease_expired", now_s)})
-                if int(job.get("priority", 2)) == 0:
-                    self.store.notify(f"RED: {jid}", "Lease abgelaufen nach Retry-Limit")
-                if not self._post_timeout_escalation(job, "lease_expired (Crash/Timeout nach Retry-Limit)"):
-                    self._enqueue_brain_incident(job, "lease_expired")
+                if int(job.get("priority", 2)) == 0: self.store.notify(f"RED: {jid}", "Lease abgelaufen nach Retry-Limit")
+                if not self._post_timeout_escalation(job, "lease_expired (Crash/Timeout nach Retry-Limit)"): self._enqueue_brain_incident(job, "lease_expired")
         return reaped
 
     def claim_next(self, lane: str) -> dict[str, Any] | None:
         """Priority-tiered claim (0 -> 1 -> 2) on run_at <= now with atomic in-memory resource lock."""
-        if self._stop_event.is_set() or self._graceful_reload:
-            return None
+        if self._stop_event.is_set() or self._graceful_reload: return None
         stops = self._active_stops()
-        if stops is None or octo_kernel.is_stopped(stops, "all"):
-            return None
+        if stops is None or octo_kernel.is_stopped(stops, "all"): return None
         queued = self.store.list_col("queue", "status=queued")
-        if not queued:
-            return None
+        if not queued: return None
         now_dt, now_s, epoch = self.clock(), self._now_iso(), datetime.fromtimestamp(0, timezone.utc)
         for prio in (0, 1, 2):
             due = sorted(
@@ -301,18 +290,14 @@ class QueueProcessor:
             )
             for _, job in due:
                 jid, res = str(job.get("id") or ""), str(job.get("resource") or "").strip()
-                if not jid:
-                    continue
+                if not jid: continue
                 with self._lock:
-                    if jid in self._active_jobs or (res and res in self._active_resources):
-                        continue
+                    if jid in self._active_jobs or (res and res in self._active_resources): continue
                     self._active_jobs.add(jid)
-                    if res:
-                        self._active_resources.add(res)
+                    if res: self._active_resources.add(res)
                 lease = iso_utc(now_dt + timedelta(seconds=self.lease_ttl_s))
                 if not self.store.update_doc(f"queue/{jid}", {"status": "running", "lease_until": lease, "started_at": now_s, "updated_at": now_s}):
-                    self._release(jid, res)
-                    continue
+                    self._release(jid, res); continue
                 job["lease_until"], job["started_at"] = lease, now_s
                 return job
         return None
@@ -391,7 +376,8 @@ class QueueProcessor:
                 self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"emergency_stop:{scope}", "updated_at": self._now_iso()})
                 return "DENY"
             if not bool(job.get("owner_approved")):
-                dec = octo_kernel.decide(job_key, action_class, stops=stops, scope=scope, has_explicit_rule=self._has_confirmed_rule(job_key), retry_mode=retry_mode)
+                has_rule = self._has_confirmed_rule(job_key) if (retry_mode == "safe_auto" and action_class == "reversible") else False
+                dec = octo_kernel.decide(job_key, action_class, stops=stops, scope=scope, has_explicit_rule=has_rule, retry_mode=retry_mode)
                 if dec.mode == "DENY":
                     self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": dec.reason, "updated_at": self._now_iso()})
                     return "DENY"
@@ -449,6 +435,7 @@ class QueueProcessor:
                 return "RED"
             committed = self.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": summary, "in_flight": False, "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "GREEN", summary, now_s)})
             if committed:
+                with self._status_lock: self._slot_green_cache.pop(job_key, None)
                 matched = octo_kernel.matching_slo_periodics(job, self.core_cfg.get("periodic_jobs"), summary)
                 if matched: self._nudge_slo_periodics(matched, source_job=job, explicit_nudge=False)
                 self._nudge_explicit(explicit_nudges, job)
@@ -494,10 +481,12 @@ class QueueProcessor:
             if not jk or jk in live_keys:
                 continue
             doc_id, interval_s = f"per-{jk}", max(15, int(sp.get("interval_s") or 30))
+            if (nd := self._periodic_next_due.get(doc_id)) is not None and now_dt < nd: continue
             prev = self.store.get_doc(f"queue/{doc_id}")
             prev_ts = parse_iso(prev.get("updated_at")) if isinstance(prev, dict) else None
             if prev_ts is not None and (now_dt - prev_ts).total_seconds() < interval_s:
-                continue
+                self._periodic_next_due[doc_id] = prev_ts + timedelta(seconds=interval_s); continue
+            self._periodic_next_due.pop(doc_id, None)
             self.enqueue_job({**sp, "idempotency_key": doc_id, "run_at": self._now_iso()}, prev_doc=prev)
 
     def prune_old_terminal_jobs(self, *, force: bool = False) -> int:
@@ -532,16 +521,22 @@ class QueueProcessor:
                 recheck_jks = {str(d.get("job_key") or "").strip() for d in active_red_raw if not str(d.get("id") or d.get("idempotency_key") or "").startswith("per-") and (str(d.get("id") or d.get("idempotency_key") or "").startswith("recheck-") or str(d.get("job_key") or "").endswith("-slo"))}
                 periodics = [p for jk in recheck_jks if jk and octo_kernel.is_safe_doc_id(f"per-{jk}") and isinstance(p := self.store.get_doc(f"queue/per-{jk}"), dict)]
                 slot_jks = {str(d.get("job_key") or "").strip() for d in active_red_raw if octo_kernel.is_supersedable_safe_auto_slot(d)}
-                resolved_docs = [d for jk in sorted(slot_jks) if jk and octo_kernel.is_safe_doc_id(jk) for d in (self.store.list_col("queue", f"job_key={jk}") or []) if str(d.get("status") or "").strip().upper() == "GREEN"]
+                resolved_docs: list[dict[str, Any]] = []
+                for jk in sorted(slot_jks):
+                    if not jk or not octo_kernel.is_safe_doc_id(jk): continue
+                    sig = tuple(sorted((str(d.get("id") or d.get("idempotency_key") or ""), str(d.get("updated_at") or "")) for d in active_red_raw if str(d.get("job_key") or "").strip() == jk))
+                    c = self._slot_green_cache.get(jk)
+                    if c and c[1] == sig and 0 <= (now_dt - c[0]).total_seconds() < SLOT_GREEN_CACHE_TTL_S: greens = c[2]
+                    else:
+                        raw_jk = self.store.list_col("queue", f"job_key={jk}")
+                        greens = [d for d in (raw_jk or []) if str(d.get("status") or "").strip().upper() == "GREEN"]
+                        if raw_jk is not None: self._slot_green_cache[jk] = (now_dt, sig, greens)
+                    resolved_docs.extend(greens)
                 active_red = octo_kernel.active_red_jobs(active_red_raw, now_dt=now_dt, resolved_periodics=periodics, resolved_docs=resolved_docs)
-                run_list = [{"id": str(d.get("id") or d.get("idempotency_key") or ""), "scope": str(d.get("scope") or ""),
-                             "lane": str(d.get("lane") or ""), "job_key": str(d.get("job_key") or ""),
-                             "started_at": str(d.get("started_at") or d.get("updated_at") or "")} for d in running[:20]]
-                return self.store.update_doc("system/queue_status", {
-                    "aktualisiert": self._now_iso(), "running": run_list, "queued_count": len(queued),
-                    "fehler": len(active_red), "failed_queue": len(active_red),
-                    "failed_ids": [str(d.get("id") or d.get("idempotency_key") or "") for d in active_red[:20]],
-                })
+                run_list = [{"id": str(d.get("id") or d.get("idempotency_key") or ""), "scope": str(d.get("scope") or ""), "lane": str(d.get("lane") or ""), "job_key": str(d.get("job_key") or ""), "started_at": str(d.get("started_at") or d.get("updated_at") or "")} for d in running[:20]]
+                ok = self.store.update_doc("system/queue_status", {"aktualisiert": self._now_iso(), "running": run_list, "queued_count": len(queued), "fehler": len(active_red), "failed_queue": len(active_red), "failed_ids": [str(d.get("id") or d.get("idempotency_key") or "") for d in active_red[:20]]})
+                if ok: self._last_status_mono = time.monotonic()
+                return ok
         except Exception: return False
 
     def step_lane(self, lane: str) -> str | None:
@@ -568,7 +563,10 @@ class QueueProcessor:
         threads = [threading.Thread(target=_lane_loop, args=(ln,), name=f"lane-{ln}", daemon=True) for ln in ("fast", "slow")]
         for t in threads: t.start()
         while not self._stop_event.is_set():
-            try: self.reap_expired_leases(); self.ensure_periodic_jobs(); self.publish_queue_status(); self.prune_old_terminal_jobs()
+            try:
+                reaped = self.reap_expired_leases(); self.ensure_periodic_jobs()
+                if reaped > 0 or (time.monotonic() - self._last_status_mono) >= STATUS_PUBLISH_REAPER_MIN_S: self.publish_queue_status()
+                self.prune_old_terminal_jobs()
             except Exception as e: print(f"[octo-queue-worker/reaper] err: {e}", file=sys.stderr)
             self._stop_event.wait(REAPER_INTERVAL_S)
         for t in threads: t.join(timeout=95.0 if self._graceful_reload else 5.0)
