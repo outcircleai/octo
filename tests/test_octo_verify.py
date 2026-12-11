@@ -321,6 +321,89 @@ class TestLiveInvariantsGate(unittest.TestCase):
         self.assertFalse(any("job-healthy-run" in x for x in v), v)
         self.assertFalse(any("job-within-grace" in x for x in v), v)
 
+    def test_business_goal_slo_red_exempt_but_crashes_and_blockers_fail(self):
+        goals, qdocs, cards, qs = self._clean_fixture()
+        goals.append({"id": "pipeline-goal", "scope": "pipeline-goal", "entrypoint": "/srv/pipeline.py", "enabled": True})
+        # Clean periodic business-SLO deficit (non-p0, non-crash, active goal scope) -> OK for system gate
+        qdocs.append({
+            "id": "per-pipeline-slo",
+            "job_key": "pipeline-slo",
+            "scope": "pipeline-goal",
+            "status": "RED",
+            "priority": 1,
+            "in_flight": False,
+            "summary": "pipeline_low: 10/15 ready",
+            "updated_at": self.iso_5m_ago,
+        })
+        v = OV.evaluate_live_invariants(goals, qdocs, cards, qs, now_dt=self.now, path_exists=lambda _: True)
+        self.assertEqual(v, [])
+
+        # Crashes, blockers, priority=0, unknown scope, non-SLO periodics MUST still fail hard
+        must_fail = [
+            {
+                "id": "per-crash-slo",
+                "job_key": "crash-slo",
+                "scope": "pipeline-goal",
+                "status": "RED",
+                "priority": 1,
+                "summary": "slo check rc=1: traceback",
+                "updated_at": self.iso_5m_ago,
+            },
+            {
+                "id": "per-lease-slo",
+                "job_key": "lease-slo",
+                "scope": "pipeline-goal",
+                "status": "RED",
+                "priority": 1,
+                "reason": "lease_expired",
+                "summary": "lease_expired",
+                "updated_at": self.iso_5m_ago,
+            },
+            {
+                "id": "per-p0-slo",
+                "job_key": "p0-slo",
+                "scope": "pipeline-goal",
+                "status": "RED",
+                "priority": 0,
+                "summary": "prod outage",
+                "updated_at": self.iso_5m_ago,
+            },
+            {
+                "id": "per-deadline-slo",
+                "job_key": "deadline-slo",
+                "scope": "pipeline-goal",
+                "status": "RED",
+                "priority": 1,
+                "deadline_at": self.iso_1h_ago,
+                "summary": "missed deadline",
+                "updated_at": self.iso_5m_ago,
+            },
+            {
+                "id": "per-orphan-slo",
+                "job_key": "orphan-slo",
+                "scope": "unknown-goal",
+                "status": "RED",
+                "priority": 1,
+                "summary": "pipeline_low: 0/5",
+                "updated_at": self.iso_5m_ago,
+            },
+            {
+                "id": "per-card-actions",
+                "job_key": "card-actions",
+                "scope": "pipeline-goal",
+                "status": "RED",
+                "priority": 1,
+                "summary": "card dispatch failed",
+                "updated_at": self.iso_5m_ago,
+            },
+        ]
+        for bad in must_fail:
+            v_bad = OV.evaluate_live_invariants(goals, [*qdocs, bad], cards, qs, now_dt=self.now, path_exists=lambda _: True)
+            self.assertTrue(
+                any(bad["id"] in x for x in v_bad),
+                f"Expected {bad['id']} to fail live invariants, got {v_bad}",
+            )
+
     def test_workspace_python_missing_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
             ws = pathlib.Path(td)

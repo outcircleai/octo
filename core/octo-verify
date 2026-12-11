@@ -212,6 +212,78 @@ def _store_doc(store: str, doc_path: str, *, timeout: int = 20) -> tuple[bool, d
     return True, obj, ""
 
 
+_SLO_CRASH_MARKERS = (
+    "timeout_after_",
+    "timed out",
+    "exit_code",
+    "traceback",
+    "exception",
+    "command not found",
+    "permission denied",
+    "failed_in_flight",
+    "lease_expired",
+)
+_SLO_RC_RE = re.compile(r"(?:^|[\s:(])rc=-?\d+")
+
+
+def _is_business_goal_slo_red(doc: dict[str, Any], active_goal_scopes: set[str]) -> bool:
+    """Return True iff a RED doc is a clean periodic Goal business-SLO deficit (not a crash/blocker).
+
+    Business Goal SLOs (`per-<job_key>` ending in `-slo`) remain honestly RED in `queue/*`,
+    `system/queue_status`, the Goals panel, and `octo-goal-autofix` (Principle 3), but must not
+    double-count as a platform invariant failure in `octo-verify --vm` unless crashed, priority 0,
+    deadline/SLA-breached, or `in_flight`.
+    """
+    if not isinstance(doc, dict):
+        return False
+    did = str(doc.get("id") or doc.get("idempotency_key") or "").strip()
+    jk = str(doc.get("job_key") or "").strip()
+    if not did or not jk or did != f"per-{jk}" or not jk.endswith("-slo"):
+        return False
+    scope = str(doc.get("scope") or "").strip().lower()
+    if not scope or scope not in active_goal_scopes:
+        return False
+    if octo_kernel._is_deadline_red(doc) or octo_kernel._is_in_flight_failure(doc) or bool(doc.get("in_flight")):
+        return False
+    ctx = doc.get("ctx") if isinstance(doc.get("ctx"), dict) else {}
+    if doc.get("deadline_at") or ctx.get("deadline_at"):
+        return False
+    if doc.get("max_age_min") is not None or ctx.get("max_age_min") is not None:
+        return False
+    raw_prio = doc.get("priority")
+    if raw_prio is not None:
+        try:
+            if int(raw_prio) == 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    if str(doc.get("reason") or "").strip():
+        return False
+    summary_l = str(doc.get("summary") or doc.get("last_summary") or "").strip().lower()
+    if not summary_l or _SLO_RC_RE.search(summary_l) or any(tok in summary_l for tok in _SLO_CRASH_MARKERS):
+        return False
+    return True
+
+
+def _active_goal_scopes(goals: list[dict[str, Any]]) -> set[str]:
+    scopes: set[str] = set()
+    for g in goals:
+        if not isinstance(g, dict):
+            continue
+        if (
+            g.get("enabled") is False
+            or g.get("active") is False
+            or g.get("paused") is True
+            or str(g.get("status") or "").strip().lower() in ("paused", "disabled", "archived")
+        ):
+            continue
+        for k in ("id", "scope"):
+            val = str(g.get(k) or "").strip().lower()
+            if val:
+                scopes.add(val)
+    return scopes
+
+
 def evaluate_live_invariants(
     goals: list[dict[str, Any]],
     queue_docs: list[dict[str, Any]],
@@ -316,7 +388,9 @@ def evaluate_live_invariants(
         elif (ref_now - lease_dt).total_seconds() > lease_grace_s:
             violations.append(f"expired_running_lease:{qid}")
 
-    # 7. Zero unresolved active RED queue jobs (single truth from octo_kernel)
+    # 7. Zero unresolved active system/execution RED queue jobs (single truth from octo_kernel)
+    # Clean periodic business-SLO deficits (per-*-slo, non-p0, non-crash) stay RED on the Goals
+    # panel & queue_status (Principle 3) without double-counting as a platform invariant failure.
     red_docs = [q for q in queue_docs if isinstance(q, dict) and str(q.get("status") or "").strip().upper() == "RED"]
     periodics = [
         q for q in queue_docs
@@ -329,9 +403,11 @@ def evaluate_live_invariants(
     active_reds = octo_kernel.active_red_jobs(
         red_docs, now_dt=ref_now, resolved_periodics=periodics, resolved_docs=resolved_docs,
     )
-    if active_reds:
-        red_ids = ",".join(str(d.get("id") or d.get("idempotency_key")) for d in active_reds[:5])
-        violations.append(f"active_red_jobs({len(active_reds)}): {red_ids}")
+    active_scopes = _active_goal_scopes(goals)
+    system_reds = [d for d in active_reds if not _is_business_goal_slo_red(d, active_scopes)]
+    if system_reds:
+        red_ids = ",".join(str(d.get("id") or d.get("idempotency_key")) for d in system_reds[:5])
+        violations.append(f"active_red_jobs({len(system_reds)}): {red_ids}")
 
     return violations
 
@@ -359,9 +435,18 @@ def check_live_invariants() -> tuple[bool, str]:
     violations = evaluate_live_invariants(goals, queue_docs, open_cards, queue_status, stopps=stopps)
     if violations:
         return False, f"live invariants: FAIL ({len(violations)} issue(s)) -> {'; '.join(violations[:4])}"
+    active_scopes = _active_goal_scopes(goals)
+    red_docs = [q for q in queue_docs if isinstance(q, dict) and str(q.get("status") or "").strip().upper() == "RED"]
+    periodics = [q for q in queue_docs if isinstance(q, dict) and str(q.get("id") or q.get("idempotency_key") or "").startswith("per-")]
+    resolved_docs = [q for q in queue_docs if isinstance(q, dict) and str(q.get("status") or "").strip().upper() == "GREEN"]
+    goal_slo_reds = sum(
+        1 for d in octo_kernel.active_red_jobs(red_docs, resolved_periodics=periodics, resolved_docs=resolved_docs)
+        if _is_business_goal_slo_red(d, active_scopes)
+    )
+    slo_note = f", goal_slo_reds={goal_slo_reds}" if goal_slo_reds else ""
     return True, (
         f"live invariants: OK (goals={len(goals)}, queue={len(queue_docs)}, "
-        f"open_cards={len(open_cards)}, active_reds=0, stopps={len(stopps)})"
+        f"open_cards={len(open_cards)}, active_reds=0{slo_note}, stopps={len(stopps)})"
     )
 
 
