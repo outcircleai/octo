@@ -872,6 +872,94 @@ class TestAutoCloseResolvedStuckCards(unittest.TestCase):
         self.assertEqual(updates, [])
         self.assertEqual(stopps_calls, [True, True])
 
+    def test_auto_acks_obsolete_red_autofix_when_green_but_not_when_paused_or_in_flight(self):
+        open_cards = [
+            {"id": "stuck-green-goal", "status": "offen", "quelle": "goal-autofix", "stuck_goal": "green-goal"},
+            {"id": "stuck-paused-goal", "status": "offen", "quelle": "goal-autofix", "stuck_goal": "paused-goal"},
+        ]
+        by_card = {c["id"]: c for c in open_cards}
+        goals = [
+            {"id": "green-goal", "scope": "green-goal", "enabled": True},
+            {"id": "paused-goal", "scope": "paused-goal", "enabled": False},
+        ]
+        green_autofix_red = {
+            "id": "autofix-green-goal-2026121016",
+            "type": "goal_autofix",
+            "scope": "green-goal",
+            "status": "RED",
+            "in_flight": False,
+            "updated_at": "2026-12-10T16:22:45Z",
+        }
+        green_autofix_inflight = {
+            "id": "autofix-green-goal-2026121017",
+            "type": "goal_autofix",
+            "scope": "green-goal",
+            "status": "RED",
+            "in_flight": True,
+            "updated_at": "2026-12-10T17:00:00Z",
+        }
+        paused_autofix_red = {
+            "id": "autofix-paused-goal-2026121016",
+            "type": "goal_autofix",
+            "scope": "paused-goal",
+            "status": "RED",
+            "in_flight": False,
+            "updated_at": "2026-12-10T16:22:45Z",
+        }
+        queues = {
+            "scope=green-goal": [
+                {"id": "per-green-slo", "job_key": "green-slo", "scope": "green-goal", "status": "GREEN", "started_at": "2026-12-11T09:11:28Z"},
+                green_autofix_red,
+                green_autofix_inflight,
+            ],
+            "scope=paused-goal": [
+                {"id": "per-paused-slo", "job_key": "paused-slo", "scope": "paused-goal", "status": "RED", "started_at": "2026-12-10T16:00:00Z"},
+                paused_autofix_red,
+            ],
+        }
+        q_by_id = {d["id"]: d for docs in queues.values() for d in docs}
+        updates = []
+
+        def fake_list_col(col, *filters, **kwargs):
+            if col == "meldungen":
+                return open_cards
+            if col == "goals":
+                return goals
+            if col == "queue":
+                return queues.get(filters[0], []) if filters else []
+            return []
+
+        def fake_tafel(*args):
+            if args[0] == "get" and args[1].startswith("meldungen/"):
+                return (0, json.dumps(by_card[args[1].split("/", 1)[1]]), "")
+            if args[0] == "get" and args[1].startswith("queue/"):
+                return (0, json.dumps(q_by_id[args[1].split("/", 1)[1]]), "")
+            if args[0] == "update":
+                updates.append((args[1], json.loads(args[2])))
+                return (0, "", "")
+            return (0, "", "")
+
+        with mock.patch.object(self.mod, "list_col", side_effect=fake_list_col), \
+             mock.patch.object(self.mod, "tafel", side_effect=fake_tafel), \
+             mock.patch.object(self.mod, "active_stopps", return_value=set()), \
+             mock.patch.object(self.mod, "log_feedback"):
+            closed, errs = self.mod._auto_close_resolved_stuck_cards()
+
+        self.assertEqual((closed, errs), (2, 0))
+        updated_paths = [p for p, _ in updates]
+        self.assertEqual(
+            updated_paths,
+            [
+                "meldungen/stuck-green-goal",
+                "queue/autofix-green-goal-2026121016",
+                "meldungen/stuck-paused-goal",
+            ],
+        )
+        ack_body = dict(updates)["queue/autofix-green-goal-2026121016"]
+        self.assertEqual(ack_body["status"], "acknowledged")
+        self.assertIs(ack_body["in_flight"], False)
+        self.assertIn("stuck-green-goal", ack_body["resolved_note"])
+
 
 if __name__ == "__main__":
     unittest.main()

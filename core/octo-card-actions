@@ -1369,6 +1369,8 @@ def _auto_close_resolved_stuck_cards() -> tuple[int, int]:
         log_feedback("WARN auto-close: Firestore goals read failed (continuing fail-closed without pause relaxation)")
     now_dt = datetime.now(timezone.utc)
     resolved_cache: dict[str, bool] = {}
+    scope_qdocs: dict[str, list[dict]] = {}
+    acked_autofix_ids: set[str] = set()
     closed = 0
     errors = 0
 
@@ -1387,6 +1389,7 @@ def _auto_close_resolved_stuck_cards() -> tuple[int, int]:
                 errors += 1
                 resolved_cache[scope] = False
                 continue  # Fail-closed on read error: keep STUCK card visible.
+            scope_qdocs[scope] = qdocs
             resolved_cache[scope] = not octo_kernel.is_scope_unresolved(
                 qdocs, scope, goal_doc=all_goals, stopps=stops, now_dt=now_dt,
             )
@@ -1425,6 +1428,63 @@ def _auto_close_resolved_stuck_cards() -> tuple[int, int]:
         if rc_u == 0:
             log_feedback(f"STUCK AUTO-CLOSED [{cid}] ({scope}): scope_green_or_paused")
             closed += 1
+            # When the goal genuinely recovered to GREEN (not merely paused), also acknowledge
+            # obsolete RED autofix-* meta-jobs in that scope so they do not linger in active_red_jobs.
+            scope_low = scope.lower()
+            is_paused = octo_kernel.goal_docs_paused(all_goals, scope_low) or (
+                scope_low not in octo_kernel.GLOBAL_STOP_TOKENS and scope_low in stops
+            )
+            if not is_paused:
+                for q in scope_qdocs.get(scope, ()):
+                    if not isinstance(q, dict):
+                        continue
+                    qid = str(q.get("id") or q.get("idempotency_key") or "").strip()
+                    if not qid or qid in acked_autofix_ids or not octo_kernel.is_safe_doc_id(qid):
+                        continue
+                    is_autofix = not qid.startswith("per-") and (
+                        qid.startswith("autofix-") or str(q.get("type") or "").strip() == "goal_autofix"
+                    )
+                    if not is_autofix or str(q.get("status") or "").strip().upper() != "RED" or q.get("in_flight"):
+                        continue
+                    live_stops = active_stopps(force_refresh=True)
+                    if octo_kernel.is_stopped(live_stops, "all"):
+                        return closed, errors
+                    if scope_low not in octo_kernel.GLOBAL_STOP_TOKENS and scope_low in live_stops:
+                        break
+                    rc_q, out_q, _ = tafel("get", f"queue/{qid}")
+                    if rc_q != 0 or not out_q.strip():
+                        continue
+                    try:
+                        live_q = json.loads(out_q)
+                    except Exception:
+                        continue
+                    live_scope = str(
+                        live_q.get("scope") or (live_q.get("ctx") or {}).get("target_scope") or ""
+                    ).strip().lower() if isinstance(live_q, dict) else ""
+                    if (
+                        not isinstance(live_q, dict)
+                        or live_scope != scope_low
+                        or str(live_q.get("status") or "").strip().upper() != "RED"
+                        or live_q.get("in_flight")
+                        or live_q.get("updated_at") != q.get("updated_at")
+                        or qid.startswith("per-")
+                        or not (qid.startswith("autofix-") or str(live_q.get("type") or "").strip() == "goal_autofix")
+                    ):
+                        continue
+                    ack_patch = {
+                        "status": "acknowledged",
+                        "in_flight": False,
+                        "acknowledged_at": ts,
+                        "resolved_note": f"auto_resolved via {cid} (scope {scope} GREEN)",
+                        "updated_at": ts,
+                    }
+                    rc_aq, _, err_aq = tafel("update", f"queue/{qid}", json.dumps(ack_patch, ensure_ascii=False))
+                    if rc_aq == 0:
+                        acked_autofix_ids.add(qid)
+                        log_feedback(f"AUTOFIX AUTO-ACKED [{qid}] ({scope}): scope_green")
+                    else:
+                        errors += 1
+                        log_feedback(f"ERROR auto-ack queue/{qid}: {err_aq[:120]}")
         else:
             errors += 1
             log_feedback(f"ERROR auto-close meldungen/{cid}: {err_u[:120]}")
