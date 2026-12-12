@@ -17,7 +17,7 @@ STORE_BIN, POST_CARD_BIN = str(CORE_DIR / "octo-store"), str(CORE_DIR / "octo-po
 LEASE_TTL_S, HEARTBEAT_INTERVAL_S, MAX_SAFE_RETRIES = 180, 60, 2
 LANE_DEFAULT_TIMEOUT = {"fast": 90, "slow": 960}
 POLL_INTERVAL_S = {"fast": 15.0, "slow": 30.0}
-REAPER_INTERVAL_S, PRUNE_INTERVAL_S, DEFAULT_QUEUE_RETENTION_H, DEFAULT_SHORT_SLOT_RETENTION_H, PRUNE_BATCH_CAP = 60.0, 3600.0, 336, 48, 100
+REAPER_INTERVAL_S, PRUNE_INTERVAL_S, BOARD_GC_INTERVAL_S, DEFAULT_QUEUE_RETENTION_H, DEFAULT_SHORT_SLOT_RETENTION_H, PRUNE_BATCH_CAP = 60.0, 3600.0, 21600.0, 336, 48, 100
 STATUS_PUBLISH_REAPER_MIN_S, SLOT_GREEN_CACHE_TTL_S = 120.0, 120.0
 VALID_OUTCOMES = ("GREEN", "NEEDS_OWNER", "RED")
 
@@ -144,12 +144,12 @@ class QueueProcessor:
         self.escalate_to_chat = bool(self.core_cfg.get("escalate_to_chat", False))
         self.lease_ttl_s, self.heartbeat_s, self.clock = lease_ttl_s, heartbeat_s, clock
         self._lock, self._status_lock, self._stop_event = threading.Lock(), threading.Lock(), threading.Event()
-        self._graceful_reload, self._last_prune_mono, self._last_status_mono = False, -1e9, -1e9
+        self._graceful_reload, self._last_prune_mono, self._last_status_mono, self._last_board_gc_mono = False, -1e9, -1e9, -1e9
         self._slot_green_cache: dict[str, tuple[datetime, tuple[tuple[str, str], ...], list[dict[str, Any]]]] = {}
         self._periodic_next_due: dict[str, datetime] = {}
-        self.prune_interval_s = max(60.0, float(self.core_cfg.get("queue_prune_interval_s") or PRUNE_INTERVAL_S))
-        self.queue_retention_h = max(168, int(self.core_cfg.get("queue_retention_hours") or DEFAULT_QUEUE_RETENTION_H))
-        self.short_slot_retention_h = max(24, int(self.core_cfg.get("queue_short_slot_retention_hours") or DEFAULT_SHORT_SLOT_RETENTION_H))
+        self.prune_interval_s, self.board_gc_interval_s = max(60.0, float(self.core_cfg.get("queue_prune_interval_s") or PRUNE_INTERVAL_S)), max(60.0, float(self.core_cfg.get("board_gc_interval_s") or BOARD_GC_INTERVAL_S))
+        self.queue_retention_h, self.short_slot_retention_h = max(168, int(self.core_cfg.get("queue_retention_hours") or DEFAULT_QUEUE_RETENTION_H)), max(24, int(self.core_cfg.get("queue_short_slot_retention_hours") or DEFAULT_SHORT_SLOT_RETENTION_H))
+        self.card_retention_h, self.chat_retention_h, self.gc_archive_dir = max(168, int(self.core_cfg.get("card_retention_hours") or 336)), max(168, int(self.core_cfg.get("chat_retention_hours") or 336)), pathlib.Path(str(self.core_cfg.get("gc_archive_dir") or (HOME / ".local/share/octo/gc-archive"))).expanduser()
         self._active_resources: set[str] = set()
         self._active_jobs: set[str] = set()
         self.allowed_prefixes = list(self.core_cfg.get("allowed_cmd_prefixes") or [
@@ -510,6 +510,12 @@ class QueueProcessor:
         if len(ids) < PRUNE_BATCH_CAP or deleted == 0: self._last_prune_mono = now_m
         return deleted
 
+    def prune_old_board_artifacts(self, *, force: bool = False, batch_cap: int = PRUNE_BATCH_CAP) -> dict[str, int]:
+        now_m = time.monotonic()
+        if (not force and (now_m - self._last_board_gc_mono) < self.board_gc_interval_s) or (stops := self._active_stops()) is None or octo_kernel.is_stopped(stops, "all"): return {"meldungen": 0, "chat": 0}
+        out, completed = octo_kernel.prune_board_artifacts(self.store, now_dt=self.clock(), archive_dir=self.gc_archive_dir, card_retention_h=self.card_retention_h, chat_retention_h=self.chat_retention_h, batch_cap=batch_cap, should_stop=self._stop_event.is_set)
+        if completed: self._last_board_gc_mono = now_m
+        return out
     def publish_queue_status(self) -> bool:
         """Publish live running/queued/RED snapshot to system/queue_status (merge-only, thread-safe, non-throwing)."""
         try:
@@ -566,7 +572,7 @@ class QueueProcessor:
             try:
                 reaped = self.reap_expired_leases(); self.ensure_periodic_jobs()
                 if reaped > 0 or (time.monotonic() - self._last_status_mono) >= STATUS_PUBLISH_REAPER_MIN_S: self.publish_queue_status()
-                self.prune_old_terminal_jobs()
+                self.prune_old_terminal_jobs(); self.prune_old_board_artifacts()
             except Exception as e: print(f"[octo-queue-worker/reaper] err: {e}", file=sys.stderr)
             self._stop_event.wait(REAPER_INTERVAL_S)
         for t in threads: t.join(timeout=95.0 if self._graceful_reload else 5.0)
@@ -585,9 +591,10 @@ def _parse_job_stdout(out: str) -> dict[str, Any]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Octo 2-lane queue processor daemon")
     ap.add_argument("--once", action="store_true", help="Run one reaper + fast + slow pass and exit")
-    proc = QueueProcessor(StoreClient(), load_config())
-    if ap.parse_args().once:
-        print(json.dumps(proc.run_once(), ensure_ascii=False)); return 0
+    ap.add_argument("--gc-once", action="store_true", help="Run one forced queue + board GC pass and exit")
+    args, proc = ap.parse_args(), QueueProcessor(StoreClient(), load_config())
+    if args.gc_once: print(json.dumps({"queue": proc.prune_old_terminal_jobs(force=True), **proc.prune_old_board_artifacts(force=True)}, ensure_ascii=False)); return 0
+    if args.once: print(json.dumps(proc.run_once(), ensure_ascii=False)); return 0
     return proc.run_daemon()
 
 if __name__ == "__main__": raise SystemExit(main())

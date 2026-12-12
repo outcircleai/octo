@@ -1802,6 +1802,180 @@ def prunable_queue_doc_ids(
     return [did for _, did in candidates[:cap]], prune_ctx
 
 
+PRUNABLE_CARD_STATES = frozenset(
+    {"erledigt", "zurueckgezogen", "verworfen", "abgelehnt", "geschlossen", "archiviert", "ok", "ja", "nein"}
+)
+_CARD_TS_FIELDS = ("applied_at", "entschieden", "aktualisiert", "updated_at", "erstellt", "created_at")
+_CHAT_TS_FIELDS = ("archived_at", "antwort_zeit", "updated_at", "erstellt", "created_at")
+
+
+def _latest_ts_from_fields(doc: dict[str, Any], fields: tuple[str, ...]) -> datetime | None:
+    best: datetime | None = None
+    for key in fields:
+        dt = _parse_iso_utc(doc.get(key))
+        if dt is not None and (best is None or dt > best):
+            best = dt
+    return best
+
+
+def is_prunable_card_doc(
+    doc: dict[str, Any] | None,
+    *,
+    now_dt: datetime | None = None,
+    retention_h: int = 336,
+) -> tuple[bool, datetime | None]:
+    """Return `(prunable, latest_ts)` for a closed board card (`meldungen/*`) under fail-closed rules."""
+    if not isinstance(doc, dict):
+        return False, None
+    did = str(doc.get("id") or doc.get("_id") or "").strip()
+    if not did or not is_safe_doc_id(did):
+        return False, None
+    st = str(doc.get("status") or "").strip().lower()
+    if st not in PRUNABLE_CARD_STATES:
+        return False, None
+    if doc.get("applied") is False:
+        return False, None
+    ts = _latest_ts_from_fields(doc, _CARD_TS_FIELDS)
+    if ts is None:
+        return False, None
+    ref_now = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    ref_now = ref_now.replace(tzinfo=timezone.utc) if ref_now.tzinfo is None else ref_now.astimezone(timezone.utc)
+    eff_h = max(168, int(retention_h))
+    if ts >= ref_now - timedelta(hours=eff_h):
+        return False, ts
+    return True, ts
+
+
+def prunable_card_doc_ids(
+    card_docs: Iterable[dict[str, Any]],
+    *,
+    now_dt: datetime | None = None,
+    retention_h: int = 336,
+    limit: int = 100,
+) -> list[str]:
+    """Return oldest safe-to-archive/delete closed card doc IDs up to `limit`."""
+    cap = max(0, int(limit))
+    if cap == 0:
+        return []
+    candidates: list[tuple[datetime, str]] = []
+    for doc in card_docs:
+        ok, ts = is_prunable_card_doc(doc, now_dt=now_dt, retention_h=retention_h)
+        if ok and ts is not None:
+            did = str(doc.get("id") or doc.get("_id") or "").strip()
+            candidates.append((ts, did))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return [did for _, did in candidates[:cap]]
+
+
+def is_prunable_chat_doc(
+    doc: dict[str, Any] | None,
+    *,
+    now_dt: datetime | None = None,
+    retention_h: int = 336,
+) -> tuple[bool, datetime | None]:
+    """Return `(prunable, latest_ts)` for an archived board chat message (`chat/*`) under fail-closed rules."""
+    if not isinstance(doc, dict):
+        return False, None
+    did = str(doc.get("id") or doc.get("_id") or "").strip()
+    if not did or not is_safe_doc_id(did):
+        return False, None
+    if doc.get("archived") is not True:
+        return False, None
+    st = str(doc.get("status") or "").strip().lower()
+    if st in ("offen", "streaming"):
+        return False, None
+    ts = _latest_ts_from_fields(doc, _CHAT_TS_FIELDS)
+    if ts is None:
+        return False, None
+    ref_now = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    ref_now = ref_now.replace(tzinfo=timezone.utc) if ref_now.tzinfo is None else ref_now.astimezone(timezone.utc)
+    eff_h = max(168, int(retention_h))
+    if ts >= ref_now - timedelta(hours=eff_h):
+        return False, ts
+    return True, ts
+
+
+def prunable_chat_doc_ids(
+    chat_docs: Iterable[dict[str, Any]],
+    *,
+    now_dt: datetime | None = None,
+    retention_h: int = 336,
+    limit: int = 100,
+) -> list[str]:
+    """Return oldest safe-to-archive/delete archived chat doc IDs up to `limit`."""
+    cap = max(0, int(limit))
+    if cap == 0:
+        return []
+    candidates: list[tuple[datetime, str]] = []
+    for doc in chat_docs:
+        ok, ts = is_prunable_chat_doc(doc, now_dt=now_dt, retention_h=retention_h)
+        if ok and ts is not None:
+            did = str(doc.get("id") or doc.get("_id") or "").strip()
+            candidates.append((ts, did))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return [did for _, did in candidates[:cap]]
+
+
+def archive_doc_jsonl(archive_dir: str | pathlib.Path, col: str, doc: dict[str, Any], *, now_dt: datetime | None = None) -> bool:
+    """Append a Firestore document to `<archive_dir>/<col>-YYYY-MM.jsonl` before deletion (fail-closed)."""
+    try:
+        root = pathlib.Path(archive_dir).expanduser()
+        root.mkdir(parents=True, exist_ok=True)
+        ref_now = now_dt if now_dt is not None else datetime.now(timezone.utc)
+        path = root / f"{col}-{ref_now.strftime('%Y-%m')}.jsonl"
+        line = json.dumps(doc, ensure_ascii=False, sort_keys=True) + "\n"
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+        return True
+    except Exception:
+        return False
+
+
+def prune_board_artifacts(
+    store: Any,
+    *,
+    now_dt: datetime,
+    archive_dir: str | pathlib.Path,
+    card_retention_h: int = 336,
+    chat_retention_h: int = 336,
+    batch_cap: int = 100,
+    should_stop: Any = None,
+) -> tuple[dict[str, int], bool]:
+    """Archive to local JSONL and delete aged-out closed cards (`meldungen`) and archived chats (`chat`)."""
+    out = {"meldungen": 0, "chat": 0}
+    cap = max(1, int(batch_cap))
+    completed = True
+    specs = (
+        ("meldungen", (), prunable_card_doc_ids, is_prunable_card_doc, card_retention_h),
+        ("chat", ("archived=true",), prunable_chat_doc_ids, is_prunable_chat_doc, chat_retention_h),
+    )
+    for col, filters, list_fn, check_fn, ret_h in specs:
+        docs = store.list_col(col, *filters)
+        if docs is None:
+            completed = False
+            continue
+        ids = list_fn(docs, now_dt=now_dt, retention_h=ret_h, limit=cap)
+        deleted = 0
+        for did in ids:
+            if callable(should_stop) and should_stop():
+                out[col] = deleted
+                return out, False
+            live = store.get_doc(f"{col}/{did}")
+            ok, _ = check_fn(live, now_dt=now_dt, retention_h=ret_h)
+            if not ok or not isinstance(live, dict):
+                continue
+            if not archive_doc_jsonl(archive_dir, col, live, now_dt=now_dt):
+                completed = False
+                continue
+            if store.delete_doc(f"{col}/{did}"):
+                deleted += 1
+        out[col] = deleted
+        if len(ids) >= cap and deleted > 0:
+            completed = False
+    return out, completed
+
+
 def build_needs_owner_card(
     job: dict[str, Any],
     reason: str,

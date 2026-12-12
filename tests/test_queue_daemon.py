@@ -52,7 +52,8 @@ class InMemoryStore:
         for flt in filters:
             if "=" in flt and not any(op in flt for op in (">=", "<=", ">", "<")):
                 k, v = flt.split("=", 1)
-                docs = [d for d in docs if str(d.get(k, "")) == v]
+                want = True if v == "true" else (False if v == "false" else v)
+                docs = [d for d in docs if (d.get(k) is want if isinstance(want, bool) else str(d.get(k, "")) == want)]
         return docs
 
     def get_doc(self, path: str):
@@ -1239,6 +1240,62 @@ class TestQueueDaemonPhase1(unittest.TestCase):
         # GREEN commit for demo-chunk must have invalidated cache -> next publish re-queries once
         jk_after = [c for c in list_calls if c == ("queue", ("job_key=demo-chunk",))]
         self.assertGreaterEqual(len(jk_after), 1)
+
+    def test_prune_old_board_artifacts_archives_and_respects_fail_closed_guards(self):
+        t0 = datetime(2026, 12, 12, 8, 0, 0, tzinfo=timezone.utc)
+        store = InMemoryStore()
+        # Cards: 1 old closed (prune), 1 old open (keep), 1 old unapplied (keep), 1 recent closed (keep), 1 missing ts (keep)
+        store.set_doc("meldungen/c-old-done", {"id": "c-old-done", "status": "erledigt", "applied": True, "applied_at": "2026-11-20T10:00:00Z", "thema": "old"})
+        store.set_doc("meldungen/c-old-open", {"id": "c-old-open", "status": "offen", "erstellt": "2026-11-01T10:00:00Z"})
+        store.set_doc("meldungen/c-old-unapplied", {"id": "c-old-unapplied", "status": "ja", "applied": False, "entschieden": "2026-11-10T10:00:00Z"})
+        store.set_doc("meldungen/c-recent-done", {"id": "c-recent-done", "status": "erledigt", "applied": True, "applied_at": "2026-12-05T10:00:00Z"})
+        store.set_doc("meldungen/c-no-ts", {"id": "c-no-ts", "status": "erledigt"})
+        # Chats: 1 old archived (prune), 1 old active (keep), 1 old archived streaming (keep), 1 recent archived (keep)
+        store.set_doc("chat/m-old-arch", {"id": "m-old-arch", "archived": True, "status": "erledigt", "archived_at": "2026-11-20T10:00:00Z", "text": "bye"})
+        store.set_doc("chat/m-old-active", {"id": "m-old-active", "archived": False, "status": "erledigt", "erstellt": "2026-11-01T10:00:00Z"})
+        store.set_doc("chat/m-old-stream", {"id": "m-old-stream", "archived": True, "status": "streaming", "archived_at": "2026-11-01T10:00:00Z"})
+        store.set_doc("chat/m-recent-arch", {"id": "m-recent-arch", "archived": True, "status": "erledigt", "archived_at": "2026-12-08T10:00:00Z"})
+
+        with tempfile.TemporaryDirectory() as td:
+            proc = self._make_proc(store, t0)
+            proc.gc_archive_dir = pathlib.Path(td)
+
+            # 1) NOT-AUS blocks GC completely
+            store.set_doc("stopps/all", {"id": "all", "aktiv": True})
+            self.assertEqual(proc.prune_old_board_artifacts(force=True), {"meldungen": 0, "chat": 0})
+            store.delete_doc("stopps/all")
+
+            # 2) Archive failure (target path is a regular file) fails closed -> 0 deleted
+            blocker = pathlib.Path(td) / "not-a-dir"
+            blocker.write_text("x", encoding="utf-8")
+            proc.gc_archive_dir = blocker
+            self.assertEqual(proc.prune_old_board_artifacts(force=True), {"meldungen": 0, "chat": 0})
+            self.assertIsNotNone(store.get_doc("meldungen/c-old-done"))
+            self.assertIsNotNone(store.get_doc("chat/m-old-arch"))
+
+            # 3) Normal GC archives both docs to monthly JSONL and deletes only eligible docs
+            proc.gc_archive_dir = pathlib.Path(td) / "archive"
+            res = proc.prune_old_board_artifacts()
+            self.assertEqual(res, {"meldungen": 1, "chat": 1})
+            self.assertIsNone(store.get_doc("meldungen/c-old-done"))
+            self.assertIsNone(store.get_doc("chat/m-old-arch"))
+            for keep in ("meldungen/c-old-open", "meldungen/c-old-unapplied", "meldungen/c-recent-done", "meldungen/c-no-ts",
+                         "chat/m-old-active", "chat/m-old-stream", "chat/m-recent-arch"):
+                self.assertIsNotNone(store.get_doc(keep), f"{keep} must be protected")
+
+            m_arch = (proc.gc_archive_dir / "meldungen-2026-12.jsonl").read_text(encoding="utf-8").splitlines()
+            c_arch = (proc.gc_archive_dir / "chat-2026-12.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(m_arch), 1)
+            self.assertEqual(json.loads(m_arch[0])["id"], "c-old-done")
+            self.assertEqual(len(c_arch), 1)
+            self.assertEqual(json.loads(c_arch[0])["id"], "m-old-arch")
+
+            # 4) Interval throttle: immediate second call without force skips Firestore reads
+            list_calls = []
+            orig_list = store.list_col
+            store.list_col = lambda col, *f: (list_calls.append(col), orig_list(col, *f))[1]
+            self.assertEqual(proc.prune_old_board_artifacts(), {"meldungen": 0, "chat": 0})
+            self.assertEqual(list_calls, [])
 
 
 if __name__ == "__main__":
