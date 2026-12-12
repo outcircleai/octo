@@ -143,3 +143,18 @@ Battle-tested patterns extracted from real production agent loops. Every pattern
   6. **Strict Onboarding & Sandbox-Before-Live:** Every new goal passes the 5-point Definition of Ready in `ARCHITECTURE.md` (including 1 real end-to-end run on standard queue primitives) and every core state-machine change is verified in an isolated sandbox before going live.
   7. **Irreversible Ratchet (Review Finding → Permanent Deterministic Test):** Whenever a blind review uncovers a real P0/P1 bug, immediately codify it as a permanent deterministic unit/gate test so the defect can never regress.
 - **OSS Status:** Binding rules in [`ARCHITECTURE.md`](ARCHITECTURE.md); permanent regression suites in `tests/`.
+
+---
+
+## 13. Read First, Judge with Rules & Goals as Context (3-Tier Judgment)
+
+- **Problem:** Blind per-sender auto-archive rules (`WHEN: Absender: noreply@example.com -> THEN: Archive`) silently swallow legally or financially critical emails (cancellation confirmations, contract notices, tax assessments, PDF attachments) because shared provider addresses send both mundane status pings and critical documents.
+- **Anti-Pattern:** Executing `learned_rules` as a deterministic pre-read filter on shallow metadata (`from` + `subject` + snippet) or offering 1-click *"Archive & remember sender"* buttons that accumulate brittle sender blocklists.
+- **Octo Pattern:**
+  1. **Read First (Full Input + Context):** Always fetch full message body, sanitized attachment metadata (`filename`, `mimeType`, `size`), and truncation flags before deciding — and pass active `goals/*`, Tier-0 memory index, and `learned_rules` as **judgment context** (loaded only when pending items exist to keep empty polls at 0 extra DB reads).
+  2. **3-Tier Judgment Model:**
+     - **Tier 1 — Handle Autonomously:** Full content read, 100% certain safe/reversible/internal routine covered by rules & context → execute with mandatory `reason` and log to the rolling audit trail (`recent_archived`).
+     - **Tier 2 — Prepare & 1-Click Card:** Uncertain, goal-relevant, human/lead message, unread PDF without clear routine-receipt context, or new recurring category to train Earned Autonomy → post a concrete recommendation card (respecting `save_rule: false` opt-in).
+     - **Tier 3 — Escalate Actively:** Contracts, cancellations, deadlines, legal/tax/collection notices, security/payment incidents → post a high-priority card (`priority: 0`, `save_rule: false`, kept in `INBOX`).
+  3. **Hard Guardrails (Code Beats Drift):** Reject blind sender-only rules centrally in `octo_kernel.is_blind_sender_rule()` / `core/octo-card-actions`, audit legacy rules in `core/octo-verify`, and keep a narrow bilingual (DE/EN) emergency airbag + blind-PDF check in `core/octo-mail-triage` that downgrades blocked `archive` decisions into complete, gate-safe fallback cards.
+- **OSS Status:** Enforced in `core/octo_kernel.py`, `core/octo-mail-triage`, `core/octo-card-actions`, `board/static/board-core.js`, and `core/octo-verify`.

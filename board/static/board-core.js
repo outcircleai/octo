@@ -762,7 +762,8 @@ async function loadAll(){
         ? (curLang==="en" ? "💬 Discuss / other plan" : "💬 Im Chat besprechen (anderer Plan)")
         : (curLang==="en" ? "💬 Chat" : "💬 Im Chat besprechen");
       const discussBtn = `<button type="button" class="btn" data-discuss-id="${esc(m.id)}">${discussLabel}</button>`;
-      const isTriage = !isAlarm && !draftTxt && !hasButtonActions && ((m.id || "").startsWith("mail-train-") || (m.arm || "").toLowerCase() === "mail");
+      const hasExplicitRule = Boolean(m.save_rule === true || kObj.rule_when || m.rule_when);
+      const isTriage = !isAlarm && !draftTxt && !hasButtonActions && ((m.id || "").startsWith("mail-train-") || (m.arm || "").toLowerCase() === "mail") && (m.save_rule !== false || hasExplicitRule);
       const isDraft = !isAlarm && Boolean(draftTxt);
       const proofObj = (kObj.proof && typeof kObj.proof === "object") ? kObj.proof : null;
       const safeProofUrl = u => (/^(https:\/\/|\/)/i.test(String(u || "").trim()) ? String(u).trim() : "");

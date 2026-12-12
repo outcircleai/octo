@@ -450,6 +450,34 @@ def check_live_invariants() -> tuple[bool, str]:
     )
 
 
+def check_learned_rules_hygiene(workspace_dir: pathlib.Path | None = None) -> tuple[bool, str]:
+    """Check Firestore `system/learned_rules` (and optional local `learned_rules.json`) for blind sender-only rules."""
+    store = shutil.which("octo-store") or str(pathlib.Path.home() / ".local/bin/octo-store")
+    rules: list[dict] = []
+    source = "firestore"
+    if pathlib.Path(store).is_file():
+        ok_doc, doc, err = _store_doc(store, "system/learned_rules", timeout=15)
+        if ok_doc and isinstance(doc, dict) and isinstance(doc.get("rules"), list):
+            rules = [r for r in doc["rules"] if isinstance(r, dict)]
+        elif not ok_doc and "not found" not in (err or "").lower():
+            return False, f"learned_rules hygiene: Firestore read failed ({err})"
+    if not rules and workspace_dir is not None:
+        local_json = workspace_dir / "learned_rules.json"
+        if local_json.is_file():
+            try:
+                raw = json.loads(local_json.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    rules = [r for r in raw if isinstance(r, dict)]
+                    source = "local"
+            except Exception as exc:
+                return False, f"learned_rules hygiene: invalid local learned_rules.json ({exc})"
+    blind = octo_kernel.find_blind_sender_rules(rules)
+    if blind:
+        sample = "; ".join(f"[{r.get('job', 'general')}] {str(r.get('when', ''))[:60]}" for r in blind[:3])
+        return False, f"learned_rules hygiene: {len(blind)} blind sender-only rule(s) found ({source}) -> {sample}"
+    return True, f"learned_rules hygiene: OK ({len(rules)} rules checked via {source}, 0 blind sender rules)"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Octo mechanical verification gate (--ci offline / --vm live)")
     ap.add_argument("--ci", action="store_true", help="Run 100%% offline CI checks (py_compile, unittest, octo-guard)")
@@ -533,6 +561,8 @@ def main(argv: list[str] | None = None) -> int:
             ("octo-browser-daemon.service", [REPO_ROOT / "core/octo-browser-daemon", REPO_ROOT / "core/connector_catalog.json"]),
         ]))
         results.append(check_live_invariants())
+        ws_opt = pathlib.Path(args.workspace).expanduser().resolve() if args.workspace else None
+        results.append(check_learned_rules_hygiene(ws_opt))
 
     failed = 0
     for ok, msg in results:

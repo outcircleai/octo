@@ -212,6 +212,10 @@ def sync_job_rules() -> None:
 
 def record_learned_rule(when_txt: str, then_txt: str, job_key: str = "general") -> str:
     jk = (job_key or "general").strip() or "general"
+    if octo_kernel.is_blind_sender_rule(when_txt, then_txt):
+        log_feedback(f"BLOCKED blind sender-only rule for {jk}: when={str(when_txt or '')[:120]!r}")
+        LEDGER.append_event("rule_rejected", {"job_key": jk, "reason": "blind_sender_rule", "when": str(when_txt or "")[:200]})
+        return "rule_rejected:blind_sender"
     existing, w, t = octo_kernel.save_learned_rule_locked(
         LEARNED_RULES_JSON,
         LEARNED_RULES_FILE,

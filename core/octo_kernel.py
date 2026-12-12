@@ -369,6 +369,59 @@ def build_job_rules_payload(rules: list[dict[str, Any]], job_policy: dict[str, A
     return {"updated_at": now_iso(), "jobs": jobs_map}
 
 
+_EMAIL_OR_DOMAIN_RE = re.compile(r"(?:[A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+_SENDER_PREFIX_RE = re.compile(
+    r"^\s*(?:absender|sender|from|von|e-?mails?\s+(?:von|from)|mails?\s+(?:von|from)|nachrichten?\s+von|messages?\s+from)\s*:?\s*",
+    re.I,
+)
+_SENDER_FILLER_WORDS = frozenset({
+    "absender", "sender", "from", "von", "mail", "mails", "email", "emails", "e-mail", "e-mails",
+    "nachricht", "nachrichten", "message", "messages", "alle", "alles", "all", "immer", "always",
+    "jede", "jeder", "jedes", "every", "any", "nur", "only", "auto", "automatisch", "automatic",
+    "noreply", "no-reply", "donotreply", "do-not-reply", "kundenservice", "support", "info",
+    "adresse", "address", "domain", "kontakt", "contact", "anbieter", "provider",
+})
+
+
+def is_blind_sender_rule(when_txt: str, then_txt: str = "") -> bool:
+    """Return True if `when_txt` is a narrow sender-only trigger lacking substantive content criteria.
+
+    Protects against blind per-sender auto-archive rules (e.g. `Absender: noreply@example.com`
+    or `From: support@example.org`) that silently swallow critical emails (cancellations, contracts,
+    invoices, security notices) sent from shared provider addresses.
+    Contextual rules combining sender + content type (e.g. "Monthly tax invoice notification
+    from billing@example.com") return False.
+    """
+    raw = str(when_txt or "").strip()
+    if not raw:
+        return False
+    has_prefix = bool(_SENDER_PREFIX_RE.match(raw))
+    has_addr = bool(_EMAIL_OR_DOMAIN_RE.search(raw))
+    if not has_prefix and not has_addr:
+        return False
+    stripped = _SENDER_PREFIX_RE.sub(" ", raw)
+    stripped = _EMAIL_OR_DOMAIN_RE.sub(" ", stripped)
+    tokens = [
+        tok.lower()
+        for tok in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]{3,}", stripped)
+        if tok.lower() not in _SENDER_FILLER_WORDS
+    ]
+    return len(tokens) == 0
+
+
+def find_blind_sender_rules(rules: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return all rule dicts whose `when` trigger is a blind sender-only rule."""
+    hits: list[dict[str, Any]] = []
+    for r in rules:
+        if not isinstance(r, dict):
+            continue
+        w = str(r.get("when") or "").strip()
+        t = str(r.get("then") or "").strip()
+        if w and is_blind_sender_rule(w, t):
+            hits.append(r)
+    return hits
+
+
 def save_learned_rule_locked(
     rules_json_path: pathlib.Path,
     rules_md_path: pathlib.Path,
