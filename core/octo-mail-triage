@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import email.utils
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -27,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -40,6 +42,11 @@ VM_BRIDGE_URL = f"http://127.0.0.1:{os.environ.get('OCTO_VM_CHROME_PORT', '8792'
 VM_TOKEN_FILE = CFG_DIR / "vm-chrome.token"
 SIMULTANEOUS_COPY_WINDOW_SEC = 900  # 15 min: collapse identical copies only, never real replies
 RESURFACE_AFTER_SEC = 24 * 3600     # 24 h: re-surface unhandled INBOX mails so nothing rots silently
+MAX_CARD_MAIL_BODY_CHARS = 4000
+MAX_CARD_IMAGE_ATTACHMENTS = 4
+MAX_CARD_IMAGE_BYTES = 3_000_000    # matches octo-store push-bild hard limit
+_IMAGE_EXT_BY_SUFFIX = {".png": "png", ".jpg": "jpg", ".jpeg": "jpg", ".webp": "webp"}
+_IMAGE_EXT_BY_MIME = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
 
 
 def now_iso() -> str:
@@ -705,12 +712,156 @@ def parse_triage_decisions(raw_stdout: str) -> dict[str, Any]:
     return data
 
 
+def _has_image_attachment(mail: dict[str, Any]) -> bool:
+    atts = mail.get("attachments")
+    if not isinstance(atts, list):
+        return False
+    for a in atts:
+        if not isinstance(a, dict):
+            continue
+        fname = str(a.get("filename") or "").strip().lower()
+        mime = str(a.get("mimeType") or "").strip().lower()
+        if pathlib.Path(fname).suffix in _IMAGE_EXT_BY_SUFFIX or mime in _IMAGE_EXT_BY_MIME:
+            return True
+    return False
+
+
+def _upload_mail_image_attachments(
+    mid: str,
+    mail: dict[str, Any],
+    octo_mail: str,
+    store_bin: str,
+) -> list[dict[str, str]]:
+    """Download image attachments for a card mail into a temp dir and upload via `octo-store push-bild`.
+
+    Fails open (logs warning to stderr) so attachment/upload issues never block card creation.
+    """
+    if not store_bin or not octo_mail or not _has_image_attachment(mail):
+        return []
+    safe_mid = re.sub(r"[^a-z0-9-]", "", str(mid or "").lower())[:36] or "mail"
+    uploaded: list[dict[str, str]] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="octo-mail-img-") as td:
+            td_root = pathlib.Path(td).resolve()
+            r = subprocess.run(
+                [octo_mail, "attachments", mid, "--save-dir", str(td_root)],
+                capture_output=True, text=True, timeout=45, check=False,
+            )
+            if r.returncode != 0 or not (r.stdout or "").strip():
+                print(
+                    f"octo-mail-triage: WARN image attachment download failed ({mid}): rc={r.returncode}",
+                    file=sys.stderr,
+                )
+                return []
+            try:
+                payload = json.loads(r.stdout)
+            except Exception as exc:
+                print(f"octo-mail-triage: WARN invalid attachments JSON ({mid}): {exc}", file=sys.stderr)
+                return []
+            items = payload.get("attachments") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                return []
+            for entry in items:
+                if len(uploaded) >= MAX_CARD_IMAGE_ATTACHMENTS:
+                    break
+                if not isinstance(entry, dict):
+                    continue
+                saved = str(entry.get("saved_path") or "").strip()
+                if not saved:
+                    continue
+                raw_p = pathlib.Path(saved)
+                if raw_p.is_symlink():
+                    continue
+                local_p = raw_p.resolve()
+                try:
+                    if not local_p.is_relative_to(td_root):
+                        continue
+                except Exception:
+                    continue
+                if not local_p.is_file():
+                    continue
+                mime = str(entry.get("mimeType") or "").strip().lower()
+                ext = _IMAGE_EXT_BY_SUFFIX.get(local_p.suffix.lower()) or _IMAGE_EXT_BY_MIME.get(mime)
+                if not ext:
+                    continue
+                try:
+                    st = local_p.stat()
+                except OSError:
+                    continue
+                if st.st_size <= 0 or st.st_size > MAX_CARD_IMAGE_BYTES:
+                    continue
+                try:
+                    digest = hashlib.sha256(local_p.read_bytes()).hexdigest()[:12]
+                except OSError:
+                    continue
+                obj_name = f"karten/mail/{safe_mid}-{digest}.{ext}"
+                up = subprocess.run(
+                    [store_bin, "push-bild", str(local_p), obj_name],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                if up.returncode == 0:
+                    fname = str(entry.get("filename") or local_p.name).strip()[:160]
+                    uploaded.append({
+                        "url": f"/api/blob/{obj_name}",
+                        "blob": obj_name,
+                        "filename": fname,
+                    })
+                else:
+                    print(
+                        f"octo-mail-triage: WARN push-bild failed ({mid}, {obj_name}): {(up.stderr or up.stdout).strip()[:120]}",
+                        file=sys.stderr,
+                    )
+    except Exception as exc:
+        print(f"octo-mail-triage: WARN image attachment processing failed ({mid}): {exc}", file=sys.stderr)
+    return uploaded
+
+
+def _enrich_card_with_mail_context(
+    doc: dict[str, Any],
+    mail: dict[str, Any],
+    mid: str,
+    octo_mail: str,
+    store_bin: str,
+) -> None:
+    """Persist full email body + attachment metadata + uploaded card images onto a Board card."""
+    frm = str(mail.get("from") or "").strip()[:200]
+    subj = str(mail.get("subject") or "").strip()[:240]
+    body = str(mail.get("body") or mail.get("snippet") or "").strip().replace("\r", "")
+    if frm and not doc.get("mail_from"):
+        doc["mail_from"] = frm
+    if subj and not doc.get("mail_subject"):
+        doc["mail_subject"] = subj
+    if body and not doc.get("mail_body"):
+        doc["mail_body"] = body[:MAX_CARD_MAIL_BODY_CHARS]
+        if mail.get("body_truncated") or len(body) > MAX_CARD_MAIL_BODY_CHARS:
+            doc["mail_body_truncated"] = True
+    raw_atts = mail.get("attachments")
+    if isinstance(raw_atts, list) and raw_atts and not doc.get("mail_attachments"):
+        doc["mail_attachments"] = [
+            {
+                "filename": str(a.get("filename") or "")[:160],
+                "mimeType": str(a.get("mimeType") or "")[:80],
+                "size": int(a.get("size") or 0),
+            }
+            for a in raw_atts[:10]
+            if isinstance(a, dict) and str(a.get("filename") or "").strip()
+        ]
+    uploaded_imgs = _upload_mail_image_attachments(mid, mail, octo_mail, store_bin)
+    if uploaded_imgs:
+        k_sub = dict(doc.get("karte") or {})
+        if not k_sub.get("bild_url") and not k_sub.get("bild"):
+            k_sub["bild_url"] = uploaded_imgs[0]["url"]
+        k_sub["bilder"] = uploaded_imgs
+        doc["karte"] = k_sub
+
+
 def apply_triage_decisions(
     decisions: list[dict[str, Any]],
     pending: list[dict[str, Any]],
     pending_dir: pathlib.Path,
     octo_mail: str,
     *,
+    store_bin: str = "",
     audit_out: list[dict[str, Any]] | None = None,
 ) -> tuple[int, int, int, list[str]]:
     """Deterministically execute validated LLM triage decisions in Python.
@@ -768,6 +919,7 @@ def apply_triage_decisions(
                     llm_reason=str(dec.get("reason") or "").strip(),
                     now=now,
                 )
+                _enrich_card_with_mail_context(fb_doc, mail, mid, octo_mail, store_bin)
                 _write_card_file(mid, fb_doc)
                 cards_written += 1
                 notes.append(f"Safety-Airbag ({mid}): {airbag_hit}")
@@ -856,6 +1008,7 @@ def apply_triage_decisions(
                 if req_id and req_id not in cov:
                     cov.append(req_id)
             doc["covered_message_ids"] = cov
+            _enrich_card_with_mail_context(doc, mail, mid, octo_mail, store_bin)
             _write_card_file(mid, doc)
             cards_written += 1
         else:
@@ -1478,7 +1631,8 @@ def main() -> int:
 
     archived_events: list[dict[str, Any]] = []
     archived_cnt, cards_written, apply_errors, apply_notes = apply_triage_decisions(
-        parsed["decisions"], enriched_batch, paths["pending_dir"], octo_mail, audit_out=archived_events,
+        parsed["decisions"], enriched_batch, paths["pending_dir"], octo_mail,
+        store_bin=store_bin, audit_out=archived_events,
     )
     dup_map = {str(m.get("id") or ""): list(m.get("duplicate_copy_ids") or []) for m in enriched_batch}
     flush_timeouts: list[str] = []

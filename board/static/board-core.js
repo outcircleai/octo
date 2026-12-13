@@ -747,9 +747,16 @@ async function loadAll(){
       const draftTxt = (kObj.draft || "").trim();
       const bildUrl = kObj.bild_url || kObj.bild || "";
       const videoUrl = kObj.video_url || kObj.video || (/\.(mp4|webm|mov)(\?.*)?$/i.test(bildUrl) ? bildUrl : "");
+      const safeMediaUrl = u => (/^(https:\/\/|\/(?!\/))/i.test(String(u || "").trim()) ? String(u).trim() : "");
+      const bilderList = Array.isArray(kObj.bilder) && kObj.bilder.length
+        ? kObj.bilder.map(b => (typeof b === "string" ? {url: b, filename: ""} : (b && typeof b === "object" ? {url: b.url || "", filename: b.filename || ""} : null)))
+            .filter(b => b && safeMediaUrl(b.url))
+        : (safeMediaUrl(bildUrl) ? [{url: safeMediaUrl(bildUrl), filename: ""}] : []);
       const mediaPreviewHtml = videoUrl
         ? `<div class="preview-box" style="padding:8px;text-align:center;max-height:none;overflow:visible"><video controls playsinline preload="metadata" onclick="event.stopPropagation()" ${bildUrl && bildUrl !== videoUrl ? `poster="${esc(bildUrl)}"` : ""} src="${esc(videoUrl)}" style="max-width:100%;max-height:420px;border:1px solid var(--line);border-radius:4px;background:#000"></video></div>`
-        : (bildUrl ? `<div class="preview-box" style="padding:8px;text-align:center;max-height:none;overflow:visible"><img src="${esc(bildUrl)}" alt="Visual" style="max-width:100%;max-height:340px;object-fit:contain;border:1px solid var(--line);border-radius:4px"></div>` : "");
+        : (bilderList.length
+            ? `<div class="preview-box" style="padding:8px;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;max-height:none;overflow:visible">${bilderList.map(b => `<img src="${esc(safeMediaUrl(b.url))}" alt="${esc(b.filename || "Visual")}" title="${esc(b.filename || "")}" style="max-width:100%;max-height:340px;object-fit:contain;border:1px solid var(--line);border-radius:4px">`).join("")}</div>`
+            : "");
       const customLabels = kObj.button_labels || {};
       const e2e = cardE2EInfo(m, isManual, isAlarm);
       const aStat = (lastAutonomy && lastAutonomy[e2e.key]) || {streak: 0, learned_edits: 0};
