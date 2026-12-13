@@ -170,17 +170,17 @@ class TestBoardAppSmoke(unittest.TestCase):
         self.assertTrue(call_done.get("archived"))
         self.assertNotIn("cancel_requested", call_done)
 
-    def test_chat_threads_keeps_legacy_docs_and_archived_antwort(self):
-        """Phase 0 ratchet: legacy chat docs without 'archived' stay visible and archived_preview includes 'antwort'."""
+    def test_chat_threads_uses_indexed_queries_and_preserves_esc_and_archived_antwort(self):
+        """Active threads come from where(archived==False) and archived preview from bounded order_by(archived_at)."""
         tok = self.mod.sign("owner@example.com")
         self.client.set_cookie(self.mod.COOKIE, tok)
         self.mod.CACHE.clear()
 
-        s_legacy = mock.MagicMock()
-        s_legacy.id = "c-legacy"
-        s_legacy.to_dict.return_value = {
-            "thread_id": "t-legacy", "zeit": "2026-12-01T10:00:00Z",
-            "frage": "Legacy Frage ohne archived Feld", "status": "erledigt",
+        s_active = mock.MagicMock()
+        s_active.id = "c-active"
+        s_active.to_dict.return_value = {
+            "thread_id": "t-active", "zeit": "2026-12-01T10:00:00Z",
+            "frage": "Aktive Frage", "status": "erledigt", "archived": False,
         }
         s_esc = mock.MagicMock()
         s_esc.id = "esc-timeout-1"
@@ -189,30 +189,30 @@ class TestBoardAppSmoke(unittest.TestCase):
             "frage": "", "card_thema": "Timeout-Eskalation (all): card-actions",
             "status": "erledigt", "archived": False,
         }
-        s_arch_meta = mock.MagicMock()
-        s_arch_meta.id = "c-arch"
-        s_arch_meta.to_dict.return_value = {
-            "thread_id": "t-old", "zeit": "2026-12-01T09:00:00Z",
-            "archived": True, "frage": "Archivierte Frage", "status": "erledigt",
-        }
         s_arch_full = mock.MagicMock()
         s_arch_full.id = "c-arch"
         s_arch_full.exists = True
         s_arch_full.to_dict.return_value = {
             "thread_id": "t-old", "zeit": "2026-12-01T09:00:00Z",
+            "archived_at": "2026-12-01T10:00:00Z",
             "archived": True, "frage": "Archivierte Frage",
             "antwort": "Volle Brain-Antwort im Archiv", "arm": "Brain",
         }
 
-        self.mod.db.collection.return_value.select.return_value.stream.return_value = [s_legacy, s_esc, s_arch_meta]
+        chat_col = mock.MagicMock()
+        chat_col.where.return_value.stream.return_value = [s_active, s_esc]
+        chat_col.order_by.return_value.limit.return_value.stream.return_value = [s_arch_full]
+        orig_col = self.mod.db.collection.return_value
+        self.mod.db.collection.return_value = chat_col
         self.mod.db.document.return_value.get.return_value.exists = False
-        self.mod.db.get_all.return_value = [s_arch_full]
-
-        r = self.client.get("/api/chat/threads")
+        try:
+            r = self.client.get("/api/chat/threads")
+        finally:
+            self.mod.db.collection.return_value = orig_col
         self.assertEqual(r.status_code, 200)
         body = r.get_json()
         by_id = {t["id"]: t for t in body["threads"]}
-        self.assertIn("t-legacy", by_id)
+        self.assertIn("t-active", by_id)
         self.assertIn("esc_timeout_per-card-actions", by_id)
         self.assertTrue(by_id["esc_timeout_per-card-actions"]["title"].startswith("🔴 "))
         self.assertEqual(by_id["esc_timeout_per-card-actions"]["cardId"], "")
@@ -511,6 +511,98 @@ console.log(JSON.stringify({
         self.assertTrue(out["stopps"][1]["aktiv"])
         self.assertEqual(out["wrapped"][0]["thema"], "Legacy wrapped")
         self.assertEqual(out["flat"][0]["thema"], "Already flat")
+
+    def test_fetch_chat_threads_avoids_full_collection_scan(self):
+        """_fetch_chat_threads must query active docs (`archived == False`) + bounded `archived_at` preview, never full scan."""
+        if not HAS_FLASK:
+            self.skipTest("flask not installed in local CLI venv")
+        mod = _load_board_app()
+        fake_db = mock.MagicMock()
+        titles_snap = mock.MagicMock()
+        titles_snap.exists = True
+        titles_snap.to_dict.return_value = {"t-custom": "Renamed Tab"}
+        fake_db.document.return_value.get.return_value = titles_snap
+
+        active_snap = mock.MagicMock()
+        active_snap.id = "c-active-1"
+        active_snap.to_dict.return_value = {
+            "thread_id": "t-custom",
+            "zeit": "2026-12-13T05:00:00Z",
+            "frage": "Status check",
+            "status": "erledigt",
+            "archived": False,
+        }
+        arch_snap = mock.MagicMock()
+        arch_snap.id = "c-arch-1"
+        arch_snap.to_dict.return_value = {
+            "thread_id": "t-old",
+            "zeit": "2026-12-12T10:00:00Z",
+            "archived_at": "2026-12-12T12:00:00Z",
+            "frage": "Old question",
+            "antwort": "Old answer",
+            "arm": "Brain",
+            "archived": True,
+        }
+        unarch_with_ts = mock.MagicMock()
+        unarch_with_ts.id = "c-stray"
+        unarch_with_ts.to_dict.return_value = {
+            "thread_id": "t-custom",
+            "archived_at": "2026-12-12T11:00:00Z",
+            "archived": False,
+        }
+
+        chat_col = mock.MagicMock()
+        chat_col.where.return_value.stream.return_value = [active_snap]
+        chat_col.order_by.return_value.limit.return_value.stream.return_value = [arch_snap, unarch_with_ts]
+        fake_db.collection.return_value = chat_col
+
+        orig_db = mod.db
+        mod.db = fake_db
+        try:
+            res = mod._fetch_chat_threads()
+        finally:
+            mod.db = orig_db
+
+        # Must NOT do a full-collection .select()/.stream() or extra db.get_all round-trip
+        chat_col.select.assert_not_called()
+        chat_col.stream.assert_not_called()
+        fake_db.get_all.assert_not_called()
+        chat_col.where.assert_called_once()
+        chat_col.order_by.assert_called_once_with("archived_at", direction=mod.firestore.Query.DESCENDING)
+        chat_col.order_by.return_value.limit.assert_called_once_with(30)
+        self.assertEqual(len(res["threads"]), 1)
+        self.assertEqual(res["threads"][0]["id"], "t-custom")
+        self.assertEqual(res["threads"][0]["title"], "Renamed Tab")
+        self.assertEqual(len(res["archived"]), 1)
+        self.assertEqual(res["archived"][0]["id"], "c-arch-1")
+        self.assertEqual(res["archived"][0]["antwort"], "Old answer")
+
+    def test_fetch_default_chat_thread_filters_unarchived(self):
+        """_fetch_chat_thread('default') must query `archived == False`, never stream the full chat collection."""
+        if not HAS_FLASK:
+            self.skipTest("flask not installed in local CLI venv")
+        mod = _load_board_app()
+        fake_db = mock.MagicMock()
+        s_def = mock.MagicMock()
+        s_def.id = "c-1"
+        s_def.to_dict.return_value = {"thread_id": "default", "zeit": "2026-12-13T05:00:00Z", "archived": False}
+        s_other = mock.MagicMock()
+        s_other.id = "c-2"
+        s_other.to_dict.return_value = {"thread_id": "t-2", "zeit": "2026-12-13T05:01:00Z", "archived": False}
+        chat_col = mock.MagicMock()
+        chat_col.where.return_value.stream.return_value = [s_def, s_other]
+        fake_db.collection.return_value = chat_col
+
+        orig_db = mod.db
+        mod.db = fake_db
+        try:
+            res = mod._fetch_chat_thread("default")
+        finally:
+            mod.db = orig_db
+
+        chat_col.stream.assert_not_called()
+        chat_col.where.assert_called_once()
+        self.assertEqual([d["id"] for d in res["docs"]], ["c-1"])
 
 
 if __name__ == "__main__":

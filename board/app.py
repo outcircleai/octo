@@ -406,20 +406,15 @@ def _fetch_chat_threads():
 
     by_thread = {}
     archived_msgs = []
-    # Project only lightweight metadata fields to avoid streaming large `antwort`/`stream_text` payloads on every poll.
-    # NOTE: Do NOT filter `.where("archived", "==", False)` here because legacy chat docs may omit `archived`
-    # and Firestore equality+select queries require composite indexes.
-    _thread_fields = [
-        "thread_id", "zeit", "antwort_zeit", "erstellt", "archived",
-        "frage", "card_thema", "card_id", "status", "arm", "von",
-    ]
-    for s in db.collection("chat").select(_thread_fields).stream():
+    # Query active messages via single-field equality filter (no composite index required;
+    # all chat writers set `archived: False`) instead of scanning the entire chat collection.
+    active_q = db.collection("chat").where(filter=firestore.FieldFilter("archived", "==", False))
+    for s in active_q.stream():
         d = s.to_dict() or {}
+        if d.get("archived"):
+            continue
         d["id"] = s.id
         ts = str(d.get("zeit") or d.get("antwort_zeit") or d.get("erstellt") or "")
-        if d.get("archived"):
-            archived_msgs.append((ts, d))
-            continue
         tid = str(d.get("thread_id") or "default").strip() or "default"
         frage = str(d.get("frage") or "").strip()
         entry = by_thread.get(tid)
@@ -486,25 +481,25 @@ def _fetch_chat_threads():
         })
     threads.sort(key=lambda x: x["last_ts"], reverse=True)
 
+    # Fetch only the 30 most recently archived docs directly (single-field auto-index on `archived_at`).
+    arch_q = db.collection("chat").order_by("archived_at", direction=firestore.Query.DESCENDING).limit(30)
+    for s in arch_q.stream():
+        d = s.to_dict() or {}
+        if not d.get("archived"):
+            continue
+        d["id"] = s.id
+        ts = str(d.get("zeit") or d.get("antwort_zeit") or d.get("erstellt") or d.get("archived_at") or "")
+        archived_msgs.append((ts, d))
     archived_msgs.sort(key=lambda pair: pair[0], reverse=True)
-    top_archived = archived_msgs[:30]
-    arch_full = {}
-    if top_archived:
-        refs = [db.collection("chat").document(m["id"]) for _, m in top_archived if m.get("id")]
-        if refs:
-            for snap in db.get_all(refs):
-                if getattr(snap, "exists", False):
-                    arch_full[snap.id] = snap.to_dict() or {}
     archived_preview = []
-    for _, m in top_archived:
-        full = arch_full.get(m.get("id"), m)
+    for _, full in archived_msgs[:30]:
         archived_preview.append({
-            "id": m.get("id"),
-            "thread_id": full.get("thread_id") or m.get("thread_id") or "default",
-            "zeit": full.get("zeit") or full.get("antwort_zeit") or m.get("zeit") or "",
-            "frage": str(full.get("frage") or m.get("frage") or "")[:400],
+            "id": full.get("id"),
+            "thread_id": full.get("thread_id") or "default",
+            "zeit": full.get("zeit") or full.get("antwort_zeit") or full.get("archived_at") or "",
+            "frage": str(full.get("frage") or "")[:400],
             "antwort": str(full.get("antwort") or "")[:800],
-            "arm": full.get("arm") or full.get("von") or m.get("arm") or m.get("von") or "Brain",
+            "arm": full.get("arm") or full.get("von") or "Brain",
         })
     return {"threads": threads, "archived": archived_preview}
 
@@ -512,7 +507,8 @@ def _fetch_chat_threads():
 def _fetch_chat_thread(tid):
     docs = []
     if tid == "default":
-        for s in db.collection("chat").stream():
+        q = db.collection("chat").where(filter=firestore.FieldFilter("archived", "==", False))
+        for s in q.stream():
             d = s.to_dict() or {}
             if d.get("archived"):
                 continue
@@ -572,7 +568,7 @@ def api_chat_thread_archive(tid):
     count = 0
     if tid == "default":
         snaps = [
-            s for s in db.collection("chat").stream()
+            s for s in db.collection("chat").where(filter=firestore.FieldFilter("archived", "==", False)).stream()
             if not (s.to_dict() or {}).get("archived") and ((s.to_dict() or {}).get("thread_id") or "default") == "default"
         ]
     else:
