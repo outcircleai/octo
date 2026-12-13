@@ -30,6 +30,9 @@ VISUAL_PATH = ROOT / "big-picture-demo.png"
 TOKEN_FILE = ROOT / ".live_token"
 BUFFER_INTERVAL_S = max(5, int(os.environ.get("BUFFER_INTERVAL_S", "35")))
 BUFFER_MIN_CHARS = 25
+ACTIVE_POLL_S = 2.0     # Firestore inbox poll while a meeting is live
+IDLE_POLL_S = max(5.0, float(os.environ.get("MEETING_IDLE_POLL_S", "30")))   # poll when no events (cost guard)
+IDLE_AFTER_S = 600.0    # switch to idle polling after 10 min without any control/inbox event
 FIRESTORE_PROJECT = os.environ.get("OCTO_PROJECT", "").strip()
 BOARD_BASE_URL = os.environ.get("OCTO_BOARD_URL", "http://127.0.0.1:8790").rstrip("/")
 
@@ -296,9 +299,15 @@ async def _handle_tool_call_async(token_at_call: str, call_id: str, tname: str, 
 
 
 async def _firestore_inbox_loop() -> None:
-    """Poll Firestore control + active meeting inbox for Companion events (Handy/Laptop)."""
+    """Poll Firestore control + active meeting inbox for Companion events (Handy/Laptop).
+
+    Adaptive interval: 2 s while a meeting is active (any event in the last 10 min), 30 s when idle.
+    An empty query still costs 1 read, so a 24/7 idle 2 s poll burned ~86k reads/day for nothing.
+    """
+    last_activity = 0.0
     while True:
-        await asyncio.sleep(2.0)
+        idle = (time.monotonic() - last_activity) > IDLE_AFTER_S
+        await asyncio.sleep(IDLE_POLL_S if idle else ACTIVE_POLL_S)
         try:
             db = _get_db()
             # 1) Global session-switch & Teams join/leave control
@@ -306,6 +315,8 @@ async def _firestore_inbox_loop() -> None:
             ctrl_docs = await asyncio.to_thread(
                 lambda: list(ctrl_col.where(filter=FieldFilter("processed", "==", False)).limit(5).stream())
             )
+            if ctrl_docs:
+                last_activity = time.monotonic()
             for doc in sorted(ctrl_docs, key=lambda x: str((x.to_dict() or {}).get("ts") or "")):
                 d = doc.to_dict() or {}
                 await asyncio.to_thread(doc.reference.update, {"processed": True})
@@ -322,6 +333,8 @@ async def _firestore_inbox_loop() -> None:
             docs = await asyncio.to_thread(
                 lambda: list(col.where(filter=FieldFilter("processed", "==", False)).limit(15).stream())
             )
+            if docs:
+                last_activity = time.monotonic()
             for doc in sorted(docs, key=lambda x: str((x.to_dict() or {}).get("ts") or "")):
                 d = doc.to_dict() or {}
                 etype = str(d.get("type") or "")
