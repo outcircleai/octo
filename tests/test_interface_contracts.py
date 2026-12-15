@@ -7,7 +7,7 @@ Closes real interface drift & mock traps:
    B01 verwerfen/dismiss, B04 no double-execution, B05 no REGEL: bus-task spam).
 2. One-Truth NOT-AUS Matrix (global, scoped, id-only, released, malformed JSON).
 3. Real-Contract Goal-Loop Fail-Closed (transient 503 on waiting_for_owner stays blocked,
-   fresh active_stopps() before heal.py).
+   fresh active_stopps() before recovery execution).
 """
 from __future__ import annotations
 

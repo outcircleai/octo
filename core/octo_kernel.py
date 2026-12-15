@@ -13,7 +13,6 @@ import json
 import os
 import pathlib
 import re
-import shlex
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
@@ -43,38 +42,6 @@ def now_iso() -> str:
 class Decision:
     mode: str   # "AUTO" | "CARD" | "DENY"
     reason: str
-
-
-class WorkerLock:
-    """Non-blocking fcntl.flock guard preventing concurrent worker runs."""
-
-    def __init__(self, lock_path: pathlib.Path):
-        self.lock_path = lock_path
-        self._fh = None
-        self.acquired = False
-
-    def __enter__(self) -> "WorkerLock":
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        self._fh = open(self.lock_path, "a+", encoding="utf-8")
-        try:
-            fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._fh.seek(0)
-            self._fh.truncate()
-            self._fh.write(f"{os.getpid()} {now_iso()}\n")
-            self._fh.flush()
-            self.acquired = True
-        except BlockingIOError:
-            self.acquired = False
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if self._fh is not None:
-            try:
-                if self.acquired:
-                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
-            finally:
-                self._fh.close()
-                self._fh = None
 
 
 def active_stopps_from_docs(docs: Iterable[dict]) -> set[str]:
@@ -513,66 +480,6 @@ def find_blind_sender_rules(rules: Iterable[dict[str, Any]]) -> list[dict[str, A
     return hits
 
 
-def save_learned_rule_locked(
-    rules_json_path: pathlib.Path,
-    rules_md_path: pathlib.Path,
-    job_key: str,
-    when_txt: str,
-    then_txt: str,
-    *,
-    org_name: str = "Octo",
-    source: str = "",
-    max_len: int = 600,
-    lock_path: pathlib.Path | None = None,
-) -> tuple[list[dict[str, Any]], str, str]:
-    """Atomically upsert a learned rule under a shared flock (prevents chat/worker dual-writer races)."""
-    w = truncate_at_word(when_txt, max_len=max_len)
-    t = truncate_at_word(then_txt, max_len=max_len)
-    jk = (job_key or "general").strip() or "general"
-    if not w or not t:
-        return [], w, t
-    lp = lock_path or (rules_json_path.parent / "state.lock")
-    with StateFileLock(lp):
-        existing: list[dict[str, Any]] = []
-        if rules_json_path.is_file():
-            try:
-                raw = json.loads(rules_json_path.read_text(encoding="utf-8"))
-                if isinstance(raw, list):
-                    existing = [
-                        r for r in raw
-                        if isinstance(r, dict) and r.get("when") and r.get("then")
-                    ]
-            except Exception:
-                existing = []
-        existing = [
-            r for r in existing
-            if not (str(r.get("job") or "general") == jk and str(r.get("when") or "").lower() == w.lower())
-        ]
-        rec: dict[str, Any] = {"job": jk, "when": w, "then": t, "updated_at": now_iso()}
-        if source:
-            rec["source"] = source
-        existing.append(rec)
-
-        rules_json_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_j = rules_json_path.with_suffix(".json.tmp")
-        tmp_j.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_j, rules_json_path)
-
-        header = (
-            f"# Gelernte Regeln — {org_name} ({len(existing)} aktive Regeln)\n\n"
-            "Strukturierte Quelle: `learned_rules.json` (kein stilles Abschneiden, Wortgrenze 600 Zeichen).\n\n"
-        )
-        body = "\n".join(
-            f"- **[{r.get('job', 'general')}] WENN:** {r['when']} → **DANN:** {r['then']}"
-            for r in existing
-        ) + "\n"
-        rules_md_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_m = rules_md_path.with_suffix(".md.tmp")
-        tmp_m.write_text(header + body, encoding="utf-8")
-        os.replace(tmp_m, rules_md_path)
-    return existing, w, t
-
-
 def execute_effect(
     ledger: EffectLedger,
     job_key: str,
@@ -813,50 +720,6 @@ def format_owner_escalation(
         lbl = sanitize_owner_text(action_label or url, max_len=100) or url
         parts.append(f"**Direktlink:** [{lbl}]({url})")
     return "\n\n".join(parts)
-
-
-def whitelisted_goal_argv(
-    check_cmd: str,
-    allowlist: list[dict[str, Any]] | None,
-    goal_bin: str,
-) -> list[str] | None:
-    """Strict argv allowlist for goal verifiers (no substring tricks, no hardcoded slugs)."""
-    s = (check_cmd or "").strip()
-    if not s:
-        return None
-    try:
-        tokens = shlex.split(s)
-    except ValueError:
-        return None
-    if not tokens:
-        return None
-
-    # 1. Universal `octo-goal-check <valid-slug>`
-    if len(tokens) == 2 and tokens[0] in (goal_bin, "octo-goal-check"):
-        slug = tokens[1]
-        if VALID_SLUG_RE.fullmatch(slug):
-            return [goal_bin, slug]
-        return None
-
-    # 2. Exact argv matching against configured allowlist (supports optional_flags explicitly)
-    norm_tokens = [os.path.expanduser(t) for t in tokens]
-    for entry in (allowlist or []):
-        if not isinstance(entry, dict):
-            continue
-        base_argv = [os.path.expanduser(str(a)) for a in (entry.get("argv") or [])]
-        if not base_argv:
-            continue
-        if norm_tokens == base_argv:
-            return base_argv
-        opt_flags = {str(fl) for fl in (entry.get("optional_flags") or [])}
-        if (
-            opt_flags
-            and len(norm_tokens) > len(base_argv)
-            and norm_tokens[:len(base_argv)] == base_argv
-            and all(t in opt_flags for t in norm_tokens[len(base_argv):])
-        ):
-            return norm_tokens
-    return None
 
 
 def is_lease_expired(doc: dict[str, Any], now_epoch: float | None = None) -> bool:

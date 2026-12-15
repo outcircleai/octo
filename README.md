@@ -14,10 +14,11 @@
 ```text
 octo/
 ├── board/      # Cloud Run + Firestore web board (app.py, static/board.html, optional module blueprints, deploy.sh)
-├── core/       # Agent engine (octo-setup, octo-chat-daemon, octo-queue-worker, octo-goal-autofix, octo-brain-oversight, octo-post-card, octo-goal-check, octo-schedule-view, octo-store, octo-guard)
-├── modules/    # Optional opt-in Octo apps (e.g. modules/meeting/ — off by default)
+├── core/       # Agent engine (octo_kernel.py, octo-setup, octo-chat-daemon, octo-queue-worker, octo-card-actions, octo-goal-autofix, octo-brain-oversight, octo-post-card, octo-mail, octo-mail-triage, octo-calendar, octo-drive, octo-connector-check, octo-browser-daemon, octo-vm-chrome-bridge, octo-chrome-ctl, octo-chrome-run, octo-goal-check, octo-schedule-view, octo-store, octo-guard, octo-verify)
+├── modules/    # Optional opt-in Octo apps & bridges (modules/meeting/, modules/chrome-bridge/)
 ├── config/     # Minimal neutral instance config template (octo.example.json)
-├── tests/      # OSS cleanliness & anti-leak tests (test_oss_clean.py)
+├── skills/     # Optional reusable agent skills
+├── tests/      # OSS cleanliness, kernel, queue, board & connector unit tests (octo-verify)
 ├── .githooks/      # Pre-commit & pre-push neutrality guards
 ├── ARCHITECTURE.md # Binding 8 Principles & 3 Core Primitives (single source of truth)
 ├── PATTERNS.md     # Battle-tested agent architecture patterns & field learnings

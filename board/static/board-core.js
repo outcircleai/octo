@@ -759,8 +759,6 @@ async function loadAll(){
             : "");
       const customLabels = kObj.button_labels || {};
       const e2e = cardE2EInfo(m, isManual, isAlarm);
-      const aStat = (lastAutonomy && lastAutonomy[e2e.key]) || {streak: 0, learned_edits: 0};
-      const streak = Number(aStat.streak || 0);
       const baObj = (kObj.button_actions && typeof kObj.button_actions === "object")
         ? kObj.button_actions
         : (m.button_actions && typeof m.button_actions === "object" ? m.button_actions : null);

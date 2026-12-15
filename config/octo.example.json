@@ -32,8 +32,6 @@
     "goal_check_allowlist": [],
     "job_policy": {},
     "job_max_stage": {},
-    "board_out_arm_map": {},
-    "role_routes": [],
     "drive_allow_upload": false,
     "card_gate": {
       "require_proof_for": [],

@@ -97,7 +97,6 @@ def load_runtime_paths(config_path: pathlib.Path = CONFIG_PATH) -> dict[str, Any
         "routing_file": timer_dir / "routing.md",
         "agy_settings": timer_dir / "agy-settings.json",
         "learned_rules": workspace / "learned_rules.md",
-        "autonomy_file": workspace / "autonomy.json",
         "chat_prefetch_senders": prefetch_senders,
         "auto_archive_downloads": auto_archive_downloads,
     }

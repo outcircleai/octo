@@ -523,7 +523,6 @@ STYLE_GUIDE_FILE = OCTO_HOME / "style_guide_learned.md"
 SILENT_ERRORS_FILE = OCTO_HOME / "silent_errors.jsonl"
 LEARNED_RULES_FILE = OCTO_HOME / "learned_rules.md"
 GOLDEN_FILE = OCTO_HOME / "golden_tests.jsonl"
-AUTONOMY_FILE = OCTO_HOME / "autonomy.json"
 ORG_NAME = str(CORE_CFG.get("org_name") or INSTANCE_CFG.get("title") or "Octo")
 ENABLED_MODULES = [
     str(m).strip().lower()
@@ -531,7 +530,6 @@ ENABLED_MODULES = [
     if str(m).strip()
 ]
 JOB_POLICY = dict(CORE_CFG.get("job_policy") or {})
-JOB_MAX_STAGE = dict(CORE_CFG.get("job_max_stage") or {})
 AUTONOMY_KEY_MAP = dict(CORE_CFG.get("autonomy_key_map") or {})
 PERSONA_FILE = pathlib.Path(os.path.expanduser(str(CORE_CFG.get("chat_persona_file") or str(OCTO_HOME / "persona.md"))))
 PROJECT = os.environ.get("OCTO_PROJECT") or INSTANCE_CFG.get("project") or ""
