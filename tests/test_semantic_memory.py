@@ -274,7 +274,6 @@ class TestCardActionsMemoryExecution(unittest.TestCase):
         self.ca = _load_script("octo_card_actions_mem_test", "core/octo-card-actions")
         self.ca.LEDGER = octo_kernel.EffectLedger(self.ws / "ledger")
         self.ca.FEEDBACK_LOG = self.ws / "feedback.log"
-        self.ca.AUTONOMY_FILE = self.ws / "autonomy.json"
         self.store: dict[str, dict[str, Any]] = {}
         self.stops: set[str] = set()
 

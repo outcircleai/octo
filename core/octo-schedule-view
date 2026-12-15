@@ -34,7 +34,6 @@ LABELS = {
 DAEMON_SKIP = {
     "octo-schedule-view.service", "octo-register-view.service", "octo-register-anwenden.service",
     "octo-zielbild-view.service", "octo-card.service", "octo-queue-worker.service",
-    "octo-nightly-evals.service", "octo-weekly-growth-review.service",
 }
 DAEMON_LABELS = {
     "octo-chat-daemon.service": "Brain-Chat Daemon",

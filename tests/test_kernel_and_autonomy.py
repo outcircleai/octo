@@ -276,10 +276,7 @@ class TestOctoKernel(unittest.TestCase):
             tdp = pathlib.Path(td)
             mod.LEARNED_RULES_FILE = tdp / "learned_rules.md"
             mod.GOLDEN_FILE = tdp / "golden_tests.jsonl"
-            mod.AUTONOMY_FILE = tdp / "autonomy.json"
-            mod.JOB_MAX_STAGE = {"mail-triage": 3}
             mod.AUTONOMY_KEY_MAP = {"id_prefixes": {"mail-": "mail-triage"}}
-            mod.AUTONOMY_FILE.write_text(json.dumps({"mail-triage": {"stage": 2, "streak": 3, "max_stage": 3}}), encoding="utf-8")
 
             fake_db = mock.MagicMock()
             fake_db.collection.return_value.document.return_value.get.return_value = mock.Mock(exists=False)
@@ -292,11 +289,10 @@ class TestOctoKernel(unittest.TestCase):
             )
             self.assertIn("mail-triage", msg)
             self.assertIn("1-Klick-Karte", msg)
-            # Prompt-injection protection: <LEARN> MUST NOT silently mutate learned_rules or autonomy.json!
+            # Prompt-injection protection: <LEARN> MUST NOT silently mutate learned_rules or local autonomy.json!
             self.assertFalse((tdp / "learned_rules.json").exists())
+            self.assertFalse((tdp / "autonomy.json").exists())
             self.assertFalse(mod.LEARNED_RULES_FILE.exists())
-            aut = json.loads(mod.AUTONOMY_FILE.read_text(encoding="utf-8"))
-            self.assertEqual(aut["mail-triage"]["streak"], 3)
             # Must have proposed a 1-click `learn_rule` card in `meldungen`
             fake_db.collection.assert_called_with("meldungen")
             card_set_call = fake_db.collection.return_value.document.return_value.set
@@ -801,7 +797,6 @@ class TestOctoKernel(unittest.TestCase):
             with mock.patch.object(mod, "OCTO_HOME", tdp), \
                  mock.patch.object(mod, "LEARNED_RULES_FILE", tdp / "learned_rules.md"), \
                  mock.patch.object(mod, "GOLDEN_FILE", tdp / "golden.jsonl"), \
-                 mock.patch.object(mod, "AUTONOMY_FILE", tdp / "autonomy.json"), \
                  mock.patch.object(mod, "LEDGER", ledger), \
                  mock.patch.object(mod, "tafel", side_effect=fake_tafel), \
                  mock.patch.object(mod, "archive_mail_thread", return_value="archived_thread(1)+Agent/FYI") as m_arch, \
@@ -840,7 +835,6 @@ class TestOctoKernel(unittest.TestCase):
             with mock.patch.object(mod, "OCTO_HOME", tdp), \
                  mock.patch.object(mod, "LEARNED_RULES_FILE", tdp / "learned_rules.md"), \
                  mock.patch.object(mod, "GOLDEN_FILE", tdp / "golden.jsonl"), \
-                 mock.patch.object(mod, "AUTONOMY_FILE", tdp / "autonomy.json"), \
                  mock.patch.object(mod, "LEDGER", ledger), \
                  mock.patch.object(mod, "tafel", side_effect=fake_tafel), \
                  mock.patch.object(mod, "archive_mail_thread", return_value="archived_thread(1)+Agent/Admin"), \

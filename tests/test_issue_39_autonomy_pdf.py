@@ -139,11 +139,24 @@ class TestIssue39CardActionsAndMail(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
             ca.OCTO_HOME = tdp
-            ca.AUTONOMY_FILE = tdp / "autonomy.json"
             ca.LEDGER = octo_kernel.EffectLedger(tdp / "ledger")
             ca.JOB_MAX_STAGE = {"mail-triage": 3, "ops": 3}
+            fs_docs: dict[str, str] = {}
 
-            with mock.patch.object(ca, "tafel", return_value=(0, "", "")), \
+            def _fake_tafel(*args):
+                if len(args) >= 2 and args[0] == "get":
+                    return (0, fs_docs[args[1]], "") if args[1] in fs_docs else (1, "", "NOT_FOUND")
+                if len(args) >= 3 and args[0] == "set":
+                    fs_docs[args[1]] = args[2]
+                    return 0, "", ""
+                if len(args) >= 3 and args[0] == "update":
+                    cur = json.loads(fs_docs.get(args[1], "{}"))
+                    cur.update(json.loads(args[2]))
+                    fs_docs[args[1]] = json.dumps(cur)
+                    return 0, "", ""
+                return 0, "", ""
+
+            with mock.patch.object(ca, "tafel", side_effect=_fake_tafel), \
                  mock.patch.object(ca, "post_board_card", return_value=(0, "ok")), \
                  mock.patch.object(ca, "archive_mail_thread", return_value="archived(1)+Agent/FYI"), \
                  mock.patch.object(ca, "append_golden"), \
@@ -160,9 +173,11 @@ class TestIssue39CardActionsAndMail(unittest.TestCase):
                         "ergebnis": "ja",
                         "karte": {"text": "Info", "button_actions": {"ja": {"type": "archive", "label": "Agent/FYI"}}},
                     })
-                st = json.loads(ca.AUTONOMY_FILE.read_text(encoding="utf-8"))["mail-triage"]
+                st = json.loads(fs_docs["system/autonomy"])["mail-triage"]
                 self.assertEqual(st["clean_streak"], 3)
                 self.assertEqual(st["human_corrected"], 0)
+                self.assertFalse((tdp / "autonomy.json").exists())
+                self.assertFalse((tdp / "state.lock").exists())
 
                 # Click "check" (run_check) -> MUST be neutral (no human_corrected, streak preserved!)
                 ca.process_mail_card({
@@ -172,7 +187,7 @@ class TestIssue39CardActionsAndMail(unittest.TestCase):
                     "ergebnis": "check",
                     "karte": {"text": "PDF", "button_actions": {"check": {"type": "run_check", "arm": "Ops", "task": "Read PDF"}}},
                 })
-                st = json.loads(ca.AUTONOMY_FILE.read_text(encoding="utf-8"))["mail-triage"]
+                st = json.loads(fs_docs["system/autonomy"])["mail-triage"]
                 self.assertEqual(st["clean_streak"], 3)
                 self.assertEqual(st["human_corrected"], 0)
 
@@ -184,7 +199,7 @@ class TestIssue39CardActionsAndMail(unittest.TestCase):
                     "ergebnis": "snooze",
                     "karte": {"text": "Later", "button_actions": {"snooze": {"type": "snooze", "due": "2027-01-10", "task": "Check"}}},
                 })
-                st = json.loads(ca.AUTONOMY_FILE.read_text(encoding="utf-8"))["mail-triage"]
+                st = json.loads(fs_docs["system/autonomy"])["mail-triage"]
                 self.assertEqual(st["clean_streak"], 3)
                 self.assertEqual(st["human_corrected"], 0)
 
@@ -196,7 +211,7 @@ class TestIssue39CardActionsAndMail(unittest.TestCase):
                     "ergebnis": "archivieren",
                     "karte": {"text": "Receipt", "button_actions": {"archivieren": {"type": "archive", "label": "Agent/Admin"}}},
                 })
-                st = json.loads(ca.AUTONOMY_FILE.read_text(encoding="utf-8"))["mail-triage"]
+                st = json.loads(fs_docs["system/autonomy"])["mail-triage"]
                 self.assertEqual(st["clean_streak"], 4)
                 self.assertEqual(st["human_corrected"], 0)
 
@@ -208,7 +223,7 @@ class TestIssue39CardActionsAndMail(unittest.TestCase):
                     "ergebnis": "nein",
                     "karte": {"text": "Bad", "knoepfe": ["ja", "nein"]},
                 })
-                st = json.loads(ca.AUTONOMY_FILE.read_text(encoding="utf-8"))["mail-triage"]
+                st = json.loads(fs_docs["system/autonomy"])["mail-triage"]
                 self.assertEqual(st["clean_streak"], 0)
                 self.assertEqual(st["human_corrected"], 1)
 
@@ -217,12 +232,25 @@ class TestIssue39CardActionsAndMail(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
             ca.OCTO_HOME = tdp
-            ca.AUTONOMY_FILE = tdp / "autonomy.json"
             ca.LEDGER = octo_kernel.EffectLedger(tdp / "ledger")
             ca.JOB_MAX_STAGE = {"ops": 3}
+            fs_docs: dict[str, str] = {}
+
+            def _fake_tafel(*args):
+                if len(args) >= 2 and args[0] == "get":
+                    return (0, fs_docs[args[1]], "") if args[1] in fs_docs else (1, "", "NOT_FOUND")
+                if len(args) >= 3 and args[0] == "set":
+                    fs_docs[args[1]] = args[2]
+                    return 0, "", ""
+                if len(args) >= 3 and args[0] == "update":
+                    cur = json.loads(fs_docs.get(args[1], "{}"))
+                    cur.update(json.loads(args[2]))
+                    fs_docs[args[1]] = json.dumps(cur)
+                    return 0, "", ""
+                return 0, "", ""
 
             saved_rules: list = []
-            with mock.patch.object(ca, "tafel", return_value=(0, "", "")), \
+            with mock.patch.object(ca, "tafel", side_effect=_fake_tafel), \
                  mock.patch.object(ca, "list_col", return_value=[]), \
                  mock.patch.object(ca, "PRIVATE_HOOKS", None), \
                  mock.patch.object(ca, "record_learned_rule", side_effect=lambda *a, **kw: saved_rules.append((a, kw)) or "rule_saved(1)"), \
@@ -251,9 +279,31 @@ class TestIssue39CardActionsAndMail(unittest.TestCase):
                         },
                     })
                 self.assertEqual(saved_rules, [])
-                st = json.loads(ca.AUTONOMY_FILE.read_text(encoding="utf-8"))["ops"]
+                st = json.loads(fs_docs["system/autonomy"])["ops"]
                 self.assertEqual(st["human_corrected"], 0)
                 self.assertEqual(st["clean_streak"], 0)
+                self.assertFalse((tdp / "autonomy.json").exists())
+                self.assertFalse((tdp / "state.lock").exists())
+
+    def test_update_autonomy_fails_closed_on_transient_firestore_read_error(self):
+        ca = _load("core/octo-card-actions", "octo_ca_i39_transient_err")
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            ca.OCTO_HOME = tdp
+            ca.LEDGER = octo_kernel.EffectLedger(tdp / "ledger")
+            writes: list = []
+
+            def _flaky_tafel(*args):
+                if args and args[0] == "get":
+                    return 1, "", "503 Service Unavailable"
+                writes.append(args)
+                return 0, "", ""
+
+            with mock.patch.object(ca, "tafel", side_effect=_flaky_tafel), \
+                 mock.patch.object(ca, "log_feedback"):
+                res = ca.update_autonomy("ops", approved=True, has_correction=False)
+            self.assertEqual(res.get("error"), "autonomy_read_failed")
+            self.assertEqual(writes, [], "Transient read failure must never overwrite system/autonomy")
 
 
 class TestIssue39MailTriageReadFirstPdf(unittest.TestCase):

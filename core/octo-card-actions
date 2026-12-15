@@ -50,7 +50,7 @@ GOLDEN_FILE = OCTO_HOME / "golden_tests.jsonl"
 STYLE_MEMORY_FILE = OCTO_HOME / "style_memory.jsonl"
 STYLE_GUIDE_FILE = OCTO_HOME / "style_guide_learned.md"
 FEEDBACK_LOG = OCTO_HOME / "queue_feedback.log"
-AUTONOMY_FILE = OCTO_HOME / "autonomy.json"
+# Autonomy state lives solely in Firestore `system/autonomy` (no local autonomy.json / state.lock).
 LEARNED_RULES_FILE = OCTO_HOME / "learned_rules.md"
 LEDGER = octo_kernel.EffectLedger(OCTO_HOME / "ledger")
 ORG_NAME = str(CORE_CFG.get("org_name") or INSTANCE_CFG.get("title") or "Octo")
@@ -310,6 +310,40 @@ def _resolve_button_action_spec(m: dict, choice: str) -> tuple[dict | None, str]
     return spec, str(spec.get("type") or "").strip().lower()
 
 
+def _load_autonomy_state(*, strict: bool = False) -> tuple[dict | None, bool]:
+    """Read Firestore `system/autonomy`. Returns `(state, existed)`.
+
+    On transient read failure (anything other than 404/NOT_FOUND):
+    - `strict=True` returns `(None, False)` so callers fail closed and never wipe other jobs.
+    - `strict=False` returns `({}, False)` for read-only gate checks (safe default: one_click).
+    """
+    rc, out, err = tafel("get", "system/autonomy")
+    if rc == 0 and (out or "").strip():
+        try:
+            raw = json.loads(out)
+            if isinstance(raw, dict):
+                return {k: v for k, v in raw.items() if isinstance(v, dict)}, True
+        except Exception:
+            if strict:
+                return None, False
+            return {}, False
+    combined = f"{out or ''} {err or ''}".upper()
+    if "404" in combined or "NOT_FOUND" in combined:
+        return {}, False
+    if strict:
+        return None, False
+    return {}, False
+
+
+def _save_autonomy_entry(job_key: str, entry: dict, state: dict, existed: bool) -> bool:
+    if existed:
+        rc, _, _ = tafel("update", "system/autonomy", json.dumps({job_key: entry}, ensure_ascii=False))
+        if rc == 0:
+            return True
+    rc, _, _ = tafel("set", "system/autonomy", json.dumps(state, ensure_ascii=False))
+    return rc == 0
+
+
 def update_autonomy(
     job_key: str,
     approved: bool,
@@ -341,17 +375,18 @@ def update_autonomy(
 
     max_st = int(JOB_MAX_STAGE.get(job_key, 2))
     should_offer = False
-    with octo_kernel.StateFileLock(OCTO_HOME / "state.lock"):
-        state = load_json(AUTONOMY_FILE, {})
-        entry, _, _ = octo_kernel.update_autonomy_state(
-            state, job_key, ev, max_stage=max_st, routine_target=ROUTINE_TARGET,
-        )
-        if entry.get("eligible_for_autopilot") and not entry.get("autopilot_proposed"):
-            entry["autopilot_proposed"] = now_iso()
-            state[job_key] = entry
-            should_offer = True
-        save_json(AUTONOMY_FILE, state)
-    tafel("set", "system/autonomy", json.dumps(state, ensure_ascii=False))
+    state, existed = _load_autonomy_state(strict=True)
+    if state is None:
+        log_feedback(f"ERROR autonomy read failed [{job_key}]; skipped write to protect system/autonomy")
+        return {"mode": "one_click", "error": "autonomy_read_failed"}
+    entry, _, _ = octo_kernel.update_autonomy_state(
+        state, job_key, ev, max_stage=max_st, routine_target=ROUTINE_TARGET,
+    )
+    if entry.get("eligible_for_autopilot") and not entry.get("autopilot_proposed"):
+        entry["autopilot_proposed"] = now_iso()
+        state[job_key] = entry
+        should_offer = True
+    _save_autonomy_entry(job_key, entry, state, existed)
     LEDGER.append_event("autonomy_update", {"job_key": job_key, "event": ev, "mode": entry.get("mode", "one_click")})
     if should_offer:
         offer_id = f"autopilot-offer-{job_key}"
@@ -405,7 +440,7 @@ def _execute_effect_helper(
             return "DENY", f"emergency_stop:{sc}"
     return octo_kernel.execute_effect(
         LEDGER, job_key, action_class, effect_key,
-        load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, stops, fn,
+        _load_autonomy_state()[0] or {}, JOB_MAX_STAGE, stops, fn,
         scope=scope, owner_approved=owner_approved, meta=meta,
     )
 
@@ -1178,7 +1213,7 @@ def save_gmail_draft_if_requested(m: dict) -> str:
     try:
         st, out = octo_kernel.execute_effect(
             LEDGER, autonomy_key_for_card(m), "external", idem_key,
-            load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, active_stopps(), _do_draft,
+            _load_autonomy_state()[0] or {}, JOB_MAX_STAGE, active_stopps(), _do_draft,
             scope="mail", owner_approved=True, meta={"card_id": m.get("id", ""), "to": to_addr, "ev_ts": ev_ts},
         )
         if st == "EXECUTED":
@@ -1284,7 +1319,7 @@ def push_buffer_if_requested(m: dict) -> str:
         reset_stopps_cache()
         st, out = octo_kernel.execute_effect(
             LEDGER, autonomy_key_for_card(m), "external", f"buffer_push:{m.get('id','')}:{mode}",
-            load_json(AUTONOMY_FILE, {}), JOB_MAX_STAGE, active_stopps(), _do_buffer,
+            _load_autonomy_state()[0] or {}, JOB_MAX_STAGE, active_stopps(), _do_buffer,
             scope=stopp_key, owner_approved=True, meta={"card_id": m.get("id", ""), "mode": mode},
         )
         if st == "EXECUTED":
