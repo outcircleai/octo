@@ -11,6 +11,7 @@ Usage:
   octo-post-card <card_id> <card.json | -> [--dry-run] [--no-ai] [--allow-alarm]
 """
 import argparse
+import importlib.util
 import json
 import os
 import pathlib
@@ -74,8 +75,32 @@ def _load_card_gate_cfg() -> dict:
     }
 
 
+def _load_private_hooks():
+    """Load optional private hooks module from core.private_hooks_module (fail-open)."""
+    try:
+        p_cfg = pathlib.Path(CONFIG_PATH).expanduser()
+        if not p_cfg.is_file():
+            return None
+        cfg = json.loads(p_cfg.read_text(encoding="utf-8"))
+        mod_path = (cfg.get("core") or {}).get("private_hooks_module")
+        if not mod_path:
+            return None
+        p = pathlib.Path(os.path.expanduser(str(mod_path)))
+        if not p.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("octo_private_hooks", str(p))
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    except Exception as e:
+        print(f"[octo-post-card] private_hooks load warn: {e}", file=sys.stderr)
+    return None
+
+
 ORG_NAME, OWNER_NAME, OCTO_HOME = _load_org_owner()
 CARD_GATE_CFG = _load_card_gate_cfg()
+PRIVATE_HOOKS = _load_private_hooks()
 AGY_SETTINGS = str(OCTO_HOME / "queue-agy-settings.json")
 GATE_LOG = OCTO_HOME / "card_gate.log"
 
@@ -478,6 +503,55 @@ def _merge_thread_followup(existing: dict, cid: str, incoming: dict) -> tuple[bo
     return True, merged
 
 
+def apply_draft_hook(cid: str, card: dict, *, hook_fn=None) -> tuple[str, str, str]:
+    """Run optional private draft-quality hook on karte.draft.
+
+    Returns (verdict, reason, banner) where verdict is SKIP | PASS | WARN | BLOCK.
+    Fail-open on hook exceptions so urgent cards are never silently dropped.
+    """
+    if not isinstance(card, dict):
+        return "SKIP", "", ""
+    karte = card.get("karte") if isinstance(card.get("karte"), dict) else {}
+    if not str(karte.get("draft") or "").strip():
+        return "SKIP", "", ""
+    fn = hook_fn if hook_fn is not None else getattr(PRIVATE_HOOKS, "lint_card_draft", None)
+    if not callable(fn):
+        return "SKIP", "", ""
+    try:
+        res = fn(cid, card)
+    except Exception as e:
+        print(f"[octo-post-card] draft hook warn ({cid}): {e}", file=sys.stderr)
+        return "SKIP", f"hook_err:{type(e).__name__}", ""
+    if not isinstance(res, dict):
+        return "SKIP", "", ""
+
+    raw_v = str(res.get("verdict") or ("PASS" if res.get("ok", True) else "WARN")).strip().upper()
+    verdict = raw_v if raw_v in ("PASS", "WARN", "BLOCK") else "WARN"
+    issues = [str(x).strip()[:160] for x in (res.get("issues") or []) if str(x).strip()][:10]
+    warnings = [str(x).strip()[:160] for x in (res.get("warnings") or []) if str(x).strip()][:6]
+    summary = str(res.get("summary") or "").strip()[:240]
+    banner = sanitize_card_text(str(res.get("banner") or "").strip()[:400])
+    card["draft_gate"] = {
+        "verdict": verdict,
+        "issues": issues,
+        "warnings": warnings,
+        "summary": summary,
+    }
+    if verdict == "WARN" and banner:
+        k = card.setdefault("karte", {})
+        txt = str(k.get("text") or "")
+        rep_re = str(res.get("replace_line_re") or "").strip()
+        if rep_re:
+            try:
+                txt = re.sub(rep_re, "", txt).lstrip("\n")
+            except re.error:
+                pass
+        if banner not in txt:
+            k["text"] = f"{banner}\n\n{txt}".strip() if txt else banner
+    reason = ", ".join(issues[:5]) or str(res.get("reason") or verdict).strip()[:200]
+    return verdict, reason, banner
+
+
 def post_card(
     cid: str,
     card: dict,
@@ -487,6 +561,7 @@ def post_card(
     *,
     critic_model: str | None = None,
     critic_fail_mode: str | None = None,
+    draft_hook=None,
 ) -> tuple[str, str, dict]:
     """Run 2-stage gate (+ optional Cross-Model-Critic) and write card to Firestore meldungen/<cid>.
     Returns (verdict, reason, final_card).
@@ -537,6 +612,12 @@ def post_card(
 
     verdict = "PASS"
     v_reason = "hard_check_ok"
+    draft_verdict, draft_reason, draft_banner = apply_draft_hook(cid, final_card, hook_fn=draft_hook)
+    if draft_verdict == "BLOCK" and not allow_alarm:
+        log_gate(cid, "BLOCK_DRAFT", draft_reason, thema)
+        return "BLOCK", f"Draft-Gate: {draft_reason}", final_card
+    if draft_verdict == "WARN":
+        log_gate(cid, "DRAFT_WARN", draft_reason, thema)
 
     if use_ai:
         res = ai_review(cid, final_card)
@@ -550,7 +631,10 @@ def post_card(
             if (res.get("thema") or "").strip():
                 final_card["thema"] = str(res["thema"]).strip()[:110]
             if (res.get("text") or "").strip():
-                k["text"] = sanitize_card_text(str(res["text"]).strip()[:2400])
+                rewritten = sanitize_card_text(str(res["text"]).strip()[:2400])
+                if draft_banner and draft_banner not in rewritten:
+                    rewritten = f"{draft_banner}\n\n{rewritten}".strip()
+                k["text"] = rewritten
             if (res.get("haengt_daran") or "").strip():
                 k["haengt_daran"] = str(res["haengt_daran"]).strip()[:220]
             if (res.get("warum") or "").strip():

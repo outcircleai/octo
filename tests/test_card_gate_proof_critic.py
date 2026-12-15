@@ -10,8 +10,11 @@ import importlib.machinery
 import importlib.util
 import json
 import pathlib
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -142,6 +145,103 @@ class TestCardGateProofAndCritic(unittest.TestCase):
         }
         res = self.worker.execute_button_action(card, "verwerfen")
         self.assertEqual(res, "dismissed")
+
+    def test_apply_draft_hook_warn_replaces_stale_line_and_survives_ai_rewrite(self):
+        card = self._sample_card()
+        card["karte"]["text"] = "🟢 **Human-Voice-Gate:** PASS\nOriginaler Kartentext mit Kontext."
+        card["karte"]["draft"] = "Sample draft with issue."
+
+        def warn_hook(_cid, _card):
+            return {
+                "ok": False,
+                "verdict": "WARN",
+                "issues": ["cliche:sample"],
+                "warnings": [],
+                "summary": "10W",
+                "banner": "🔴 **Draft-Gate FAIL:** cliche:sample (10W)",
+                "replace_line_re": r"(?m)^[🟢🟡🔴]\s*\*\*Human-Voice-Gate:\*\*[^\n]*\n?",
+            }
+
+        with mock.patch.object(
+            self.gate,
+            "ai_review",
+            return_value={"verdict": "REWRITE", "reason": "kürzer", "text": "Gekürzter Kartentext."},
+        ):
+            verdict, _reason, final_card = self.gate.post_card(
+                "c-draft-warn", card, use_ai=True, dry_run=True, draft_hook=warn_hook
+            )
+        self.assertEqual(verdict, "REWRITE")
+        self.assertEqual(final_card["draft_gate"]["verdict"], "WARN")
+        self.assertTrue(final_card["karte"]["text"].startswith("🔴 **Draft-Gate FAIL:** cliche:sample (10W)"))
+        self.assertNotIn("🟢 **Human-Voice-Gate:** PASS", final_card["karte"]["text"])
+        self.assertIn("Gekürzter Kartentext.", final_card["karte"]["text"])
+
+    def test_apply_draft_hook_block_and_fail_open(self):
+        card = self._sample_card()
+        card["karte"]["draft"] = "Blocked draft text."
+
+        def block_hook(_cid, _card):
+            return {"ok": False, "verdict": "BLOCK", "issues": ["forbidden_phrase"]}
+
+        verdict, reason, _ = self.gate.post_card(
+            "c-draft-block", card, use_ai=False, dry_run=True, draft_hook=block_hook
+        )
+        self.assertEqual(verdict, "BLOCK")
+        self.assertIn("forbidden_phrase", reason)
+
+        def broken_hook(_cid, _card):
+            raise RuntimeError("boom")
+
+        v_open, _, _ = self.gate.post_card(
+            "c-draft-failopen", card, use_ai=False, dry_run=True, draft_hook=broken_hook
+        )
+        self.assertEqual(v_open, "PASS")
+
+    def test_chat_daemon_draft_extraction_limit_backticks_and_lint_hook(self):
+        try:
+            chat_mod = _load("core/octo-chat-daemon", "octo_chat_daemon_draft_test")
+        except ModuleNotFoundError:
+            fake_gc = types.ModuleType("google.cloud")
+            fake_gc.firestore = types.SimpleNamespace(DELETE_FIELD="__DEL__", Client=object)
+            fake_gc.storage = types.SimpleNamespace(Client=object)
+            fake_google = types.ModuleType("google")
+            fake_google.cloud = fake_gc
+            with mock.patch.dict(sys.modules, {"google": fake_google, "google.cloud": fake_gc}):
+                chat_mod = _load("core/octo-chat-daemon", "octo_chat_daemon_draft_test")
+
+        # Inline code mention must NOT be swallowed
+        doc_reply = "Nutze `<DRAFT>...</DRAFT>` am Ende der Antwort."
+        sug, cleaned = chat_mod.extract_draft_suggestion(doc_reply, allow_draft=True)
+        self.assertEqual(sug, "")
+        self.assertEqual(cleaned, doc_reply)
+
+        # Long >3500 char draft must survive intact up to 12000 chars
+        long_body = "A" * 4200
+        sug2, cleaned2 = chat_mod.extract_draft_suggestion(
+            f"Fertig.\n<DRAFT>\n{long_body}\n</DRAFT>", allow_draft=True
+        )
+        self.assertEqual(len(sug2), 4200)
+        self.assertEqual(cleaned2, "Fertig.")
+
+        # Non-card chat (allow_draft=False) must not strip text
+        sug3, cleaned3 = chat_mod.extract_draft_suggestion("Hi <DRAFT>keep</DRAFT>", allow_draft=False)
+        self.assertEqual(sug3, "")
+        self.assertEqual(cleaned3, "Hi <DRAFT>keep</DRAFT>")
+
+        # Private hook warning is returned cleanly
+        meta, note = chat_mod.lint_chat_draft_suggestion(
+            "card-1",
+            "Thema",
+            "Draft text",
+            hook_fn=lambda _cid, _c: {
+                "ok": False,
+                "verdict": "WARN",
+                "issues": ["em_dash_spam:2"],
+                "banner": "🔴 **Draft-Gate FAIL:** em_dash_spam:2",
+            },
+        )
+        self.assertEqual(meta["verdict"], "WARN")
+        self.assertIn("🔴 **Draft-Gate FAIL:** em_dash_spam:2", note)
 
 
 if __name__ == "__main__":
