@@ -85,7 +85,7 @@ function domSnapshotFn(readonly) {
       /(?:^|[^a-z])pin(?:[^a-z]|$)/i.test(meta)
     );
   }
-  const SEL = "a, button, input, textarea, select, [role='button'], [role='menuitem'], [role='textbox'], [contenteditable]:not([contenteditable='false'])";
+  const SEL = "a, button, input, textarea, select, [role='button'], [role='menuitem'], [role='textbox'], [role='combobox'], [role='option'], [role='listbox'], [role='radio'], [role='checkbox'], [role='switch'], [contenteditable]:not([contenteditable='false'])";
   function collectDeep(root, out) {
     for (const el of root.querySelectorAll(SEL)) out.push(el);
     for (const el of root.querySelectorAll("*")) {
@@ -108,6 +108,8 @@ function domSnapshotFn(readonly) {
     }
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute("type") || "").toLowerCase();
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    const isChecked = (el.checked === true) || el.getAttribute("aria-checked") === "true" || el.getAttribute("aria-selected") === "true";
     const isPwd = isSensitiveField(el);
     const label = (
       el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || ""
@@ -116,6 +118,8 @@ function domSnapshotFn(readonly) {
       id: oid,
       tag,
       type: type || undefined,
+      role: role || undefined,
+      checked: isChecked || undefined,
       editable: el.isContentEditable || undefined,
       label,
       val: isPwd ? "[PROTECTED]" : (tag === "input" || tag === "textarea" || tag === "select" ? String(el.value || "").slice(0, 40) : undefined),
@@ -188,7 +192,7 @@ function domActionFn(actions, hardRxSource, neverRxSource, allowApproved) {
     };
     pushNode(el);
     const ancestor = typeof el.closest === "function"
-      ? el.closest("button, a, [role='button'], [role='menuitem'], [role='link']")
+      ? el.closest("button, a, [role='button'], [role='menuitem'], [role='link'], [role='option'], [role='combobox'], [role='radio'], [role='checkbox'], [role='switch']")
       : null;
     if (ancestor && ancestor !== el) pushNode(ancestor);
     return parts.join(" | ");
@@ -268,8 +272,9 @@ function domActionFn(actions, hardRxSource, neverRxSource, allowApproved) {
         }
       }
       el.focus();
-      const code = key === "Enter" ? "Enter" : (key === "Escape" ? "Escape" : key);
-      const keyCode = key === "Enter" ? 13 : (key === "Escape" ? 27 : 0);
+      const KEY_CODES = { Enter: 13, Escape: 27, Tab: 9, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, " ": 32, Space: 32, Spacebar: 32, Backspace: 8 };
+      const code = (key === " " || key === "Space" || key === "Spacebar") ? "Space" : key;
+      const keyCode = KEY_CODES[key] || 0;
       const evInit = { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true };
       el.dispatchEvent(new KeyboardEvent("keydown", evInit));
       el.dispatchEvent(new KeyboardEvent("keypress", evInit));
@@ -409,7 +414,7 @@ function domFindCenterFn(target, byText, hardRxSource, neverRxSource, allowAppro
     };
     pushNode(el);
     const ancestor = typeof el.closest === "function"
-      ? el.closest("button, a, [role='button'], [role='menuitem'], [role='link']")
+      ? el.closest("button, a, [role='button'], [role='menuitem'], [role='link'], [role='option'], [role='combobox'], [role='radio'], [role='checkbox'], [role='switch']")
       : null;
     if (ancestor && ancestor !== el) pushNode(ancestor);
     return parts.join(" | ");
@@ -421,7 +426,7 @@ function domFindCenterFn(target, byText, hardRxSource, neverRxSource, allowAppro
       if (hit) return hit;
     } else {
       const want = String(target || "").trim().toLowerCase();
-      const cands = root.querySelectorAll("button, a, [role='button'], [role='menuitem']");
+      const cands = root.querySelectorAll("button, a, [role='button'], [role='menuitem'], [role='option'], [role='combobox'], [role='radio'], [role='checkbox'], [role='switch']");
       let best = null;
       for (const c of cands) {
         const r = c.getBoundingClientRect();

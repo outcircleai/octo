@@ -530,6 +530,86 @@ const exports = vm.runInContext(`
   assert.strictEqual(roOut.elements[0].label, 'New project');
   assert.strictEqual(roOut.text, 'MAIN ONLY New project');
 
+  // ARIA combobox/option/radio/checkbox/switch snapshot metadata + byText native-click & security boundary
+  let capturedSnapSel = '';
+  const ariaOpt = {
+    tagName: 'DIV',
+    innerText: 'Freemium',
+    isContentEditable: false,
+    getAttribute: (k) => ({ role: 'option', 'aria-selected': 'true' }[k] || ''),
+    setAttribute: () => {},
+    getBoundingClientRect: () => ({ left: 10, top: 20, bottom: 50, width: 120, height: 30 }),
+  };
+  const ariaRadio = {
+    tagName: 'DIV',
+    innerText: 'Software',
+    isContentEditable: false,
+    getAttribute: (k) => ({ role: 'radio', 'aria-checked': 'true' }[k] || ''),
+    setAttribute: () => {},
+    getBoundingClientRect: () => ({ left: 10, top: 60, bottom: 90, width: 120, height: 30 }),
+  };
+  const ariaSnapDom = {
+    location: { href: 'https://example.com/form', hostname: 'example.com' },
+    window: { innerHeight: 900 },
+    document: {
+      title: 'Form',
+      body: { innerText: 'Freemium Software' },
+      querySelector: () => null,
+      querySelectorAll: (sel) => {
+        if (sel.includes("[role='option']")) { capturedSnapSel = sel; return [ariaOpt, ariaRadio]; }
+        return [];
+      },
+    },
+    Array, String, Boolean,
+  };
+  vm.createContext(ariaSnapDom);
+  const ariaSnapOut = vm.runInContext(`(${exports.domSnapshotFn.toString()})`, ariaSnapDom)(true);
+  for (const r of ["combobox", "option", "listbox", "radio", "checkbox", "switch"]) {
+    assert.ok(capturedSnapSel.includes(`[role='${r}']`), 'snapshot selector missing role=' + r);
+  }
+  assert.strictEqual(ariaSnapOut.elements[0].role, 'option');
+  assert.strictEqual(ariaSnapOut.elements[0].checked, true);
+  assert.strictEqual(ariaSnapOut.elements[1].role, 'radio');
+  assert.strictEqual(ariaSnapOut.elements[1].checked, true);
+
+  const safeOptEl = makeEl({ tag: 'DIV', innerText: 'Freemium', attrs: { role: 'option' } });
+  const dangerOptEl = makeEl({ tag: 'DIV', innerText: 'Delete account', attrs: { role: 'option' } });
+  const runOptCenter = (el, text, allowApproved) => {
+    const domCtx = {
+      CSS: { escape: (s) => String(s) },
+      document: {
+        querySelector: () => null,
+        querySelectorAll: (sel) => (sel.includes("[role='option']") ? [el] : []),
+      },
+      RegExp, String, Number, Boolean, Set, Math,
+    };
+    vm.createContext(domCtx);
+    return vm.runInContext(`(${exports.domFindCenterFn.toString()})`, domCtx)(
+      text, true, exports.HARD_BOUNDARY_RX.source, exports.NEVER_ALLOW_RX.source, allowApproved
+    );
+  };
+  assert.strictEqual(runOptCenter(safeOptEl, 'Freemium', false).ok, true);
+  assert.strictEqual(runOptCenter(dangerOptEl, 'Delete account', true).ok, false);
+
+  // domActionFn press ArrowDown dispatches keyCode 40
+  const dispatchedKeys = [];
+  const keyTarget = makeEl({ tag: 'INPUT', attrs: { role: 'combobox' } });
+  keyTarget.focus = () => {};
+  keyTarget.dispatchEvent = (ev) => { dispatchedKeys.push(ev); };
+  const pressCtx = {
+    CSS: { escape: (s) => String(s) },
+    KeyboardEvent: function(type, init) { this.type = type; Object.assign(this, init); },
+    document: { activeElement: keyTarget, body: keyTarget, querySelector: () => keyTarget, querySelectorAll: () => [] },
+    RegExp, String, Number, Boolean, Set,
+  };
+  vm.createContext(pressCtx);
+  const pressRes = vm.runInContext(`(${exports.domActionFn.toString()})`, pressCtx)(
+    [{ type: 'press', key: 'ArrowDown', id: 'o1' }],
+    exports.HARD_BOUNDARY_RX.source, exports.NEVER_ALLOW_RX.source, false
+  );
+  assert.strictEqual(pressRes.ok, true);
+  assert.strictEqual(dispatchedKeys[0].keyCode, 40);
+
   // Sensitive upload path regexes + fillValuesMatch
   for (const p of ['/tmp/.ssh/a', '/etc/passwd', '/srv/octo/browser-profiles/portal/Cookies', '/tmp/.git/config']) {
     assert.strictEqual(exports.SENSITIVE_DIR_RX.test(p), true, 'dir not blocked: ' + p);

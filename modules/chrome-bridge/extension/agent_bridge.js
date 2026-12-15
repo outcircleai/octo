@@ -36,7 +36,7 @@
 
   function takeSnapshot() {
     const items = [];
-    const els = document.querySelectorAll("a, button, input, textarea, select, [role='button']");
+    const els = document.querySelectorAll("a, button, input, textarea, select, [role='button'], [role='menuitem'], [role='textbox'], [role='combobox'], [role='option'], [role='listbox'], [role='radio'], [role='checkbox'], [role='switch'], [contenteditable]:not([contenteditable='false'])");
     let idx = 0;
     for (const el of els) {
       if (idx >= 140) break;
