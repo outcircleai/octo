@@ -80,10 +80,10 @@ def check_cmd(label: str, argv: list[str], cwd: pathlib.Path, timeout: int = 120
     tail = [ln.strip() for ln in out.splitlines() if ln.strip()][-3:]
     summary = " | ".join(tail)[:200] if tail else f"rc={r.returncode}"
     if r.returncode != 0:
-        fail_lines = [ln.strip() for ln in out.splitlines() if ln.startswith(("FAIL:", "ERROR:"))]
+        fail_lines = [ln.strip() for ln in out.splitlines() if ln.startswith(("FAIL:", "ERROR:", "AssertionError"))]
         if fail_lines:
             detail = " ; ".join(fail_lines[:8])
-            return False, f"{label}: FAIL (rc={r.returncode}, {dur:.1f}s) -> {summary} [{detail[:300]}]"
+            return False, f"{label}: FAIL (rc={r.returncode}, {dur:.1f}s) -> {summary} [{detail[:600]}]"
         return False, f"{label}: FAIL (rc={r.returncode}, {dur:.1f}s) -> {summary}"
     if forbid_skips and re.search(r"^OK\s*\([^)]*skipped=", out, re.M):
         return False, f"{label}: FAIL (skipped tests forbidden, {dur:.1f}s) -> {summary}"

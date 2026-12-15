@@ -1302,26 +1302,34 @@ class TestQueueDaemonPhase1(unittest.TestCase):
         """No-op card-actions poll (processed=0, errors=0) must NOT run pre/post publish_queue_status sweeps."""
         store = InMemoryStore()
         now = datetime(2026, 12, 15, 9, 0, tzinfo=timezone.utc)
-        proc = self._make_proc(store, now)
-        proc.allowed_prefixes = ["/bin/"]
-        pub_calls = []
-        proc.publish_queue_status = lambda: (pub_calls.append(1), True)[1]
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            idle_script = tdp / "idle_ca.py"
+            idle_script.write_text('#!/usr/bin/env python3\nprint(\'{"outcome":"GREEN","summary":"idle","processed":0,"errors":0}\')\n', encoding="utf-8")
+            idle_script.chmod(0o755)
+            active_script = tdp / "active_ca.py"
+            active_script.write_text('#!/usr/bin/env python3\nprint(\'{"outcome":"GREEN","summary":"handled 1","processed":1,"errors":0}\')\n', encoding="utf-8")
+            active_script.chmod(0o755)
 
-        store.set_doc("queue/per-card-actions", {
-            "id": "per-card-actions", "idempotency_key": "per-card-actions",
-            "job_key": "card-actions", "status": "queued", "lane": "fast", "priority": 1,
-            "run_at": "2026-12-15T08:59:00Z", "retry_mode": "safe_auto", "action_class": "self_heal",
-            "scope": "all", "cmd": ["/bin/echo", '{"outcome":"GREEN","summary":"idle","processed":0,"errors":0}'],
-        })
-        self.assertEqual(proc.step_lane("fast"), "GREEN")
-        self.assertEqual(pub_calls, [], "No-op card-actions run must skip both pre- and post-run status sweeps")
+            proc = self._make_proc(store, now, prefixes=[str(tdp) + "/"])
+            pub_calls = []
+            proc.publish_queue_status = lambda: (pub_calls.append(1), True)[1]
 
-        store.update_doc("queue/per-card-actions", {
-            "status": "queued",
-            "cmd": ["/bin/echo", '{"outcome":"GREEN","summary":"handled 1","processed":1,"errors":0}'],
-        })
-        self.assertEqual(proc.step_lane("fast"), "GREEN")
-        self.assertEqual(len(pub_calls), 1, "Active card-actions run (processed>0) must publish status once post-run")
+            store.set_doc("queue/per-card-actions", {
+                "id": "per-card-actions", "idempotency_key": "per-card-actions",
+                "job_key": "card-actions", "status": "queued", "lane": "fast", "priority": 1,
+                "run_at": "2026-12-15T08:59:00Z", "retry_mode": "safe_auto", "action_class": "self_heal",
+                "scope": "all", "cmd": [str(idle_script)],
+            })
+            self.assertEqual(proc.step_lane("fast"), "GREEN")
+            self.assertEqual(pub_calls, [], "No-op card-actions run must skip both pre- and post-run status sweeps")
+
+            store.update_doc("queue/per-card-actions", {
+                "status": "queued",
+                "cmd": [str(active_script)],
+            })
+            self.assertEqual(proc.step_lane("fast"), "GREEN")
+            self.assertEqual(len(pub_calls), 1, "Active card-actions run (processed>0) must publish status once post-run")
 
 
 if __name__ == "__main__":
