@@ -500,13 +500,47 @@ def _extract_pdf_attachments_text(
     pdf_meta = [a for a in atts if _is_pdf_attachment(a)]
     if not pdf_meta or not mid or not octo_mail:
         return []
-    # Skip download call completely if all PDFs exceed MAX_PDF_BYTES
+
+    def _norm_pdf_name(raw: Any) -> str:
+        return re.sub(r"[\r\n\t\x00-\x1f]+", " ", str(raw or "").strip()).strip()[:120]
+
+    def _mark_pdf_meta(fname_hint: str, status: str, *, extracted_ok: bool = False) -> bool:
+        norm_hint = _norm_pdf_name(fname_hint)
+        if not norm_hint:
+            return False
+        want_oversized = status == "too_large"
+        candidates = [
+            meta_a for meta_a in pdf_meta
+            if not meta_a.get("pdf_status") and _norm_pdf_name(meta_a.get("filename")) == norm_hint
+        ]
+        if not candidates:
+            return False
+        preferred = [
+            meta_a for meta_a in candidates
+            if (int(meta_a.get("size") or 0) > MAX_PDF_BYTES) == want_oversized
+        ]
+        target = preferred[0] if preferred else candidates[0]
+        target["pdf_status"] = status
+        if extracted_ok:
+            target["text_extracted"] = True
+        return True
+
+    def _fill_unmarked_pdf_meta(fallback_status: str) -> None:
+        for meta_a in pdf_meta:
+            if not meta_a.get("pdf_status"):
+                meta_a["pdf_status"] = (
+                    "too_large" if int(meta_a.get("size") or 0) > MAX_PDF_BYTES else fallback_status
+                )
+
+    # Skip download completely if all PDFs exceed MAX_PDF_BYTES
     eligible_meta = [a for a in pdf_meta if int(a.get("size") or 0) <= MAX_PDF_BYTES]
     if not eligible_meta:
+        _fill_unmarked_pdf_meta("too_large")
         return []
 
     extracted: list[dict[str, Any]] = []
     total_chars = 0
+    hit_limit = False
     try:
         with tempfile.TemporaryDirectory(prefix="octo-pdf-") as td:
             td_root = pathlib.Path(td).resolve()
@@ -518,41 +552,62 @@ def _extract_pdf_attachments_text(
                 check=False,
             )
             if r.returncode != 0 or not (r.stdout or "").strip():
+                _fill_unmarked_pdf_meta("download_failed")
                 return []
             try:
                 payload = json.loads(r.stdout)
             except Exception:
+                _fill_unmarked_pdf_meta("download_failed")
                 return []
             items = payload.get("attachments") if isinstance(payload, dict) else None
             if not isinstance(items, list):
+                _fill_unmarked_pdf_meta("download_failed")
                 return []
 
             processed = 0
             for entry in items:
-                if processed >= MAX_PDF_ATTACHMENTS_PER_MAIL or total_chars >= MAX_PDF_TOTAL_CHARS_PER_MAIL:
-                    break
                 if not isinstance(entry, dict) or not _is_pdf_attachment(entry):
                     continue
                 saved = str(entry.get("saved_path") or "").strip()
+                fname = _norm_pdf_name(entry.get("filename") or (pathlib.Path(saved).name if saved else ""))
+                if int(entry.get("size") or 0) > MAX_PDF_BYTES:
+                    _mark_pdf_meta(fname, "too_large")
+                    continue
+                if processed >= MAX_PDF_ATTACHMENTS_PER_MAIL or total_chars >= MAX_PDF_TOTAL_CHARS_PER_MAIL:
+                    hit_limit = True
+                    break
                 if not saved:
+                    _mark_pdf_meta(fname, "download_failed")
                     continue
                 local_p = pathlib.Path(saved)
                 try:
                     resolved = local_p.resolve(strict=True)
                 except OSError:
+                    _mark_pdf_meta(fname, "download_failed")
                     continue
                 if not resolved.is_relative_to(td_root):
+                    _mark_pdf_meta(fname, "download_failed")
+                    continue
+                try:
+                    if resolved.lstat().st_size > MAX_PDF_BYTES:
+                        _mark_pdf_meta(fname, "too_large")
+                        continue
+                except OSError:
+                    _mark_pdf_meta(fname, "download_failed")
                     continue
                 processed += 1
                 remaining = MAX_PDF_TOTAL_CHARS_PER_MAIL - total_chars
                 per_cap = min(MAX_PDF_TEXT_CHARS, remaining)
                 txt, trunc, pages_trunc, err = _extract_pdf_text_from_file(resolved, max_chars=per_cap)
-                if err or not txt:
+                if err:
+                    st = "too_large" if err == "pdf_too_large" else (
+                        err if err == "pdftotext_unavailable" else "extract_error"
+                    )
+                    _mark_pdf_meta(fname, st)
                     continue
-                fname = re.sub(
-                    r"[\r\n\t\x00-\x1f]+", " ",
-                    str(entry.get("filename") or resolved.name).strip(),
-                ).strip()[:120]
+                if not txt:
+                    _mark_pdf_meta(fname, "unreadable_scan")
+                    continue
                 extracted.append({
                     "filename": fname,
                     "text": txt,
@@ -563,12 +618,18 @@ def _extract_pdf_attachments_text(
                 total_chars += len(txt)
                 # Mark as read ONLY when real text (>= min chars) and neither page- nor char-truncated
                 if len(txt.strip()) >= PDF_EXTRACT_MIN_CHARS and not trunc and not pages_trunc:
-                    for meta_a in atts:
-                        if not meta_a.get("text_extracted") and str(meta_a.get("filename") or "").strip() == fname:
-                            meta_a["text_extracted"] = True
-                            break
+                    _mark_pdf_meta(fname, "read", extracted_ok=True)
+                elif len(txt.strip()) < PDF_EXTRACT_MIN_CHARS:
+                    _mark_pdf_meta(fname, "unreadable_scan")
+                elif pages_trunc:
+                    _mark_pdf_meta(fname, "pages_truncated")
+                else:
+                    _mark_pdf_meta(fname, "truncated")
     except Exception as exc:
         print(f"octo-mail-triage: WARN PDF extraction failed ({mid}): {exc}", file=sys.stderr)
+        _fill_unmarked_pdf_meta("download_failed")
+    fallback_status = "limit_exceeded" if hit_limit else "download_failed"
+    _fill_unmarked_pdf_meta(fallback_status)
     return extracted
 
 
@@ -723,7 +784,8 @@ def _check_archive_airbag(
 
     # Blind-PDF guard: short generic email with unread (or page-/char-truncated) document attachment
     # and no routine receipt context. Uses per-filename counts so duplicate filenames cannot shadow
-    # an unread/scanned/oversized second PDF.
+    # an unread/scanned/oversized second PDF, and subtracts already-extracted entries before matching
+    # unmarked legacy entries.
     read_pdf_counts: dict[str, int] = {}
     for t in att_texts_raw:
         if (
@@ -735,7 +797,7 @@ def _check_archive_airbag(
             fn = str(t.get("filename") or "").strip()
             if fn:
                 read_pdf_counts[fn] = read_pdf_counts.get(fn, 0) + 1
-    unread_doc_atts: list[str] = []
+    doc_atts: list[tuple[dict[str, Any], str]] = []
     for a in atts:
         if not isinstance(a, dict):
             continue
@@ -745,14 +807,22 @@ def _check_archive_airbag(
             or "pdf" in str(a.get("mimeType") or "").lower()
         ):
             continue
+        doc_atts.append((a, fname))
+    for a, fname in doc_atts:
+        if bool(a.get("text_extracted")) and fname and read_pdf_counts.get(fname, 0) > 0:
+            read_pdf_counts[fname] -= 1
+    unread_doc_atts: list[str] = []
+    for a, fname in doc_atts:
         if bool(a.get("text_extracted")):
-            if read_pdf_counts.get(fname, 0) > 0:
-                read_pdf_counts[fname] -= 1
+            continue
+        pdf_st = str(a.get("pdf_status") or "").strip()
+        if pdf_st and pdf_st != "read":
+            unread_doc_atts.append(fname or "PDF")
             continue
         if fname and read_pdf_counts.get(fname, 0) > 0:
             read_pdf_counts[fname] -= 1
             continue
-        unread_doc_atts.append(fname)
+        unread_doc_atts.append(fname or "PDF")
     if unread_doc_atts and len(body.strip()) < 300:
         receipt_ctx = f"{subj} {att_names} {body}"
         if not _ROUTINE_RECEIPT_HINT_RE.search(receipt_ctx):
@@ -1162,15 +1232,20 @@ def _enrich_card_with_mail_context(
             doc["mail_body_truncated"] = True
     raw_atts = mail.get("attachments")
     if isinstance(raw_atts, list) and raw_atts and not doc.get("mail_attachments"):
-        doc["mail_attachments"] = [
-            {
+        persisted_atts: list[dict[str, Any]] = []
+        for a in raw_atts[:10]:
+            if not isinstance(a, dict) or not str(a.get("filename") or "").strip():
+                continue
+            entry_meta: dict[str, Any] = {
                 "filename": str(a.get("filename") or "")[:160],
                 "mimeType": str(a.get("mimeType") or "")[:80],
                 "size": int(a.get("size") or 0),
             }
-            for a in raw_atts[:10]
-            if isinstance(a, dict) and str(a.get("filename") or "").strip()
-        ]
+            pdf_st = str(a.get("pdf_status") or "").strip()[:32]
+            if pdf_st:
+                entry_meta["pdf_status"] = pdf_st
+            persisted_atts.append(entry_meta)
+        doc["mail_attachments"] = persisted_atts
     uploaded_imgs = _upload_mail_image_attachments(mid, mail, octo_mail, store_bin)
     if uploaded_imgs:
         k_sub = dict(doc.get("karte") or {})

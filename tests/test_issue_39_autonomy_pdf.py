@@ -590,6 +590,159 @@ class TestIssue39Stage3AutonomyAndSetup(unittest.TestCase):
             self.assertEqual(captured_docs["goals/strict-approval-goal"]["max_stage"], 2)
             self.assertEqual(captured_docs["goals/strict-approval-goal"]["autonomy_policy"], "one_click")
 
+    @unittest.skipUnless(shutil.which("pdftotext"), "pdftotext (poppler-utils) not installed")
+    def test_pdf_status_persisted_on_mail_card_attachments(self):
+        mt = _load("core/octo-mail-triage", "octo_mt_pdf_status")
+        readable_pdf = _make_minimal_pdf(["Rechnung Nr 2026-999 Betrag 19,00 EUR bezahlt per Karte."])
+        empty_scan_pdf = _make_minimal_pdf([""])
+
+        real_run = mt.subprocess.run
+
+        def fake_run(cmd, *a, **kw):
+            if isinstance(cmd, list) and cmd and str(cmd[0]) == "/bin/true":
+                save_idx = cmd.index("--save-dir") + 1
+                save_dir = pathlib.Path(cmd[save_idx])
+                p1 = save_dir / "rechnung.pdf"
+                p2 = save_dir / "scan.pdf"
+                p1.write_bytes(readable_pdf)
+                p2.write_bytes(empty_scan_pdf)
+                out = json.dumps({
+                    "attachments": [
+                        {"filename": "riesig.pdf", "mimeType": "application/pdf", "size": mt.MAX_PDF_BYTES + 100},
+                        {"filename": "rechnung.pdf", "mimeType": "application/pdf", "saved_path": str(p1)},
+                        {"filename": "scan.pdf", "mimeType": "application/pdf", "saved_path": str(p2)},
+                    ]
+                })
+                return argparse.Namespace(returncode=0, stdout=out, stderr="")
+            return real_run(cmd, *a, **kw)
+
+        atts = [
+            {"filename": "riesig.pdf", "mimeType": "application/pdf", "size": mt.MAX_PDF_BYTES + 100},
+            {"filename": "rechnung.pdf", "mimeType": "application/pdf", "size": len(readable_pdf)},
+            {"filename": "scan.pdf", "mimeType": "application/pdf", "size": len(empty_scan_pdf)},
+        ]
+        with mock.patch.object(mt.subprocess, "run", side_effect=fake_run):
+            extracted = mt._extract_pdf_attachments_text("mid-1", atts, "/bin/true")
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(atts[0].get("pdf_status"), "too_large")
+        self.assertEqual(atts[1].get("pdf_status"), "read")
+        self.assertEqual(atts[2].get("pdf_status"), "unreadable_scan")
+
+        # Duplicate PDF filenames + same-named non-PDF must not overwrite or collide
+        def fake_run_dup(cmd, *a, **kw):
+            if isinstance(cmd, list) and cmd and str(cmd[0]) == "/bin/true":
+                save_idx = cmd.index("--save-dir") + 1
+                save_dir = pathlib.Path(cmd[save_idx])
+                p_scan = save_dir / "doc_1.pdf"
+                p_ok = save_dir / "doc_2.pdf"
+                p_scan.write_bytes(empty_scan_pdf)
+                p_ok.write_bytes(readable_pdf)
+                out = json.dumps({
+                    "attachments": [
+                        {"filename": "doc.pdf", "mimeType": "application/pdf", "saved_path": str(p_scan)},
+                        {"filename": "doc.pdf", "mimeType": "application/pdf", "saved_path": str(p_ok)},
+                    ]
+                })
+                return argparse.Namespace(returncode=0, stdout=out, stderr="")
+            return real_run(cmd, *a, **kw)
+
+        dup_atts = [
+            {"filename": "doc", "mimeType": "image/png", "size": 500},
+            {"filename": "doc.pdf", "mimeType": "application/pdf", "size": len(empty_scan_pdf)},
+            {"filename": "doc.pdf", "mimeType": "application/pdf", "size": len(readable_pdf)},
+        ]
+        with mock.patch.object(mt.subprocess, "run", side_effect=fake_run_dup):
+            dup_extracted = mt._extract_pdf_attachments_text("mid-2", dup_atts, "/bin/true")
+        self.assertEqual(len(dup_extracted), 1)
+        self.assertIsNone(dup_atts[0].get("pdf_status"))
+        self.assertFalse(bool(dup_atts[0].get("text_extracted")))
+        self.assertEqual(dup_atts[1].get("pdf_status"), "unreadable_scan")
+        self.assertFalse(bool(dup_atts[1].get("text_extracted")))
+        self.assertEqual(dup_atts[2].get("pdf_status"), "read")
+        self.assertTrue(bool(dup_atts[2].get("text_extracted")))
+
+        # Bug 1 regression: unreadable scan doc.pdf BEFORE readable doc.pdf MUST still block auto-archive
+        dup_mail = {
+            "subject": "Unterlagen",
+            "body": "Siehe Anhang.",
+            "attachments": dup_atts,
+            "attachment_texts": dup_extracted,
+        }
+        dup_airbag = mt._check_archive_airbag(dup_mail, {"action": "archive", "reason": "Routine"})
+        self.assertIsNotNone(dup_airbag)
+        self.assertIn("doc.pdf", dup_airbag)
+
+        # Bug 2 regression: oversized doc.pdf (>5MB) + small readable doc.pdf must NOT overwrite #2 with too_large
+        def fake_run_oversized_dup(cmd, *a, **kw):
+            if isinstance(cmd, list) and cmd and str(cmd[0]) == "/bin/true":
+                save_idx = cmd.index("--save-dir") + 1
+                save_dir = pathlib.Path(cmd[save_idx])
+                p_ok = save_dir / "doc_small.pdf"
+                p_ok.write_bytes(readable_pdf)
+                out = json.dumps({
+                    "attachments": [
+                        {"filename": "doc.pdf", "mimeType": "application/pdf", "size": mt.MAX_PDF_BYTES + 100},
+                        {"filename": "doc.pdf", "mimeType": "application/pdf", "size": len(readable_pdf), "saved_path": str(p_ok)},
+                    ]
+                })
+                return argparse.Namespace(returncode=0, stdout=out, stderr="")
+            return real_run(cmd, *a, **kw)
+
+        big_small_atts = [
+            {"filename": "doc.pdf", "mimeType": "application/pdf", "size": mt.MAX_PDF_BYTES + 100},
+            {"filename": "doc.pdf", "mimeType": "application/pdf", "size": len(readable_pdf)},
+        ]
+        with mock.patch.object(mt.subprocess, "run", side_effect=fake_run_oversized_dup):
+            bs_extracted = mt._extract_pdf_attachments_text("mid-3", big_small_atts, "/bin/true")
+        self.assertEqual(len(bs_extracted), 1)
+        self.assertEqual(big_small_atts[0].get("pdf_status"), "too_large")
+        self.assertFalse(bool(big_small_atts[0].get("text_extracted")))
+        self.assertEqual(big_small_atts[1].get("pdf_status"), "read")
+        self.assertTrue(bool(big_small_atts[1].get("text_extracted")))
+        bs_airbag = mt._check_archive_airbag(
+            {"subject": "Unterlagen", "body": "Siehe Anhang.", "attachments": big_small_atts, "attachment_texts": bs_extracted},
+            {"action": "archive", "reason": "Routine"},
+        )
+        self.assertIsNotNone(bs_airbag)
+        self.assertIn("doc.pdf", bs_airbag)
+
+        # Also verify when downloader omits oversized entry completely
+        def fake_run_oversized_omitted(cmd, *a, **kw):
+            if isinstance(cmd, list) and cmd and str(cmd[0]) == "/bin/true":
+                save_idx = cmd.index("--save-dir") + 1
+                save_dir = pathlib.Path(cmd[save_idx])
+                p_ok = save_dir / "doc_small2.pdf"
+                p_ok.write_bytes(readable_pdf)
+                out = json.dumps({
+                    "attachments": [
+                        {"filename": "doc.pdf", "mimeType": "application/pdf", "size": len(readable_pdf), "saved_path": str(p_ok)},
+                    ]
+                })
+                return argparse.Namespace(returncode=0, stdout=out, stderr="")
+            return real_run(cmd, *a, **kw)
+
+        big_small_atts2 = [
+            {"filename": "doc.pdf", "mimeType": "application/pdf", "size": mt.MAX_PDF_BYTES + 100},
+            {"filename": "doc.pdf", "mimeType": "application/pdf", "size": len(readable_pdf)},
+        ]
+        with mock.patch.object(mt.subprocess, "run", side_effect=fake_run_oversized_omitted):
+            bs_extracted2 = mt._extract_pdf_attachments_text("mid-4", big_small_atts2, "/bin/true")
+        self.assertEqual(len(bs_extracted2), 1)
+        self.assertEqual(big_small_atts2[0].get("pdf_status"), "too_large")
+        self.assertEqual(big_small_atts2[1].get("pdf_status"), "read")
+        self.assertTrue(bool(big_small_atts2[1].get("text_extracted")))
+
+        doc = {"karte": {}}
+        mail = {"from": "a@example.com", "subject": "Unterlagen", "body": "Siehe Anhang", "attachments": atts}
+        with mock.patch.object(mt, "_upload_mail_image_attachments", return_value=[]):
+            mt._enrich_card_with_mail_context(doc, mail, "mid-1", "/bin/true", "")
+        by_name = {a["filename"]: a.get("pdf_status") for a in doc["mail_attachments"]}
+        self.assertEqual(by_name, {
+            "rechnung.pdf": "read",
+            "scan.pdf": "unreadable_scan",
+            "riesig.pdf": "too_large",
+        })
+
 
 if __name__ == "__main__":
     unittest.main()

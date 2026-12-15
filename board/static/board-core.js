@@ -435,20 +435,25 @@ function renderRegister(){
     const autoBadgeHtml = (() => {
       if(!aStat && !gPol) return "";
       const lRules = (gPol && Array.isArray(gPol.learned_rules)) ? gPol.learned_rules : [];
-      if(lRules.length > 0) return `<span class="zone gruen" style="font-size:10px;padding:1px 5px" title="${esc(curLang==="en"?`Rule Autopilot (${lRules.length} active rules)`:`Regel-Autopilot (${lRules.length} aktive Regeln)`)}">⚡ ${lRules.length}</span>`;
-      return `<span class="job-chip" style="font-size:10px;padding:1px 5px" title="Human-in-the-Loop (1-Klick)">🛡️ 1-Klick</span>`;
+      const tip = curLang==="en"
+        ? "Internal/reversible checks & prep run automatically · External sends, credits & deletions are always 1-Click"
+        : "Internes/Rückgängigmachbares läuft automatisch · Externes, Credits & Löschen bleiben immer 1-Klick";
+      const ruleChip = lRules.length > 0
+        ? ` <span class="zone gruen" style="font-size:10px;padding:1px 5px" title="${esc(curLang==="en"?`${lRules.length} active rules`:`${lRules.length} aktive Regeln`)}">📘 ${lRules.length}</span>`
+        : "";
+      return `<span class="job-chip" style="font-size:10px;padding:1px 5px" title="${esc(tip)}">🟢 Auto · 🟡 1-Klick</span>${ruleChip}`;
     })();
     const goalPolicyHtml = (() => {
       if(!gPol && !aStat) return "";
       const lRules = (gPol && Array.isArray(gPol.learned_rules)) ? gPol.learned_rules : [];
       const humanClean = Number(aStat?.human_clean ?? 0);
-      const modeTxt = lRules.length > 0
-        ? `Regel-Autopilot (${lRules.length} explizite Regel${lRules.length===1?"":"n"} ab Klick #1 aktiv · Externe/Lösch-Aktionen bleiben immer 1-Klick)`
-        : "Human-in-the-Loop (alles per 1-Klick, bis du eine reversible Regel freigibst)";
+      const modeTxt = curLang==="en"
+        ? "Internal & reversible = automatic · External, credits, delete or unclear = always 1-Click"
+        : "Intern & rückgängigmachbar = automatisch · Extern, Credits, Löschen oder unklar = immer 1-Klick";
       return `<div style="padding:8px 10px;background:var(--card);border:1px solid var(--line);font-size:12px;display:grid;gap:4px">
-        <div><b>AUTONOMIE:</b> ${esc(modeTxt)}${humanClean ? ` · <span class="role-meta">${humanClean} bestätigte Karten</span>` : ""}</div>
-        ${gPol?.auto ? `<div><b>Läuft automatisch:</b> ${esc(gPol.auto)}</div>` : ""}
-        ${gPol?.click ? `<div><b>Immer 1-Klick:</b> ${esc(gPol.click)}</div>` : ""}
+        <div><b>GRUNDREGEL:</b> ${esc(modeTxt)}${humanClean ? ` · <span class="role-meta">${humanClean} bestätigte Karten</span>` : ""}</div>
+        ${gPol?.auto ? `<div><b>🟢 Läuft automatisch:</b> ${esc(gPol.auto)}</div>` : ""}
+        ${gPol?.click ? `<div><b>🟡 Immer 1-Klick:</b> ${esc(gPol.click)}</div>` : ""}
         ${(gPol?.sources && gPol.sources.length) ? `<div><b>Quellen:</b> <code>${esc(gPol.sources.join(" · "))}</code></div>` : ""}
         ${lRules.length ? `<div><b>Aktive Regeln (${lRules.length}):</b><ul style="margin:3px 0 0 16px;padding:0">${lRules.map(r => `<li><b>WENN:</b> ${esc(r.when)} → <b>DANN:</b> ${esc(r.then)}</li>`).join("")}</ul></div>` : ""}
       </div>`;
@@ -800,6 +805,41 @@ async function loadAll(){
         const cIcon = cv === "PASS" ? "🟢" : (cv === "BLOCK" ? "🔴" : "🟡");
         return `<div style="font-family:var(--mono);font-size:11px;display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span class="zone ${cCls}">${cIcon} Critic (${esc(criticObj.critic_model || "2nd-model")}): ${esc(cv)}</span><span style="color:var(--muted)">${esc(String(criticObj.reason || "").slice(0, 140))}</span></div>`;
       })() : "";
+      const clarityStripHtml = (() => {
+        const en = curLang === "en";
+        const notes = [];
+        const atts = Array.isArray(m.mail_attachments) ? m.mail_attachments : [];
+        const pdfStatusMap = {
+          read: en ? "read" : "gelesen",
+          unreadable_scan: en ? "unreadable (scan/image)" : "nicht lesbar (Scan/Bild)",
+          too_large: en ? "skipped (>5 MB)" : "übersprungen (>5 MB)",
+          pages_truncated: en ? "partially read (>5 pages)" : "nur teilweise gelesen (>5 Seiten)",
+          truncated: en ? "partially read (long text)" : "nur teilweise gelesen (langer Text)",
+          limit_exceeded: en ? "skipped (limit)" : "übersprungen (Limit)",
+          download_failed: en ? "download failed" : "Download fehlgeschlagen",
+          pdftotext_unavailable: en ? "pdftotext missing" : "pdftotext fehlt",
+          extract_error: en ? "could not extract" : "Auslesen fehlgeschlagen",
+        };
+        const pdfs = atts.filter(a => a && typeof a === "object" && (/\.pdf$/i.test(String(a.filename || "")) || /pdf/i.test(String(a.mimeType || ""))));
+        pdfs.forEach(p => {
+          const st = String(p.pdf_status || "").trim();
+          const fn = String(p.filename || "PDF").slice(0, 60);
+          if(st === "read"){
+            notes.push(`<span class="zone gruen" style="font-size:10.5px">📎 PDF ${esc(pdfStatusMap.read)}: ${esc(fn)}</span>`);
+          } else {
+            const reasonTxt = Object.prototype.hasOwnProperty.call(pdfStatusMap, st)
+              ? pdfStatusMap[st]
+              : (en ? "not extracted" : "nicht ausgelesen");
+            notes.push(`<span class="zone gelb" style="font-size:10.5px">⚠️ PDF ${esc(reasonTxt)}: ${esc(fn)}</span>`);
+          }
+        });
+        const cleanWarum = String(warum || "").trim();
+        if(cleanWarum){
+          notes.push(`<span style="font-family:var(--mono);font-size:11px;color:var(--muted)"><b>${en ? "Why 1-Click:" : "Grund für Karte:"}</b> ${esc(cleanWarum.slice(0, 180))}</span>`);
+        }
+        if(!notes.length) return "";
+        return `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px 8px;background:var(--bg);border-left:3px solid var(--line)">${notes.join("")}</div>`;
+      })();
 
       // TYPE 1: CLEAN MAIL-TRIAGE / RULE CARD (WENN -> DANN directly editable, zero contradictions)
       if(isTriage){
@@ -828,6 +868,7 @@ async function loadAll(){
             <span class="zone">${isNewSit?'Neue Situation':'1-Klick-Regel'}</span>
           </div>
           <h2>${esc(m.thema || m.id)}</h2>
+          ${clarityStripHtml}
           ${senderLine ? `<div style="font-family:var(--mono);font-size:12px;color:var(--muted)">✉️ ${esc(senderLine)}</div>` : ""}
           ${summaryLine ? `<div class="chat-md card-md">${renderChatMd(summaryLine)}</div>` : ""}
           <div class="rule-box">
@@ -870,6 +911,7 @@ async function loadAll(){
             <span class="zone ${needsPasskey?'gelb':'gruen'}">${needsPasskey?'🔒 Signiert (CLI)':'Text prüfen'}</span>
           </div>
           <h2>${esc(m.thema || m.id)}</h2>
+          ${clarityStripHtml}
           ${mediaPreviewHtml}
           ${txt ? `<div class="chat-md card-md-muted">${renderChatMd(txt)}</div>` : ""}
           ${proofHtml}
@@ -925,6 +967,7 @@ async function loadAll(){
             <span class="zone ${needsPasskey?'gelb':(isAlarm?'rot':'gruen')}">${needsPasskey?'🔒 Signiert (CLI)':(isAlarm?'Alarm':'Entscheidung')}</span>
           </div>
           <h2>${esc(m.thema || m.id)}</h2>
+          ${clarityStripHtml}
           ${vorschlag ? `<div class="chat-md card-md-vorschlag">${renderChatMd(vorschlag)}</div>` : ""}
           ${mediaPreviewHtml}
           ${txt ? `<div class="preview-box chat-md">${renderChatMd(txt)}</div>` : ""}
@@ -1602,8 +1645,8 @@ function startNewJobChat(){
   }
   if(inp){
     inp.value = curLang === "en"
-      ? "I want to add a new Goal — please guide me through the 4 questions (Goal, GREEN check, Auto vs. 1-Click, Max stage)."
-      : "Ich möchte ein neues Goal anlegen — führe mich bitte kurz durch die 4 Fragen (Ziel, GRÜN-Kriterium, Auto vs. 1-Klick, Max-Stufe).";
+      ? "I want to add a new Goal — please guide me through the 4 questions (Goal, GREEN check, Auto vs. 1-Click, Reversible routine)."
+      : "Ich möchte ein neues Goal anlegen — führe mich bitte kurz durch die 4 Fragen (Ziel, GRÜN-Kriterium, Auto vs. 1-Klick, reversible Routine).";
     inp.focus();
     inp.setSelectionRange(inp.value.length, inp.value.length);
     inp.dispatchEvent(new Event("input"));
@@ -1697,7 +1740,7 @@ function cardE2EInfo(m, isManual, isAlarm){
         : "🤖 Agent führt den beschriebenen Schritt nach deiner Freigabe aus."));
   const goal = (pol && pol.auto)
     ? pol.auto
-    : (isAlarm ? "Dead-Man's Switch überwacht Fehler." : "Nach 5/5 sauberen Routinen: On-the-Loop (Autopilot).");
+    : (isAlarm ? "Dead-Man's Switch überwacht Fehler." : "Intern & rückgängigmachbar = Auto · Extern, Credits & Löschen = immer 1-Klick.");
   return { key, label, action, goal };
 }
 
