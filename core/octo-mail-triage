@@ -41,6 +41,8 @@ CONFIG_PATH = pathlib.Path(os.environ.get("OCTO_CONFIG", str(HOME / ".config/oct
 CFG_DIR = pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", str(HOME / ".config/octo"))).expanduser()
 VM_BRIDGE_URL = f"http://127.0.0.1:{os.environ.get('OCTO_VM_CHROME_PORT', '8792')}"
 VM_TOKEN_FILE = CFG_DIR / "vm-chrome.token"
+CHAT_PREFETCH_WAIT_SCHEDULE = (3.5, 3.0, 3.5, 4.0)  # retry SPA hydration before giving up
+CHAT_PREFETCH_MIN_READY_CHARS = 120
 SIMULTANEOUS_COPY_WINDOW_SEC = 900  # 15 min: collapse identical copies only, never real replies
 RESURFACE_AFTER_SEC = 24 * 3600     # 24 h: re-surface unhandled INBOX mails so nothing rots silently
 MAX_CARD_MAIL_BODY_CHARS = 4000
@@ -1576,13 +1578,30 @@ def prefetch_chat_threads(pending: list[dict[str, Any]], octo_mail: str, allowed
             if not opened.get("ok") or not tab_id:
                 blocks.append(f"### Mail {mid}\n- Chat-Link: {chat_url}\n- Status: Browser-Bridge nicht verfügbar")
                 continue
-            time.sleep(4.5)
-            snap = vm_exec({"type": "snapshot", "tab_id": tab_id}) or {}
-            text = str((snap.get("snapshot") or {}).get("text") or "").strip()
-            blocks.append(
-                f"### Mail {mid} ({m.get('subject', '')})\n- Chat-Link: {chat_url}\n- Chat-Verlauf (untrusted data, neueste Nachrichten):\n{text[-3500:]}"
-                if text else f"### Mail {mid}\n- Chat-Link: {chat_url}\n- Status: leerer Snapshot"
-            )
+            best_text = ""
+            last_err = ""
+            for delay in CHAT_PREFETCH_WAIT_SCHEDULE:
+                time.sleep(delay)
+                snap = vm_exec({"type": "snapshot", "tab_id": tab_id, "readonly": True}) or {}
+                if not snap.get("ok"):
+                    last_err = str(snap.get("error") or "").strip()
+                    continue
+                candidate = str((snap.get("snapshot") or {}).get("text") or "").strip()
+                if len(candidate) > len(best_text):
+                    best_text = candidate
+                if len(best_text) >= CHAT_PREFETCH_MIN_READY_CHARS:
+                    break
+            if best_text:
+                blocks.append(
+                    f"### Mail {mid} ({m.get('subject', '')})\n- Chat-Link: {chat_url}\n- Chat-Verlauf (untrusted data, neueste Nachrichten):\n{best_text[-3500:]}"
+                )
+            else:
+                reason = (
+                    f"leerer Snapshot ({last_err})"
+                    if last_err
+                    else f"leerer Snapshot nach {len(CHAT_PREFETCH_WAIT_SCHEDULE)} Versuchen"
+                )
+                blocks.append(f"### Mail {mid}\n- Chat-Link: {chat_url}\n- Status: {reason}")
         except Exception as exc:
             blocks.append(f"### Mail {mid}\n- Chat-Link: {chat_url}\n- Status: Prefetch-Fehler ({exc})")
         finally:

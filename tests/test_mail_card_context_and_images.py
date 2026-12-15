@@ -248,6 +248,114 @@ class TestMailCardContextAndImages(unittest.TestCase):
         for p in paths1:
             self.assertIn(p, prompt)
 
+    def test_prepare_card_image_compresses_oversized_png_to_jpeg(self):
+        t = self.triage
+        try:
+            from PIL import Image
+            has_pil = True
+        except ImportError:
+            has_pil = False
+        with tempfile.TemporaryDirectory() as td:
+            td_root = pathlib.Path(td).resolve()
+            big_png = td_root / "photo.png"
+            if has_pil:
+                w, h = 400, 400
+                raw = bytes((x * 255 // w, y * 255 // h, ((x + y) * 255) // (w + h), 255)[c]
+                            for y in range(h) for x in range(w) for c in range(4))
+                im = Image.frombytes("RGBA", (w, h), raw)
+                im.save(big_png, format="PNG", compress_level=0)
+                png_size = big_png.stat().st_size
+                self.assertGreater(png_size, 50_000)
+                cap = 50_000
+                with mock.patch.object(t, "MAX_CARD_IMAGE_BYTES", cap):
+                    prepared = t._prepare_card_image(big_png, td_root, "png", 1)
+            else:
+                big_png.write_bytes(b"\x89PNG\r\n\x1a\n" + (b"x" * 200))
+                cap = 100
+                saved_calls: list[tuple[str, int]] = []
+
+                class FakeImg:
+                    mode = "RGBA"
+                    size = (3000, 2000)
+                    info: dict = {}
+
+                    def __enter__(self): return self
+                    def __exit__(self, *a): return False
+                    def convert(self, m):
+                        c = FakeImg(); c.mode = m; return c
+                    def getchannel(self, ch): return f"ch:{ch}"
+                    def paste(self, im, mask=None): pass
+                    def copy(self): return self
+                    def thumbnail(self, dim, resample):
+                        self.size = (min(self.size[0], dim[0]), min(self.size[1], dim[1]))
+                    def save(self, dst, format="JPEG", quality=85, optimize=True):
+                        saved_calls.append((format, quality))
+                        pathlib.Path(dst).write_bytes(b"\xff\xd8\xff" + (b"j" * 40))
+
+                seen_formats: list[object] = []
+
+                def fake_open(p, formats=None):
+                    seen_formats.append(formats)
+                    return FakeImg()
+
+                fake_image = types.SimpleNamespace(
+                    open=fake_open,
+                    new=lambda m, sz, bg: FakeImg(),
+                    Resampling=types.SimpleNamespace(LANCZOS=1),
+                    BICUBIC=1,
+                )
+                fake_ops = types.SimpleNamespace(exif_transpose=lambda im: im)
+                fake_pil = types.ModuleType("PIL")
+                fake_pil.Image = fake_image
+                fake_pil.ImageOps = fake_ops
+                with mock.patch.dict(sys.modules, {"PIL": fake_pil, "PIL.Image": fake_image, "PIL.ImageOps": fake_ops}), \
+                     mock.patch.object(t, "MAX_CARD_IMAGE_BYTES", cap):
+                    prepared = t._prepare_card_image(big_png, td_root, "png", 1)
+                self.assertEqual(saved_calls, [("JPEG", 86)])
+                self.assertEqual(seen_formats, [("PNG", "JPEG", "WEBP")])
+
+            self.assertIsNotNone(prepared)
+            out_p, out_ext = prepared
+            self.assertEqual(out_ext, "jpg")
+            self.assertTrue(out_p.is_file())
+            self.assertLessEqual(out_p.stat().st_size, cap)
+
+    def test_prepare_card_image_rejects_above_raw_cap_and_keeps_small_files(self):
+        t = self.triage
+        with tempfile.TemporaryDirectory() as td:
+            td_root = pathlib.Path(td).resolve()
+            small = td_root / "small.png"
+            small.write_bytes(b"\x89PNG\r\n\x1a\n12345")
+            self.assertEqual(t._prepare_card_image(small, td_root, "png", 0), (small, "png"))
+            with mock.patch.object(t, "MAX_CARD_IMAGE_BYTES", 4), \
+                 mock.patch.object(t, "MAX_RAW_IMAGE_BYTES", 8):
+                self.assertIsNone(t._prepare_card_image(small, td_root, "png", 1))
+
+            # Pixel cap rejection before decoding (works with real Pillow or fake PIL)
+            class BombImg:
+                size = (10000, 10000)
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+            fake_image = types.SimpleNamespace(open=lambda p, formats=None: BombImg())
+            fake_ops = types.SimpleNamespace(exif_transpose=lambda im: (_ for _ in ()).throw(AssertionError("should not decode")))
+            fake_pil = types.ModuleType("PIL")
+            fake_pil.Image = fake_image
+            fake_pil.ImageOps = fake_ops
+            with mock.patch.dict(sys.modules, {"PIL": fake_pil, "PIL.Image": fake_image, "PIL.ImageOps": fake_ops}), \
+                 mock.patch.object(t, "MAX_CARD_IMAGE_BYTES", 4), \
+                 mock.patch.object(t, "MAX_RAW_IMAGE_PIXELS", 50_000_000):
+                self.assertIsNone(t._prepare_card_image(small, td_root, "png", 2))
+
+            # Disguised EPS file renamed .png must be rejected by formats allowlist when Pillow is installed
+            try:
+                import PIL  # noqa: F401
+                eps_fake = td_root / "evil.png"
+                eps_fake.write_bytes(b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n" + (b"%" * 100))
+                with mock.patch.object(t, "MAX_CARD_IMAGE_BYTES", 10):
+                    self.assertIsNone(t._prepare_card_image(eps_fake, td_root, "png", 3))
+            except ImportError:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

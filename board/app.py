@@ -403,7 +403,7 @@ def api_chat_ask():
         doc["card_id"] = card_id
         doc["card_thema"] = card_thema
         if card_draft:
-            doc["card_draft"] = card_draft[:3000]
+            doc["card_draft"] = card_draft[:12000]
     db.document("chat/" + cid).set(doc)
     return jsonify(ok=True, id=cid, doc=doc)
 

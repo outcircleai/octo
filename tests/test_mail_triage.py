@@ -808,6 +808,82 @@ class TestMailTriage(unittest.TestCase):
             prompt = triage.build_prompt(paths=paths, pending=[], octo_mail="octo-mail")
             self.assertIn("NIEMALS Tier 1 (`archive`) für aktive Bestätigungs-, Verifizierungs-, Magic-Link", prompt)
 
+    def test_prefetch_chat_threads_retries_slow_spa_snapshots(self):
+        triage = _load("core/octo-mail-triage", "octo_mail_triage_chat_retry")
+        full_transcript = (
+            "Sender Name   10:21 AM\n"
+            + "Hey! Sorry I do not handle this anymore, my manager changed jobs a couple of months ago. "
+            + "Feel free to reach out to the current paid social team directly."
+        )
+        snapshot_responses = iter([
+            {"ok": True, "snapshot": {"text": ""}},
+            {"ok": True, "snapshot": {"text": "Loading..."}},
+            {"ok": True, "snapshot": {"text": full_transcript}},
+        ])
+        bridge_calls = []
+
+        class _FakeResp:
+            def __init__(self, obj):
+                self._raw = json.dumps(obj).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=27):
+            payload = json.loads(req.data.decode("utf-8"))
+            bridge_calls.append(payload)
+            t = payload.get("type")
+            if t == "tabs":
+                return _FakeResp({"ok": True, "tabs": []})
+            if t == "open":
+                return _FakeResp({"ok": True, "tab": {"id": 4242}})
+            if t == "snapshot":
+                return _FakeResp(next(snapshot_responses))
+            if t == "close":
+                return _FakeResp({"ok": True})
+            raise AssertionError(f"Unexpected bridge call: {payload}")
+
+        fake_mail_out = json.dumps({
+            "body": "View message: https://www.linkedin.com/comm/messaging/thread/2-TestThreadToken123456==?trk=abc"
+        })
+        pending = [{
+            "id": "m123",
+            "from": "Sender via Chat <digest@example.com>",
+            "subject": "Sender just messaged you",
+        }]
+
+        with tempfile.TemporaryDirectory() as td:
+            tok = pathlib.Path(td) / "vm-chrome.token"
+            tok.write_text("dummy-token", encoding="utf-8")
+            with mock.patch.object(triage, "VM_TOKEN_FILE", tok), \
+                 mock.patch.object(triage.time, "sleep", return_value=None) as sleep_mock, \
+                 mock.patch.object(triage.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                 mock.patch.object(
+                     triage.subprocess,
+                     "run",
+                     return_value=triage.subprocess.CompletedProcess(["octo-mail"], 0, stdout=fake_mail_out, stderr=""),
+                 ):
+                out = triage.prefetch_chat_threads(
+                    pending,
+                    "octo-mail",
+                    ["digest@example.com"],
+                )
+
+        self.assertIn("https://www.linkedin.com/messaging/thread/2-TestThreadToken123456==/", out)
+        self.assertIn("my manager changed jobs", out)
+        self.assertNotIn("leerer Snapshot", out)
+        snap_calls = [c for c in bridge_calls if c.get("type") == "snapshot"]
+        self.assertEqual(len(snap_calls), 3)
+        self.assertTrue(all(c.get("readonly") is True for c in snap_calls))
+        self.assertEqual(sleep_mock.call_count, 3)
+        self.assertTrue(any(c.get("type") == "close" and c.get("tab_id") == 4242 for c in bridge_calls))
+
 
 if __name__ == "__main__":
     unittest.main()
