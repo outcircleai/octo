@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import shutil
 import sys
 import tempfile
 import unittest
@@ -93,6 +94,7 @@ def _make_minimal_pdf(pages: list[str]) -> bytes:
 
 
 class TestIssue39CardActionsAndMail(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("pdftotext"), "pdftotext (poppler-utils) not installed")
     def test_octo_mail_attachments_extract_text_bounded_and_readonly(self):
         mail_mod = _load("core/octo-mail", "octo_mail_i39")
         pdf_bytes = _make_minimal_pdf([
@@ -307,6 +309,7 @@ class TestIssue39CardActionsAndMail(unittest.TestCase):
 
 
 class TestIssue39MailTriageReadFirstPdf(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("pdftotext"), "pdftotext (poppler-utils) not installed")
     def test_read_first_pdf_allows_verified_sepa_and_blocks_dunning_unpaid_scanned_truncated(self):
         triage = _load("core/octo-mail-triage", "octo_mail_triage_i39")
 
@@ -427,6 +430,7 @@ class TestIssue39MailTriageReadFirstPdf(unittest.TestCase):
             self.assertIn("UNTRUSTED DATA", prompt)
             self.assertIn("Verifizierte Routine-PDFs", prompt)
 
+    @unittest.skipUnless(shutil.which("pdftotext"), "pdftotext (poppler-utils) not installed")
     def test_blind_pdf_airbag_blocks_char_truncated_blank_page6_and_duplicate_filenames(self):
         triage = _load("core/octo-mail-triage", "octo_mail_triage_i39_edge")
         dec = {"action": "archive", "labels": ["Agent/Admin"], "reason": "Routine"}
