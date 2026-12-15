@@ -281,7 +281,7 @@ def cmd_add_goal(args) -> int:
     max_stage_raw = str(args.max_stage) if args.max_stage else ("2" if ni else ask("4. Autonomy mode (2 = always 1-Click, 3 = allow explicit reversible rules AUTO from click #1)", "2"))
     max_stage = 3 if str(max_stage_raw).strip() == "3" else 2
 
-    # 1. Scaffold deterministic verifier check.py inside configured workspace_dir
+    # 1. Scaffold v3 3-state queue job (job.py) + negative test (test_job.py) inside configured workspace_dir
     ws_dir = pathlib.Path(os.path.expanduser("~/.local/share/octo/workspace"))
     if cfg_path.exists():
         try:
@@ -293,67 +293,57 @@ def cmd_add_goal(args) -> int:
             pass
     goal_dir = ws_dir / "goals" / slug
     goal_dir.mkdir(parents=True, exist_ok=True)
-    check_py = goal_dir / "check.py"
-    if not check_py.exists():
-        check_py.write_text(
+    job_py = goal_dir / "job.py"
+    if not job_py.exists():
+        job_py.write_text(
             f'#!/usr/bin/env python3\n'
-            f'"""Objective verifier for goal: {goal_name}\n'
+            f'"""v3 stateless queue job for goal: {goal_name}\n'
             f'GREEN criterion: {green_def}\n'
             f'PROOF source: {proof_source}\n'
             f'RULE — MONITOR RESULTS, NOT WORKERS (Anti-Green-Theater):\n'
             f'  Never check only whether a daemon/timer/script exited 0 or whether a static file exists.\n'
             f'  Always verify the real end-state proof from PROOF_SOURCE (live count, timestamp/freshness, deadline pacing, API/DB state).\n'
-            f'  Prove in test_check.py that missing or stale proof returns STUCK (rc=1).\n'
-            f'Contract (4-state JSON on stdout):\n'
-            f'  state: "DONE" | "RUNNING" | "STUCK" | "NEEDS_OWNER"\n'
-            f'  blocking: bool (True only if owner action must pause work.py)\n'
-            f'  reason_code: short machine slug, summary: concise human line\n'
-            f'Optional: add heal.py in this same folder for bounded reversible self-healing on STUCK.\n'
+            f'  Prove in test_job.py that missing or stale proof returns RED.\n'
+            f'Contract (v3 3-state JSON on stdout):\n'
+            f'  outcome: "GREEN" | "NEEDS_OWNER" | "RED"\n'
+            f'  summary: concise human line (optional: follow_ups, card, post_card)\n'
             f'"""\n'
-            f'import json, os, sys\n'
-            f'from datetime import datetime, timezone\n\n'
+            f'import json, sys\n\n'
             f'PROOF_SOURCE = {json.dumps(proof_source, ensure_ascii=False)}\n\n'
-            f'def emit(state: str, reason_code: str, summary: str, *, blocking: bool = False, owner_action: dict | None = None) -> int:\n'
-            f'    payload = {{\n'
-            f'        "state": state,\n'
-            f'        "blocking": bool(blocking),\n'
-            f'        "reason_code": reason_code,\n'
-            f'        "summary": summary,\n'
-            f'        "last_progress_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),\n'
-            f'    }}\n'
-            f'    if owner_action:\n'
-            f'        payload["owner_action"] = owner_action\n'
-            f'    print(json.dumps(payload, ensure_ascii=False))\n'
-            f'    return {{"DONE": 0, "RUNNING": 3, "NEEDS_OWNER": 2}}.get(state, 1)\n\n'
+            f'def evaluate() -> dict:\n'
+            f'    # TODO: replace with your real deterministic check against PROOF_SOURCE.\n'
+            f'    # Returns RED until implemented so an empty scaffold never fakes GREEN.\n'
+            f'    return {{\n'
+            f'        "outcome": "RED",\n'
+            f'        "reason_code": "not_implemented",\n'
+            f'        "summary": {json.dumps(f"{goal_name}: NOT IMPLEMENTED YET — edit {job_py}")},\n'
+            f'    }}\n\n'
             f'def main() -> int:\n'
-            f'    # TODO: replace with your real deterministic check against PROOF_SOURCE\n'
-            f'    # Returns STUCK (rc=1) until implemented so an empty scaffold never fakes GREEN.\n'
-            f'    owner_dir = os.environ.get("OCTO_OWNER_DIRECTION", "")\n'
-            f'    note = f" (note: {{owner_dir}})" if owner_dir else ""\n'
-            f'    return emit("STUCK", "not_implemented", {json.dumps(f"{goal_name}: NOT IMPLEMENTED YET — edit {check_py}")} + note)\n\n'
+            f'    print(json.dumps(evaluate(), ensure_ascii=False))\n'
+            f'    return 0\n\n'
             f'if __name__ == "__main__":\n'
             f'    sys.exit(main())\n',
             encoding="utf-8",
         )
-        check_py.chmod(0o755)
-    test_py = goal_dir / "test_check.py"
+        job_py.chmod(0o755)
+    test_py = goal_dir / "test_job.py"
     if not test_py.exists():
         test_py.write_text(
             f'#!/usr/bin/env python3\n'
             f'"""Anti-Green-Theater negative test for goal: {goal_name}\n'
-            f'Must prove that check.py returns STUCK (rc=1) when live proof from PROOF_SOURCE is missing or stale.\n'
+            f'Must prove that job.py returns RED when live proof from PROOF_SOURCE is missing or stale.\n'
             f'"""\n'
             f'import unittest\n\n'
             f'class TestGoalProof(unittest.TestCase):\n'
-            f'    def test_missing_or_stale_proof_returns_stuck(self):\n'
-            f'        # TODO: mock/simulate missing or stale proof and assert check.py returns STUCK (rc=1)\n'
-            f'        self.fail("NOT IMPLEMENTED YET — prove check.py returns STUCK when proof is missing/stale")\n\n'
+            f'    def test_missing_or_stale_proof_returns_red(self):\n'
+            f'        # TODO: mock/simulate missing or stale proof and assert job.py returns RED\n'
+            f'        self.fail("NOT IMPLEMENTED YET — prove job.py returns RED when proof is missing/stale")\n\n'
             f'if __name__ == "__main__":\n'
             f'    unittest.main()\n',
             encoding="utf-8",
         )
 
-    # 2. Register policy & max_stage in instance config (if present)
+    # 2. Register policy, max_stage & workspace goals prefix in instance config (if present)
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         core = cfg.setdefault("core", {})
@@ -361,17 +351,18 @@ def cmd_add_goal(args) -> int:
         core.setdefault("job_policy", {})[slug] = {
             "auto": auto_scope,
             "click": click_scope,
-            "sources": [str(check_py), f"JOB_MAX_STAGE={max_stage}"],
+            "sources": [str(job_py), f"JOB_MAX_STAGE={max_stage}"],
         }
         core.setdefault("goal_area_map", {})[slug] = arm
         if str(core.get("default_area") or "").strip() in ("", "General") and arm and arm != "General":
             core["default_area"] = arm
-        allowlist = core.setdefault("goal_check_allowlist", [])
-        if not any(e.get("argv") == ["octo-goal-check", slug] for e in allowlist if isinstance(e, dict)):
-            allowlist.append({"argv": ["octo-goal-check", slug]})
+        if isinstance(core.get("allowed_cmd_prefixes"), list):
+            ws_goals_prefix = str(ws_dir / "goals") + os.sep
+            if ws_goals_prefix not in core["allowed_cmd_prefixes"]:
+                core["allowed_cmd_prefixes"].append(ws_goals_prefix)
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    # 3. Register v3 goal in Firestore goals/* (starts in setup_pending so empty scaffold never triggers immediate errors)
+    # 3. Register v3 goal in Firestore goals/* (Single Source of Truth for queue-worker scheduling; starts in setup_pending)
     goal_doc = {
         "id": slug,
         "scope": slug,
@@ -383,10 +374,18 @@ def cmd_add_goal(args) -> int:
         "status": "setup_pending",
         "green_criterion": green_def,
         "proof_source": proof_source,
-        "check_cmd": f"octo-goal-check {slug}",
-        "check_every_min": 60,
+        "entrypoint": str(job_py),
+        "cmd": [str(job_py)],
+        "interval_s": 3600,
+        "lane": "fast",
+        "priority": 2,
+        "timeout_s": 85,
+        "retry_mode": "safe_auto",
+        "action_class": "self_heal",
+        "auto_boundary": auto_scope,
+        "click_boundary": click_scope,
         "phase": "setup_pending",
-        "last_summary": f"Einrichtung offen: {check_py} + {test_py} implementieren, dann 'octo-setup activate-goal {slug}'",
+        "last_summary": f"Einrichtung offen: {job_py} + {test_py} implementieren, dann 'octo-setup activate-goal {slug}'",
         "created_at": now_iso(),
     }
     env = dict(os.environ, OCTO_CONFIG=str(cfg_path))
@@ -396,11 +395,11 @@ def cmd_add_goal(args) -> int:
     else:
         fs_msg = "dry-run (not written to Firestore)"
 
-    print(f"\n✓ Goal scaffolded: {check_py}")
+    print(f"\n✓ Goal scaffolded: {job_py}")
     print(f"✓ Negative test scaffolded: {test_py}")
     print(f"✓ Policy registered in {cfg_path} (start: Stage 1 Training, max_stage={max_stage})")
     print(f"✓ Loop state: {fs_msg}")
-    print(f"\nNext step: implement {check_py} and negative proof test in {test_py}, then activate with:\n  octo-setup activate-goal {slug}")
+    print(f"\nNext step: implement {job_py} and negative proof test in {test_py}, then activate with:\n  octo-setup activate-goal {slug}")
     return 0
 
 
@@ -457,10 +456,13 @@ def cmd_activate_goal(args) -> int:
         except Exception:
             pass
         goal_dir = ws_dir / "goals" / slug
+        job_file = goal_dir / "job.py"
         chk_file = goal_dir / "check.py"
-        test_file = goal_dir / "test_check.py"
-        # 1. In-memory syntax-check check.py / work.py / heal.py / test_check.py if present (no __pycache__ writes)
-        for fname in ("check.py", "work.py", "heal.py", "test_check.py"):
+        is_v3 = job_file.is_file() or not chk_file.is_file()
+        entry_file = job_file if is_v3 else chk_file
+        test_file = (goal_dir / "test_job.py") if is_v3 else (goal_dir / "test_check.py")
+        # 1. In-memory syntax-check goal scripts if present (no __pycache__ writes)
+        for fname in ("job.py", "test_job.py", "check.py", "work.py", "heal.py", "test_check.py"):
             fpath = goal_dir / fname
             if fpath.is_file():
                 try:
@@ -468,13 +470,13 @@ def cmd_activate_goal(args) -> int:
                 except SyntaxError as exc:
                     print(f"Refused: syntax error in {fpath}: {exc}\nFix the script first or pass --force.", file=sys.stderr)
                     return 1
-        if chk_file.is_file():
-            src = chk_file.read_text(encoding="utf-8", errors="replace")
+        if entry_file.is_file():
+            src = entry_file.read_text(encoding="utf-8", errors="replace")
             has_worker_chk = bool(re.search(r"systemctl\s+.*is-active|pgrep|pidof", src))
             has_result_chk = bool(re.search(r"firestore|sqlite|json\.load|requests\.|urllib|httpx|stat\(\)|glob\(|count|len\(|xml|etree|read_text|read_bytes|open\(", src))
             if has_worker_chk and not has_result_chk:
                 print(
-                    f"Refused: {chk_file} only checks worker/process liveness (Exit-0-Lie risk).\n"
+                    f"Refused: {entry_file} only checks worker/process liveness (Exit-0-Lie risk).\n"
                     "Rule: Monitor RESULTS (real output count/API/DB/artifact), not workers. Pass --force to override.",
                     file=sys.stderr,
                 )
@@ -482,16 +484,16 @@ def cmd_activate_goal(args) -> int:
             proof_val = _extract_proof_source(src)
             if not proof_val or proof_val.lower() in ("todo", "tbd", "none", "n/a", "placeholder", "..."):
                 print(
-                    f"Refused: {chk_file} must define a non-empty PROOF_SOURCE (objective live proof source, e.g. API/URL/DB/artifact).\n"
+                    f"Refused: {entry_file} must define a non-empty PROOF_SOURCE (objective live proof source, e.g. API/URL/DB/artifact).\n"
                     "Rule: No goal without measurable live proof. Pass --force to override.",
                     file=sys.stderr,
                 )
                 return 1
-        # 2. Anti-Green-Theater negative test gate: prove missing/stale proof triggers STUCK/RED
+        # 2. Anti-Green-Theater negative test gate: prove missing/stale proof triggers RED/STUCK
         if not test_file.is_file():
             print(
                 f"Refused: {test_file} is missing.\n"
-                "Every goal needs a negative test proving missing/stale proof returns STUCK (Anti-Green-Theater). Pass --force to override.",
+                "Every goal needs a negative test proving missing/stale proof returns RED/STUCK (Anti-Green-Theater). Pass --force to override.",
                 file=sys.stderr,
             )
             return 1
@@ -499,7 +501,7 @@ def cmd_activate_goal(args) -> int:
         if "NOT IMPLEMENTED YET" in tsrc:
             print(
                 f"Refused: {test_file} still contains the TODO scaffold.\n"
-                "Implement a real negative proof test asserting STUCK on missing/stale proof, or pass --force.",
+                "Implement a real negative proof test asserting RED/STUCK on missing/stale proof, or pass --force.",
                 file=sys.stderr,
             )
             return 1
@@ -515,7 +517,7 @@ def cmd_activate_goal(args) -> int:
         test_env = dict(env, PYTHONDONTWRITEBYTECODE="1")
         try:
             tr = subprocess.run(
-                [sys.executable, "-m", "unittest", "discover", "-s", str(goal_dir), "-p", "test_check.py"],
+                [sys.executable, "-m", "unittest", "discover", "-s", str(goal_dir), "-p", test_file.name],
                 cwd=str(goal_dir),
                 env=test_env,
                 capture_output=True,
@@ -534,31 +536,79 @@ def cmd_activate_goal(args) -> int:
                 file=sys.stderr,
             )
             return 1
-        chk = subprocess.run([str(BIN_DIR / "octo-goal-check"), slug], env=env, capture_output=True, text=True, check=False)
-        out = ((chk.stdout or "") + " " + (chk.stderr or "")).strip()
-        if str(REPO / "core") not in sys.path:
-            sys.path.insert(0, str(REPO / "core"))
-        from octo_kernel import parse_goal_check_result
-        parsed = parse_goal_check_result(chk.returncode, chk.stdout or out)
-        if parsed.get("reason_code") == "not_implemented" or (chk.returncode == 1 and "NOT IMPLEMENTED YET" in out):
-            print(f"Refused: {slug} still runs the TODO scaffold ({parsed.get('summary') or out}).\nImplement check.py first or pass --force.", file=sys.stderr)
-            return 1
-        if not parsed.get("structured"):
-            detail = f" — {out[:200]}" if out else ""
-            print(
-                f"Refused: {slug} check.py returned legacy non-JSON output (rc={chk.returncode}){detail}.\n"
-                "New goals must emit the 4-state JSON contract (DONE|RUNNING|STUCK|NEEDS_OWNER). Pass --force to override.",
-                file=sys.stderr,
-            )
-            return 1
-        if parsed.get("state") == "STUCK":
-            print(
-                f"Refused: {slug} verifier returned STUCK ({parsed.get('reason_code')}: {parsed.get('summary')}).\n"
-                "Fix check.py so the initial check succeeds before activating, or pass --force.",
-                file=sys.stderr,
-            )
-            return 1
-        print(f"Verifier pre-check ({slug}): state={parsed['state']} reason={parsed['reason_code']} — {parsed['summary'][:160]}")
+        if is_v3:
+            if not job_file.is_file():
+                print(f"Refused: {job_file} is missing. Run 'octo-setup add-goal' or pass --force.", file=sys.stderr)
+                return 1
+            if not os.access(job_file, os.X_OK):
+                try:
+                    job_file.chmod(job_file.stat().st_mode | 0o755)
+                except OSError:
+                    pass
+            try:
+                jr = subprocess.run([sys.executable, str(job_file)], env=env, capture_output=True, text=True, timeout=30, check=False)
+            except subprocess.TimeoutExpired:
+                print(f"Refused: {job_file} timed out (>30s). Fix job.py or pass --force.", file=sys.stderr)
+                return 1
+            jout = ((jr.stdout or "") + " " + (jr.stderr or "")).strip()
+            parsed_v3 = None
+            for line in reversed((jr.stdout or "").splitlines()):
+                s = line.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    try:
+                        val = json.loads(s)
+                        if isinstance(val, dict):
+                            parsed_v3 = val
+                            break
+                    except Exception:
+                        pass
+            if not parsed_v3 or str(parsed_v3.get("outcome") or "").upper() not in ("GREEN", "NEEDS_OWNER", "RED"):
+                detail = f" — {jout[:200]}" if jout else ""
+                print(
+                    f"Refused: {slug} job.py did not emit valid v3 3-state JSON (GREEN|NEEDS_OWNER|RED, rc={jr.returncode}){detail}.\n"
+                    "Pass --force to override.",
+                    file=sys.stderr,
+                )
+                return 1
+            outcome = str(parsed_v3.get("outcome") or "").upper()
+            summary = str(parsed_v3.get("summary") or "").strip()
+            if parsed_v3.get("reason_code") == "not_implemented" or "NOT IMPLEMENTED YET" in summary:
+                print(f"Refused: {slug} still runs the TODO scaffold ({summary}).\nImplement job.py first or pass --force.", file=sys.stderr)
+                return 1
+            if jr.returncode != 0 or outcome == "RED":
+                print(
+                    f"Refused: {slug} job.py pre-check returned {outcome} (rc={jr.returncode}: {summary}).\n"
+                    "Fix job.py so the initial check succeeds before activating, or pass --force.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"Verifier pre-check ({slug}): outcome={outcome} — {summary[:160]}")
+        else:
+            chk = subprocess.run([str(BIN_DIR / "octo-goal-check"), slug], env=env, capture_output=True, text=True, check=False)
+            out = ((chk.stdout or "") + " " + (chk.stderr or "")).strip()
+            if str(REPO / "core") not in sys.path:
+                sys.path.insert(0, str(REPO / "core"))
+            from octo_kernel import parse_goal_check_result
+            parsed = parse_goal_check_result(chk.returncode, chk.stdout or out)
+            if parsed.get("reason_code") == "not_implemented" or (chk.returncode == 1 and "NOT IMPLEMENTED YET" in out):
+                print(f"Refused: {slug} still runs the TODO scaffold ({parsed.get('summary') or out}).\nImplement check.py first or pass --force.", file=sys.stderr)
+                return 1
+            if not parsed.get("structured"):
+                detail = f" — {out[:200]}" if out else ""
+                print(
+                    f"Refused: {slug} check.py returned legacy non-JSON output (rc={chk.returncode}){detail}.\n"
+                    "New goals must emit the 3-state v3 JSON contract (GREEN|NEEDS_OWNER|RED). Pass --force to override.",
+                    file=sys.stderr,
+                )
+                return 1
+            if parsed.get("state") == "STUCK":
+                print(
+                    f"Refused: {slug} verifier returned STUCK ({parsed.get('reason_code')}: {parsed.get('summary')}).\n"
+                    "Fix check.py so the initial check succeeds before activating, or pass --force.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"Verifier pre-check ({slug}): state={parsed['state']} reason={parsed['reason_code']} — {parsed['summary'][:160]}")
     upd = {
         "enabled": True,
         "status": "watching",

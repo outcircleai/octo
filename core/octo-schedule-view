@@ -278,7 +278,9 @@ def list_goals() -> list:
         gid = str(g.get("id") or "").strip() or "goal"
         scope = str(g.get("scope") or gid).strip()
         spec = periodic_by_scope.get(scope) or {}
-        primary_id = f"per-{spec['job_key']}" if spec.get("job_key") else ""
+        eff_job_key = str(spec.get("job_key") or g.get("job_key") or scope).strip()
+        primary_id = f"per-{eff_job_key}" if eff_job_key else ""
+        eff_interval_s = spec.get("interval_s") or g.get("interval_s") or (int(g["check_every_min"]) * 60 if g.get("check_every_min") else 0)
 
         scoped = [q for q in queue_docs if str(q.get("scope") or "").strip() == scope]
         scoped.sort(key=lambda q: str(q.get("updated_at") or q.get("started_at") or q.get("run_at") or ""), reverse=True)
@@ -381,12 +383,12 @@ def list_goals() -> list:
                 us = _iso_to_us(ra)
                 if us > 0:
                     next_candidates.append((us, ra))
-            if last_iso and spec.get("interval_s") and str(primary.get("status") or "").lower() != "queued":
+            if last_iso and eff_interval_s and str(primary.get("status") or "").lower() != "queued":
                 try:
                     dt_last = datetime.fromisoformat(last_iso.replace("Z", "+00:00"))
                     if dt_last.tzinfo is None:
                         dt_last = dt_last.replace(tzinfo=timezone.utc)
-                    dt_next = dt_last.astimezone(timezone.utc) + timedelta(seconds=int(spec["interval_s"]))
+                    dt_next = dt_last.astimezone(timezone.utc) + timedelta(seconds=int(eff_interval_s))
                     p_iso = dt_next.strftime("%Y-%m-%dT%H:%M:%SZ")
                     next_candidates.append((int(dt_next.timestamp() * 1_000_000), p_iso))
                 except Exception:

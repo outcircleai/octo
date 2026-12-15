@@ -33,15 +33,44 @@ def _core_cfg() -> dict:
     return {}
 
 
+def _emit_v3(rc: int, stdout: str, stderr: str) -> int:
+    core_dir = str(pathlib.Path(__file__).resolve().parent)
+    if core_dir not in sys.path:
+        sys.path.insert(0, core_dir)
+    import octo_kernel
+
+    raw_out = (stdout or "").strip() or (stderr or "").strip()
+    parsed = octo_kernel.parse_goal_check_result(rc, raw_out)
+    state = str(parsed.get("state") or "STUCK").upper()
+    summary = str(parsed.get("summary") or raw_out or f"rc={rc}").strip()[:280]
+    if state in ("DONE", "RUNNING"):
+        outcome = "GREEN"
+    elif state == "NEEDS_OWNER":
+        outcome = "NEEDS_OWNER"
+    else:
+        outcome = "RED"
+    print(json.dumps({"outcome": outcome, "summary": summary}, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
-    if len(sys.argv) < 2:
+    argv = list(sys.argv[1:])
+    v3_mode = False
+    if argv and argv[0] == "--v3":
+        v3_mode = True
+        argv = argv[1:]
+    if not argv:
         print(__doc__)
         return 1
-    slug = sys.argv[1].strip()
-    if not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", slug):
-        print(json.dumps({"state": "STUCK", "reason_code": "invalid_goal_slug", "summary": f"ERROR: invalid goal slug: {slug!r}"}, ensure_ascii=False))
+    slug = argv[0].strip()
+    if slug in (".", "..") or ".." in slug or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", slug):
+        msg = f"ERROR: invalid goal slug: {slug!r}"
+        if v3_mode:
+            print(json.dumps({"outcome": "RED", "summary": msg}, ensure_ascii=False))
+            return 0
+        print(json.dumps({"state": "STUCK", "reason_code": "invalid_goal_slug", "summary": msg}, ensure_ascii=False))
         return 1
-    extra_args = sys.argv[2:]
+    extra_args = argv[1:]
     cfg = _core_cfg()
     ws = pathlib.Path(os.path.expanduser(str(cfg.get("workspace_dir") or "~/.local/share/octo/workspace")))
 
@@ -50,6 +79,9 @@ def main() -> int:
         (ws / "goals" / slug / "check.sh", ["bash"]),
     ):
         if candidate.is_file():
+            if v3_mode:
+                r = subprocess.run([*runner, str(candidate), *extra_args], capture_output=True, text=True, check=False)
+                return _emit_v3(r.returncode, r.stdout, r.stderr)
             r = subprocess.run([*runner, str(candidate), *extra_args], check=False)
             return r.returncode
 
@@ -57,10 +89,17 @@ def main() -> int:
     if priv:
         priv_path = pathlib.Path(os.path.expanduser(priv))
         if priv_path.is_file():
+            if v3_mode:
+                r = subprocess.run([sys.executable, str(priv_path), slug, *extra_args], capture_output=True, text=True, check=False)
+                return _emit_v3(r.returncode, r.stdout, r.stderr)
             r = subprocess.run([sys.executable, str(priv_path), slug, *extra_args], check=False)
             return r.returncode
 
-    print(json.dumps({"state": "STUCK", "reason_code": "verifier_not_found", "summary": f"ERROR: no goal verifier found for '{slug}' in {ws / 'goals' / slug}"}, ensure_ascii=False))
+    msg = f"ERROR: no goal verifier found for '{slug}' in {ws / 'goals' / slug}"
+    if v3_mode:
+        print(json.dumps({"outcome": "RED", "summary": msg}, ensure_ascii=False))
+        return 0
+    print(json.dumps({"state": "STUCK", "reason_code": "verifier_not_found", "summary": msg}, ensure_ascii=False))
     return 1
 
 

@@ -344,7 +344,7 @@ def build_job_rules_payload(rules: list[dict[str, Any]], job_policy: dict[str, A
     for r in rules or []:
         if not isinstance(r, dict):
             continue
-        jk = str(r.get("job") or "general").strip() or "general"
+        jk = str(r.get("job") or r.get("job_key") or "general").strip() or "general"
         w = str(r.get("when") or "").strip()
         t = str(r.get("then") or "").strip()
         if w and t:
@@ -363,10 +363,98 @@ def build_job_rules_payload(rules: list[dict[str, Any]], job_policy: dict[str, A
             jobs_map[jk] = {
                 "auto": "Explizit vom Owner bestätigte reversible Regeln (ab Klick #1 aktiv)",
                 "click": "Externe Nachrichten, Löschen, Zahlungen & neue Situationen",
-                "sources": ["learned_rules.json"],
+                "sources": ["firestore:rules/*"],
                 "learned_rules": jrules,
             }
     return {"updated_at": now_iso(), "jobs": jobs_map}
+
+
+def learned_rule_doc_id(job_key: str, when_txt: str) -> str:
+    """Deterministic per-rule Firestore document ID (`rules/<job_slug>-<hash10>`).
+
+    Keyed by `(job_key, when)` so multiple rules for the same `job_key` never overwrite each other.
+    """
+    jk = (job_key or "general").strip() or "general"
+    w = str(when_txt or "").strip()
+    slug = re.sub(r"[^a-z0-9_-]+", "-", jk.lower()).strip("-")[:32] or "general"
+    sig = hashlib.sha256(f"{jk.lower()}|{w.lower()}".encode("utf-8")).hexdigest()[:10]
+    return f"{slug}-{sig}"
+
+
+def merge_learned_rules(
+    rule_docs: Iterable[dict[str, Any]] | None,
+    legacy_rules: Iterable[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize and deduplicate active learned rules with Firestore `rules/*` taking precedence.
+
+    Deactivated docs (`active: False`) in canonical `rules/*` tombstoned over legacy `system/learned_rules`
+    so a deactivated rule is never resurrected.
+    """
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in (legacy_rules or ()):
+        if not isinstance(r, dict) or r.get("active", True) is False:
+            continue
+        jk = str(r.get("job") or r.get("job_key") or "general").strip() or "general"
+        w = str(r.get("when") or "").strip()
+        t = str(r.get("then") or "").strip()
+        if not w or not t:
+            continue
+        rec: dict[str, Any] = {
+            "id": str(r.get("id") or learned_rule_doc_id(jk, w)),
+            "job": jk,
+            "job_key": jk,
+            "when": w,
+            "then": t,
+            "owner_confirmed": bool(r.get("owner_confirmed", True)),
+            "active": True,
+            "updated_at": str(r.get("updated_at") or ""),
+        }
+        if r.get("source"):
+            rec["source"] = str(r["source"])
+        merged[(jk.lower(), w.lower())] = rec
+
+    for r in (rule_docs or ()):
+        if not isinstance(r, dict):
+            continue
+        jk = str(r.get("job") or r.get("job_key") or "general").strip() or "general"
+        w = str(r.get("when") or "").strip()
+        if r.get("active", True) is False:
+            if w:
+                merged.pop((jk.lower(), w.lower()), None)
+            continue
+        t = str(r.get("then") or "").strip()
+        if not w or not t:
+            continue
+        rec = {
+            "id": str(r.get("id") or learned_rule_doc_id(jk, w)),
+            "job": jk,
+            "job_key": jk,
+            "when": w,
+            "then": t,
+            "owner_confirmed": bool(r.get("owner_confirmed", True)),
+            "active": True,
+            "updated_at": str(r.get("updated_at") or ""),
+        }
+        if r.get("source"):
+            rec["source"] = str(r["source"])
+        merged[(jk.lower(), w.lower())] = rec
+    out = list(merged.values())
+    out.sort(key=lambda r: (r["updated_at"], r["job"].lower(), r["when"].lower()))
+    return out
+
+
+def render_learned_rules_md(rules: list[dict[str, Any]], *, org_name: str = "Octo") -> str:
+    """Render an optional read-only Markdown view of Firestore `rules/*`."""
+    header = (
+        f"# Gelernte Regeln — {org_name} ({len(rules)} aktive Regeln)\n\n"
+        "Single Source of Truth: Firestore `rules/*` (kein stilles Abschneiden, Wortgrenze 600 Zeichen).\n\n"
+    )
+    body = "\n".join(
+        f"- **[{r.get('job') or r.get('job_key') or 'general'}] WENN:** {r['when']} → **DANN:** {r['then']}"
+        for r in rules
+        if isinstance(r, dict) and r.get("when") and r.get("then")
+    )
+    return header + (body + "\n" if body else "")
 
 
 _EMAIL_OR_DOMAIN_RE = re.compile(r"(?:[A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
@@ -1669,7 +1757,7 @@ def slo_periodics_for_scopes(
         if str(sp.get("scope") or "").strip().lower() not in want:
             continue
         jk = str(sp.get("job_key") or "").strip()
-        if not jk or not jk.endswith("-slo") or jk in seen_jks:
+        if not jk or (not jk.endswith("-slo") and not sp.get("from_goal_doc")) or jk in seen_jks:
             continue
         if str(sp.get("retry_mode") or "").strip().lower() != "safe_auto":
             continue
@@ -2298,6 +2386,198 @@ def format_memory_diff(ops: Iterable[dict[str, Any]]) -> tuple[str, str]:
         else:
             after_lines.append(f"{topic}.{key} = {new_val}")
     return "\n".join(before_lines), "\n".join(after_lines)
+
+
+def goal_doc_to_periodic_spec(
+    goal_doc: dict[str, Any],
+    *,
+    core_dir: pathlib.Path,
+    workspace_dir: pathlib.Path | None = None,
+) -> dict[str, Any] | None:
+    """Convert an enabled Firestore `goals/*` document into a v3 periodic job spec.
+
+    Returns None for disabled or `setup_pending` goals, or goals without a runnable entrypoint/verifier.
+    Caller must still validate `spec["cmd"]` against `allowed_cmd_prefixes`.
+    """
+    if (
+        not isinstance(goal_doc, dict)
+        or goal_doc.get("enabled", True) is False
+        or goal_doc.get("active", True) is False
+        or goal_doc.get("paused") is True
+    ):
+        return None
+    status = str(goal_doc.get("status") or "").strip().lower()
+    if status in ("setup_pending", "paused", "disabled", "archived"):
+        return None
+    gid = str(goal_doc.get("id") or "").strip()
+    scope = str(goal_doc.get("scope") or gid).strip()
+    job_key = str(goal_doc.get("job_key") or scope).strip()
+    if not scope or not job_key or not is_safe_doc_id(scope) or not is_safe_doc_id(job_key):
+        return None
+
+    cmd: list[str] = []
+    raw_cmd = goal_doc.get("cmd")
+    if isinstance(raw_cmd, list) and raw_cmd and all(isinstance(x, str) and x.strip() for x in raw_cmd):
+        cmd = [os.path.expanduser(x.strip()) if i == 0 else x.strip() for i, x in enumerate(raw_cmd)]
+    else:
+        ep = str(goal_doc.get("entrypoint") or "").strip()
+        if ep:
+            ep_path = os.path.expanduser(ep)
+            ep_args = goal_doc.get("entrypoint_args")
+            extra = [str(a) for a in ep_args if isinstance(a, str) and a] if isinstance(ep_args, list) else []
+            cmd = [ep_path, *extra]
+        else:
+            check_cmd = str(goal_doc.get("check_cmd") or "").strip()
+            has_legacy_check = bool(
+                workspace_dir
+                and (
+                    (workspace_dir / "goals" / scope / "check.py").is_file()
+                    or (workspace_dir / "goals" / scope / "check.sh").is_file()
+                )
+            )
+            if check_cmd.startswith("octo-goal-check") or has_legacy_check:
+                cmd = [str(core_dir / "octo-goal-check"), "--v3", scope]
+    if not cmd:
+        return None
+
+    try:
+        if goal_doc.get("interval_s") is not None:
+            interval_s = max(60, int(goal_doc["interval_s"]))
+        else:
+            interval_s = max(60, int(goal_doc.get("check_every_min") or 60) * 60)
+    except (TypeError, ValueError):
+        interval_s = 3600
+
+    lane = str(goal_doc.get("lane") or "fast").strip().lower()
+    if lane not in ("fast", "slow"):
+        lane = "fast"
+    try:
+        priority = int(goal_doc["priority"]) if goal_doc.get("priority") is not None else 2
+    except (TypeError, ValueError):
+        priority = 2
+    priority = max(0, min(2, priority))
+    try:
+        timeout_s = max(15, int(goal_doc.get("timeout_s") or (85 if lane == "fast" else 600)))
+    except (TypeError, ValueError):
+        timeout_s = 85 if lane == "fast" else 600
+
+    raw_retry_mode = str(goal_doc.get("retry_mode") or "").strip().lower()
+    if not raw_retry_mode:
+        retry_mode = "safe_auto"
+    elif raw_retry_mode in ("safe_auto", "no_auto_retry"):
+        retry_mode = raw_retry_mode
+    else:
+        retry_mode = "no_auto_retry"
+    action_class = str(goal_doc.get("action_class") or "self_heal").strip().lower() or "self_heal"
+
+    spec: dict[str, Any] = {
+        "job_key": job_key,
+        "scope": scope,
+        "lane": lane,
+        "priority": priority,
+        "interval_s": interval_s,
+        "timeout_s": timeout_s,
+        "retry_mode": retry_mode,
+        "action_class": action_class,
+        "cmd": cmd,
+        "from_goal_doc": True,
+    }
+    resource = str(goal_doc.get("resource") or "").strip()
+    if resource:
+        spec["resource"] = resource
+    return spec
+
+
+def merge_periodic_goal_specs(
+    configured_specs: Iterable[dict[str, Any]] | None,
+    goal_docs: Iterable[dict[str, Any]] | None,
+    *,
+    core_dir: pathlib.Path,
+    workspace_dir: pathlib.Path | None = None,
+    is_allowed_fn=None,
+) -> list[dict[str, Any]]:
+    """Merge explicit `core.periodic_jobs` with enabled v3 `goals/*` specs (allowed_prefixes-gated)."""
+    specs = [dict(s) for s in (configured_specs or ()) if isinstance(s, dict)]
+    covered_scopes = {str(s.get("scope") or "").strip().lower() for s in specs if str(s.get("scope") or "").strip()}
+    covered_jks = {str(s.get("job_key") or "").strip().lower() for s in specs if str(s.get("job_key") or "").strip()}
+    for g in (goal_docs or ()):
+        sp = goal_doc_to_periodic_spec(g, core_dir=core_dir, workspace_dir=workspace_dir)
+        if not sp:
+            continue
+        sc_l = str(sp.get("scope") or "").strip().lower()
+        jk_l = str(sp.get("job_key") or "").strip().lower()
+        if sc_l in covered_scopes or jk_l in covered_jks:
+            continue
+        if is_allowed_fn is not None and not is_allowed_fn(sp["cmd"]):
+            continue
+        covered_scopes.add(sc_l)
+        covered_jks.add(jk_l)
+        specs.append(sp)
+    return specs
+
+
+def is_cmd_allowed(argv: list[str], allowed_prefixes: list[str]) -> bool:
+    """Strict path-boundary allowlist: prevents sibling-dir bypasses & `..` traversal."""
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
+        return False
+    exe_res = pathlib.Path(argv[0]).expanduser().resolve(strict=False)
+    for raw_pref in allowed_prefixes:
+        if not raw_pref:
+            continue
+        expanded = pathlib.Path(raw_pref).expanduser()
+        if str(raw_pref).endswith(os.sep) or expanded.is_dir():
+            if exe_res.is_relative_to(expanded.resolve(strict=False)):
+                return True
+        elif exe_res.parent == expanded.parent.resolve(strict=False) and exe_res.name.startswith(expanded.name):
+            return True
+    return False
+
+
+def apply_card_outcome(store: Any, job: dict[str, Any], outcome: str, feedback: str = "") -> str:
+    """Explicit 3-way card outcome handler (approve / reject / revise) preserving scope & job_key."""
+    oc = (outcome or "").strip().lower()
+    jid, ctx, now_s = str(job.get("id") or job.get("idempotency_key") or "job"), dict(job.get("ctx") or {}), now_iso()
+    base = {
+        "lane": job.get("lane") or "fast", "priority": int(job.get("priority", 1)),
+        "resource": job.get("resource") or "", "scope": str(job.get("scope") or "all"),
+        "job_key": str(job.get("job_key") or jid), "type": str(job.get("type") or "cmd"),
+        "attempt": 0, "in_flight": False, "updated_at": now_s,
+    }
+    def _must(ok: bool, msg: str) -> None:
+        if not ok:
+            raise RuntimeError(msg)
+    is_per = jid.startswith("per-")
+    if oc == "reject":
+        if is_per:
+            return "PER_PROTECTED"
+        _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "in_flight": False, "summary": "closed_by_owner_reject", "updated_at": now_s}), f"update queue/{jid} failed")
+        return "GREEN"
+    if oc == "approve":
+        fid = str(ctx.get("approve_job_id") or f"{jid}-approved")
+        _must(store.set_doc(f"queue/{fid}", {
+            **base, "idempotency_key": fid, "status": "queued", "run_at": str(ctx.get("approve_run_at") or now_s),
+            "retry_mode": job.get("retry_mode") or "no_auto_retry", "action_class": job.get("action_class") or "external",
+            "owner_approved": True, "cmd": ctx.get("approve_cmd") or job.get("cmd") or [], "ctx": ctx,
+        }), f"set queue/{fid} failed")
+        if not is_per:
+            _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "in_flight": False, "summary": f"approved->{fid}", "updated_at": now_s}), f"update queue/{jid} failed")
+        return fid
+    if oc == "revise":
+        rid = str(ctx.get("revise_job_id") or f"{jid}-rev-{int(time.time())}")
+        ctx["owner_feedback"], has_rev_cmd = feedback, bool(ctx.get("revise_cmd"))
+        _must(store.set_doc(f"queue/{rid}", {
+            **base, "idempotency_key": rid, "status": "queued", "run_at": now_s,
+            "retry_mode": "safe_auto" if has_rev_cmd else str(job.get("retry_mode") or "no_auto_retry"),
+            "action_class": "self_heal" if has_rev_cmd else str(job.get("action_class") or "external"),
+            "owner_approved": False, "cmd": ctx.get("revise_cmd") or job.get("cmd") or [], "ctx": ctx,
+        }), f"set queue/{rid} failed")
+        if not is_per:
+            _must(store.update_doc(f"queue/{jid}", {"status": "GREEN", "in_flight": False, "summary": f"revise->{rid}", "updated_at": now_s}), f"update queue/{jid} failed")
+        return rid
+    raise ValueError(f"unsupported card outcome: {outcome}")
+
+
+
 
 
 

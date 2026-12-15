@@ -521,7 +521,6 @@ FAST_SETTINGS = str(OCTO_HOME / "queue-agy-settings.json")
 DEEP_SETTINGS = str(OCTO_HOME / "deep-agy-settings.json")
 STYLE_GUIDE_FILE = OCTO_HOME / "style_guide_learned.md"
 SILENT_ERRORS_FILE = OCTO_HOME / "silent_errors.jsonl"
-LEARNED_RULES_JSON = OCTO_HOME / "learned_rules.json"
 LEARNED_RULES_FILE = OCTO_HOME / "learned_rules.md"
 GOLDEN_FILE = OCTO_HOME / "golden_tests.jsonl"
 AUTONOMY_FILE = OCTO_HOME / "autonomy.json"
@@ -802,7 +801,10 @@ def load_card_context(db, card_id: str) -> tuple[dict, list[dict]]:
     ]
     ctx = {
         "text": str(karte.get("text") or "").strip()[:3000],
-        "draft": str(karte.get("draft") or "").strip()[:3000],
+        "draft": str(karte.get("draft") or "").strip()[:12000],
+        "arm": str(doc.get("arm") or "").strip()[:100],
+        "style_category": str(doc.get("style_category") or "").strip()[:80],
+        "quelle": str(doc.get("quelle") or "").strip()[:80],
         "mail_from": str(doc.get("mail_from") or "").strip()[:200],
         "mail_subject": str(doc.get("mail_subject") or "").strip()[:240],
         "mail_body": str(doc.get("mail_body") or "").strip()[:4000],
@@ -810,6 +812,79 @@ def load_card_context(db, card_id: str) -> tuple[dict, list[dict]]:
         "mail_attachments": att_names,
     }
     return ctx, _extract_card_blob_specs(doc)
+
+
+_DRAFT_TAG_RE = re.compile(r"(?<!`)<DRAFT>(.*?)</DRAFT>(?!`)", re.S)
+
+
+def extract_draft_suggestion(
+    raw_ans: str,
+    *,
+    allow_draft: bool = True,
+    max_chars: int = 12000,
+) -> tuple[str, str]:
+    """Extract real <DRAFT>...</DRAFT> block without swallowing inline-code mentions.
+
+    Only strips the tag when allow_draft is True (interactive card chat).
+    """
+    if not raw_ans or not allow_draft:
+        return "", raw_ans
+    dm = _DRAFT_TAG_RE.search(raw_ans)
+    if not dm:
+        return "", raw_ans
+    draft_sug = dm.group(1).strip()[:max_chars]
+    cleaned = _DRAFT_TAG_RE.sub("", raw_ans).strip()
+    return draft_sug, cleaned
+
+
+def lint_chat_draft_suggestion(
+    card_id: str,
+    card_thema: str,
+    draft_text: str,
+    *,
+    card_ctx: Optional[dict] = None,
+    hook_fn=None,
+) -> tuple[Optional[dict], str]:
+    """Run optional private draft-quality hook on chat <DRAFT> suggestions (fail-open)."""
+    draft = (draft_text or "").strip()
+    if not draft:
+        return None, ""
+    fn = hook_fn if hook_fn is not None else getattr(PRIVATE_HOOKS, "lint_card_draft", None)
+    if not callable(fn):
+        return None, ""
+    cctx = card_ctx if isinstance(card_ctx, dict) else {}
+    card_stub = {
+        "thema": str(card_thema or ""),
+        "arm": str(cctx.get("arm") or ""),
+        "style_category": str(cctx.get("style_category") or ""),
+        "quelle": str(cctx.get("quelle") or ""),
+        "karte": {"draft": draft},
+    }
+    try:
+        res = fn(str(card_id or ""), card_stub)
+    except Exception as e:
+        print(f"[octo-chat-daemon] draft hook warn ({card_id}): {e}", file=sys.stderr, flush=True)
+        return None, ""
+    if not isinstance(res, dict):
+        return None, ""
+    raw_v = str(res.get("verdict") or ("PASS" if res.get("ok", True) else "WARN")).strip().upper()
+    verdict = raw_v if raw_v in ("PASS", "WARN", "BLOCK") else "WARN"
+    issues = [str(x).strip()[:160] for x in (res.get("issues") or []) if str(x).strip()][:10]
+    warnings = [str(x).strip()[:160] for x in (res.get("warnings") or []) if str(x).strip()][:6]
+    summary = str(res.get("summary") or "").strip()[:240]
+    meta = {
+        "verdict": verdict,
+        "issues": issues,
+        "warnings": warnings,
+        "summary": summary,
+    }
+    if verdict in ("WARN", "BLOCK"):
+        banner = str(res.get("banner") or "").strip()[:400]
+        if not banner:
+            detail = ", ".join(issues[:6]) or verdict
+            banner = f"🔴 **Draft-Gate FAIL:** {detail}"
+        return meta, f"{banner} — bitte vor Übernahme glätten."
+    return meta, ""
 
 
 def rewrite_local_images(text: str) -> str:
@@ -1456,7 +1531,7 @@ def build_prompt(
         ctx_block = (
             f"\nKONTEXT — Nutzer spricht über Board-Karte ({card_id}: {card_thema}):\n"
             f"{card_text_block}{mail_block}"
-            f"--- AKTUELLER ENTWURF ---\n{card_draft[:2500]}\n--- ENDE ENTWURF ---\n"
+            f"--- AKTUELLER ENTWURF ---\n{card_draft[:8000]}\n--- ENDE ENTWURF ---\n"
             f"{draft_hint}"
         )
         if PRIVATE_HOOKS and hasattr(PRIVATE_HOOKS, "lookup_crm_context"):
@@ -1715,10 +1790,10 @@ def _append_golden_record(rec: dict) -> None:
 
 
 def record_chat_learning(db: firestore.Client, learn_obj: dict, card_id: str, card_thema: str, frage: str) -> str:
-    """Propose a rule/correction from chat as a 1-click `learn_rule` approval card (never mutates learned_rules directly).
+    """Propose a rule/correction from chat as a 1-click `learn_rule` approval card (never mutates `rules/*` directly).
 
-    Closes the LLM prompt-injection -> learned_rules.json vector: the rule is only persisted
-    once the owner clicks `Ja` on the card (handled by core/octo-queue-worker `learn_rule`).
+    Closes the LLM prompt-injection -> `rules/*` vector: the rule is only persisted
+    once the owner clicks `Ja` on the card (handled by core/octo-card-actions `learn_rule`).
     """
     _core_dir = str(pathlib.Path(__file__).resolve().parent)
     if _core_dir not in sys.path:
@@ -1746,7 +1821,21 @@ def record_chat_learning(db: firestore.Client, learn_obj: dict, card_id: str, ca
         if getattr(prev_snap, "exists", False):
             prev_data = prev_snap.to_dict() or {}
             if prev_data.get("status") == "erledigt":
-                return f"🧠 **Regel-Vorschlag (`{cid}`) bereits entschieden** — nicht erneut geöffnet."
+                prev_res = str(prev_data.get("ergebnis") or "").strip().lower()
+                prev_src = str(prev_data.get("source_card_id") or "").strip()
+                can_repropose = (
+                    prev_res in ("nein", "verwerfen", "dismiss", "ablehnen")
+                    and (
+                        bool(learn_obj.get("repropose"))
+                        or (bool(card_id) and bool(prev_src) and card_id != prev_src)
+                    )
+                )
+                if not can_repropose:
+                    return f"🧠 **Regel-Vorschlag (`{cid}`) bereits entschieden** — nicht erneut geöffnet."
+                rev_src = card_id if card_id else ts
+                rev = hashlib.sha256(rev_src.encode("utf-8")).hexdigest()[:6]
+                cid = f"learn-rule-{sig}-{rev}"
+                doc_ref = db.collection("meldungen").document(cid)
     except Exception:
         pass
     card = {
@@ -1783,7 +1872,7 @@ def record_chat_learning(db: firestore.Client, learn_obj: dict, card_id: str, ca
                 },
             },
             "warum": "LLM-Regelvorschlag aus dem Chat erfordert explizite 1-Klick-Freigabe (Prompt-Injection-Schutz).",
-            "haengt_daran": "Ohne Klick bleibt `learned_rules.json` unverändert.",
+            "haengt_daran": "Ohne Klick bleiben Firestore `rules/*` unverändert.",
         },
     }
     try:
@@ -1998,11 +2087,21 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                     save_session_id(db, thread_id, res["session_id"])
                 raw_ans = (res.get("text") or "").strip()
 
-            draft_sug = ""
-            dm = re.search(r"<DRAFT>(.*?)</DRAFT>", raw_ans, re.S)
-            if dm:
-                draft_sug = dm.group(1).strip()[:3500]
-                raw_ans = re.sub(r"<DRAFT>.*?</DRAFT>", "", raw_ans, flags=re.S).strip()
+            draft_sug, raw_ans = extract_draft_suggestion(
+                raw_ans,
+                allow_draft=bool(c.get("card_id")) and not is_card_note,
+                max_chars=12000,
+            )
+            draft_gate_meta, draft_gate_note = (
+                lint_chat_draft_suggestion(
+                    str(c.get("card_id") or ""),
+                    str(c.get("card_thema") or ""),
+                    draft_sug,
+                    card_ctx=card_ctx,
+                )
+                if draft_sug
+                else (None, "")
+            )
 
             card_sug = None
             cm = re.search(r"<CARD>(.*?)</CARD>", raw_ans, re.S)
@@ -2092,7 +2191,11 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
             raw_ans = octo_kernel.strip_xml_tag(raw_ans, "MEMORY")
 
             raw_ans = rewrite_local_images(raw_ans)
-            extra_notes = list(learned_notes) + ([memory_note] if memory_note else [])
+            extra_notes = (
+                list(learned_notes)
+                + ([memory_note] if memory_note else [])
+                + ([draft_gate_note] if draft_gate_note else [])
+            )
             if extra_notes:
                 raw_ans = (raw_ans + "\n\n" + "\n".join(extra_notes)).strip()
             ans = raw_ans[:24000] or f"Konnte gerade keine Antwort erzeugen ({res.get('error') or 'Timeout'}) — bitte kurz wiederholen."
@@ -2115,7 +2218,10 @@ def handle_chat_doc(db: firestore.Client, doc_id: str, c: dict) -> None:
                 "antwort_zeit": now_iso(),
             }
             if draft_sug and c.get("card_id") and not is_card_note:
-                upd["draft_suggestion"] = draft_sug
+                if draft_gate_meta:
+                    upd["draft_gate"] = draft_gate_meta
+                if not (draft_gate_meta and draft_gate_meta.get("verdict") == "BLOCK"):
+                    upd["draft_suggestion"] = draft_sug
             if isinstance(card_sug, dict) and card_sug.get("thema") and not is_card_note:
                 upd["card_suggestion"] = card_sug
             db.collection("chat").document(doc_id).update(upd)

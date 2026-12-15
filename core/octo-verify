@@ -451,26 +451,25 @@ def check_live_invariants() -> tuple[bool, str]:
 
 
 def check_learned_rules_hygiene(workspace_dir: pathlib.Path | None = None) -> tuple[bool, str]:
-    """Check Firestore `system/learned_rules` (and optional local `learned_rules.json`) for blind sender-only rules."""
+    """Check Firestore `rules/*` (canonical SoT) and `system/learned_rules` for blind sender-only rules."""
     store = shutil.which("octo-store") or str(pathlib.Path.home() / ".local/bin/octo-store")
-    rules: list[dict] = []
-    source = "firestore"
+    rule_docs: list[dict] = []
+    legacy_rules: list[dict] = []
+    source = "firestore:rules/*"
     if pathlib.Path(store).is_file():
+        ok_col, col_docs, err_col = _store_list(store, "rules", timeout=15)
+        if ok_col:
+            rule_docs = [r for r in col_docs if isinstance(r, dict)]
+        elif "not found" not in (err_col or "").lower():
+            return False, f"learned_rules hygiene: Firestore rules/* read failed ({err_col})"
         ok_doc, doc, err = _store_doc(store, "system/learned_rules", timeout=15)
         if ok_doc and isinstance(doc, dict) and isinstance(doc.get("rules"), list):
-            rules = [r for r in doc["rules"] if isinstance(r, dict)]
+            legacy_rules = [r for r in doc["rules"] if isinstance(r, dict)]
         elif not ok_doc and "not found" not in (err or "").lower():
             return False, f"learned_rules hygiene: Firestore read failed ({err})"
-    if not rules and workspace_dir is not None:
-        local_json = workspace_dir / "learned_rules.json"
-        if local_json.is_file():
-            try:
-                raw = json.loads(local_json.read_text(encoding="utf-8"))
-                if isinstance(raw, list):
-                    rules = [r for r in raw if isinstance(r, dict)]
-                    source = "local"
-            except Exception as exc:
-                return False, f"learned_rules hygiene: invalid local learned_rules.json ({exc})"
+    rules = octo_kernel.merge_learned_rules(rule_docs, legacy_rules)
+    if not rule_docs and legacy_rules:
+        source = "firestore:system/learned_rules"
     blind = octo_kernel.find_blind_sender_rules(rules)
     if blind:
         sample = "; ".join(f"[{r.get('job', 'general')}] {str(r.get('when', ''))[:60]}" for r in blind[:3])

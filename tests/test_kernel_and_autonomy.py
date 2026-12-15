@@ -293,7 +293,6 @@ class TestOctoKernel(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
-            mod.LEARNED_RULES_JSON = tdp / "learned_rules.json"
             mod.LEARNED_RULES_FILE = tdp / "learned_rules.md"
             mod.GOLDEN_FILE = tdp / "golden_tests.jsonl"
             mod.AUTONOMY_FILE = tdp / "autonomy.json"
@@ -312,8 +311,8 @@ class TestOctoKernel(unittest.TestCase):
             )
             self.assertIn("mail-triage", msg)
             self.assertIn("1-Klick-Karte", msg)
-            # Prompt-injection protection: <LEARN> MUST NOT silently mutate learned_rules.json or autonomy.json!
-            self.assertFalse(mod.LEARNED_RULES_JSON.exists())
+            # Prompt-injection protection: <LEARN> MUST NOT silently mutate learned_rules or autonomy.json!
+            self.assertFalse((tdp / "learned_rules.json").exists())
             self.assertFalse(mod.LEARNED_RULES_FILE.exists())
             aut = json.loads(mod.AUTONOMY_FILE.read_text(encoding="utf-8"))
             self.assertEqual(aut["mail-triage"]["streak"], 3)
@@ -775,10 +774,26 @@ class TestOctoKernel(unittest.TestCase):
             tdp = pathlib.Path(td)
             ledger = octo_kernel.EffectLedger(tdp / "ledger")
             writes: list[tuple[str, str, str]] = []
+            fs_docs: dict[str, dict] = {}
 
             def fake_tafel(*args):
-                if args and args[0] in ("set", "update"):
-                    writes.append((args[0], args[1], args[2] if len(args) > 2 else ""))
+                if not args:
+                    return 0, "", ""
+                op = args[0]
+                if op in ("set", "update"):
+                    writes.append((op, args[1], args[2] if len(args) > 2 else ""))
+                    try:
+                        fs_docs[args[1]] = json.loads(args[2])
+                    except Exception:
+                        pass
+                    return 0, "", ""
+                if op == "get":
+                    doc = fs_docs.get(args[1])
+                    return (0, json.dumps(doc), "") if doc is not None else (1, "", "not found")
+                if op == "list":
+                    pref = f"{args[1]}/"
+                    lines = [json.dumps(v) for k, v in fs_docs.items() if k.startswith(pref)]
+                    return 0, "\n".join(lines), ""
                 return 0, "", ""
 
             # 1) button_actions with First-Class learn_rule: executes archive + saves rule immediately under real job_key
@@ -803,7 +818,6 @@ class TestOctoKernel(unittest.TestCase):
                 },
             }
             with mock.patch.object(mod, "OCTO_HOME", tdp), \
-                 mock.patch.object(mod, "LEARNED_RULES_JSON", tdp / "learned_rules.json"), \
                  mock.patch.object(mod, "LEARNED_RULES_FILE", tdp / "learned_rules.md"), \
                  mock.patch.object(mod, "GOLDEN_FILE", tdp / "golden.jsonl"), \
                  mock.patch.object(mod, "AUTONOMY_FILE", tdp / "autonomy.json"), \
@@ -816,16 +830,17 @@ class TestOctoKernel(unittest.TestCase):
             m_arch.assert_called_once()
             self.assertIn("archived_thread(1)+Agent/FYI", res_ba)
             self.assertIn("rule_saved(1)", res_ba)
-            saved = json.loads((tdp / "learned_rules.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(saved), 1)
-            self.assertEqual(saved[0]["job"], "inbox-triage")
-            self.assertEqual(saved[0]["when"], "Marketing-Absender promo@example.com")
-            self.assertEqual(saved[0]["then"], "Archivieren + Label Agent/FYI")
+            self.assertFalse((tdp / "learned_rules.json").exists(), "local learned_rules.json is banned by Principle 7")
+            rule_docs = [v for k, v in fs_docs.items() if k.startswith("rules/")]
+            self.assertEqual(len(rule_docs), 1)
+            self.assertEqual(rule_docs[0]["job_key"], "inbox-triage")
+            self.assertEqual(rule_docs[0]["when"], "Marketing-Absender promo@example.com")
+            self.assertEqual(rule_docs[0]["then"], "Archivieren + Label Agent/FYI")
             job_rules_writes = [json.loads(w[2]) for w in writes if w[1] == "system/job_rules"]
             self.assertTrue(job_rules_writes, "system/job_rules must be synced")
             self.assertIn("inbox-triage", job_rules_writes[-1]["jobs"])
 
-            # 2) Unmodified Triage click (NO manual edit, NO 'REGEL:' in notiz) MUST still save rule under real job_key!
+            # 2) Unmodified Triage click (NO manual edit, NO 'REGEL:' in notiz) MUST still save distinct rule under real job_key!
             card_triage = {
                 "id": "mail-train-msg100",
                 "arm": "Mail",
@@ -842,7 +857,6 @@ class TestOctoKernel(unittest.TestCase):
                 },
             }
             with mock.patch.object(mod, "OCTO_HOME", tdp), \
-                 mock.patch.object(mod, "LEARNED_RULES_JSON", tdp / "learned_rules.json"), \
                  mock.patch.object(mod, "LEARNED_RULES_FILE", tdp / "learned_rules.md"), \
                  mock.patch.object(mod, "GOLDEN_FILE", tdp / "golden.jsonl"), \
                  mock.patch.object(mod, "AUTONOMY_FILE", tdp / "autonomy.json"), \
@@ -853,11 +867,9 @@ class TestOctoKernel(unittest.TestCase):
                 res_tr = mod.process_mail_card(card_triage)
 
             self.assertIn("rule_saved(2)", res_tr)
-            saved2 = json.loads((tdp / "learned_rules.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(saved2), 2)
-            self.assertEqual(saved2[1]["job"], "inbox-triage")
-            self.assertEqual(saved2[1]["when"], "Security-Alerts von security@example.org")
-            self.assertEqual(saved2[1]["then"], "Archivieren + Agent/Admin")
+            rule_docs2 = [v for k, v in fs_docs.items() if k.startswith("rules/")]
+            self.assertEqual(len(rule_docs2), 2, "Second rule for same job_key must not overwrite first rule in rules/*")
+            self.assertTrue(any(r["when"] == "Security-Alerts von security@example.org" and r["then"] == "Archivieren + Agent/Admin" for r in rule_docs2))
 
     def test_issue8_explicit_rule_click1_and_goal_ask_exclusion_and_gate_block(self):
         import importlib.machinery

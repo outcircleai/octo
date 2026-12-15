@@ -257,24 +257,33 @@ class TestMailTriage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_p = pathlib.Path(td)
             orig_home = worker.OCTO_HOME
-            orig_md, orig_json, orig_tafel = worker.LEARNED_RULES_FILE, worker.LEARNED_RULES_JSON, worker.tafel
+            orig_md, orig_tafel = worker.LEARNED_RULES_FILE, worker.tafel
             orig_ledger, orig_sync = worker.LEDGER, worker.sync_job_rules
+            fs_docs = {}
+            def fake_tafel(*a, **k):
+                if a and a[0] == "set":
+                    fs_docs[a[1]] = json.loads(a[2])
+                    return 0, "", ""
+                if a and a[0] == "list":
+                    pref = f"{a[1]}/"
+                    return 0, "\n".join(json.dumps(v) for kk, v in fs_docs.items() if kk.startswith(pref)), ""
+                return 0, "", ""
             try:
                 worker.OCTO_HOME = td_p
                 worker.LEARNED_RULES_FILE = td_p / "learned_rules.md"
-                worker.LEARNED_RULES_JSON = td_p / "learned_rules.json"
                 worker.LEDGER = worker.octo_kernel.EffectLedger(td_p / "ledger")
-                worker.sync_job_rules = lambda: None
-                worker.tafel = lambda *a, **k: (0, "", "")
+                worker.sync_job_rules = lambda rules=None: None
+                worker.tafel = fake_tafel
                 res = worker._apply_learn_rule_flag(card, card["karte"]["button_actions"]["ja"], "ja")
                 self.assertTrue(res, "Expected click #1 to persist learned rule!")
-                rules = json.loads(worker.LEARNED_RULES_JSON.read_text(encoding="utf-8"))
-                self.assertEqual(len(rules), 1)
-                self.assertEqual(rules[0]["job"], "mail-triage")
-                self.assertIn("Anbieter-Sales", rules[0]["when"])
+                self.assertFalse((td_p / "learned_rules.json").exists())
+                rule_docs = [v for kk, v in fs_docs.items() if kk.startswith("rules/")]
+                self.assertEqual(len(rule_docs), 1)
+                self.assertEqual(rule_docs[0]["job_key"], "mail-triage")
+                self.assertIn("Anbieter-Sales", rule_docs[0]["when"])
             finally:
                 worker.OCTO_HOME = orig_home
-                worker.LEARNED_RULES_FILE, worker.LEARNED_RULES_JSON, worker.tafel = orig_md, orig_json, orig_tafel
+                worker.LEARNED_RULES_FILE, worker.tafel = orig_md, orig_tafel
                 worker.LEDGER, worker.sync_job_rules = orig_ledger, orig_sync
 
     def test_drive_query_escaping(self):
@@ -610,10 +619,9 @@ class TestMailTriage(unittest.TestCase):
         ca = _load("core/octo-card-actions", "octo_card_actions_blind_guard")
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
-            with mock.patch.object(ca, "LEARNED_RULES_JSON", tdp / "learned_rules.json"), \
-                 mock.patch.object(ca, "LEARNED_RULES_FILE", tdp / "learned_rules.md"), \
+            with mock.patch.object(ca, "LEARNED_RULES_FILE", tdp / "learned_rules.md"), \
                  mock.patch.object(ca, "OCTO_HOME", tdp), \
-                 mock.patch.object(ca, "tafel", return_value=""):
+                 mock.patch.object(ca, "tafel", return_value=(0, "", "")):
                 res = ca.record_learned_rule("Absender: noreply@example.com", "Automatisch archivieren", job_key="mail-triage")
                 self.assertEqual(res, "rule_rejected:blind_sender")
                 self.assertFalse((tdp / "learned_rules.json").exists())
@@ -750,6 +758,55 @@ class TestMailTriage(unittest.TestCase):
     def test_board_core_respects_save_rule_false(self):
         js = (REPO / "board/static/board-core.js").read_text(encoding="utf-8")
         self.assertIn("m.save_rule !== false || hasExplicitRule", js)
+
+    def test_fresh_verification_mail_airbag_and_prompt(self):
+        triage = _load("core/octo-mail-triage", "octo_mail_triage_verify")
+        now_ts = 1797270000.0  # fixed epoch
+        fresh_date = "Mon, 14 Dec 2026 17:30:00 +0000"  # ~10 min before now_ts
+        expired_date = "Sat, 12 Dec 2026 10:00:00 +0000"  # >48h before now_ts
+        dec = {"action": "archive", "labels": ["Agent/FYI"], "reason": "Routine"}
+
+        for subj in (
+            "Confirm your e-mail | Example",
+            "Service Email Verification",
+            "Verify your email",
+            "Your magic link to sign in",
+            "Bitte E-Mail-Adresse bestätigen",
+        ):
+            hit = triage._check_archive_airbag(
+                {"subject": subj, "body": "Click to verify", "date": fresh_date},
+                dec,
+                now_ts=now_ts,
+            )
+            self.assertIsNotNone(hit, f"Expected airbag hit for fresh subject: {subj}")
+
+        # Expired (>24h) verification mail may be archived as routine
+        self.assertIsNone(
+            triage._check_archive_airbag(
+                {"subject": "Verify your email", "body": "Old link", "date": expired_date},
+                dec,
+                now_ts=now_ts,
+            )
+        )
+        # Routine welcome mail without verification action is not blocked
+        self.assertIsNone(
+            triage._check_archive_airbag(
+                {"subject": "Welcome to Example!", "body": "Thanks for joining", "date": fresh_date},
+                dec,
+                now_ts=now_ts,
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            paths = {
+                "owner_name": "Owner",
+                "org_name": "TestOrg",
+                "learned_rules": p / "learned_rules.md",
+                "routing_file": p / "routing.md",
+            }
+            prompt = triage.build_prompt(paths=paths, pending=[], octo_mail="octo-mail")
+            self.assertIn("NIEMALS Tier 1 (`archive`) für aktive Bestätigungs-, Verifizierungs-, Magic-Link", prompt)
 
 
 if __name__ == "__main__":

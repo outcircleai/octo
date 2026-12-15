@@ -114,27 +114,27 @@ class TestGoalOnboardingGates(unittest.TestCase):
         rc, out, err = self._run_add(self._add_args())
         self.assertEqual(rc, 0, err)
         goal_dir = self.ws_dir / "goals" / "weekly-blog-proof"
-        chk = (goal_dir / "check.py").read_text(encoding="utf-8")
-        tst = (goal_dir / "test_check.py").read_text(encoding="utf-8")
-        self.assertIn('PROOF_SOURCE = "https://example.com/sitemap.xml"', chk)
-        self.assertIn("NOT IMPLEMENTED YET", chk)
+        job = (goal_dir / "job.py").read_text(encoding="utf-8")
+        tst = (goal_dir / "test_job.py").read_text(encoding="utf-8")
+        self.assertIn('PROOF_SOURCE = "https://example.com/sitemap.xml"', job)
+        self.assertIn("NOT IMPLEMENTED YET", job)
         self.assertIn("NOT IMPLEMENTED YET", tst)
-        self.assertIn("test_missing_or_stale_proof_returns_stuck", tst)
+        self.assertIn("test_missing_or_stale_proof_returns_red", tst)
         self.assertIn("Negative test scaffolded", out)
 
     def test_activate_refuses_missing_or_placeholder_proof_source(self):
         self._run_add(self._add_args())
         goal_dir = self.ws_dir / "goals" / "weekly-blog-proof"
-        (goal_dir / "check.py").write_text(
-            'import json\nprint(json.dumps({"state":"DONE","reason_code":"ok","summary":"ok"}))\n',
+        (goal_dir / "job.py").write_text(
+            'import json\nprint(json.dumps({"outcome":"GREEN","summary":"ok"}))\n',
             encoding="utf-8",
         )
         rc, _, err = self._run_activate(self._act_args())
         self.assertEqual(rc, 1)
         self.assertIn("PROOF_SOURCE", err)
 
-        (goal_dir / "check.py").write_text(
-            'PROOF_SOURCE = "TODO"\nimport json\nprint(json.dumps({"state":"DONE","reason_code":"ok","summary":"ok"}))\n',
+        (goal_dir / "job.py").write_text(
+            'PROOF_SOURCE = "TODO"\nimport json\nprint(json.dumps({"outcome":"GREEN","summary":"ok"}))\n',
             encoding="utf-8",
         )
         rc2, _, err2 = self._run_activate(self._act_args())
@@ -144,10 +144,10 @@ class TestGoalOnboardingGates(unittest.TestCase):
     def test_activate_refuses_missing_todo_dummy_or_failing_negative_test(self):
         self._run_add(self._add_args())
         goal_dir = self.ws_dir / "goals" / "weekly-blog-proof"
-        (goal_dir / "check.py").write_text(
+        (goal_dir / "job.py").write_text(
             'import json\nPROOF_SOURCE = "https://example.com/sitemap.xml"\n'
-            'def check_count(n): return "DONE" if n > 0 else "STUCK"\n'
-            'print(json.dumps({"state": check_count(1), "reason_code": "ok", "summary": "ok"}))\n',
+            'def evaluate(n=1): return {"outcome": "GREEN" if n > 0 else "RED", "summary": "ok"}\n'
+            'if __name__ == "__main__": print(json.dumps(evaluate()))\n',
             encoding="utf-8",
         )
 
@@ -156,14 +156,14 @@ class TestGoalOnboardingGates(unittest.TestCase):
         self.assertEqual(rc_todo, 1)
         self.assertIn("TODO scaffold", err_todo)
 
-        # 2) Missing test_check.py
-        (goal_dir / "test_check.py").unlink()
+        # 2) Missing test_job.py
+        (goal_dir / "test_job.py").unlink()
         rc_miss, _, err_miss = self._run_activate(self._act_args())
         self.assertEqual(rc_miss, 1)
         self.assertIn("is missing", err_miss)
 
         # 3) Dummy test without STUCK/RED/rc=1 assertion
-        (goal_dir / "test_check.py").write_text(
+        (goal_dir / "test_job.py").write_text(
             'import unittest\nclass T(unittest.TestCase):\n'
             '    def test_dummy(self): self.assertTrue(True)\n',
             encoding="utf-8",
@@ -173,9 +173,9 @@ class TestGoalOnboardingGates(unittest.TestCase):
         self.assertIn("STUCK/RED", err_dummy)
 
         # 4) Failing negative test
-        (goal_dir / "test_check.py").write_text(
+        (goal_dir / "test_job.py").write_text(
             'import unittest\nclass T(unittest.TestCase):\n'
-            '    def test_stale(self): self.assertEqual("DONE", "STUCK")\n',
+            '    def test_stale(self): self.assertEqual("GREEN", "RED")\n',
             encoding="utf-8",
         )
         rc_fail, _, err_fail = self._run_activate(self._act_args())
@@ -185,19 +185,19 @@ class TestGoalOnboardingGates(unittest.TestCase):
     def test_activate_succeeds_with_real_proof_and_passing_negative_test(self):
         self._run_add(self._add_args())
         goal_dir = self.ws_dir / "goals" / "weekly-blog-proof"
-        (goal_dir / "check.py").write_text(
+        (goal_dir / "job.py").write_text(
             'import json\nPROOF_SOURCE = "https://example.com/sitemap.xml"\n'
-            'def evaluate(fresh_items: int) -> str:\n'
-            '    return "DONE" if fresh_items >= 1 else "STUCK"\n'
+            'def evaluate(fresh_items: int = 1) -> dict:\n'
+            '    return {"outcome": "GREEN" if fresh_items >= 1 else "RED", "summary": f"{fresh_items} fresh item"}\n'
             'if __name__ == "__main__":\n'
-            '    print(json.dumps({"state": evaluate(1), "reason_code": "ok", "summary": "1 fresh item"}))\n',
+            '    print(json.dumps(evaluate(1)))\n',
             encoding="utf-8",
         )
-        (goal_dir / "test_check.py").write_text(
-            'import unittest\nimport check\n'
+        (goal_dir / "test_job.py").write_text(
+            'import unittest\nimport job\n'
             'class TestWeeklyBlogProof(unittest.TestCase):\n'
-            '    def test_missing_or_stale_proof_returns_stuck(self):\n'
-            '        self.assertEqual(check.evaluate(0), "STUCK")\n',
+            '    def test_missing_or_stale_proof_returns_red(self):\n'
+            '        self.assertEqual(job.evaluate(0)["outcome"], "RED")\n',
             encoding="utf-8",
         )
         rc, out, err = self._run_activate(self._act_args())
@@ -207,7 +207,7 @@ class TestGoalOnboardingGates(unittest.TestCase):
     def test_activate_force_still_overrides(self):
         self._run_add(self._add_args())
         goal_dir = self.ws_dir / "goals" / "weekly-blog-proof"
-        (goal_dir / "test_check.py").unlink()
+        (goal_dir / "test_job.py").unlink()
         rc, _, err = self._run_activate(self._act_args(force=True))
         self.assertEqual(rc, 0, err)
 

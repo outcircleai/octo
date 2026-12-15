@@ -3,6 +3,7 @@
 
 Separated from core/octo-queue-worker so the queue processor daemon stays 100% business-logic-free.
 """
+import difflib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -50,7 +51,6 @@ STYLE_MEMORY_FILE = OCTO_HOME / "style_memory.jsonl"
 STYLE_GUIDE_FILE = OCTO_HOME / "style_guide_learned.md"
 FEEDBACK_LOG = OCTO_HOME / "queue_feedback.log"
 AUTONOMY_FILE = OCTO_HOME / "autonomy.json"
-LEARNED_RULES_JSON = OCTO_HOME / "learned_rules.json"
 LEARNED_RULES_FILE = OCTO_HOME / "learned_rules.md"
 LEDGER = octo_kernel.EffectLedger(OCTO_HOME / "ledger")
 ORG_NAME = str(CORE_CFG.get("org_name") or INSTANCE_CFG.get("title") or "Octo")
@@ -186,26 +186,47 @@ def save_json(path: pathlib.Path, data) -> None:
     os.replace(tmp, path)
 
 
-def parse_learned_rules() -> list[dict]:
-    if LEARNED_RULES_JSON.exists():
-        data = load_json(LEARNED_RULES_JSON, [])
-        if isinstance(data, list):
-            return [r for r in data if isinstance(r, dict) and r.get("when") and r.get("then")]
-    out: list[dict] = []
-    if not LEARNED_RULES_FILE.exists():
-        return out
-    for ln in LEARNED_RULES_FILE.read_text(encoding="utf-8").splitlines():
-        m = re.match(r"^- \*\*(?:\[([a-z0-9-]+)\]\s*)?WENN:\*\*\s*(.+?)\s*→\s*\*\*DANN:\*\*\s*(.+)$", ln.strip())
-        if m:
-            out.append({"job": (m.group(1) or "general").strip(), "when": m.group(2).strip(), "then": m.group(3).strip()})
-    return out
+def parse_learned_rules(*, strict: bool = False) -> list[dict]:
+    """Read canonical active learned rules from Firestore `rules/*` (merging legacy `system/learned_rules` if present).
+
+    When `strict=True`, raises RuntimeError on transient Firestore read errors so callers never wipe
+    `system/learned_rules` / `system/job_rules` on a partial read.
+    """
+    rule_docs = list_col("rules", fail_none=strict)
+    if strict and rule_docs is None:
+        raise RuntimeError("Firestore rules/* list failed")
+    legacy_rules: list[dict] = []
+    rc, out, err = tafel("get", "system/learned_rules")
+    if rc == 0 and out.strip():
+        try:
+            doc = json.loads(out)
+            if isinstance(doc, dict) and isinstance(doc.get("rules"), list):
+                legacy_rules = [r for r in doc["rules"] if isinstance(r, dict)]
+        except Exception as exc:
+            if strict:
+                raise RuntimeError(f"Invalid Firestore system/learned_rules JSON: {exc}") from exc
+    elif rc != 0 and strict:
+        err_l = f"{out} {err}".lower()
+        if "not found" not in err_l and "404" not in err_l:
+            raise RuntimeError(f"Firestore system/learned_rules read failed (rc={rc}): {(err or out)[:160]}")
+    return octo_kernel.merge_learned_rules(rule_docs or [], legacy_rules)
 
 
-def sync_job_rules() -> None:
-    rules = parse_learned_rules()
-    payload = octo_kernel.build_job_rules_payload(rules, JOB_POLICY)
+def sync_job_rules(rules: list[dict] | None = None) -> None:
+    eff_rules = parse_learned_rules() if rules is None else rules
+    payload = octo_kernel.build_job_rules_payload(eff_rules, JOB_POLICY)
+    rc, _, err = tafel("set", "system/job_rules", json.dumps(payload, ensure_ascii=False))
+    if rc != 0:
+        raise RuntimeError(f"Firestore system/job_rules write failed (rc={rc}): {err[:160]}")
+
+
+def _write_readonly_learned_rules_md(rules: list[dict]) -> None:
+    """Best-effort read-only Markdown export of Firestore `rules/*` (never a Source of Truth)."""
     try:
-        tafel("set", "system/job_rules", json.dumps(payload, ensure_ascii=False))
+        LEARNED_RULES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = LEARNED_RULES_FILE.with_suffix(".md.tmp")
+        tmp.write_text(octo_kernel.render_learned_rules_md(rules, org_name=ORG_NAME), encoding="utf-8")
+        os.replace(tmp, LEARNED_RULES_FILE)
     except Exception:
         pass
 
@@ -216,27 +237,37 @@ def record_learned_rule(when_txt: str, then_txt: str, job_key: str = "general") 
         log_feedback(f"BLOCKED blind sender-only rule for {jk}: when={str(when_txt or '')[:120]!r}")
         LEDGER.append_event("rule_rejected", {"job_key": jk, "reason": "blind_sender_rule", "when": str(when_txt or "")[:200]})
         return "rule_rejected:blind_sender"
-    existing, w, t = octo_kernel.save_learned_rule_locked(
-        LEARNED_RULES_JSON,
-        LEARNED_RULES_FILE,
-        jk,
-        when_txt,
-        then_txt,
-        org_name=ORG_NAME,
-        lock_path=OCTO_HOME / "state.lock",
-    )
-    if not existing:
+    w = octo_kernel.truncate_at_word(when_txt, max_len=600)
+    t = octo_kernel.truncate_at_word(then_txt, max_len=600)
+    if not w or not t:
         return ""
-    try:
-        tafel("set", "system/learned_rules", json.dumps({"updated_at": now_iso(), "rules": existing}, ensure_ascii=False))
-        rule_slug = re.sub(r"[^a-z0-9._-]+", "-", jk.lower()).strip("-") or "general"
-        tafel("set", f"rules/{rule_slug}", json.dumps({
-            "job_key": jk, "when": w, "then": t, "owner_confirmed": True, "active": True, "updated_at": now_iso(),
-        }, ensure_ascii=False))
-    except Exception:
-        pass
-    sync_job_rules()
-    LEDGER.append_event("rule_learned", {"job_key": jk, "when": w, "then": t})
+    ts = now_iso()
+    rule_id = octo_kernel.learned_rule_doc_id(jk, w)
+    rule_doc = {
+        "id": rule_id,
+        "job": jk,
+        "job_key": jk,
+        "when": w,
+        "then": t,
+        "owner_confirmed": True,
+        "active": True,
+        "updated_at": ts,
+    }
+    rc_r, _, err_r = tafel("set", f"rules/{rule_id}", json.dumps(rule_doc, ensure_ascii=False))
+    if rc_r != 0:
+        raise RuntimeError(f"Firestore rules/{rule_id} write failed (rc={rc_r}): {err_r[:160]}")
+
+    existing = octo_kernel.merge_learned_rules([rule_doc], parse_learned_rules(strict=True))
+    rc_s, _, err_s = tafel(
+        "set",
+        "system/learned_rules",
+        json.dumps({"updated_at": ts, "rules": existing}, ensure_ascii=False),
+    )
+    if rc_s != 0:
+        raise RuntimeError(f"Firestore system/learned_rules write failed (rc={rc_s}): {err_s[:160]}")
+    sync_job_rules(existing)
+    _write_readonly_learned_rules_md(existing)
+    LEDGER.append_event("rule_learned", {"rule_id": rule_id, "job_key": jk, "when": w, "then": t})
     return f"rule_saved({len(existing)})"
 
 
@@ -902,24 +933,159 @@ def process_mail_card(m: dict) -> str:
     return ", ".join(actions_taken) or f"recorded({ergebnis})"
 
 
+_STYLE_WORD_RE = re.compile(r"[0-9A-Za-zÀ-ÖØ-öø-ÿ]+(?:'[A-Za-z]+)?")
+_STYLE_RULE_NOTE_RE = re.compile(r"^(?:regel|rule|style|stil|tone|ton|voice)\s*:", re.IGNORECASE)
+_OPS_NOTE_RE = re.compile(
+    r"^(?:live\s+via\b|gepostet\b|posted\b|gesendet\b|sent\b|geplant\b|scheduled\b|erledigt\b|done\b|ok\b)",
+    re.IGNORECASE,
+)
+
+
+def _style_word_diff_count(a: str, b: str) -> int:
+    """Count meaningful word-level edits, ignoring pure casing/punctuation/1-word typos."""
+    wa = _STYLE_WORD_RE.findall((a or "").lower())
+    wb = _STYLE_WORD_RE.findall((b or "").lower())
+    if not wa and not wb:
+        return 0
+    sm = difflib.SequenceMatcher(None, wa, wb, autojunk=False)
+    diff_words = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "replace" and (i2 - i1) == 1 and (j2 - j1) == 1:
+            if difflib.SequenceMatcher(None, wa[i1], wb[j1]).ratio() >= 0.78:
+                continue  # likely single-word typo, not a style rewrite
+        diff_words += max(i2 - i1, j2 - j1)
+    return diff_words
+
+
+def _is_meaningful_style_edit(ai_draft: str, owner_final: str) -> bool:
+    if not ai_draft or not owner_final or ai_draft.strip() == owner_final.strip():
+        return False
+    wc = len(_STYLE_WORD_RE.findall(ai_draft))
+    threshold = 2 if wc <= 12 else 3
+    return _style_word_diff_count(ai_draft, owner_final) >= threshold
+
+
+def _is_useful_style_note(note: str, decision: str = "") -> bool:
+    n = (note or "").strip()
+    if not n:
+        return False
+    if _STYLE_RULE_NOTE_RE.match(n):
+        return True
+    if _OPS_NOTE_RE.match(n):
+        return False
+    if (decision or "").lower() in ("ja", "ok", "approve", "done", "erledigt") and len(n) < 120:
+        return False
+    return True
+
+
+def _extract_diff_window(ai_draft: str, owner_final: str, max_chars: int = 420) -> tuple[str, str]:
+    """Return focused (ai_snippet, final_snippet) centered on the actual edit instead of blind [:400]."""
+    a_flat = re.sub(r"\s*\n+\s*", " / ", (ai_draft or "").strip())
+    b_flat = re.sub(r"\s*\n+\s*", " / ", (owner_final or "").strip())
+    if len(a_flat) <= max_chars and len(b_flat) <= max_chars:
+        return a_flat, b_flat
+
+    sm = difflib.SequenceMatcher(None, a_flat.lower(), b_flat.lower(), autojunk=False)
+    changed_ops = [op for op in sm.get_opcodes() if op[0] != "equal"]
+    if not changed_ops:
+        sm = difflib.SequenceMatcher(None, a_flat, b_flat, autojunk=False)
+        changed_ops = [op for op in sm.get_opcodes() if op[0] != "equal"]
+    if not changed_ops:
+        return a_flat[:max_chars], b_flat[:max_chars]
+
+    def _window(txt: str, start: int, end: int) -> str:
+        span = max(1, end - start)
+        if span >= max_chars:
+            lo = max(0, start - 40)
+            hi = min(len(txt), lo + max_chars)
+        else:
+            pad = (max_chars - span) // 2
+            lo = max(0, start - pad)
+            hi = min(len(txt), end + pad)
+            if hi - lo < max_chars:
+                lo = max(0, hi - max_chars)
+                hi = min(len(txt), lo + max_chars)
+        if lo > 0:
+            sp = txt.find(" ", lo, min(len(txt), lo + 25))
+            if sp != -1 and sp < start:
+                lo = sp + 1
+        if hi < len(txt):
+            sp = txt.rfind(" ", max(lo, hi - 25), hi)
+            if sp != -1 and sp > end:
+                hi = sp
+        snip = txt[lo:hi].strip()
+        if lo > 0:
+            snip = "… " + snip
+        if hi < len(txt):
+            snip = snip + " …"
+        return snip
+
+    a_lo, a_hi = changed_ops[0][1], changed_ops[-1][2]
+    b_lo, b_hi = changed_ops[0][3], changed_ops[-1][4]
+    return _window(a_flat, a_lo, a_hi), _window(b_flat, b_lo, b_hi)
+
+
+def render_style_guide(rows: list[dict], *, limit: int = 8) -> str:
+    """Render concise, noise-filtered few-shot voice guide focused on actual owner rewrites."""
+    md = [
+        f"# Learned Voice & Style Guide — {OWNER_NAME} ({ORG_NAME})", "",
+        f"Model- & harness-neutral few-shot corrections from real edits on `{BOARD_URL}`.",
+        "Avoid generic AI clichés. Match the exact brevity and tone below.", "",
+    ]
+    selected: list[tuple[dict, bool, bool, str, str]] = []
+    for r in rows:
+        ai_txt = str(r.get("ai_draft") or "").strip()
+        final_txt = str(
+            r.get("owner_final")
+            or next((v for k, v in r.items() if k.endswith("_final") and v), "")
+            or ""
+        ).strip()
+        has_edit = bool(r.get("changed")) and _is_meaningful_style_edit(ai_txt, final_txt)
+        has_note = _is_useful_style_note(str(r.get("note") or ""), str(r.get("decision") or ""))
+        if not has_edit and not has_note:
+            continue
+        avoid_snip, target_snip = ("", "")
+        if has_edit:
+            avoid_snip, target_snip = _extract_diff_window(ai_txt, final_txt)
+            if avoid_snip == target_snip:
+                has_edit = False
+                if not has_note:
+                    continue
+        selected.append((r, has_edit, has_note, avoid_snip, target_snip))
+
+    for idx, (r, has_edit, has_note, avoid_snip, target_snip) in enumerate(reversed(selected[-limit:]), 1):
+        md.append(f"## Example {idx} ({r.get('category','general')} · {str(r.get('ts',''))[:10]})")
+        if has_note:
+            md.append(f"- **Rule/Note:** {str(r.get('note') or '').strip()}")
+        if has_edit:
+            md.append(f"- **AI Draft (avoid):** {avoid_snip}")
+            md.append(f"- **Final (target):** {target_snip}")
+        md.append("")
+    return "\n".join(md)
+
+
 def record_style_correction(m: dict) -> str:
     k = m.get("karte") or {}
     ai_draft = (k.get("draft") or "").strip()
     owner_final = (m.get("text_neu") or "").strip()
     notiz = (m.get("notiz") or "").strip()
+    decision = str(m.get("ergebnis") or "")
     if not ai_draft or (not owner_final and not notiz):
         return ""
-    changed = bool(owner_final and owner_final != ai_draft)
-    if not changed and not notiz:
+    changed = _is_meaningful_style_edit(ai_draft, owner_final)
+    useful_note = _is_useful_style_note(notiz, decision)
+    if not changed and not useful_note:
         return ""
 
     STYLE_MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
     rec = {
         "ts": now_iso(), "card_id": m.get("id", ""), "arm": m.get("arm", ""),
         "category": m.get("style_category") or m.get("quelle") or "general",
-        "thema": m.get("thema", ""), "decision": m.get("ergebnis", ""),
-        "changed": changed, "note": notiz,
-        "ai_draft": ai_draft[:1800], "owner_final": (owner_final or ai_draft)[:1800],
+        "thema": m.get("thema", ""), "decision": decision,
+        "changed": changed, "note": notiz if useful_note else "",
+        "ai_draft": ai_draft[:4000], "owner_final": (owner_final or ai_draft)[:4000],
     }
     with STYLE_MEMORY_FILE.open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -930,21 +1096,7 @@ def record_style_correction(m: dict) -> str:
             rows.append(json.loads(line))
         except Exception:
             pass
-    md = [
-        f"# Learned Voice & Style Guide — {OWNER_NAME} ({ORG_NAME})", "",
-        f"Model- & harness-neutral few-shot corrections from real edits on `{BOARD_URL}`.",
-        "Avoid generic AI clichés. Match the exact brevity and tone below.", "",
-    ]
-    for idx, r in enumerate(reversed(rows[-8:]), 1):
-        md.append(f"## Example {idx} ({r.get('category','general')} · {r.get('ts','')[:10]})")
-        if r.get("note"):
-            md.append(f"- **Rule/Note:** {r['note']}")
-        if r.get("changed"):
-            final_txt = r.get("owner_final") or next((v for k, v in r.items() if k.endswith("_final") and v), "")
-            md.append(f"- **AI Draft (avoid):** {r['ai_draft'][:400].replace(chr(10), ' / ')}")
-            md.append(f"- **Final (target):** {final_txt[:400].replace(chr(10), ' / ')}")
-        md.append("")
-    STYLE_GUIDE_FILE.write_text("\n".join(md), encoding="utf-8")
+    STYLE_GUIDE_FILE.write_text(render_style_guide(rows), encoding="utf-8")
     log_feedback(f"STYLE LEARNED [{m.get('id','')}] changed={changed} note={notiz[:80]}")
     return "style_learned"
 

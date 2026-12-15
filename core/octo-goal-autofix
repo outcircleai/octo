@@ -1633,15 +1633,79 @@ def run_fix(
         committed = True
         new_sha = (_git(repo_dir, "rev-parse", "--short", "HEAD").stdout or "").strip() or "unknown"
 
+        follow_ups = _build_post_fix_retry_followup(
+            queue_docs, job_id=job_id, scope=scope, new_sha=new_sha, reason=reason,
+        )
         return {
             "outcome": "GREEN",
             "summary": f"autofix_applied:{scope}:{new_sha} ({len(files)} files, {total_lines} lines | {test_summary})",
-            "follow_ups": [],
+            "follow_ups": follow_ups,
             "nudge_scopes": [scope],
         }
     finally:
         if not committed:
             _revert_touched(repo_dir, start_head, pre_tracked, pre_untracked, start_ref=start_ref)
+
+
+def _build_post_fix_retry_followup(
+    queue_docs: list[dict[str, Any]],
+    *,
+    job_id: str,
+    scope: str,
+    new_sha: str,
+    reason: str = "",
+) -> list[dict[str, Any]]:
+    """Emit 1 visible verification follow-up job after autofix commits a fix for a safe_auto/self_heal slot job."""
+    if not job_id or job_id.startswith(("per-", "autofix-", "brain-", "recheck-", "rec-")):
+        return []
+    target = next(
+        (d for d in queue_docs if isinstance(d, dict) and str(d.get("id") or d.get("idempotency_key") or "") == job_id),
+        None,
+    )
+    if not target or str(target.get("status") or "").upper() != "RED":
+        return []
+    if str(target.get("retry_mode") or "").strip().lower() != "safe_auto":
+        return []
+    if str(target.get("action_class") or "").strip().lower() != "self_heal":
+        return []
+    if bool(target.get("in_flight")) or not octo_kernel.is_supersedable_safe_auto_slot(target):
+        return []
+    cmd = target.get("cmd")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd):
+        return []
+    sha_tok = re.sub(r"[^a-z0-9]+", "", str(new_sha or "").lower())[:7] or "retry"
+    lane = str(target.get("lane") or "fast").strip().lower()
+    if lane not in ("fast", "slow"):
+        lane = "fast"
+    try:
+        prio = max(0, min(2, int(target.get("priority") if target.get("priority") is not None else 2)))
+    except (TypeError, ValueError):
+        prio = 2
+    try:
+        raw_to = int(target.get("timeout_s") or 0)
+    except (TypeError, ValueError):
+        raw_to = 0
+    base_ctx = {
+        k: v for k, v in (target.get("ctx") or {}).items()
+        if isinstance(k, str) and k not in ("created_by_periodic", "autofix_retry_of", "autofix_sha")
+    } if isinstance(target.get("ctx"), dict) else {}
+    fup: dict[str, Any] = {
+        "idempotency_key": f"{job_id}-af-{sha_tok}",
+        "job_key": str(target.get("job_key") or ""),
+        "scope": scope,
+        "lane": lane,
+        "priority": prio,
+        "resource": str(target.get("resource") or ""),
+        "retry_mode": "safe_auto",
+        "action_class": "self_heal",
+        "cmd": list(cmd),
+        "ctx": {**base_ctx, "autofix_retry_of": job_id, "autofix_sha": new_sha},
+    }
+    if "timeout" in str(reason or "").lower() and lane == "slow":
+        fup["timeout_s"] = max(raw_to, 900)
+    elif raw_to > 0:
+        fup["timeout_s"] = raw_to
+    return [fup]
 
 
 def main(argv: list[str] | None = None) -> int:
