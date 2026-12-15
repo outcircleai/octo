@@ -82,9 +82,14 @@ MAX_CHANGED_LINES = 600
 MAX_DIFF_CHARS = 36000
 DEFAULT_MODEL = os.environ.get("OCTO_AUTOFIX_MODEL", "gemini-4-neon")
 VALID_EFFORTS = ("low", "medium", "high")
-_RAW_EFFORT = os.environ.get("OCTO_AUTOFIX_EFFORT", "high").strip().lower()
-DEFAULT_EFFORT = _RAW_EFFORT if _RAW_EFFORT in VALID_EFFORTS else "high"
+_ENV_EFFORT = os.environ.get("OCTO_AUTOFIX_EFFORT", "").strip().lower()
+DEFAULT_EFFORT = _ENV_EFFORT if _ENV_EFFORT in VALID_EFFORTS else "medium"
+RETRY_EFFORT = "high"
 REVIEWER_EFFORT = "medium"
+
+
+def _attempt_effort(attempt: int) -> str:
+    return DEFAULT_EFFORT if (attempt <= 1 or _ENV_EFFORT in VALID_EFFORTS) else RETRY_EFFORT
 
 SAFE_SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 VERDICT_GO_RE = re.compile(r"^\s*(?:\*\*|#+)?\s*VERDICT\s*:\s*GO\b", re.IGNORECASE | re.MULTILINE)
@@ -1490,7 +1495,7 @@ def run_fix(
                 attempt_timeout_s = min(cap_s, max(60, rem_s - reviewer_timeout_s - test_budget_s - 20))
                 rc, out, err = _run_agy(
                     fixer_prompt, cwd=repo_dir, settings=FIXER_SETTINGS,
-                    timeout_s=attempt_timeout_s, mode="accept-edits", effort=DEFAULT_EFFORT,
+                    timeout_s=attempt_timeout_s, mode="accept-edits", effort=_attempt_effort(attempt),
                 )
             out_clean = (out or "").strip()
             fixer_notes = out_clean[:700]

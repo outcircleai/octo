@@ -403,7 +403,11 @@ function syncChatConfig(cfg){
     if(cfg.models.some(m => m.id === savedM)) mSel.value = savedM;
     if(badge && cfg.runner) badge.textContent = "Runner: " + cfg.runner;
   }
-  const savedE = localStorage.getItem("octo_chat_effort") || (cfg && cfg.default_effort) || "high";
+  if(!localStorage.getItem("octo_chat_effort_v2")){
+    if(localStorage.getItem("octo_chat_effort") === "high") localStorage.removeItem("octo_chat_effort");
+    localStorage.setItem("octo_chat_effort_v2", "1");
+  }
+  const savedE = localStorage.getItem("octo_chat_effort") || (cfg && cfg.default_effort) || "medium";
   if(Array.from(eSel.options).some(o => o.value === savedE)) eSel.value = savedE;
 }
 document.getElementById("chat-model")?.addEventListener("change", e => {
@@ -736,8 +740,8 @@ async function sendChat(text){
     }
     saveChatThreads();
   }
-  const model = document.getElementById("chat-model")?.value || "gemini-4-hydrogen-high";
-  const effort = document.getElementById("chat-effort")?.value || "high";
+  const model = document.getElementById("chat-model")?.value || "gemini-4-neon";
+  const effort = document.getElementById("chat-effort")?.value || "medium";
   const body = {frage:text, thread_id:targetThreadId, model, effort};
   if(pendingAttachments.length){
     body.attachments = pendingAttachments.slice();

@@ -108,8 +108,14 @@ class TestGoalAutofix(unittest.TestCase):
         # Read-only octo-store get/list must remain available for live diagnosis (same as Chat).
         self.assertNotIn("command(octo-store)", fixer_cfg["permissions"]["deny"])
         self.assertNotIn("command(tafel)", fixer_cfg["permissions"]["deny"])
-        self.assertEqual(MOD.DEFAULT_EFFORT, "high")
+        self.assertEqual(MOD.DEFAULT_EFFORT, "medium")
+        self.assertEqual(MOD.RETRY_EFFORT, "high")
         self.assertEqual(MOD.REVIEWER_EFFORT, "medium")
+        self.assertEqual(MOD._attempt_effort(1), "medium")
+        self.assertEqual(MOD._attempt_effort(2), "high")
+        with mock.patch.object(MOD, "_ENV_EFFORT", "low"), mock.patch.object(MOD, "DEFAULT_EFFORT", "low"):
+            self.assertEqual(MOD._attempt_effort(1), "low")
+            self.assertEqual(MOD._attempt_effort(2), "low")
 
         rev_cfg = json.loads(MOD.REVIEWER_SETTINGS)
         self.assertFalse(rev_cfg["allowNonWorkspaceAccess"])
