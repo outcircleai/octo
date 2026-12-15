@@ -463,6 +463,7 @@ class TestOctoKernel(unittest.TestCase):
                  mock.patch.object(mod, "cmd_doctor", return_value=0) as m_doc, \
                  mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("OCTO_CONFIG", None)
+                os.environ.pop("OCTO_JOB_JSON", None)
                 args = argparse.Namespace(instance="", no_deploy=False, skip_pull=False, remote="", branch="")
                 rc = mod.cmd_update(args)
                 self.assertEqual(rc, 0)
