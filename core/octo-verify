@@ -457,7 +457,7 @@ def check_learned_rules_hygiene(workspace_dir: pathlib.Path | None = None) -> tu
     legacy_rules: list[dict] = []
     source = "firestore:rules/*"
     if pathlib.Path(store).is_file():
-        ok_col, col_docs, err_col = _store_list(store, "rules", timeout=15)
+        ok_col, col_docs, err_col = _store_jsonl(store, ["list", "rules"], timeout=15)
         if ok_col:
             rule_docs = [r for r in col_docs if isinstance(r, dict)]
         elif "not found" not in (err_col or "").lower():

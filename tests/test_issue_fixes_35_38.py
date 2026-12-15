@@ -431,6 +431,15 @@ class TestIssue38GoalLifecycleAndZeitplan(unittest.TestCase):
         proc = qw.QueueProcessor(store, {"core": {}})
         self.assertIsNot(proc._schedule_lock, proc._status_lock)
 
+        # Verify octo-verify check_learned_rules_hygiene reads Firestore rules/* via _store_jsonl without NameError
+        ov = _load("core/octo-verify", "octo_verify_i35_t")
+        with mock.patch.object(ov.shutil, "which", return_value=str(REPO / "core/octo-store")), \
+             mock.patch.object(ov, "_store_jsonl", return_value=(True, [{"job_key": "mail-triage", "when": "Monthly invoice PDF", "then": "Archive", "active": True}], "")), \
+             mock.patch.object(ov, "_store_doc", return_value=(True, {"rules": []}, "")):
+            ok_h, msg_h = ov.check_learned_rules_hygiene()
+        self.assertTrue(ok_h, msg_h)
+        self.assertIn("firestore:rules/*", msg_h)
+
 
 if __name__ == "__main__":
     unittest.main()
