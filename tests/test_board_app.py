@@ -604,6 +604,85 @@ console.log(JSON.stringify({
         chat_col.where.assert_called_once()
         self.assertEqual([d["id"] for d in res["docs"]], ["c-1"])
 
+    def test_api_bootstrap_reuses_single_chat_query_and_openfirst_meldungen(self):
+        """GET /api/bootstrap must not double-scan `chat` for active_thread and must clear MELDUNGEN_CACHE on CACHE.clear()."""
+        if not HAS_FLASK:
+            self.skipTest("flask not installed in local CLI venv")
+        mod = _load_board_app()
+        client = mod.app.test_client()
+        client.set_cookie(mod.COOKIE, mod.sign("owner@example.com"))
+        mod.CACHE.clear()
+        orig_db = mod.db
+        try:
+            fake_db = mock.MagicMock()
+            fake_db.get_all = mock.MagicMock(return_value=[])
+            fake_db.document = mock.MagicMock(
+                side_effect=lambda path: mock.MagicMock(get=mock.MagicMock(return_value=mock.MagicMock(exists=False, to_dict=mock.MagicMock(return_value={}))))
+            )
+            m_open = mock.MagicMock(id="m-open")
+            m_open.to_dict.return_value = {"status": "offen", "thema": "Open card", "erstellt": "2026-12-15T09:00:00Z"}
+            s_def = mock.MagicMock(id="c-1")
+            s_def.to_dict.return_value = {"thread_id": "default", "zeit": "2026-12-15T09:00:00Z", "frage": "hi", "archived": False}
+            chat_col = mock.MagicMock()
+            chat_col.where.return_value.stream.return_value = [s_def]
+            chat_col.order_by.return_value.limit.return_value.stream.return_value = []
+            meld_col = mock.MagicMock()
+            meld_col.order_by.return_value.limit.return_value.stream.return_value = [m_open]
+            meld_col.where.return_value.stream.return_value = [m_open]
+            stopps_col = mock.MagicMock()
+            stopps_col.limit.return_value.stream.return_value = []
+
+            def fake_col(name):
+                if name == "chat":
+                    return chat_col
+                if name == "meldungen":
+                    return meld_col
+                if name == "stopps":
+                    return stopps_col
+                return mock.MagicMock()
+
+            fake_db.collection = fake_col
+            mod.db = fake_db
+
+            r = client.get("/api/bootstrap?thread=default")
+            self.assertEqual(r.status_code, 200)
+            body = r.get_json()
+            self.assertNotIn("_active_by_tid", body)
+            self.assertEqual([d["id"] for d in body["active_thread"]["docs"]], ["c-1"])
+            self.assertEqual(chat_col.where.call_count, 1, "Bootstrap must scan active chat docs once, not twice")
+            self.assertEqual(meld_col.order_by.call_count, 1)
+
+            # Clearing CACHE resets MELDUNGEN_CACHE too so writes/tests never see stale cards
+            mod.CACHE.clear()
+            self.assertIsNone(mod.MELDUNGEN_CACHE.docs)
+
+            # Observing a newly finished Brain reply via GET /api/d/chat/<cid> must immediately
+            # invalidate bootstrap cache so the finished reply never vanishes on the next loadAll().
+            mod._SEEN_DONE_CHAT.clear()
+            s_def.to_dict.return_value = {"thread_id": "default", "zeit": "2026-12-15T09:00:00Z", "frage": "hi", "status": "offen", "archived": False}
+            r1 = client.get("/api/bootstrap?thread=default")
+            self.assertEqual(r1.status_code, 200)
+            self.assertIsNone(r1.get_json()["active_thread"]["docs"][0].get("antwort"))
+
+            done_doc = {"thread_id": "default", "zeit": "2026-12-15T09:00:00Z", "frage": "hi", "status": "erledigt", "antwort": "Done!", "archived": False}
+            s_def.to_dict.return_value = done_doc
+            fake_db.document = mock.MagicMock(
+                side_effect=lambda path: mock.MagicMock(
+                    get=mock.MagicMock(
+                        return_value=mock.MagicMock(exists=(path == "chat/c-1"), to_dict=mock.MagicMock(return_value=done_doc if path == "chat/c-1" else {}))
+                    )
+                )
+            )
+            rd = client.get("/api/d/chat/c-1")
+            self.assertEqual(rd.status_code, 200)
+            r2 = client.get("/api/bootstrap?thread=default")
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.get_json()["active_thread"]["docs"][0].get("antwort"), "Done!")
+        finally:
+            mod.db = orig_db
+            mod.CACHE.clear()
+            mod._SEEN_DONE_CHAT.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

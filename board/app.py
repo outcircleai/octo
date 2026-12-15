@@ -22,7 +22,17 @@ import canonical
 import readcache
 
 app = Flask(__name__)
-CACHE = readcache.ReadCache()   # short-lived answers for the page's polling reads; any write through this API clears it
+MELDUNGEN_CACHE = readcache.OpenFirst(open_ttl=20, full_ttl=1800)
+_SEEN_DONE_CHAT = {}  # bounded {chat_id: (status, len(antwort))} to bust bootstrap once when Brain finishes a reply
+
+
+class _BoardReadCache(readcache.ReadCache):
+    def clear(self):
+        super().clear()
+        MELDUNGEN_CACHE.clear()
+
+
+CACHE = _BoardReadCache()   # short-lived answers for the page's polling reads; any write through this API clears it
 CARDS_MAX = 5000                # cards sent to the page at most (was 500 without an order: older cards would have gone missing unseen); an archive view is the next step
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 SECRET = os.environ["SESSION_SECRET"].encode()
@@ -271,7 +281,18 @@ def api_doc(doc):
         hit = CACHE.get(key)
         if hit is None:
             s = ref.get()
-            hit = pack({"exists": s.exists, "data": s.to_dict() if s.exists else None})
+            data = s.to_dict() if s.exists else None
+            if parts[0] == "chat" and len(parts) == 2 and isinstance(data, dict):
+                st = str(data.get("status") or "")
+                ans = str(data.get("antwort") or "")
+                if st in ("erledigt", "abgebrochen", "fehler") or ans:
+                    sig = (st, len(ans))
+                    if _SEEN_DONE_CHAT.get(parts[1]) != sig:
+                        if len(_SEEN_DONE_CHAT) >= 200:
+                            _SEEN_DONE_CHAT.clear()
+                        _SEEN_DONE_CHAT[parts[1]] = sig
+                        CACHE.clear()
+            hit = pack({"exists": s.exists, "data": data})
             CACHE.put(key, hit, readcache.ttl_for("d/" + "/".join(parts)))
         return polled(*hit)
     # Explicit write-allowlist: only the 5 exact UI write targets may mutate Firestore via /api/d/.
@@ -400,11 +421,12 @@ def _trim_title(text, limit=32):
     return cut.rstrip(".,;:!?-") + "…"
 
 
-def _fetch_chat_threads():
+def _fetch_chat_threads(include_active_by_tid=False):
     titles_snap = db.document("system/chat_thread_titles").get()
     custom_titles = (titles_snap.to_dict() or {}) if titles_snap.exists else {}
 
     by_thread = {}
+    active_by_tid = {} if include_active_by_tid else None
     archived_msgs = []
     # Query active messages via single-field equality filter (no composite index required;
     # all chat writers set `archived: False`) instead of scanning the entire chat collection.
@@ -416,6 +438,8 @@ def _fetch_chat_threads():
         d["id"] = s.id
         ts = str(d.get("zeit") or d.get("antwort_zeit") or d.get("erstellt") or "")
         tid = str(d.get("thread_id") or "default").strip() or "default"
+        if active_by_tid is not None:
+            active_by_tid.setdefault(tid, []).append(d)
         frage = str(d.get("frage") or "").strip()
         entry = by_thread.get(tid)
         if entry is None:
@@ -501,7 +525,10 @@ def _fetch_chat_threads():
             "antwort": str(full.get("antwort") or "")[:800],
             "arm": full.get("arm") or full.get("von") or "Brain",
         })
-    return {"threads": threads, "archived": archived_preview}
+    out = {"threads": threads, "archived": archived_preview}
+    if active_by_tid is not None:
+        return out, active_by_tid
+    return out
 
 
 def _fetch_chat_thread(tid):
@@ -664,7 +691,7 @@ def _fetch_bootstrap_shared():
     shared_key = "__bootstrap_shared__"
     shared = CACHE.get(shared_key)
     if shared is not None:
-        return shared
+        return shared, False
 
     enabled_norm = {m.lower().replace("-", "_") for m in ENABLED_MODULES}
     sys_names = list(_BOOTSTRAP_CORE_SYSTEM_DOCS)
@@ -688,15 +715,19 @@ def _fetch_bootstrap_shared():
             sys_docs[snap.id] = snap.to_dict()
 
     meld_q = db.collection("meldungen").order_by("erstellt", direction=firestore.Query.DESCENDING).limit(120)
+    meld_open_q = db.collection("meldungen").where(filter=firestore.FieldFilter("status", "==", "offen"))
+    meldungen_rows = MELDUNGEN_CACHE.get(lambda: rows(meld_open_q), lambda: rows(meld_q))
+    chat_threads, active_by_tid = _fetch_chat_threads(include_active_by_tid=True)
     shared = {
         "board_config": {"stopps": STOPPS_CFG, "enabled_modules": ENABLED_MODULES, "available_apps": APP_CATALOG},
-        "meldungen": rows(meld_q),
+        "meldungen": meldungen_rows,
         "stopps": rows(db.collection("stopps").limit(500)),
-        "chat_threads": _fetch_chat_threads(),
+        "chat_threads": chat_threads,
         "system": sys_docs,
+        "_active_by_tid": active_by_tid,
     }
-    CACHE.put(shared_key, shared, 60)
-    return shared
+    CACHE.put(shared_key, shared, 120)
+    return shared, True
 
 
 @app.route("/api/bootstrap")
@@ -711,13 +742,20 @@ def api_bootstrap():
     if hit is not None:
         return polled(*hit)
 
-    shared = _fetch_bootstrap_shared()
+    shared, shared_fresh = _fetch_bootstrap_shared()
+    if shared_fresh:
+        active_by_tid = shared.get("_active_by_tid") or {}
+        thread_docs = list(active_by_tid.get(tid) or [])
+        thread_docs.sort(key=lambda m: str(m.get("zeit") or m.get("antwort_zeit") or m.get("erstellt") or m.get("id") or ""))
+        active_thread = {"thread_id": tid, "docs": thread_docs[-250:]}
+    else:
+        active_thread = _fetch_chat_thread(tid)
     payload = {
-        **shared,
-        "active_thread": _fetch_chat_thread(tid),
+        **{k: v for k, v in shared.items() if k != "_active_by_tid"},
+        "active_thread": active_thread,
     }
     hit = pack(payload)
-    CACHE.put(key, hit, 15)
+    CACHE.put(key, hit, 30)
     return polled(*hit)
 
 

@@ -16,9 +16,10 @@ CONFIG_PATH = pathlib.Path(os.environ.get("OCTO_CONFIG", str(HOME / ".config/oct
 STORE_BIN, POST_CARD_BIN, SCHEDULE_VIEW_BIN = str(CORE_DIR / "octo-store"), str(CORE_DIR / "octo-post-card"), str(CORE_DIR / "octo-schedule-view")
 LEASE_TTL_S, HEARTBEAT_INTERVAL_S, MAX_SAFE_RETRIES = 180, 60, 2
 LANE_DEFAULT_TIMEOUT = {"fast": 90, "slow": 960}
-POLL_INTERVAL_S = {"fast": 15.0, "slow": 30.0}
+POLL_INTERVAL_S = {"fast": 20.0, "slow": 60.0}
 REAPER_INTERVAL_S, PRUNE_INTERVAL_S, BOARD_GC_INTERVAL_S, DEFAULT_QUEUE_RETENTION_H, DEFAULT_SHORT_SLOT_RETENTION_H, PRUNE_BATCH_CAP = 60.0, 3600.0, 21600.0, 336, 48, 100
 STATUS_PUBLISH_REAPER_MIN_S, SLOT_GREEN_CACHE_TTL_S, SCHEDULE_REFRESH_MIN_S, GOALS_CACHE_TTL_S = 120.0, 120.0, 15.0, 60.0
+QUIET_PERIODIC_KEYS = frozenset({"card-actions", "goal-autofix-watch"})
 VALID_OUTCOMES = ("GREEN", "NEEDS_OWNER", "RED")
 
 
@@ -338,7 +339,9 @@ class QueueProcessor:
     def execute_job(self, job: dict[str, Any], lane: str) -> str:
         jid, res = str(job.get("id") or ""), str(job.get("resource") or "").strip()
         try:
-            self.publish_queue_status()
+            job_key_pre = str(job.get("job_key") or jid)
+            if job_key_pre not in QUIET_PERIODIC_KEYS:
+                self.publish_queue_status()
             stops = self._active_stops()
             if stops is None:
                 self.store.update_doc(f"queue/{jid}", {"status": "queued", "reason": "stopps_unreadable_fail_closed", "updated_at": self._now_iso()})
@@ -535,10 +538,12 @@ class QueueProcessor:
         jid = str(job.get("id") or "")
         with self._lock: self._job_state_changed[jid] = True
         try:
-            res = self.execute_job(job, lane); self.publish_queue_status()
+            res = self.execute_job(job, lane)
         finally:
             with self._lock: changed = self._job_state_changed.pop(jid, True)
-        if changed or res != "GREEN": self.refresh_schedule_view(force=jid.startswith("per-") and str(job.get("job_key") or "") not in ("card-actions", "goal-autofix-watch"))
+        if changed or res != "GREEN":
+            self.publish_queue_status()
+            self.refresh_schedule_view(force=jid.startswith("per-") and str(job.get("job_key") or "") not in QUIET_PERIODIC_KEYS)
         if self._graceful_reload: self._stop_event.set()
         return res
 
