@@ -57,12 +57,18 @@ class TestOctoKernel(unittest.TestCase):
         self.assertEqual(entry["human_clean"], 5)
         self.assertEqual(entry["mode"], "one_click")
 
-        # Saving an explicit owner rule switches mode immediately to rule_autopilot (click #1)
-        entry, promo, demoted = octo_kernel.update_autonomy_state(state, "custom-goal", "new_situation")
+        # Saving an explicit owner rule increments learned_rules without breaking autopilot eligibility
+        entry, promo, demoted = octo_kernel.update_autonomy_state(state, "custom-goal", "new_situation", max_stage=3)
         self.assertFalse(promo)
         self.assertFalse(demoted)
         self.assertEqual(entry["learned_rules"], 1)
-        self.assertEqual(entry["mode"], "rule_autopilot")
+        self.assertEqual(entry["mode"], "one_click")
+        self.assertTrue(entry["eligible_for_autopilot"])
+
+        # Explicit Stage-3 opt-in switches mode to autonomous_reversible
+        entry, _, _ = octo_kernel.update_autonomy_state(state, "custom-goal", "enable_autonomous_reversible", max_stage=3)
+        self.assertEqual(entry["mode"], "autonomous_reversible")
+        self.assertFalse(entry["eligible_for_autopilot"])
 
     def test_worker_lock_prevents_concurrent_runs(self):
         with tempfile.TemporaryDirectory() as td:

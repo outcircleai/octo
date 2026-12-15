@@ -110,6 +110,7 @@ class TestIssue28CardNoteReadonly(unittest.TestCase):
             "command(octo-mail list)",
             "command(octo-mail thread)",
             "command(octo-mail labels)",
+            "command(octo-mail attachments)",
             "command(octo-store get)",
             "command(octo-store list)",
             "command(octo-calendar)",
@@ -142,7 +143,6 @@ class TestIssue28CardNoteReadonly(unittest.TestCase):
         for cmd in (
             "command(octo-mail draft)",
             "command(octo-mail label)",
-            "command(octo-mail attachments)",
             "command(octo-store set)",
             "command(octo-store update)",
             "command(octo-store delete)",

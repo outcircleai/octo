@@ -341,6 +341,66 @@ def cmd_read(args) -> int:
 
 MAX_DOWNLOAD_FILE_BYTES = 20 * 1024 * 1024
 MAX_DOWNLOAD_TOTAL_BYTES = 50 * 1024 * 1024
+MAX_PDF_EXTRACT_BYTES = 5 * 1024 * 1024
+MAX_PDF_EXTRACT_PAGES = 5
+MAX_PDF_EXTRACT_CHARS = 3000
+MAX_PDF_EXTRACT_COUNT = 5
+PDF_EXTRACT_TIMEOUT_SEC = 10
+
+
+def _extract_pdf_text_bytes(
+    data: bytes,
+    *,
+    max_pages: int = MAX_PDF_EXTRACT_PAGES,
+    max_chars: int = MAX_PDF_EXTRACT_CHARS,
+    timeout_s: int = PDF_EXTRACT_TIMEOUT_SEC,
+) -> tuple[str, bool, str]:
+    """Extract bounded plain text from PDF bytes via pdftotext inside a self-cleaning temp dir."""
+    import shutil as _shutil
+    import subprocess as _subprocess
+    import tempfile as _tf
+
+    if not data:
+        return "", False, "empty_pdf"
+    if len(data) > MAX_PDF_EXTRACT_BYTES:
+        return "", False, f"exceeds_pdf_extract_limit ({MAX_PDF_EXTRACT_BYTES} bytes)"
+    if not data.lstrip().startswith(b"%PDF-"):
+        return "", False, "not_pdf_header"
+    pdftotext_bin = _shutil.which("pdftotext")
+    if not pdftotext_bin:
+        return "", False, "pdftotext_unavailable"
+
+    try:
+        with _tf.TemporaryDirectory(prefix="octo-pdf-") as td:
+            pdf_path = pathlib.Path(td) / "doc.pdf"
+            _write_file_nofollow(pdf_path, data)
+            r = _subprocess.run(
+                [pdftotext_bin, "-f", "1", "-l", str(max(1, int(max_pages)) + 1), str(pdf_path), "-"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+    except _subprocess.TimeoutExpired:
+        return "", False, "pdftotext_timeout"
+    except Exception as exc:
+        return "", False, f"pdftotext_error:{str(exc)[:80]}"
+
+    if r.returncode != 0:
+        return "", False, f"pdftotext_rc_{r.returncode}"
+
+    raw = r.stdout or ""
+    pages = raw.split("\x0c")
+    if pages and pages[-1] == "":
+        pages.pop()
+    truncated = len(pages) > max_pages
+    joined = "\n\n".join(p.strip() for p in pages[:max_pages] if p.strip())
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", joined)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip() + "\n...[gekürzt]"
+        truncated = True
+    return cleaned, truncated, ""
 
 
 def _validate_save_dir(raw_dir: str) -> pathlib.Path:
@@ -376,14 +436,16 @@ def _write_file_nofollow(path: pathlib.Path, data: bytes) -> None:
 
 
 def cmd_attachments(args) -> int:
-    """List (and optionally download read-only) attachments of a Gmail message."""
+    """List (and optionally download read-only or extract bounded PDF text from) attachments of a Gmail message."""
     mid = _validate_gmail_id(args.id, "message id")
     meta = api(f"/messages/{mid}?format=full")
     payload = meta.get("payload") or {}
     atts = _collect_attachments(payload)
     save_dir = _validate_save_dir(args.save_dir) if getattr(args, "save_dir", None) else None
+    extract_text = bool(getattr(args, "extract_text", False))
     results: list[dict] = []
     total_written = 0
+    extracted_pdfs = 0
     for idx, att in enumerate(atts, start=1):
         entry = {
             "filename": att["filename"],
@@ -391,11 +453,20 @@ def cmd_attachments(args) -> int:
             "size": att["size"],
             "attachmentId": att["attachmentId"],
         }
-        if save_dir is not None:
+        is_pdf = (
+            att["filename"].lower().endswith(".pdf")
+            or "pdf" in str(att.get("mimeType") or "").lower()
+        )
+        want_extract = extract_text and is_pdf and extracted_pdfs < MAX_PDF_EXTRACT_COUNT
+        need_bytes = (save_dir is not None) or want_extract
+        if extract_text and is_pdf and not want_extract:
+            entry["text_error"] = f"exceeds_pdf_extract_count ({MAX_PDF_EXTRACT_COUNT})"
+        if need_bytes:
             raw_b64 = att.get("_inline_data") or ""
+            max_allowed = MAX_DOWNLOAD_FILE_BYTES if save_dir is not None else MAX_PDF_EXTRACT_BYTES
             if att["attachmentId"]:
-                if att["size"] > MAX_DOWNLOAD_FILE_BYTES:
-                    entry["error"] = f"exceeds max file size ({MAX_DOWNLOAD_FILE_BYTES} bytes)"
+                if att["size"] > max_allowed:
+                    entry["error"] = f"exceeds max file size ({max_allowed} bytes)"
                     results.append(entry)
                     continue
                 if total_written + att["size"] > MAX_DOWNLOAD_TOTAL_BYTES:
@@ -412,20 +483,30 @@ def cmd_attachments(args) -> int:
                     entry["error"] = "invalid base64 payload"
                     results.append(entry)
                     continue
-                if len(data) > MAX_DOWNLOAD_FILE_BYTES:
-                    entry["error"] = f"exceeds max file size ({MAX_DOWNLOAD_FILE_BYTES} bytes)"
+                if len(data) > max_allowed:
+                    entry["error"] = f"exceeds max file size ({max_allowed} bytes)"
                     results.append(entry)
                     continue
                 if total_written + len(data) > MAX_DOWNLOAD_TOTAL_BYTES:
                     entry["error"] = f"exceeds max total size ({MAX_DOWNLOAD_TOTAL_BYTES} bytes)"
                     results.append(entry)
                     continue
-                fname = _safe_filename(att["filename"], f"attachment_{idx}.bin")
-                out_path = save_dir / f"{mid[:12]}_{idx}_{fname}"
-                _write_file_nofollow(out_path, data)
                 total_written += len(data)
-                entry["saved_path"] = str(out_path)
-                entry["bytes_written"] = len(data)
+                if save_dir is not None:
+                    fname = _safe_filename(att["filename"], f"attachment_{idx}.bin")
+                    out_path = save_dir / f"{mid[:12]}_{idx}_{fname}"
+                    _write_file_nofollow(out_path, data)
+                    entry["saved_path"] = str(out_path)
+                    entry["bytes_written"] = len(data)
+                if want_extract:
+                    extracted_pdfs += 1
+                    txt, trunc, err = _extract_pdf_text_bytes(data)
+                    if err:
+                        entry["text_error"] = err
+                    else:
+                        entry["text"] = txt
+                        entry["text_truncated"] = trunc
+                        entry["text_extracted"] = len(txt.strip()) >= 20
         results.append(entry)
     print(json.dumps({"id": meta["id"], "threadId": meta.get("threadId"), "attachments": results}, indent=2, ensure_ascii=False))
     return 0
@@ -605,9 +686,10 @@ def main() -> int:
     p_lbl.add_argument("--remove", action="append")
     p_lbl.set_defaults(fn=cmd_label)
 
-    p_att = sub.add_parser("attachments", help="List or download message attachments (read-only)")
+    p_att = sub.add_parser("attachments", help="List, download, or extract text from message attachments (read-only)")
     p_att.add_argument("id")
     p_att.add_argument("--save-dir", help="Optional directory to save downloaded attachment files")
+    p_att.add_argument("--extract-text", action="store_true", help="Extract bounded plain text from PDF attachments (max 5 MB, 5 pages, 3000 chars)")
     p_att.set_defaults(fn=cmd_attachments)
 
     p_dr = sub.add_parser("draft", help="Create a Gmail draft (never sends)")

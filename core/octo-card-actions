@@ -290,15 +290,48 @@ def autonomy_key_for_card(m: dict) -> str:
     return clean or "ops"
 
 
-def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_situation: bool = False, verifier_only: bool = False) -> dict:
+NEUTRAL_AUTONOMY_CHOICES = frozenset({
+    "check", "run_check", "detail", "pruefen", "prüfen",
+    "snooze", "spaeter", "später", "later",
+})
+NEUTRAL_AUTONOMY_ACTION_TYPES = frozenset({"run_check", "snooze"})
+MAIL_APPROVE_CHOICES = frozenset({"ja", "approve", "done", "ok", "freigeben"})
+
+
+def _resolve_button_action_spec(m: dict, choice: str) -> tuple[dict | None, str]:
+    """Return `(spec_dict, action_type_lower)` for the selected card button choice."""
+    ba = (m.get("karte") or {}).get("button_actions") or m.get("button_actions")
+    if not isinstance(ba, dict):
+        return None, ""
+    ch = str(choice or "").strip().lower()
+    spec = ba.get(ch) or (ba.get("ja") if ch in ("approve", "done") and "ja" in ba else None)
+    if not isinstance(spec, dict):
+        return None, ""
+    return spec, str(spec.get("type") or "").strip().lower()
+
+
+def update_autonomy(
+    job_key: str,
+    approved: bool,
+    has_correction: bool,
+    is_new_situation: bool = False,
+    verifier_only: bool = False,
+    neutral: bool = False,
+    enable_autonomous_reversible: bool = False,
+) -> dict:
     """Rule-based autonomy tracker powered by octo_kernel.
 
-    Tracks clean streaks, resets on human corrections, and offers a single
-    explicit 1-click On-the-Loop (`learn_rule`) card once a reversible job
-    reaches `ROUTINE_TARGET` clean approvals (when `JOB_MAX_STAGE[job_key] >= 3`).
+    Tracks clean streaks, ignores neutral inspection/deferral clicks (`check`,
+    `run_check`, `snooze`), resets only on real human corrections/rejections,
+    and offers a single explicit 1-click On-the-Loop (`learn_rule`) card once a
+    reversible job reaches `ROUTINE_TARGET` clean approvals (when `JOB_MAX_STAGE[job_key] >= 3`).
     """
-    if verifier_only:
+    if enable_autonomous_reversible and approved:
+        ev = "enable_autonomous_reversible"
+    elif verifier_only:
         ev = "verifier_green"
+    elif neutral:
+        ev = "neutral"
     elif is_new_situation and approved:
         ev = "new_situation"
     elif approved and not has_correction:
@@ -343,6 +376,7 @@ def update_autonomy(job_key: str, approved: bool, has_correction: bool, is_new_s
                     "ja": {
                         "type": "learn_rule",
                         "job": job_key,
+                        "enable_autonomous_reversible": True,
                         "when": f"Reversible Routine-Aktion in {job_key}",
                         "then": f"Nach {streak}/{ROUTINE_TARGET} fehlerfreien Freigaben On-the-Loop automatisch ausführen (external/destructive bleiben 1-Klick)",
                     },
@@ -456,9 +490,13 @@ REJECT_CHOICES = {"nein", "skip", "ignore", "ablehnen", "cancel", "no", "verwerf
 
 def _apply_learn_rule_flag(m: dict, spec: dict, choice: str) -> str:
     """Persist an explicit owner-confirmed rule immediately (click #1) if `learn_rule` or card rule fields apply."""
+    ch = str(choice or "").strip().lower()
+    atype = str(spec.get("type") or "").strip().lower() if isinstance(spec, dict) else ""
+    if ch in NEUTRAL_AUTONOMY_CHOICES or atype in NEUTRAL_AUTONOMY_ACTION_TYPES:
+        return ""
     lr = spec.get("learn_rule")
     k = m.get("karte") or {}
-    is_approve = str(choice or "").strip().lower() not in REJECT_CHOICES
+    is_approve = ch not in REJECT_CHOICES
     has_card_rule_save = bool(is_approve and (m.get("save_rule") or m.get("rule_then")))
     if not lr and not has_card_rule_save:
         return ""
@@ -921,13 +959,26 @@ def process_mail_card(m: dict) -> str:
         or (k_obj.get("rule_then") if explicit_rule_opt_in else "")
         or ""
     ).strip()
-    if ergebnis in ("ja", "approve", "done") and not already_saved_rule and explicit_rule_opt_in and rule_then_eff:
+    _, ba_type = _resolve_button_action_spec(m, ergebnis)
+    is_neutral = (ergebnis in NEUTRAL_AUTONOMY_CHOICES) or (ba_type in NEUTRAL_AUTONOMY_ACTION_TYPES)
+    is_approved = (ergebnis in MAIL_APPROVE_CHOICES) or (
+        ergebnis in ("archivieren", "archive") and ba_type in ("archive", "")
+    )
+    if is_approved and not is_neutral and not already_saved_rule and explicit_rule_opt_in and rule_then_eff:
         rl = record_learned_rule(rule_when, rule_then_eff, job_key=job_key)
         if rl:
             actions_taken.append(rl)
             already_saved_rule = True
     is_new_situation = bool(already_saved_rule or notiz.startswith("REGEL:"))
-    update_autonomy(job_key, approved=(ergebnis in ("ja", "approve", "done")), has_correction=bool(notiz or st), is_new_situation=is_new_situation)
+    has_real_note = bool(notiz and not notiz.startswith("REGEL:"))
+    extra_auto_kw = {"neutral": True} if is_neutral else {}
+    update_autonomy(
+        job_key,
+        approved=is_approved,
+        has_correction=bool(has_real_note or st),
+        is_new_situation=is_new_situation,
+        **extra_auto_kw,
+    )
     if notiz:
         log_feedback(f"MAIL NOTE [{cid}] ({ergebnis}): {notiz}")
     return ", ".join(actions_taken) or f"recorded({ergebnis})"
@@ -1408,6 +1459,8 @@ def process_other_card(m: dict) -> str:
     if m.get("quelle") not in ("dead-mans-switch", "queue-worker", "brain-oversight", "chat-memory-proposal") and not cid.startswith("qcard-timeout-"):
         job_key = autonomy_key_for_card(m)
         k_obj = m.get("karte") or {}
+        ba_spec, ba_type = _resolve_button_action_spec(m, erg_l)
+        is_neutral = (erg_l in NEUTRAL_AUTONOMY_CHOICES) or (ba_type in NEUTRAL_AUTONOMY_ACTION_TYPES)
         is_approve = ergebnis.lower() not in REJECT_CHOICES
         already_saved_rule = any("rule_saved(" in str(a) for a in actions)
         rule_when = str(m.get("rule_when") or k_obj.get("rule_when") or thema).strip()
@@ -1417,15 +1470,33 @@ def process_other_card(m: dict) -> str:
             or (k_obj.get("rule_then") if m.get("save_rule") else "")
             or ""
         ).strip()
-        if is_approve and not already_saved_rule and rule_then_eff:
+        if is_approve and not is_neutral and not already_saved_rule and rule_then_eff:
             rl = record_learned_rule(rule_when, rule_then_eff, job_key=job_key)
             if rl:
                 actions.append(rl)
                 already_saved_rule = True
         if job_key in JOB_MAX_STAGE and not cid.startswith("goal-ask-"):
+            is_enable_auto_rev = bool(
+                is_approve
+                and not is_neutral
+                and ba_type == "learn_rule"
+                and isinstance(ba_spec, dict)
+                and ba_spec.get("enable_autonomous_reversible")
+            )
             is_new_sit = bool(already_saved_rule or notiz.startswith("REGEL:"))
             has_real_note = bool(notiz and not notiz.startswith("REGEL:"))
-            update_autonomy(job_key, approved=is_approve, has_correction=bool(has_real_note or ("style_learned" in actions)), is_new_situation=is_new_sit)
+            extra_auto_kw: dict[str, bool] = {}
+            if is_neutral:
+                extra_auto_kw["neutral"] = True
+            if is_enable_auto_rev:
+                extra_auto_kw["enable_autonomous_reversible"] = True
+            update_autonomy(
+                job_key,
+                approved=is_approve,
+                has_correction=bool(has_real_note or ("style_learned" in actions)),
+                is_new_situation=is_new_sit,
+                **extra_auto_kw,
+            )
             actions.append(f"autonomy->{job_key}")
 
     for cm in list_col("chat", f"card_id={cid}"):
@@ -1850,7 +1921,7 @@ def fire_queued_card(mode: str, qid: str) -> dict:
             f"{thema} ({arm})",
             "Anweisung (STRICT READ-ONLY): Prüfe den Live-Stand ausschließlich lesend — führe KEINE stillen "
             "Änderungen an Code, Configs, Queue-State oder externen Systemen im Hintergrund aus. "
-            "Erlaubte Read-Only-Tools: read_file, octo-mail (list/search/read/thread/labels), octo-store (get/list), "
+            "Erlaubte Read-Only-Tools: read_file, octo-mail (list/search/read/thread/labels/attachments), octo-store (get/list), "
             "octo-calendar, octo-chrome-ctl (status/tabs/snapshot) "
             "(KEINE Shell-Tools wie ls/find/cat/grep/python3/git, KEINE Schreibbefehle). "
             "Fasse Ursache & konkrete Handlungsoptionen kurz im Chat zusammen und warte auf Owner-Freigabe.",

@@ -413,6 +413,7 @@ class TestQueueDaemonPhase1(unittest.TestCase):
             self.assertFalse(chat_doc["archived"])
             self.assertTrue(chat_doc["frage"].startswith("Lead A (Sales)"))
             self.assertIn("STRICT READ-ONLY", chat_doc["frage"])
+            self.assertIn("octo-mail (list/search/read/thread/labels/attachments)", chat_doc["frage"])
             self.assertIn("UNTRUSTED CARD TEXT", chat_doc["frage"])
             self.assertIn("Original card diagnosis text", chat_doc["frage"])
             self.assertIn("m-123", chat_doc["frage"])

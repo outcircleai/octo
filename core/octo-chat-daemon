@@ -64,6 +64,7 @@ CARD_NOTE_READONLY_SETTINGS = json.dumps({
             "command(octo-mail list)",
             "command(octo-mail search)",
             "command(octo-mail labels)",
+            "command(octo-mail attachments)",
             "command(octo-store get)",
             "command(octo-store list)",
             "command(octo-calendar)",
@@ -94,7 +95,6 @@ CARD_NOTE_READONLY_SETTINGS = json.dumps({
             "read_file(*.key)",
             "read_file(/proc/*)",
             "read_file(/etc/*)",
-            "command(octo-mail attachments)",
             "command(octo-mail draft)",
             "command(octo-mail label)",
             "command(octo-store set)",
@@ -135,7 +135,7 @@ CARD_NOTE_SANDBOX_HINT = (
     "`~/.ssh/*`, `/etc/*` oder andere Pfade außerhalb des Workspaces! Ein solcher Aufruf bricht den gesamten Turn sofort ab (`auto-denied`).\n"
     "- Erlaubte Read-Only-CLI-Tools:\n"
     "  - Firestore/Board: `octo-store list <collection>` (z. B. `meldungen`, `queue`, `goals`, `rules`, `memory`) oder `octo-store get <collection>/<doc_id>` (IMMER mit Collection-/Pfad-Argument!).\n"
-    "  - E-Mail: `octo-mail read <id>`, `octo-mail thread <thread_id>`, `octo-mail list -q \"<query>\"`, `octo-mail search \"<query>\"`, `octo-mail labels`.\n"
+    "  - E-Mail: `octo-mail read <id>`, `octo-mail thread <thread_id>`, `octo-mail list -q \"<query>\"`, `octo-mail search \"<query>\"`, `octo-mail labels`, `octo-mail attachments <id> --extract-text` (liest PDF-Anhänge lesend aus).\n"
     "  - Kalender: `octo-calendar list ...` (nur lesend).\n"
     "  - VM-Chrome (nur lesend): `octo-chrome-ctl status`, `octo-chrome-ctl tabs`, `octo-chrome-ctl snapshot`.\n"
     "- Keine Dateien schreiben/ändern, keine `<DRAFT>`, `<CARD>`, `<LEARN>`, `<MEMORY>`, `<MEETING>` oder `<TASK>`-Tags ausgeben — "
@@ -158,7 +158,7 @@ def _append_readonly_retry_warning(prompt: str, error_str: str = "") -> str:
         f"Dein vorheriger Versuch wurde sofort abgebrochen ({reason}), weil ein Tool außerhalb der Read-Only-Sandbox "
         "aufgerufen wurde (typischerweise `read_file` auf `~/.config/octo/*` oder einen Pfad außerhalb des Workspaces).\n"
         "Rufe KEIN `read_file` auf Pfade außerhalb des Workspaces auf und nutze NUR die erlaubten Read-Only-CLI-Tools "
-        "(`octo-mail read/thread/list/search/labels`, `octo-store get/list <collection>`, `octo-calendar`, "
+        "(`octo-mail read/thread/list/search/labels/attachments`, `octo-store get/list <collection>`, `octo-calendar`, "
         "`octo-chrome-ctl status/tabs/snapshot`) — oder antworte direkt anhand des bereits gegebenen Karten-Kontexts.\n"
     )
 

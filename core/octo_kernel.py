@@ -24,6 +24,7 @@ GLOBAL_STOP_TOKENS = frozenset({"all", "alle", "global", "octo"})
 FLAP_WINDOW_RUNS = 5
 FLAP_MIN_REDS = 3
 VALID_ACTION_CLASSES = ("self_heal", "reversible", "external", "destructive")
+VALID_AUTONOMY_MODES = ("one_click", "autonomous_reversible")
 GOAL_STATES = ("DONE", "RUNNING", "STUCK", "NEEDS_OWNER")
 
 
@@ -126,7 +127,9 @@ def decide(
 
     1. Emergency stop active -> DENY
     2. Hard action class (`external`, `destructive`) OR `no_auto_retry` -> ALWAYS 1-click CARD
+       (invariant even for Stage-3 `autonomous_reversible` goals or explicit rules)
     3. `safe_auto` AND (`self_heal` OR `reversible` with explicit owner-confirmed rule in Firestore `rules/*`) -> AUTO
+       (Stage-3 goals opt into autonomous reversible execution via owner-confirmed rules in `rules/*`)
     4. Everything else -> 1-click CARD
     """
     if is_stopped(stops or set(), scope or job_key) or is_stopped(stops or set(), job_key):
@@ -614,10 +617,16 @@ def update_autonomy_state(
     max_stage: int = 2,
     routine_target: int = 5,
 ) -> tuple[dict[str, Any], bool, bool]:
-    """Pure audit-counter update for rule-based autonomy (no artificial 5/5 stage-promotion theater).
+    """Pure audit-counter update for unified Stage-3 autonomy (`one_click` vs `autonomous_reversible`).
 
-    Separates `verifier_green` (automated health checks) from `human_approved` / `new_situation`
-    (owner decisions & explicit rules). Always returns `(updated_entry, False, False)`.
+    Separates `verifier_green` (automated health checks), `neutral` (inspection/deferral clicks such
+    as `check`, `run_check`, `snooze`), `human_approved`, `new_situation` (explicit rule saved),
+    `human_corrected` (real correction/rejection), and `enable_autonomous_reversible` (owner-confirmed
+    Stage-3 opt-in when `max_stage >= 3`).
+
+    Saving individual learned rules (`learned_rules > 0`) NEVER breaks `eligible_for_autopilot`.
+    Hard boundaries (`external`, `destructive`, `no_auto_retry`) remain invariant in `decide()`.
+    Always returns `(updated_entry, False, False)`.
     """
     entry = dict(state.get(job_key) or {
         "mode": "one_click",
@@ -633,6 +642,9 @@ def update_autonomy_state(
     entry.pop("streak", None)
     entry.pop("max_stage", None)
     entry.pop("golden_tests", None)
+    # Normalize legacy `rule_autopilot` label into unified `one_click` vs `autonomous_reversible`
+    if entry.get("mode") != "autonomous_reversible":
+        entry["mode"] = "one_click"
 
     if event_type == "verifier_green":
         entry["verifier_green"] = int(entry.get("verifier_green") or 0) + 1
@@ -645,12 +657,21 @@ def update_autonomy_state(
         entry["human_corrected"] = int(entry.get("human_corrected") or 0) + 1
         entry["clean_streak"] = 0
         entry["last_correction_at"] = now_iso()
+    elif event_type == "neutral":
+        pass  # inspection / deferral clicks never penalize clean_streak or increment human_corrected
+    elif event_type == "enable_autonomous_reversible":
+        if int(max_stage) >= 3:
+            entry["mode"] = "autonomous_reversible"
+            entry["learned_rules"] = max(1, int(entry.get("learned_rules") or 0))
+            entry["autonomous_reversible_at"] = now_iso()
+
+    if int(max_stage) < 3 and entry.get("mode") == "autonomous_reversible":
+        entry["mode"] = "one_click"
 
     entry.setdefault("human_corrected", 0)
     entry.setdefault("clean_streak", 0)
-    entry["mode"] = "rule_autopilot" if int(entry.get("learned_rules") or 0) > 0 else "one_click"
     entry["eligible_for_autopilot"] = (
-        entry["mode"] == "one_click"
+        entry["mode"] != "autonomous_reversible"
         and int(max_stage) >= 3
         and int(entry.get("clean_streak") or 0) >= max(1, int(routine_target))
     )
