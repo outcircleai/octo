@@ -92,14 +92,10 @@ def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[d
             return None, "interval_s_min_60"
     heal_enabled = raw.get("heal_enabled") is True and retry_mode == "safe_auto" and bool(cmd)
     doc: dict[str, Any] = {
-        "name": name,
-        "scope": scope,
+        "name": name, "scope": scope, "lane": lane, "retry_mode": retry_mode, "heal_enabled": heal_enabled,
+        "paused": raw.get("paused") is True, "updated_at": now_iso,
         "green_criterion": str(raw.get("green_criterion") or "").strip()[:240],
         "proof": str(raw.get("proof") or "").strip()[:240],
-        "lane": lane,
-        "retry_mode": retry_mode,
-        "heal_enabled": heal_enabled,
-        "paused": raw.get("paused") is True,
         "tz": str(raw.get("tz") or "Europe/Berlin").strip()[:64] or "Europe/Berlin",
         "repo_dir": str(raw.get("repo_dir") or "").strip()[:240],
         "last_status": str(raw.get("last_status") or "NEW").upper(),
@@ -107,16 +103,10 @@ def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[d
         "heal_attempts": max(0, int(raw.get("heal_attempts") or 0)),
         "heal_status": str(raw.get("heal_status") or "")[:32],
         "heal_summary": str(raw.get("heal_summary") or "")[:240],
-        "updated_at": now_iso,
     }
-    if cmd:
-        doc["cmd"] = cmd
-    if prompt:
-        doc["prompt"] = prompt
-    if mcps:
-        doc["mcps"] = mcps
-    if daily_at:
-        doc["daily_at"] = daily_at
+    for k, v in (("cmd", cmd), ("prompt", prompt), ("mcps", mcps), ("daily_at", daily_at)):
+        if v:
+            doc[k] = v
     if clean_interval is not None:
         doc["interval_s"] = clean_interval
     if raw.get("timeout_s"):
@@ -176,14 +166,7 @@ def iter_goal_schedules(store: Any, existing_names: set[str]) -> list[dict[str, 
 
 
 def sync_goal_outcome(
-    store: Any,
-    goal_id: str,
-    *,
-    outcome: str,
-    summary: str,
-    job_id: str,
-    now_iso: str,
-    extra: dict[str, Any] | None = None,
+    store: Any, goal_id: str, *, outcome: str, summary: str, job_id: str, now_iso: str, extra: dict[str, Any] | None = None,
 ) -> None:
     """Persist honest goal outcome (`GREEN` / `NEEDS_OWNER` / `RED`) onto `goals/<goal_id>`."""
     gid = str(goal_id or "").strip()
@@ -191,15 +174,11 @@ def sync_goal_outcome(
         return
     patch: dict[str, Any] = {
         "last_status": outcome if outcome in VALID_OUTCOMES else "RED",
-        "last_summary": str(summary or "")[:240],
-        "last_run_at": now_iso,
-        "last_job_id": str(job_id or "")[:128],
-        "updated_at": now_iso,
+        "last_summary": str(summary or "")[:240], "last_run_at": now_iso,
+        "last_job_id": str(job_id or "")[:128], "updated_at": now_iso,
     }
     if patch["last_status"] == "GREEN":
-        patch["heal_attempts"] = 0
-        patch["heal_status"] = ""
-        patch["active_heal_job_id"] = ""
+        patch.update({"heal_attempts": 0, "heal_status": "", "active_heal_job_id": ""})
         resolve_goal_red_jobs(store, gid, resolved_by=job_id, now_iso=now_iso)
     if extra:
         patch.update(extra)
@@ -212,19 +191,16 @@ def sync_goal_outcome(
 
 def resolve_goal_red_jobs(store: Any, goal_id: str, *, resolved_by: str, now_iso: str) -> int:
     """Resolve prior RED queue jobs for a goal once the goal is honestly verified GREEN."""
-    gid = str(goal_id or "").strip()
+    gid, resolved = str(goal_id or "").strip(), 0
     if not is_safe_doc_id(gid):
         return 0
-    resolved = 0
     try:
         red_jobs = store.list_col("queue", "status=RED")
     except StoreError:
         return 0
     for d in red_jobs:
-        if str(d.get("goal_id") or "").strip() != gid:
-            continue
         qid = str(d.get("id") or "").strip()
-        if not is_safe_doc_id(qid):
+        if str(d.get("goal_id") or "").strip() != gid or not is_safe_doc_id(qid):
             continue
         try:
             store.update_doc(f"queue/{qid}", {"status": "GREEN", "resolved_by": str(resolved_by or "")[:128], "updated_at": now_iso})
@@ -234,26 +210,61 @@ def resolve_goal_red_jobs(store: Any, goal_id: str, *, resolved_by: str, now_iso
     return resolved
 
 
-def collect_red_goals(store: Any, existing_ids: set[str]) -> list[dict[str, str]]:
-    """Surface unpaused RED goals in `system/health` so broken goals are never silent."""
+def collect_red_health(store: Any) -> tuple[int, list[dict[str, str]]]:
+    """Compute honest (red_count, red_items) across active RED queue jobs and unpaused RED goals."""
+    goals = {str(g.get("id") or "").strip(): g for g in store.list_col("goals", limit=50) if isinstance(g, dict)}
+    active_red: list[dict[str, Any]] = []
+    for d in store.list_col("queue", "status=RED"):
+        qid = str(d.get("id") or "").strip()
+        gid = str(d.get("goal_id") or (qid[9:] if qid.startswith("per-goal-") else "")).strip()
+        if gid and (gid not in goals or goals[gid].get("paused") is True):
+            continue
+        active_red.append(d)
+    red_items = [{"id": str(d.get("id") or ""), "scope": str(d.get("scope") or ""), "reason": str(d.get("reason") or d.get("summary") or "")[:160]} for d in active_red[:10]]
+    seen = {f"goal:{d['goal_id']}" for d in active_red if d.get("goal_id")} | {f"goal:{str(d.get('id') or '')[9:]}" for d in active_red if str(d.get("id") or "").startswith("per-goal-")}
+    extra: list[dict[str, str]] = []
+    for gid, g in goals.items():
+        if not gid or g.get("paused") is True or str(g.get("last_status") or "").upper() != "RED" or f"goal:{gid}" in seen:
+            continue
+        seen.add(f"goal:{gid}")
+        extra.append({"id": f"goal:{gid}", "scope": str(g.get("scope") or "all"), "reason": str(g.get("heal_summary") or g.get("last_summary") or "Goal RED")[:160]})
+    return len(active_red) + len(extra), (red_items + extra)[:10]
+
+
+def sync_red_health(store: Any) -> None:
+    """Refresh only red_count/red_items in `system/health` without touching worker heartbeat `updated_at`."""
+    core = getattr(store, "core", store)
+    if not hasattr(core, "list_col"):
+        return
     try:
-        goals = store.list_col("goals", limit=50)
+        if core.get_doc("system/health") is None:
+            return
+        red_count, red_items = collect_red_health(core)
+        core.update_doc("system/health", {"red_count": red_count, "red_items": red_items})
     except StoreError:
-        return []
-    out: list[dict[str, str]] = []
-    for g in goals:
-        if not isinstance(g, dict) or g.get("paused") is True:
-            continue
-        if str(g.get("last_status") or "").upper() != "RED":
-            continue
-        gid = str(g.get("id") or "").strip()
-        item_id = f"goal:{gid}"
-        if not gid or item_id in existing_ids:
-            continue
-        existing_ids.add(item_id)
-        reason = str(g.get("heal_summary") or g.get("last_summary") or "Goal RED")[:160]
-        out.append({"id": item_id, "scope": str(g.get("scope") or "all"), "reason": reason})
-    return out
+        pass
+
+
+def clear_goal_queue_state(store: Any, goal_id: str, *, now_iso: str, reason: str = "goal_reset") -> int:
+    """Clear stale per-goal schedule doc and prior RED queue jobs on goal delete/recreate."""
+    gid, core = str(goal_id or "").strip(), getattr(store, "core", store)
+    if not is_safe_doc_id(gid) or not hasattr(core, "list_col"):
+        return 0
+    cleared, per_id = 0, f"per-goal-{gid}"
+    try:
+        per_doc = core.get_doc(f"queue/{per_id}")
+        if isinstance(per_doc, dict) and str(per_doc.get("status") or "") != "running":
+            core.delete_doc(f"queue/{per_id}")
+            cleared += 1
+        for d in core.list_col("queue", "status=RED"):
+            qid = str(d.get("id") or "").strip()
+            if (str(d.get("goal_id") or "").strip() == gid or qid == per_id) and is_safe_doc_id(qid):
+                core.update_doc(f"queue/{qid}", {"status": "denied", "reason": reason[:120], "updated_at": now_iso})
+                cleared += 1
+    except StoreError:
+        pass
+    sync_red_health(core)
+    return cleared
 
 
 def _heal_key(gid: str, attempt: int, run_ts: str) -> str:

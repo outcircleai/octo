@@ -29,7 +29,7 @@ if str(CORE_DIR) not in sys.path:
 
 from octo_actions import execute_action
 from octo_goals import (
-    collect_red_goals, execute_heal_job, execute_prompt_goal_job,
+    collect_red_health, execute_heal_job, execute_prompt_goal_job,
     iter_goal_schedules, maybe_enqueue_heal, sync_goal_outcome,
 )
 from octo_policy import action_version, active_stopps, evaluate_policy, is_stopped, validate_action
@@ -463,14 +463,10 @@ class SlimWorker:
         try:
             running = self.store.list_col("queue", "status=running")
             queued = self.store.list_col("queue", "status=queued")
-            red = self.store.list_col("queue", "status=RED")
-            red_items = [{"id": str(d.get("id") or ""), "scope": str(d.get("scope") or ""), "reason": str(d.get("reason") or d.get("summary") or "")[:160]} for d in red[:10]]
-            seen_red = {f"goal:{d['goal_id']}" for d in red if d.get("goal_id")} | {i["id"] for i in red_items}
-            extra_goals = collect_red_goals(self.store, seen_red)
-            all_red = (red_items + extra_goals)[:10]
+            red_count, all_red = collect_red_health(self.store)
             self.store.update_doc("system/health", {
                 "updated_at": self._now_iso(), "running_count": len(running), "queued_count": len(queued),
-                "red_count": len(red) + len(extra_goals), "red_items": all_red,
+                "red_count": red_count, "red_items": all_red,
             })
             return True
         except StoreError:

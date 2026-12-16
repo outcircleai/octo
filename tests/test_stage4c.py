@@ -238,6 +238,51 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
         })
         self.assertEqual(worker.step_lane("slow"), "DENY")
 
+    def test_goal_recreate_delete_and_pause_clear_stale_red_banner(self) -> None:
+        octo_setup.cmd_add_goal(self.store, "uptime-web", {
+            "name": "Web Uptime", "scope": "web", "prompt": "Check", "interval_s": 3600,
+        })
+        worker = octo_worker.SlimWorker(
+            self.store, {}, prompt_runner=lambda prompt, **kw: (False, "curl blocked"), clock=lambda: self.now,
+        )
+        worker.ensure_scheduled_jobs()
+        self.assertEqual(worker.step_lane("slow"), "RED")
+        worker.publish_health()
+        h0 = self.store.get_doc("system/health")
+        self.assertEqual(h0["red_count"], 1)
+        orig_hb = h0["updated_at"]
+
+        # Overwriting/re-creating the goal via CLI clears per-goal-* & RED banner immediately without touching worker heartbeat
+        octo_setup.cmd_add_goal(self.store, "uptime-web", {
+            "name": "Web Uptime", "scope": "web", "cmd": ["/usr/bin/python3", "/tmp/check.py"], "interval_s": 3600,
+        })
+        self.assertIsNone(self.store.get_doc("queue/per-goal-uptime-web"))
+        h1 = self.store.get_doc("system/health")
+        self.assertEqual(h1["red_count"], 0)
+        self.assertEqual(h1["red_items"], [])
+        self.assertEqual(h1["updated_at"], orig_hb)
+
+        # Deleting a RED goal removes stale per-goal-* and resolves RED goalrun-* without leaving an eternal banner
+        octo_setup.cmd_add_goal(self.store, "tmp-goal", {"name": "Tmp", "scope": "web", "prompt": "Check", "interval_s": 3600})
+        worker.ensure_scheduled_jobs()
+        self.assertEqual(worker.step_lane("slow"), "RED")
+        worker.publish_health()
+        self.assertEqual(self.store.get_doc("system/health")["red_count"], 1)
+        # Pause hides RED immediately; unpause restores it honestly (via real SQLiteBoardStore adapter)
+        from store import SQLiteBoardStore, delete_goal_entry, toggle_goal_paused
+        bstore = SQLiteBoardStore(self.store)
+        toggle_goal_paused(bstore, "tmp-goal", True, now_s="2026-12-16T14:05:00Z")
+        self.assertEqual(self.store.get_doc("system/health")["red_count"], 0)
+        toggle_goal_paused(bstore, "tmp-goal", False, now_s="2026-12-16T14:06:00Z")
+        self.assertEqual(self.store.get_doc("system/health")["red_count"], 1)
+        # Delete clears per-goal-* & RED health permanently (and publish_health stays 0)
+        code, _ = delete_goal_entry(bstore, "tmp-goal", now_s="2026-12-16T14:07:00Z")
+        self.assertEqual(code, 200)
+        self.assertIsNone(self.store.get_doc("queue/per-goal-tmp-goal"))
+        self.assertEqual(self.store.get_doc("system/health")["red_count"], 0)
+        worker.publish_health()
+        self.assertEqual(self.store.get_doc("system/health")["red_count"], 0)
+
 
 class TestStage4CBoardInventoryAndPromptGoalsAPI(unittest.TestCase):
     def setUp(self) -> None:

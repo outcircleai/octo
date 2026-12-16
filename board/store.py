@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-from octo_goals import sanitize_goal_doc
+from octo_goals import clear_goal_queue_state, sanitize_goal_doc, sync_red_health
 from octo_policy import (
     action_version,
     is_stopped,
@@ -241,10 +241,11 @@ def upsert_goal_entry(store: Any, body: dict[str, Any], *, now_s: str) -> tuple[
     if err or doc is None:
         return 400, {"error": err or "invalid_goal"}
     store.set_doc("goals", gid, doc)
+    clear_goal_queue_state(store, gid, now_iso=now_s, reason="goal_reset")
     return 200, {"ok": True, "id": gid, **doc}
 
 
-def delete_goal_entry(store: Any, gid: str) -> tuple[int, dict[str, Any]]:
+def delete_goal_entry(store: Any, gid: str, *, now_s: str = "") -> tuple[int, dict[str, Any]]:
     if not is_safe_doc_id(gid):
         return 400, {"error": "invalid_goal_id"}
     existing = store.get_doc("goals", gid)
@@ -253,6 +254,7 @@ def delete_goal_entry(store: Any, gid: str) -> tuple[int, dict[str, Any]]:
     if isinstance(existing, dict) and existing.get("cmd"):
         return 409, {"error": "cannot_delete_script_goal"}
     store.delete_doc("goals", gid)
+    clear_goal_queue_state(store, gid, now_iso=now_s, reason="goal_deleted")
     return 200, {"ok": True, "deleted": gid}
 
 
@@ -262,6 +264,7 @@ def toggle_goal_paused(store: Any, gid: str, paused: Any, *, now_s: str) -> tupl
     if store.get_doc("goals", gid) is None:
         return 404, {"error": "goal_not_found"}
     store.update_doc("goals", gid, {"paused": paused, "updated_at": now_s})
+    sync_red_health(store)
     return 200, {"ok": True, "goal_id": gid, "paused": paused}
 
 

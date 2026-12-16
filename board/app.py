@@ -287,7 +287,7 @@ class BoardApp:
             body = self._json_body(req)
             return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*upsert_goal_entry(self.store, body, now_s=self.clock()))
         if m := re.fullmatch(r"/api/goals/([^/]+)", req.path):
-            return self._json(*delete_goal_entry(self.store, m.group(1))) if req.method == "DELETE" else self._json(405, {"error": "method_not_allowed"})
+            return self._json(*delete_goal_entry(self.store, m.group(1), now_s=self.clock())) if req.method == "DELETE" else self._json(405, {"error": "method_not_allowed"})
         if m := re.fullmatch(r"/api/goals/([^/]+)/(run|toggle)", req.path):
             return self._handle_goal(req, m.group(1), m.group(2), user) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
         if req.path == "/api/systems" and req.method == "POST":

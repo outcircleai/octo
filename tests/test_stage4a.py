@@ -351,6 +351,8 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         self.assertEqual(daemon.poll_once(), ["DONE"])
         doc = self.store.get_doc("chat", "m-steps")
         self.assertEqual(doc["stream_steps"], ["⚙️ Check"])
+        for internal_step in ("user_input", "system_message", "ephemeral_message", "checkpoint"):
+            self.assertEqual(octo_chat._format_step_label({"step_type": internal_step}), "")
 
 
 if __name__ == "__main__":

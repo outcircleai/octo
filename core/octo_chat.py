@@ -145,7 +145,7 @@ def default_cli_runner(cmd: list[str], timeout_s: int = RUNNER_TIMEOUT_S) -> Cal
 
 def _format_step_label(src: dict[str, Any]) -> str:
     stype = str(src.get("step_type") or "").strip().lower()
-    if stype == "user_input":
+    if stype in ("user_input", "system_message", "ephemeral_message", "checkpoint"):
         return ""
     tname = str(src.get("tool_name") or src.get("tool") or "").strip()
     if stype == "tool" or tname:

@@ -31,7 +31,7 @@ REPO_ROOT = CORE_DIR.parent
 if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
-from octo_goals import sanitize_goal_doc
+from octo_goals import clear_goal_queue_state, sanitize_goal_doc
 from octo_google import OAuthTokenSource, default_http
 from octo_guard import check_working_tree
 from octo_policy import active_stopps
@@ -429,13 +429,15 @@ def cmd_stop_toggle(store: Any, scope: str, active: bool) -> tuple[int, dict[str
 
 
 def cmd_add_goal(store: Any, gid: str, raw: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    doc, err = sanitize_goal_doc(gid, raw, now_iso=_now_iso())
+    now_s = _now_iso()
+    doc, err = sanitize_goal_doc(gid, raw, now_iso=now_s)
     if err or doc is None:
         return 1, {"ok": False, "error": err}
     try:
         store.set_doc(f"goals/{gid}", doc)
     except StoreError as exc:
         return 1, {"ok": False, "error": str(exc)}
+    clear_goal_queue_state(store, gid, now_iso=now_s, reason="goal_reset")
     return 0, {"ok": True, "goal_id": gid, **doc}
 
 
