@@ -361,6 +361,118 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
             st_bad, _, body_bad = bapp._handle_rule(board_app.Req("POST", "/api/rules/r-mcp-wild/toggle", {}, {}, {}, json.dumps({"auto": True}).encode(), "http", "127.0.0.1:8787"), "r-mcp-wild")
             self.assertEqual(st_bad, 400, body_bad)
 
+    def test_board_one_click_mcp_oauth_connect_and_security(self) -> None:
+        import mcp_connect
+
+        # 1) Redirect URI validation: loopback & https allowed; plain LAN IP & injection rejected
+        uri_ok1, err1 = mcp_connect.build_oauth_redirect_uri("http", "127.0.0.1:8787")
+        self.assertEqual((uri_ok1, err1), ("http://127.0.0.1:8787/api/mcp/oauth/callback", ""))
+        uri_ok2, err2 = mcp_connect.build_oauth_redirect_uri("https", "octo.example.com")
+        self.assertEqual((uri_ok2, err2), ("https://octo.example.com/api/mcp/oauth/callback", ""))
+        _, err_lan = mcp_connect.build_oauth_redirect_uri("http", "plain.example.com:8787")
+        self.assertEqual(err_lan, "oauth_requires_localhost_or_https")
+        _, err_inj = mcp_connect.build_oauth_redirect_uri("http", "evil@localhost:8787")
+        self.assertEqual(err_inj, "invalid_board_host")
+
+        # 2) cmd_mcp_client_save writes 0600 without echoing secret & rejects malformed JSON
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = pathlib.Path(td) / "config.json"
+            cfg_path.write_text(json.dumps({"mcp": {"servers": {}}}), encoding="utf-8")
+            bad_rc, _ = octo_setup.cmd_mcp_client_save(cfg_path, json.dumps({"installed": {"client_id": "only_id"}}))
+            self.assertEqual(bad_rc, 1)
+            raw_c = json.dumps({"installed": {"client_id": "1234567890-abc.apps.googleusercontent.com", "client_secret": "top_secret_val"}})
+            ok_rc, ok_out = octo_setup.cmd_mcp_client_save(cfg_path, raw_c, slot="google")
+            self.assertEqual(ok_rc, 0, ok_out)
+            self.assertNotIn("top_secret_val", json.dumps(ok_out))
+            saved_f = pathlib.Path(td) / "secrets" / "google_client_secret.json"
+            self.assertEqual(stat.S_IMODE(saved_f.stat().st_mode), 0o600)
+
+            # 3) Expired or missing OAuth pending state fails closed
+            octo_setup.cmd_mcp_add(cfg_path, name="gmail", url="https://gmailmcp.googleapis.com/mcp/v1", auth_type="oauth", client_secret=str(saved_f))
+            rc_miss, out_miss = octo_setup.cmd_mcp_login(cfg_path, "gmail", code="c1", state="gmail.12345678")
+            self.assertEqual(rc_miss, 1)
+            self.assertEqual(out_miss["error"], "oauth_pending_state_missing")
+            rc_s, out_s = octo_setup.cmd_mcp_login(cfg_path, "gmail", redirect_uri="http://127.0.0.1:8787/api/mcp/oauth/callback")
+            self.assertEqual(rc_s, 0)
+            st_val = urllib.parse.parse_qs(urllib.parse.urlsplit(out_s["auth_url"]).query)["state"][0]
+            self.assertEqual(mcp_connect.extract_slug_from_state(st_val), "gmail")
+            pend_f = pathlib.Path(td) / "secrets" / ".mcp_oauth_pending_gmail.json"
+            pdoc = json.loads(pend_f.read_text(encoding="utf-8"))
+            pdoc["created_at"] = int(time.time()) - 1200
+            pend_f.write_text(json.dumps(pdoc), encoding="utf-8")
+            rc_exp, out_exp = octo_setup.cmd_mcp_login(cfg_path, "gmail", code="c1", state=st_val)
+            self.assertEqual(rc_exp, 1)
+            self.assertEqual(out_exp["error"], "oauth_state_expired")
+            self.assertFalse(pend_f.exists())
+
+            # 4) BoardApp end-to-end 1-click flow (CSRF, Auth, Stdin secrets, Callback redirect)
+            calls: list[tuple[list[str], str]] = []
+            test_mode = {"fail_401": False}
+
+            def stub_runner(args: list[str], stdin_text: str = "") -> tuple[int, dict[str, Any]]:
+                calls.append((list(args), stdin_text))
+                cmd = args[0]
+                if cmd == "mcp-list":
+                    return 0, {"ok": True, "servers": [{"name": "gmail", "auth_type": "oauth", "ready": False}], "google_client_ready": True}
+                if cmd == "mcp-client-save":
+                    return 0, {"ok": True, "slot": "google", "client_id_hint": "1234567890…"}
+                if cmd == "mcp-add":
+                    return 0, {"ok": True, "server": "gmail"}
+                if cmd == "mcp-login" and "--redirect-uri" in args:
+                    return 0, {"ok": True, "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?state=gmail.abcdef123456"}
+                if cmd == "mcp-login" and "--code-stdin" in args:
+                    return 0, {"ok": True, "server": "gmail", "saved": "mcp_gmail.json"}
+                if cmd == "mcp-login" and "--token-stdin" in args:
+                    return 0, {"ok": True, "server": "acme", "saved": "mcp_acme.json"}
+                if cmd == "mcp-test":
+                    if test_mode["fail_401"]:
+                        return 1, {"ok": False, "server": "gmail", "error": "mcp_http_401:gmail"}
+                    return 0, {"ok": True, "server": "gmail", "tool_count": 30, "tools": ["list_labels"]}
+                return 0, {"ok": True}
+
+            bstore = SQLiteBoardStore(db_path=str(pathlib.Path(td) / "board2.db"))
+            bridge = mcp_connect.McpConnectBridge(config_path=str(cfg_path), runner=stub_runner)
+            bapp = board_app.BoardApp(bstore, secret=b"9" * 32, owner="owner", mcp_bridge=bridge)
+            sess = bapp.sign_session("owner")
+            ok_hdrs = {"origin": "http://127.0.0.1:8787"}
+
+            # Unauthenticated OAuth callback MUST redirect to login (never call runner!)
+            st_u, hdr_u, _ = bapp._handle(board_app.Req("GET", "/api/mcp/oauth/callback", {"code": ["c1"], "state": ["gmail.abcdef123456"]}, {}, {}, b"", "http", "127.0.0.1:8787"))
+            self.assertEqual(st_u, 302)
+            self.assertEqual(hdr_u["Location"], "/")
+            self.assertEqual(calls, [])
+
+            # Wrong CSRF origin on POST /api/mcp/oauth-client MUST be 403
+            st_csrf, _, _ = bapp._handle(board_app.Req("POST", "/api/mcp/oauth-client", {}, {"origin": "https://evil.example"}, {"octo_sess": sess}, json.dumps({"json": raw_c}).encode(), "http", "127.0.0.1:8787"))
+            self.assertEqual(st_csrf, 403)
+
+            # Start OAuth returns auth_url and uses board's own callback URI
+            st_st, _, body_st = bapp._handle(board_app.Req("POST", "/api/mcp/gmail/oauth/start", {}, ok_hdrs, {"octo_sess": sess}, b"{}", "http", "127.0.0.1:8787"))
+            self.assertEqual(st_st, 200, body_st)
+            self.assertEqual(json.loads(body_st)["redirect_uri"], "http://127.0.0.1:8787/api/mcp/oauth/callback")
+
+            # Authenticated OAuth callback exchanges via stdin (never argv) & redirects to /#mcp=ok:gmail:30
+            st_cb, hdr_cb, _ = bapp._handle(board_app.Req("GET", "/api/mcp/oauth/callback", {"code": ["secret_code_99"], "state": ["gmail.abcdef123456"]}, {}, {"octo_sess": sess}, b"", "http", "127.0.0.1:8787"))
+            self.assertEqual(st_cb, 302)
+            self.assertEqual(hdr_cb["Location"], "/#mcp=ok:gmail:30")
+            code_call = [c for c in calls if "--code-stdin" in c[0]][0]
+            self.assertNotIn("secret_code_99", " ".join(code_call[0]))
+            self.assertIn("secret_code_99", code_call[1])
+
+            # Callback when mcp-test fails 401 -> redirects to /#mcp=warn:gmail:mcp_http_401:gmail
+            test_mode["fail_401"] = True
+            st_cb2, hdr_cb2, _ = bapp._handle(board_app.Req("GET", "/api/mcp/oauth/callback", {"code": ["c2"], "state": ["gmail.abcdef123456"]}, {}, {"octo_sess": sess}, b"", "http", "127.0.0.1:8787"))
+            self.assertEqual(st_cb2, 302)
+            self.assertEqual(hdr_cb2["Location"], "/#mcp=warn:gmail:mcp_http_401:gmail")
+
+            # Bearer token passed strictly via stdin (never argv)
+            st_bt, _, body_bt = bapp._handle(board_app.Req("POST", "/api/mcp/acme/token", {}, ok_hdrs, {"octo_sess": sess}, json.dumps({"token": "tok_secret_xyz"}).encode(), "http", "127.0.0.1:8787"))
+            self.assertEqual(st_bt, 200, body_bt)
+            self.assertNotIn("tok_secret_xyz", body_bt.decode())
+            tok_call = [c for c in calls if "--token-stdin" in c[0]][0]
+            self.assertNotIn("tok_secret_xyz", " ".join(tok_call[0]))
+            self.assertEqual(tok_call[1], "tok_secret_xyz")
+
 
 if __name__ == "__main__":
     unittest.main()

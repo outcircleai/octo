@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import sys
+import time
 import urllib.parse
 from datetime import datetime, timezone
 from typing import Any
@@ -289,12 +290,36 @@ def cmd_mcp_list(cfg_path: pathlib.Path) -> tuple[int, dict[str, Any]]:
     out = []
     for slug, spec in sorted(parse_mcp_servers(cfg).items()):
         st = McpAuthSource(spec).status_meta()
+        csec_ok = bool(spec.client_secret_path and pathlib.Path(spec.client_secret_path).expanduser().is_file())
         out.append({
             "name": slug, "url": safe_target_url(spec.url), "auth_type": spec.auth_type,
-            "ready": st["ready"], "detail": st["detail"],
-            "safe_auto_tools": list(spec.safe_auto_tools), "disabled": spec.disabled,
+            "ready": st["ready"], "detail": st["detail"], "oauth_client_ready": csec_ok,
+            "scopes": list(spec.scopes), "safe_auto_tools": list(spec.safe_auto_tools), "disabled": spec.disabled,
         })
-    return 0, {"ok": True, "servers": out}
+    g_ok = (cfg_path.parent / "secrets" / "google_client_secret.json").is_file()
+    return 0, {"ok": True, "servers": out, "google_client_ready": g_ok}
+
+
+def cmd_mcp_client_save(cfg_path: pathlib.Path, raw_json: str, *, slot: str = "google") -> tuple[int, dict[str, Any]]:
+    clean_slot = str(slot or "google").strip().lower()
+    if not SAFE_SERVER_RE.fullmatch(clean_slot):
+        return 1, {"ok": False, "error": "invalid_client_slot"}
+    if not raw_json or len(raw_json.encode("utf-8")) > 32768:
+        return 1, {"ok": False, "error": "invalid_client_json_size"}
+    try:
+        parsed = json.loads(raw_json)
+    except Exception:
+        return 1, {"ok": False, "error": "invalid_client_json"}
+    if not isinstance(parsed, dict):
+        return 1, {"ok": False, "error": "invalid_client_json_root"}
+    ctype = "installed" if isinstance(parsed.get("installed"), dict) else ("web" if isinstance(parsed.get("web"), dict) else "raw")
+    node = parsed[ctype] if ctype in ("installed", "web") else parsed
+    cid, csec = str(node.get("client_id") or "").strip(), str(node.get("client_secret") or "").strip()
+    if not cid or not csec:
+        return 1, {"ok": False, "error": "client_id_or_secret_missing"}
+    dest = cfg_path.parent / "secrets" / f"{clean_slot}_client_secret.json"
+    write_secret_json(dest, parsed)
+    return 0, {"ok": True, "slot": clean_slot, "client_type": ctype, "client_id_hint": f"{cid[:12]}…", "saved": dest.name}
 
 
 def cmd_mcp_remove(cfg_path: pathlib.Path, name: str) -> tuple[int, dict[str, Any]]:
@@ -358,25 +383,39 @@ def cmd_mcp_login(
     pending_path = tp.parent / f".mcp_oauth_pending_{slug}.json"
     if not code.strip():
         try:
-            pkce = build_pkce_auth_url(spec, redirect_uri=redirect_uri)
+            pkce = build_pkce_auth_url(spec, redirect_uri=redirect_uri, state=f"{slug}.{secrets.token_urlsafe(18)}")
         except McpError as exc:
             return 1, {"ok": False, "error": str(exc)}
-        write_secret_json(pending_path, {"code_verifier": pkce["code_verifier"], "redirect_uri": pkce["redirect_uri"], "state": pkce["state"]})
+        write_secret_json(pending_path, {
+            "code_verifier": pkce["code_verifier"], "redirect_uri": pkce["redirect_uri"],
+            "state": pkce["state"], "created_at": int(time.time()),
+        })
         return 0, {
             "ok": True, "server": slug, "step": "open_browser_and_finish", "auth_url": pkce["auth_url"],
+            "redirect_uri": pkce["redirect_uri"],
             "next_cmd": f"octo_setup.py mcp-login --name {slug} --code '<redirect-url-oder-code>'",
         }
-    verifier, eff_redirect, expected_state = "", redirect_uri, ""
-    if pending_path.is_file():
-        try:
-            pend = json.loads(pending_path.read_text(encoding="utf-8"))
-            verifier = str(pend.get("code_verifier") or "")
-            eff_redirect = str(pend.get("redirect_uri") or redirect_uri)
-            expected_state = str(pend.get("state") or "")
-        except Exception:
-            return 1, {"ok": False, "error": "oauth_pending_state_unreadable"}
+    return _finish_mcp_oauth(spec, pending_path, code=code, state=state, redirect_uri=redirect_uri, http_fn=http_fn)
+
+
+def _finish_mcp_oauth(
+    spec: Any, pending_path: pathlib.Path, *, code: str, state: str, redirect_uri: str, http_fn: Any,
+) -> tuple[int, dict[str, Any]]:
+    if not pending_path.is_file():
+        return 1, {"ok": False, "error": "oauth_pending_state_missing"}
+    try:
+        pend = json.loads(pending_path.read_text(encoding="utf-8"))
+        verifier = str(pend.get("code_verifier") or "")
+        eff_redirect = str(pend.get("redirect_uri") or redirect_uri)
+        expected_state = str(pend.get("state") or "")
+        created_at = int(pend.get("created_at") or 0)
+    except Exception:
+        return 1, {"ok": False, "error": "oauth_pending_state_unreadable"}
+    if created_at and (time.time() - created_at) > 900:
+        pending_path.unlink(missing_ok=True)
+        return 1, {"ok": False, "error": "oauth_state_expired"}
     eff_code, got_state = _extract_oauth_callback(code, state)
-    if expected_state and (not got_state or not hmac.compare_digest(got_state, expected_state)):
+    if not expected_state or not got_state or not hmac.compare_digest(got_state, expected_state):
         return 1, {"ok": False, "error": "oauth_state_mismatch"}
     try:
         saved = exchange_oauth_code(
@@ -386,7 +425,7 @@ def cmd_mcp_login(
     except McpError as exc:
         return 1, {"ok": False, "error": str(exc)}
     pending_path.unlink(missing_ok=True)
-    return 0, {"ok": True, "server": slug, "saved": saved.name, "scopes": list(spec.scopes)}
+    return 0, {"ok": True, "server": spec.name, "saved": saved.name, "scopes": list(spec.scopes)}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -440,9 +479,12 @@ def _build_parser() -> argparse.ArgumentParser:
     for fl, kw in (
         ("--name", {"required": True}), ("--token", {"default": ""}), ("--token-stdin", {"action": "store_true"}),
         ("--redirect-uri", {"default": "http://127.0.0.1:8765/callback"}), ("--code", {"default": ""}),
-        ("--state", {"default": ""}),
+        ("--code-stdin", {"action": "store_true"}), ("--state", {"default": ""}),
     ):
         p_ml.add_argument(fl, **kw)
+    p_mc = sub.add_parser("mcp-client-save")
+    p_mc.add_argument("--slot", default="google")
+    p_mc.add_argument("--stdin", action="store_true")
     return ap
 
 
@@ -523,7 +565,21 @@ def _dispatch_mcp_cli(args: argparse.Namespace, cfg_path: pathlib.Path) -> tuple
         return cmd_mcp_test(cfg_path, args.name)
     if args.cmd == "mcp-login":
         tok = sys.stdin.read().strip() if args.token_stdin else args.token
-        return cmd_mcp_login(cfg_path, args.name, token=tok, redirect_uri=args.redirect_uri, code=args.code, state=args.state)
+        code, state = args.code, args.state
+        if args.code_stdin:
+            raw_in = sys.stdin.read().strip()
+            try:
+                obj = json.loads(raw_in) if raw_in.startswith("{") else None
+            except Exception:
+                obj = None
+            if isinstance(obj, dict):
+                code, state = str(obj.get("code") or ""), str(obj.get("state") or state)
+            else:
+                code = raw_in
+        return cmd_mcp_login(cfg_path, args.name, token=tok, redirect_uri=args.redirect_uri, code=code, state=state)
+    if args.cmd == "mcp-client-save":
+        raw = sys.stdin.read() if args.stdin else ""
+        return cmd_mcp_client_save(cfg_path, raw, slot=args.slot)
     return 1, {"ok": False, "error": "unknown_cmd"}
 
 

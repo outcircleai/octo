@@ -41,6 +41,59 @@
               <div id="panel-goals-list" class="panel"></div>
             </div>
             <div id="panel-system" class="panel hidden">
+              <section class="sys-section" id="sec-mcp-connect">
+                <div class="sec-head">
+                  <strong>MCP-Verbindungen (1-Klick)</strong>
+                  <span id="mcp-client-pill" class="pill pill-muted">Prüfe …</span>
+                </div>
+                <div id="mcp-flash" class="hidden" role="status"></div>
+                <div class="card mcp-google-bar">
+                  <div>
+                    <strong>Google Agent-OAuth-App</strong>
+                    <div id="mcp-google-info" class="muted">Einmalig nötig für Gmail, Drive &amp; Calendar MCP.</div>
+                  </div>
+                  <div class="card-btns">
+                    <input id="mcp-client-file" type="file" accept=".json,application/json" hidden>
+                    <button type="button" id="btn-mcp-upload-client" class="btn btn-sm">Google Agent-JSON hochladen</button>
+                    <a class="btn btn-ghost btn-sm" href="https://console.cloud.google.com/auth/clients/create" target="_blank" rel="noopener noreferrer">Client erstellen ↗</a>
+                  </div>
+                </div>
+                <div id="panel-mcp-servers" class="panel"></div>
+                <details class="sys-box" id="sec-add-mcp">
+                  <summary>+ MCP-Verbindung hinzufügen (Gmail, Drive, Calendar, Eigener MCP)</summary>
+                  <div class="mcp-presets">
+                    <button type="button" class="btn btn-sm" data-mcp-preset="gmail">Gmail MCP</button>
+                    <button type="button" class="btn btn-sm" data-mcp-preset="drive">Google Drive</button>
+                    <button type="button" class="btn btn-sm" data-mcp-preset="calendar">Google Calendar</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-mcp-preset="custom">Eigener MCP</button>
+                  </div>
+                  <form id="form-add-mcp" class="mini-form">
+                    <div class="mini-row">
+                      <input name="name" type="text" placeholder="Slug (z. B. gmail, acme)" required maxlength="40">
+                      <input name="url" type="url" placeholder="https://gmailmcp.googleapis.com/mcp/v1" required maxlength="400">
+                    </div>
+                    <div class="mini-row">
+                      <select name="auth_type" aria-label="Authentifizierung">
+                        <option value="oauth">OAuth (1-Klick Login)</option>
+                        <option value="bearer">Bearer / API-Key</option>
+                        <option value="none">Kein Login</option>
+                      </select>
+                      <input name="safe_auto_tools" type="text" placeholder="Safe-Auto-Tools (kommagetrennt, optional)" maxlength="400">
+                    </div>
+                    <div id="mcp-row-oauth">
+                      <input name="scopes" type="text" placeholder="OAuth-Scopes (kommagetrennt, z. B. https://www.googleapis.com/auth/gmail.modify)" maxlength="500" style="width:100%">
+                    </div>
+                    <div id="mcp-row-bearer" class="hidden">
+                      <input name="bearer_token" type="password" placeholder="API-Key / Bearer-Token (optional, wird 0600 lokal gespeichert)" maxlength="500" style="width:100%">
+                    </div>
+                    <div class="mini-foot">
+                      <span class="muted">Secrets liegen 0600 lokal — niemals in octo.db.</span>
+                      <button type="submit" class="btn btn-primary btn-sm">Anlegen</button>
+                    </div>
+                  </form>
+                </details>
+              </section>
+
               <section class="sys-section">
                 <div class="sec-head">
                   <strong>Live-Inventar (VM)</strong>
@@ -145,6 +198,7 @@
 
   <script src="/stt.js" defer></script>
   <script src="/board-chat.js" defer></script>
+  <script src="/board-mcp.js" defer></script>
   <script src="/board.js" defer></script>
 </body>
 </html>

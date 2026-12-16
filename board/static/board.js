@@ -396,6 +396,7 @@
   }
 
   let chatCtrl = null;
+  let mcpCtrl = null;
 
   function renderAll() {
     renderBannerAndHealth();
@@ -454,6 +455,7 @@
     state.tab = name;
     document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
     ["cards", "goals", "system"].forEach((t) => $(`panel-${t}`).classList.toggle("hidden", t !== name));
+    if (name === "system" && mcpCtrl) mcpCtrl.refresh();
   }
 
   chatCtrl = window.OctoChat.createChatController({
@@ -462,11 +464,13 @@
     getData: () => state.data,
     formatActionPreview,
   });
+  mcpCtrl = window.OctoMcp ? window.OctoMcp.createMcpController({ api, poll, setTab, esc, safeHref }) : null;
 
   document.addEventListener("click", async (ev) => {
     const t = ev.target.closest("button");
     if (!t) return;
     try {
+      if (mcpCtrl && await mcpCtrl.handleClick(t)) return;
       if (t.dataset.tab) {
         setTab(t.dataset.tab);
       } else if (t.id === "btn-push") {

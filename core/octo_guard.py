@@ -51,6 +51,7 @@ MODULE_LAYERS: dict[str, str] = {
     "core/octo_setup.py": "L3",
     "core/octo_verify.py": "L3",
     "board/http_utils.py": "L4",
+    "board/mcp_connect.py": "L4",
     "board/store.py": "L4",
     "board/app.py": "L4",
 }

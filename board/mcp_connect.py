@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""board/mcp_connect.py: Layer-4 1-click MCP Connect & OAuth Callback bridge for Octo Slim Board.
+
+Strictly adheres to ARCHITECTURE.md Principles 6 & 7:
+- Layer L4: zero imports from core L1-L3 modules (`octo_mcp`, `octo_setup`, `octo_actions`, ...).
+- Delegates all MCP config/secret mutations to `core/octo_setup.py` via fixed argv + stdin for secrets.
+- Zero secrets stored in `octo.db`, zero secrets in argv or HTTP responses, same-origin redirects only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import urllib.parse
+from typing import Any, Callable
+
+HERE = pathlib.Path(__file__).resolve().parent
+SETUP_SCRIPT = HERE.parent / "core" / "octo_setup.py"
+SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+SAFE_ERR_RE = re.compile(r"[^A-Za-z0-9._:-]+")
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+RunnerFn = Callable[[list[str], str], tuple[int, dict[str, Any]]]
+
+MCP_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "gmail", "name": "Gmail (Google MCP)", "url": "https://gmailmcp.googleapis.com/mcp/v1",
+        "auth_type": "oauth", "scopes": ["https://www.googleapis.com/auth/gmail.modify"],
+        "safe_auto_tools": [
+            "search_threads", "get_thread", "get_message", "list_labels",
+            "list_drafts", "get_draft", "list_filters",
+        ],
+        "needs_google_client": True,
+    },
+    {
+        "id": "drive", "name": "Google Drive (MCP)", "url": "https://drivemcp.googleapis.com/mcp/v1",
+        "auth_type": "oauth", "scopes": ["https://www.googleapis.com/auth/drive.readonly"],
+        "safe_auto_tools": [], "needs_google_client": True,
+    },
+    {
+        "id": "calendar", "name": "Google Calendar (MCP)", "url": "https://calendarmcp.googleapis.com/mcp/v1",
+        "auth_type": "oauth", "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+        "safe_auto_tools": [], "needs_google_client": True,
+    },
+)
+
+
+def _safe_err_code(raw: Any) -> str:
+    cleaned = SAFE_ERR_RE.sub("_", str(raw or "unknown_error").strip())[:64].strip("_")
+    return cleaned or "unknown_error"
+
+
+def build_oauth_redirect_uri(scheme: str, host: str) -> tuple[str, str]:
+    """Build & strictly validate the Board's own OAuth callback URI (HTTPS or loopback only)."""
+    proto = str(scheme or "http").split(",")[0].strip().lower()
+    clean_host = str(host or "").strip()
+    if not clean_host or any(c in clean_host for c in ("/", "\\", "@", " ", "\r", "\n", "?", "#")):
+        return "", "invalid_board_host"
+    uri = f"{proto}://{clean_host}/api/mcp/oauth/callback"
+    try:
+        parsed = urllib.parse.urlsplit(uri)
+        _ = parsed.port
+    except ValueError:
+        return "", "invalid_board_host"
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or parsed.username or parsed.password:
+        return "", "invalid_board_host"
+    if proto == "https" or (proto == "http" and hostname in LOOPBACK_HOSTS):
+        return uri, ""
+    return "", "oauth_requires_localhost_or_https"
+
+
+def extract_slug_from_state(state: str) -> str:
+    s = str(state or "").strip()
+    if "." not in s:
+        return ""
+    slug, nonce = s.split(".", 1)
+    return slug if (SAFE_SLUG_RE.fullmatch(slug) and len(nonce) >= 8) else ""
+
+
+def default_setup_runner(config_path: str | None = None) -> RunnerFn:
+    """Create a hardened subprocess runner for `core/octo_setup.py` (fixed path, stdin secrets)."""
+
+    def _run(args: list[str], stdin_text: str = "") -> tuple[int, dict[str, Any]]:
+        env = dict(os.environ)
+        if config_path:
+            env["OCTO_CONFIG"] = str(config_path)
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(SETUP_SCRIPT), *args],
+                input=stdin_text, text=True, capture_output=True, timeout=25, env=env, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return 1, {"ok": False, "error": "mcp_setup_timeout"}
+        except OSError as exc:
+            return 1, {"ok": False, "error": f"mcp_setup_exec_failed:{_safe_err_code(exc)}"}
+        raw = (proc.stdout or "").strip()
+        try:
+            parsed = json.loads(raw) if raw else {}
+            if not isinstance(parsed, dict):
+                parsed = {"ok": False, "error": "invalid_setup_output"}
+        except Exception:
+            parsed = {"ok": False, "error": _safe_err_code(raw or proc.stderr or f"exit_{proc.returncode}")}
+        return int(proc.returncode), parsed
+
+    return _run
+
+
+def _redirect(fragment: str) -> tuple[int, dict[str, str], bytes]:
+    return 302, {"Location": f"/#{fragment}"}, b""
+
+
+class McpConnectBridge:
+    """Handles authenticated Board API calls for 1-click MCP setup, OAuth callback & live test."""
+
+    def __init__(self, *, config_path: str | None = None, runner: RunnerFn | None = None):
+        cfg = pathlib.Path(config_path or os.environ.get("OCTO_CONFIG", "~/.config/octo/config.json")).expanduser()
+        self.config_dir = cfg.parent
+        self.runner: RunnerFn = runner or default_setup_runner(str(cfg))
+
+    def _refresh_inventory(self) -> None:
+        try:
+            self.runner(["inventory", "--publish", "--offline"], "")
+        except Exception:
+            pass
+
+    def list_servers(self) -> tuple[int, dict[str, Any]]:
+        rc, out = self.runner(["mcp-list"], "")
+        if rc != 0:
+            return 500, {"error": str(out.get("error") or "mcp_list_failed")}
+        return 200, {**out, "presets": list(MCP_PRESETS)}
+
+    def save_oauth_client(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw = body.get("json")
+        if isinstance(raw, dict):
+            raw_text = json.dumps(raw, ensure_ascii=False)
+        elif isinstance(raw, str):
+            raw_text = raw
+        else:
+            return 400, {"error": "missing_client_json"}
+        if not raw_text.strip() or len(raw_text.encode("utf-8")) > 32768:
+            return 400, {"error": "invalid_client_json_size"}
+        slot = str(body.get("slot") or "google").strip().lower()
+        if not SAFE_SLUG_RE.fullmatch(slot):
+            return 400, {"error": "invalid_client_slot"}
+        rc, out = self.runner(["mcp-client-save", "--slot", slot, "--stdin"], raw_text)
+        return (200 if rc == 0 else 400), out
+
+    def add_server(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        slug = str(body.get("name") or "").strip().lower()
+        url = str(body.get("url") or "").strip()
+        auth_type = str(body.get("auth_type") or "none").strip().lower()
+        if not SAFE_SLUG_RE.fullmatch(slug):
+            return 400, {"error": "invalid_mcp_server_name"}
+        if not url:
+            return 400, {"error": "missing_mcp_url"}
+        args = ["mcp-add", "--name", slug, "--url", url, "--auth-type", auth_type]
+        scopes = body.get("scopes")
+        scope_str = ",".join(str(s).strip() for s in scopes if str(s).strip()) if isinstance(scopes, list) else str(scopes or "").strip()
+        if scope_str:
+            args.extend(["--scopes", scope_str])
+        auto_tools = body.get("safe_auto_tools")
+        auto_str = ",".join(str(t).strip() for t in auto_tools if str(t).strip()) if isinstance(auto_tools, list) else str(auto_tools or "").strip()
+        if auto_str:
+            args.extend(["--safe-auto-tools", auto_str])
+        token_env = str(body.get("token_env") or "").strip()
+        if token_env:
+            args.extend(["--token-env", token_env])
+        if auth_type == "oauth":
+            csec = str(self.config_dir / "secrets" / "google_client_secret.json")
+            args.extend(["--client-secret", csec])
+        rc, out = self.runner(args, "")
+        if rc != 0:
+            return 400, out
+        bearer = str(body.get("bearer_token") or "").strip()
+        if auth_type == "bearer" and bearer:
+            rc_t, out_t = self.runner(["mcp-login", "--name", slug, "--token-stdin"], bearer)
+            if rc_t != 0:
+                return 400, out_t
+        self._refresh_inventory()
+        return 200, out
+
+    def set_bearer_token(self, slug: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        clean = str(slug or "").strip().lower()
+        tok = str(body.get("token") or "").strip()
+        if not SAFE_SLUG_RE.fullmatch(clean):
+            return 400, {"error": "invalid_mcp_server_name"}
+        if not tok:
+            return 400, {"error": "bearer_token_required"}
+        rc, out = self.runner(["mcp-login", "--name", clean, "--token-stdin"], tok)
+        if rc != 0:
+            return 400, out
+        rc_test, out_test = self.runner(["mcp-test", "--name", clean], "")
+        self._refresh_inventory()
+        return 200, {"ok": True, "server": clean, "test_ok": rc_test == 0, "test": out_test}
+
+    def start_oauth(self, slug: str, *, scheme: str, host: str) -> tuple[int, dict[str, Any]]:
+        clean = str(slug or "").strip().lower()
+        if not SAFE_SLUG_RE.fullmatch(clean):
+            return 400, {"error": "invalid_mcp_server_name"}
+        redirect_uri, rerr = build_oauth_redirect_uri(scheme, host)
+        if rerr:
+            return 400, {"error": rerr}
+        rc, out = self.runner(["mcp-login", "--name", clean, "--redirect-uri", redirect_uri], "")
+        if rc != 0 or not out.get("auth_url"):
+            return 400, {"error": str(out.get("error") or "oauth_start_failed")}
+        return 200, {"ok": True, "server": clean, "auth_url": str(out["auth_url"]), "redirect_uri": redirect_uri}
+
+    def finish_oauth_callback(self, query: dict[str, list[str]]) -> tuple[int, dict[str, str], bytes]:
+        state = str((query.get("state") or [""])[0]).strip()
+        slug = extract_slug_from_state(state)
+        if err := str((query.get("error") or [""])[0]).strip():
+            return _redirect(f"mcp=err:{slug or 'oauth'}:{_safe_err_code(err)}")
+        code = str((query.get("code") or [""])[0]).strip()
+        if not slug or not code:
+            return _redirect("mcp=err:oauth:invalid_oauth_callback")
+        payload = json.dumps({"code": code, "state": state}, ensure_ascii=False)
+        rc, out = self.runner(["mcp-login", "--name", slug, "--code-stdin"], payload)
+        if rc != 0:
+            return _redirect(f"mcp=err:{slug}:{_safe_err_code(out.get('error'))}")
+        rc_t, out_t = self.runner(["mcp-test", "--name", slug], "")
+        self._refresh_inventory()
+        if rc_t == 0:
+            return _redirect(f"mcp=ok:{slug}:{int(out_t.get('tool_count') or 0)}")
+        return _redirect(f"mcp=warn:{slug}:{_safe_err_code(out_t.get('error'))}")
+
+    def test_server(self, slug: str) -> tuple[int, dict[str, Any]]:
+        clean = str(slug or "").strip().lower()
+        if not SAFE_SLUG_RE.fullmatch(clean):
+            return 400, {"error": "invalid_mcp_server_name"}
+        rc, out = self.runner(["mcp-test", "--name", clean], "")
+        self._refresh_inventory()
+        return (200 if rc == 0 else 502), out
+
+    def remove_server(self, slug: str) -> tuple[int, dict[str, Any]]:
+        clean = str(slug or "").strip().lower()
+        if not SAFE_SLUG_RE.fullmatch(clean):
+            return 400, {"error": "invalid_mcp_server_name"}
+        rc, out = self.runner(["mcp-remove", "--name", clean], "")
+        self._refresh_inventory()
+        return (200 if rc == 0 else 404), out
