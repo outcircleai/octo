@@ -235,7 +235,7 @@ class TestStage4BGoalsAndSelfHeal(unittest.TestCase):
         # Least-privilege heal & readonly profiles must deny non-workspace access & dangerous commands
         heal_cfg = json.loads((REPO / "config" / "agy_heal_settings.json").read_text(encoding="utf-8"))
         self.assertFalse(heal_cfg.get("allowNonWorkspaceAccess"))
-        self.assertIn("command(curl*)", heal_cfg.get("permissions", {}).get("deny", []))
+        self.assertIn("command(*)", heal_cfg.get("permissions", {}).get("deny", []))
         ro_cfg = json.loads((REPO / "config" / "agy_readonly_settings.json").read_text(encoding="utf-8"))
         self.assertFalse(ro_cfg.get("allowNonWorkspaceAccess"))
         self.assertEqual(ro_cfg.get("permissions", {}).get("allow"), [])
