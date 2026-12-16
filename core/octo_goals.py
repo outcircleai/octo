@@ -10,25 +10,16 @@ Implements ARCHITECTURE.md Principles 1, 2, 4, 5:
 """
 from __future__ import annotations
 
-import hashlib
-import os
-import pathlib
-import re
-import shutil
-import signal
-import subprocess
-import threading
-import time
+import hashlib, json, os, pathlib, re, shutil, subprocess, threading, time
 from datetime import timedelta
 from typing import Any, Callable
 
-from octo_policy import validate_action
+from octo_chat import _kill_proc_group, resolve_agy_model
 from octo_store import StoreError, is_safe_doc_id
 
 MAX_HEAL_CAP = 2
 DAILY_AT_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 SAFE_SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
-SAFE_MCP_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 VALID_OUTCOMES = frozenset({"GREEN", "NEEDS_OWNER", "RED"})
 
@@ -52,30 +43,9 @@ def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[d
     if retry_mode not in ("safe_auto", "no_auto_retry"):
         return None, "invalid_retry_mode"
     cmd_raw = raw.get("cmd")
-    cmd: list[str] = []
-    if cmd_raw is not None:
-        if not isinstance(cmd_raw, list) or not all(isinstance(x, str) and x.strip() for x in cmd_raw):
-            return None, "invalid_goal_cmd"
-        cmd = [x.strip() for x in cmd_raw]
-    prompt = str(raw.get("prompt") or "").strip()[:1200]
-    mcps_raw = raw.get("mcps")
-    mcps: list[str] = []
-    if mcps_raw is not None and mcps_raw != "":
-        seq = mcps_raw if isinstance(mcps_raw, list) else (str(mcps_raw).split(",") if isinstance(mcps_raw, str) else None)
-        if seq is None:
-            return None, "invalid_goal_mcps"
-        for m in seq:
-            ms = str(m or "").strip().lower()
-            if not ms:
-                continue
-            if not SAFE_MCP_RE.fullmatch(ms):
-                return None, "invalid_goal_mcps"
-            if ms not in mcps:
-                mcps.append(ms)
-        mcps = mcps[:10]
-    if prompt and not cmd:
-        lane = "slow"
-        retry_mode = "no_auto_retry"
+    if not isinstance(cmd_raw, list) or not cmd_raw or not all(isinstance(x, str) and x.strip() for x in cmd_raw):
+        return None, "missing_goal_cmd" if not cmd_raw else "invalid_goal_cmd"
+    cmd = [x.strip() for x in cmd_raw]
     daily_at = str(raw.get("daily_at") or "").strip()
     if daily_at and not DAILY_AT_RE.fullmatch(daily_at):
         return None, "invalid_daily_at"
@@ -90,10 +60,10 @@ def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[d
             return None, "invalid_interval_s"
         if clean_interval < 60:
             return None, "interval_s_min_60"
-    heal_enabled = raw.get("heal_enabled") is True and retry_mode == "safe_auto" and bool(cmd)
+    heal_enabled = raw.get("heal_enabled") is True and retry_mode == "safe_auto"
     doc: dict[str, Any] = {
         "name": name, "scope": scope, "lane": lane, "retry_mode": retry_mode, "heal_enabled": heal_enabled,
-        "paused": raw.get("paused") is True, "updated_at": now_iso,
+        "paused": raw.get("paused") is True, "updated_at": now_iso, "cmd": cmd,
         "green_criterion": str(raw.get("green_criterion") or "").strip()[:240],
         "proof": str(raw.get("proof") or "").strip()[:240],
         "tz": str(raw.get("tz") or "Europe/Berlin").strip()[:64] or "Europe/Berlin",
@@ -104,9 +74,8 @@ def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[d
         "heal_status": str(raw.get("heal_status") or "")[:32],
         "heal_summary": str(raw.get("heal_summary") or "")[:240],
     }
-    for k, v in (("cmd", cmd), ("prompt", prompt), ("mcps", mcps), ("daily_at", daily_at)):
-        if v:
-            doc[k] = v
+    if daily_at:
+        doc["daily_at"] = daily_at
     if clean_interval is not None:
         doc["interval_s"] = clean_interval
     if raw.get("timeout_s"):
@@ -129,9 +98,7 @@ def iter_goal_schedules(store: Any, existing_names: set[str]) -> list[dict[str, 
             continue
         gid = str(g.get("id") or "").strip()
         cmd = g.get("cmd")
-        has_cmd = isinstance(cmd, list) and bool(cmd)
-        prompt = str(g.get("prompt") or "").strip()
-        if not is_safe_doc_id(gid) or (not has_cmd and not prompt):
+        if not is_safe_doc_id(gid) or not (isinstance(cmd, list) and cmd):
             continue
         if not g.get("daily_at") and not g.get("interval_s"):
             continue
@@ -144,17 +111,12 @@ def iter_goal_schedules(store: Any, existing_names: set[str]) -> list[dict[str, 
             "goal_id": gid,
             "type": "goal",
             "scope": str(g.get("scope") or "all"),
-            "lane": "slow" if (not has_cmd or str(g.get("lane") or "") == "slow") else "fast",
+            "lane": "slow" if str(g.get("lane") or "") == "slow" else "fast",
             "priority": 1,
-            "retry_mode": "safe_auto" if (has_cmd and str(g.get("retry_mode") or "") == "safe_auto") else "no_auto_retry",
+            "retry_mode": "safe_auto" if str(g.get("retry_mode") or "") == "safe_auto" else "no_auto_retry",
             "tz": str(g.get("tz") or "Europe/Berlin"),
+            "cmd": [str(x) for x in cmd],
         }
-        if has_cmd:
-            entry["cmd"] = [str(x) for x in cmd]
-        else:
-            entry["prompt"] = prompt[:1200]
-            if isinstance(g.get("mcps"), list) and g["mcps"]:
-                entry["mcps"] = [str(m) for m in g["mcps"][:10]]
         if g.get("daily_at"):
             entry["daily_at"] = str(g["daily_at"])
         if g.get("interval_s"):
@@ -376,61 +338,45 @@ def maybe_enqueue_heal(
     return key
 
 
-def _kill_proc_group(proc: subprocess.Popen[str]) -> None:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-            proc.wait(timeout=5 if sig == signal.SIGTERM else 1)
-            return
-        except Exception:
-            pass
-
-
-def build_agy_heal_runner(
-    cfg: dict[str, Any], *, mode: str = "accept-edits", max_out: int = 240
-) -> Callable[..., tuple[bool, str]]:
-    """Build safe bounded `agy` CLI runner (`accept-edits` for self-heal, `plan` read-only for Klartext-Goals)."""
-    binary = str(cfg.get("bin") or shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")).strip() or "agy"
-    model = str(cfg.get("model") or "").strip()
-    effort = str(cfg.get("effort") or "high").strip().lower()
+def build_agy_heal_runner(cfg: dict[str, Any], *, max_out: int = 240) -> Callable[..., tuple[bool, str]]:
+    """Build least-privilege bounded `agy` CLI runner (`accept-edits` + `stream-json` + heal settings)."""
+    binary = str(cfg.get("agy_bin") or cfg.get("bin") or shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")).strip() or "agy"
+    raw_m, raw_e = str(cfg.get("model") or "").strip(), str(cfg.get("effort") or "high").strip().lower()
+    model, effort = resolve_agy_model(raw_m, raw_e) if raw_m else ("", raw_e if raw_e in VALID_EFFORTS else "high")
     timeout_s = max(30, min(900, int(cfg.get("timeout_s") or 300)))
     default_cwd = str(pathlib.Path(str(cfg.get("cwd") or ".")).expanduser())
-    safe_mode = "plan" if mode == "plan" else "accept-edits"
-    cfg_dir = pathlib.Path(__file__).resolve().parent.parent / "config"
-    raw_sp = cfg.get("settings_path") if "settings_path" in cfg else (str(cfg_dir / "agy_readonly_settings.json") if safe_mode == "plan" else "")
+    default_sp = str(pathlib.Path(__file__).resolve().parent.parent / "config" / "agy_heal_settings.json")
+    raw_sp = cfg["settings_path"] if "settings_path" in cfg else default_sp
     settings_path = os.path.expanduser(str(raw_sp or ""))
 
     def _run(
-        prompt: str,
-        *,
-        cwd: str = "",
+        prompt: str, *, cwd: str = "",
         check_blocked: Callable[[], bool] | None = None,
         on_heartbeat: Callable[[], None] | None = None,
     ) -> tuple[bool, str]:
         if check_blocked and check_blocked():
             return False, "Pause/NOT-AUS aktiv — abgebrochen."
-        argv = [binary, "-p", f"Task:\n{prompt}"]
+        if settings_path and not os.path.isfile(settings_path):
+            return False, f"Heal-Settings fehlen (fail-closed): {settings_path}"
+        argv = [
+            binary, "-p", f"Task:\n{prompt}", "--mode", "accept-edits",
+            "--output-format", "stream-json", "--disable-slash-commands", "--print-timeout", f"{timeout_s}s",
+        ]
         if model and is_safe_doc_id(model):
             argv += ["--model", model]
         if effort in VALID_EFFORTS:
             argv += ["--effort", effort]
-        argv += ["--sandbox", "--disable-slash-commands"] if safe_mode == "plan" else ["--mode", safe_mode]
-        if settings_path and os.path.isfile(settings_path):
+        if settings_path:
             argv += ["--settings", settings_path]
         work_dir = cwd if (cwd and os.path.isdir(cwd)) else default_cwd
         try:
             proc = subprocess.Popen(
-                argv,
-                cwd=work_dir,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
+                argv, cwd=work_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", start_new_session=True,
             )
         except OSError as exc:
             return False, f"Heal-Runner fehlgeschlagen: {exc}"
-        done_ev = threading.Event()
+        done_ev, proc_lock = threading.Event(), threading.Lock()
         abort: dict[str, str] = {}
         err_chunks: list[str] = []
 
@@ -445,13 +391,11 @@ def build_agy_heal_runner(
                 pass
 
         def _watchdog() -> None:
-            deadline = time.monotonic() + timeout_s
-            last_hb = time.monotonic()
+            deadline, last_hb = time.monotonic() + timeout_s, time.monotonic()
             while not done_ev.wait(1.0) and proc.poll() is None:
                 if check_blocked and check_blocked():
-                    if not done_ev.is_set() and proc.poll() is None:
-                        abort["reason"] = "Pause/NOT-AUS aktiv — Self-Heal abgebrochen."
-                        _kill_proc_group(proc)
+                    abort["reason"] = "Pause/NOT-AUS aktiv — Self-Heal abgebrochen."
+                    _kill_proc_group(proc, proc_lock)
                     return
                 now_m = time.monotonic()
                 if on_heartbeat and (now_m - last_hb) >= 45.0:
@@ -461,24 +405,51 @@ def build_agy_heal_runner(
                     except Exception:
                         pass
                 if now_m > deadline:
-                    if not done_ev.is_set() and proc.poll() is None:
-                        abort["reason"] = f"Self-Heal Timeout nach {timeout_s}s."
-                        _kill_proc_group(proc)
+                    abort["reason"] = f"Self-Heal Timeout nach {timeout_s}s."
+                    _kill_proc_group(proc, proc_lock)
                     return
 
-        t_err = threading.Thread(target=_drain_err, daemon=True)
-        t_wd = threading.Thread(target=_watchdog, daemon=True)
+        t_err, t_wd = threading.Thread(target=_drain_err, daemon=True), threading.Thread(target=_watchdog, daemon=True)
         t_err.start()
         t_wd.start()
+        final_text, result_err, raw_lines = "", "", []
         try:
-            out = proc.stdout.read() if proc.stdout else ""
-            proc.wait(timeout=5)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    ev = json.loads(s)
+                except Exception:
+                    if len(raw_lines) < 32:
+                        raw_lines.append(s[:512])
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                etype = str(ev.get("event") or ev.get("type") or "")
+                sub = ev.get(etype) if etype in ("result", "error") and isinstance(ev.get(etype), dict) else None
+                if etype == "result":
+                    if sub is not None:
+                        if isinstance(sub.get("response"), str) and sub["response"].strip():
+                            final_text = sub["response"].strip()
+                        if sub.get("error"):
+                            result_err = str(sub["error"])
+                        elif str(sub.get("status") or "").upper() == "ERROR":
+                            result_err = result_err or "agy_result_error"
+                    elif isinstance(ev.get("result"), str) and ev["result"].strip():
+                        final_text = ev["result"].strip()
+                elif etype == "error":
+                    result_err = str((sub or ev).get("message") or (sub or ev).get("error") or "agy_error")
+            with proc_lock:
+                if proc.poll() is None:
+                    proc.wait(timeout=5)
         except Exception:
-            _kill_proc_group(proc)
-            out = ""
+            _kill_proc_group(proc, proc_lock)
         finally:
             done_ev.set()
             t_wd.join(timeout=1.0)
+            _kill_proc_group(proc, proc_lock)
             t_err.join(timeout=1.0)
             for pipe in (proc.stdout, proc.stderr):
                 try:
@@ -488,12 +459,11 @@ def build_agy_heal_runner(
                     pass
         if abort.get("reason"):
             return False, abort["reason"]
-        err_txt = "".join(err_chunks).strip()
-        if max_out > 240:
-            diag = (out.strip() or err_txt)[-max_out:]
-        else:
-            diag = (out.strip().splitlines()[-1] if out.strip() else err_txt)[:max_out]
-        return proc.returncode == 0, diag or f"rc={proc.returncode}"
+        err_txt = (result_err or "".join(err_chunks)).strip()
+        text = (final_text or ("\n".join(raw_lines))).strip()
+        ok = (proc.returncode == 0) and not result_err and (bool(text) or not err_txt)
+        diag = (text.splitlines()[-1] if (ok and text) else (err_txt or text or f"rc={proc.returncode}"))[:max_out]
+        return ok, diag
 
     return _run
 
@@ -505,78 +475,12 @@ def _make_heartbeat(worker: Any, jid: str) -> Callable[[], None]:
     return _hb
 
 
-def execute_prompt_goal_job(
-    worker: Any, job: dict[str, Any], *, parse_last_json_fn: Callable[[str], dict[str, Any]], is_stopped_fn: Callable[[set[str] | None, str], bool],
-) -> str:
-    """Execute a plaintext (Klartext) goal in read-only `plan` mode; proposed actions flow via Policy Gate."""
-    jid, gid, scope = str(job.get("id") or ""), str(job.get("goal_id") or "").strip(), str(job.get("scope") or "all")
-    prompt_txt, now_s = str(job.get("prompt") or "").strip()[:1200], worker._now_iso()
-    if not is_safe_doc_id(gid) or not prompt_txt:
-        worker.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": "invalid_prompt_goal", "updated_at": now_s})
-        return "DENY"
-    _blocked = lambda: is_stopped_fn(worker._read_stops(), scope)
-    if _blocked():
-        worker.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"not_aus:{scope}", "updated_at": now_s})
-        return "DENY"
-    gdoc = None
+def _clear_active_heal(store: Any, gid: str, now_s: str, status: str = "") -> None:
     try:
-        gdoc = worker.store.get_doc(f"goals/{gid}")
-        if isinstance(gdoc, dict) and gdoc.get("paused") is True:
-            worker.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": "goal_paused", "updated_at": now_s})
-            return "DENY"
+        if store.get_doc(f"goals/{gid}") is not None:
+            store.update_doc(f"goals/{gid}", {"active_heal_job_id": "", "heal_status": status, "updated_at": now_s})
     except StoreError:
         pass
-    mcps = [str(m) for m in (job.get("mcps") or (gdoc or {}).get("mcps") or [])[:10]]
-    green_c, proof = str((gdoc or {}).get("green_criterion") or ""), str((gdoc or {}).get("proof") or "")
-    full_prompt = (
-        f"Klartext-Goal '{(gdoc or {}).get('name') or gid}' (ID: {gid}, Scope: {scope}).\nAufgabe: {prompt_txt}\n"
-        + (f"GRÜN-Kriterium: {green_c}\n" if green_c else "") + (f"Beleg-Quelle: {proof}\n" if proof else "")
-        + (f"Bevorzugte MCPs: {', '.join(mcps)}\n" if mcps else "")
-        + "REGELN: Nur lesend prüfen! Niemals selbst E-Mails senden, posten, zahlen oder Daten löschen.\n"
-        + 'Antworte am Ende mit genau 1 JSON-Zeile: {"outcome":"GREEN|NEEDS_OWNER|RED","summary":"kurzer Klartext","actions":[]}\n'
-    )
-    pg_cfg = dict(worker.cfg.get("prompt_goals") or {k: v for k, v in (worker.cfg.get("self_heal") or {}).items() if k != "settings_path"})
-    runner = worker.prompt_runner or build_agy_heal_runner(pg_cfg, mode="plan", max_out=8192)
-    try:
-        ok_run, out = runner(full_prompt, cwd=str((gdoc or {}).get("repo_dir") or ""), check_blocked=_blocked, on_heartbeat=_make_heartbeat(worker, jid))
-    except Exception as exc:
-        ok_run, out = False, f"Prompt-Goal Fehler: {exc}"
-    done_s = worker._now_iso()
-    if _blocked():
-        worker.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"not_aus:{scope}", "updated_at": done_s})
-        return "DENY"
-    parsed = parse_last_json_fn(out) if ok_run else {}
-    outcome = str(parsed.get("outcome") or "").upper()
-    summary = str(parsed.get("summary") or out or "Kein gültiges Ergebnis")[:240]
-    if not ok_run or outcome not in VALID_OUTCOMES:
-        outcome = "RED"
-    enq_actions = 0
-    if outcome in ("GREEN", "NEEDS_OWNER") and isinstance(parsed.get("actions"), list):
-        for idx, raw_act in enumerate(parsed["actions"][:3]):
-            canonical, err = validate_action(raw_act, allowed_drive_folders=worker.allowed_drive_folders)
-            if err or canonical is None:
-                continue
-            akey = f"goalact-{gid[:40]}-{hashlib.sha256(f'{jid}:{idx}:{canonical}'.encode()).hexdigest()[:10]}"
-            canonical["idempotency_key"] = akey
-            try:
-                worker.enqueue_job({
-                    "idempotency_key": akey, "type": "action", "lane": "fast", "priority": 1, "scope": scope,
-                    "source": f"goal:{gid}", "title": f"Goal-Vorschlag: {(gdoc or {}).get('name') or gid}"[:100],
-                    "summary": summary, "action": canonical, "retry_mode": canonical["retry_mode"], "owner_approved": False,
-                }, overwrite=False)
-                enq_actions += 1
-            except Exception:
-                pass
-    note = f"{summary} ({enq_actions} Aktion(en) in Queue)"[:240] if enq_actions else summary
-    qpatch: dict[str, Any] = {"status": outcome, "in_flight": False, "summary": note, "updated_at": done_s}
-    if outcome == "RED":
-        qpatch["reason"] = note
-    worker.store.update_doc(f"queue/{jid}", qpatch)
-    sync_goal_outcome(worker.store, gid, outcome=outcome, summary=note, job_id=jid, now_iso=done_s)
-    worker.store.set_doc(f"activity/goal-{jid[:80]}", {"ts": done_s, "mode": "GOAL", "op": "goal.prompt", "summary": f"{gid} ({outcome}): {note}"[:240]})
-    if outcome in ("RED", "NEEDS_OWNER"):
-        worker.store.notify(f"Goal {outcome}: {gid}", note[:200])
-    return outcome
 
 
 def execute_heal_job(
@@ -589,16 +493,19 @@ def execute_heal_job(
     jid, gid, scope, cmd, now_s = str(job.get("id") or ""), str(job.get("goal_id") or "").strip(), str(job.get("scope") or "all"), list(job.get("cmd") or []), worker._now_iso()
     if not is_safe_doc_id(gid) or not is_cmd_allowed_fn(cmd, worker.allowed_prefixes):
         worker.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": "disallowed_heal_cmd", "updated_at": now_s})
+        if is_safe_doc_id(gid):
+            _clear_active_heal(worker.store, gid, now_s)
         return "DENY"
     _blocked = lambda: is_stopped_fn(worker._read_stops(), scope)
     if _blocked():
         worker.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"not_aus:{scope}", "updated_at": now_s})
+        _clear_active_heal(worker.store, gid, now_s)
         return "DENY"
     try:
         gdoc = worker.store.get_doc(f"goals/{gid}")
         if isinstance(gdoc, dict) and gdoc.get("paused") is True:
             worker.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": "goal_paused", "updated_at": now_s})
-            worker.store.update_doc(f"goals/{gid}", {"active_heal_job_id": "", "updated_at": now_s})
+            _clear_active_heal(worker.store, gid, now_s)
             return "DENY"
         if gdoc is not None:
             worker.store.update_doc(f"goals/{gid}", {"heal_status": "running", "updated_at": now_s})
@@ -636,6 +543,11 @@ def execute_heal_job(
             worker.store.set_doc(f"activity/heal-{jid[:80]}", {"ts": done_s, "mode": "HEAL", "op": "goal.heal", "summary": f"Auto-gefixt ({gid}): {fix_note}"[:240]})
             worker.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": f"Auto-gefixt: {fix_note}"[:240], "updated_at": done_s})
             return "GREEN"
+        if rc == 0 and verify_outcome == "NEEDS_OWNER":
+            done_s = worker._now_iso()
+            sync_goal_outcome(worker.store, gid, outcome="NEEDS_OWNER", summary=verify_summary, job_id=jid, now_iso=done_s, extra={"heal_status": "escalated", "heal_summary": verify_summary, "active_heal_job_id": ""})
+            worker.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": verify_summary, "updated_at": done_s})
+            return "NEEDS_OWNER"
         diag = f"Fix-Check noch {verify_outcome or f'rc={rc}'}: {verify_summary}"[:240]
     done_s, esc_note = worker._now_iso(), (diag or "Self-Heal konnte Fehler nicht beheben.")[:240]
     sync_goal_outcome(worker.store, gid, outcome="RED", summary=esc_note, job_id=jid, now_iso=done_s, extra={"heal_status": "escalated", "heal_summary": esc_note, "active_heal_job_id": ""})

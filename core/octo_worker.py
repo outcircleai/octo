@@ -29,7 +29,7 @@ if str(CORE_DIR) not in sys.path:
 
 from octo_actions import execute_action
 from octo_goals import (
-    collect_red_health, execute_heal_job, execute_prompt_goal_job,
+    collect_red_health, execute_heal_job,
     iter_goal_schedules, maybe_enqueue_heal, sync_goal_outcome,
 )
 from octo_policy import action_version, active_stopps, evaluate_policy, is_stopped, validate_action
@@ -39,7 +39,7 @@ LEASE_TTL_S = 180
 HEARTBEAT_S = 60
 MAX_SAFE_RETRIES = 2
 LANE_TIMEOUT_S = {"fast": 90, "slow": 900}
-POLL_INTERVAL_S = {"fast": 15.0, "slow": 45.0}
+POLL_INTERVAL_S = {"fast": 2.0, "slow": 10.0}
 REAPER_INTERVAL_S = 60.0
 GC_INTERVAL_S = 3600.0
 INVENTORY_INTERVAL_S = 600.0
@@ -86,11 +86,11 @@ class SlimWorker:
 
     def __init__(
         self, store: Any, cfg: dict[str, Any] | None = None, *, connectors: Any = None,
-        heal_runner: Any = None, prompt_runner: Any = None, inventory_collector: Any = None,
+        heal_runner: Any = None, inventory_collector: Any = None,
         clock=now_utc, lease_ttl_s: int = LEASE_TTL_S, heartbeat_s: int = HEARTBEAT_S,
     ):
         self.store, self.cfg, self.connectors = store, dict(cfg or {}), connectors
-        self.heal_runner, self.prompt_runner, self.inventory_collector = heal_runner, prompt_runner, inventory_collector
+        self.heal_runner, self.inventory_collector = heal_runner, inventory_collector
         self.clock, self.lease_ttl_s, self.heartbeat_s = clock, lease_ttl_s, heartbeat_s
         self._lock, self._stop = threading.Lock(), threading.Event()
         self._active_jobs: set[str] = set()
@@ -122,7 +122,7 @@ class SlimWorker:
             "scope": str(job.get("scope") or "all"), "retry_mode": str(job.get("retry_mode") or "no_auto_retry"),
             "attempt": int(job.get("attempt") or 0), "in_flight": False,
             "owner_approved": job.get("owner_approved") is True, "updated_at": self._now_iso(),
-            **{opt: job[opt] for opt in ("action", "cmd", "prompt", "mcps", "card_id", "matched_rule_id", "mail_context", "reason", "timeout_s", "source", "title", "summary", "goal_id", "failed_job_id", "heal_attempt", "repo_dir") if opt in job and job[opt] is not None},
+            **{opt: job[opt] for opt in ("action", "cmd", "card_id", "matched_rule_id", "mail_context", "reason", "timeout_s", "source", "title", "summary", "goal_id", "failed_job_id", "heal_attempt", "repo_dir") if opt in job and job[opt] is not None},
         })
         return key
 
@@ -351,11 +351,13 @@ class SlimWorker:
 
     def _execute_goal_job(self, job: dict[str, Any], lane: str) -> str:
         jid = str(job.get("id") or "")
+        gid = str(job.get("goal_id") or "").strip()
         argv = list(job.get("cmd") or [])
-        if not argv and str(job.get("prompt") or "").strip():
-            return execute_prompt_goal_job(self, job, parse_last_json_fn=_parse_last_json, is_stopped_fn=is_stopped)
         if not is_cmd_allowed(argv, self.allowed_prefixes):
-            self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": "disallowed_cmd", "updated_at": self._now_iso()})
+            now_s = self._now_iso()
+            self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": "disallowed_cmd", "updated_at": now_s})
+            if gid:
+                sync_goal_outcome(self.store, gid, outcome="RED", summary="Befehl nicht erlaubt (allowed_cmd_prefixes).", job_id=jid, now_iso=now_s)
             return "DENY"
         rm = str(job.get("retry_mode") or "no_auto_retry")
         if rm == "no_auto_retry":
@@ -423,6 +425,12 @@ class SlimWorker:
         finally:
             hb_stop.set()
             t.join(timeout=1.0)
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    if pipe:
+                        pipe.close()
+                except Exception:
+                    pass
 
     def ensure_scheduled_jobs(self) -> list[str]:
         """Enqueue due interval jobs AND wall-clock daily slot jobs (e.g. 07:30 Europe/Berlin)."""

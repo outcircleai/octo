@@ -29,13 +29,16 @@
       return `\u0000S${saved.length - 1}\u0000`;
     };
     s = s.replace(/`([^`\n]+)`/g, (_, c) => stash(`<code>${c}</code>`));
-    s = s.replace(/\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g, (_, lbl, url) => {
-      const clean = safeHref(url.replace(/&amp;/g, "&"));
-      return clean ? stash(`<a href="${esc(clean)}" target="_blank" rel="noopener noreferrer">${lbl}</a>`) : lbl;
-    });
     s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
     s = s.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
-    return s.replace(/\u0000S(\d+)\u0000/g, (_, i) => saved[Number(i)] || "");
+    s = s.replace(/\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g, (_, lbl, url) => {
+      const clean = safeHref(url.replace(/&amp;/g, "&").replace(/&#39;/g, "'"));
+      return clean ? stash(`<a href="${esc(clean)}" target="_blank" rel="noopener noreferrer">${lbl}</a>`) : lbl;
+    });
+    for (let pass = 0; pass < 4 && s.includes("\u0000S"); pass++) {
+      s = s.replace(/\u0000S(\d+)\u0000/g, (_, i) => saved[Number(i)] || "");
+    }
+    return s;
   }
 
   function renderTable(lines) {
@@ -50,7 +53,7 @@
   function renderMarkdown(raw) {
     const src = String(raw || "").replace(/\r\n/g, "\n");
     const blocks = [];
-    const fenced = src.replace(/```([A-Za-z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, body) => {
+    const fenced = src.replace(/```([A-Za-z0-9_.+-]*)[^\n]*\n([\s\S]*?)```/g, (_, lang, body) => {
       const l = (lang || "text").toLowerCase();
       const idx = blocks.length;
       const cls = l === "text" ? "chat-code-wrap is-text" : "chat-code-wrap";
@@ -114,17 +117,27 @@
 
   async function compressImageFile(file) {
     const bitmap = await createImageBitmap(file);
-    const maxDim = 1280;
-    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-    const w = Math.max(1, Math.round(bitmap.width * scale));
-    const h = Math.max(1, Math.round(bitmap.height * scale));
-    const canvas = document.createElement("canvas");
-    canvas.width = w;
-    canvas.height = h;
-    canvas.getContext("2d").drawImage(bitmap, 0, 0, w, h);
+    let maxDim = 1280;
+    let dataUrl = "";
+    for (let step = 0; step < 3; step++) {
+      const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      for (const q of [0.82, 0.62, 0.45]) {
+        dataUrl = canvas.toDataURL("image/jpeg", q);
+        if (dataUrl.length <= 190_000) break;
+      }
+      if (dataUrl.length <= 190_000) break;
+      maxDim = Math.round(maxDim * 0.7);
+    }
     if (bitmap.close) bitmap.close();
-    let dataUrl = canvas.toDataURL("image/jpeg", 0.82);
-    if (dataUrl.length > 180_000) dataUrl = canvas.toDataURL("image/jpeg", 0.62);
     return { name: String(file.name || "screenshot.jpg").slice(0, 80), data_url: dataUrl };
   }
 
@@ -156,7 +169,7 @@
       mSel.innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join("");
       eSel.innerHTML = efforts.map((e) => `<option value="${esc(e)}">Thinking: ${esc(e)}</option>`).join("");
       mSel.value = models.some((m) => m.id === savedM) ? savedM : models[0].id;
-      eSel.value = efforts.includes(savedE) ? savedE : "medium";
+      eSel.value = efforts.includes(savedE) ? savedE : efforts[0];
       st.configRendered = hasRemote ? sig : "default";
     }
 
@@ -169,8 +182,9 @@
       for (const m of chatRows || []) {
         if (m.archived === true || m.card_id) continue;
         const tid = String(m.thread_id || "default").trim() || "default";
-        const cur = map.get(tid) || { id: tid, label: String(m.question || tid).slice(0, 22), running: false, lastTs: "" };
-        if (tid !== "default" && cur.label.startsWith("Tab ") && m.question) cur.label = String(m.question).slice(0, 22);
+        const firstLbl = String(m.question || "").trim().slice(0, 22) || (Array.isArray(m.attachments) && m.attachments.length ? "📷 Bild" : tid);
+        const cur = map.get(tid) || { id: tid, label: firstLbl, running: false, lastTs: "" };
+        if (tid !== "default" && cur.label.startsWith("Tab ") && firstLbl !== tid) cur.label = firstLbl;
         if (m.status === "open" || m.status === "streaming") cur.running = true;
         if (String(m.created_at || "") > cur.lastTs) cur.lastTs = String(m.created_at || "");
         map.set(tid, cur);
@@ -221,17 +235,22 @@
       const ctxBar = $("chat-ctx-bar");
       if (ctxBar) {
         ctxBar.classList.toggle("hidden", !st.cardId);
-        if (st.cardId) $("chat-ctx-label").textContent = `Karten-Kontext: ${st.cardId}`;
+        if (st.cardId) {
+          const cardObj = (data.cards || []).find((c) => c && c.id === st.cardId);
+          $("chat-ctx-label").textContent = `Karten-Kontext: ${(cardObj && cardObj.title) || st.cardId}`;
+        }
       }
 
       const msgs = allChat.filter((m) =>
         st.cardId ? m.card_id === st.cardId : !m.card_id && (String(m.thread_id || "default") === st.threadId)
       );
-      const sig = JSON.stringify([st.cardId, st.threadId, msgs.map((m) => [m.id, m.status, m.updated_at, m.stream_status, m.patch_applied])]);
+      const sig = JSON.stringify([st.cardId, st.threadId, msgs.map((m) => [m.id, m.status, m.updated_at, m.stream_status, m.cancel_requested, (m.answer || "").length, m.patch_applied])]);
       if (sig === st.lastLogSig) return;
+      const forceScroll = !st.lastLogSig;
       st.lastLogSig = sig;
 
       const el = $("chat-log");
+      const nearBottom = forceScroll || (el.scrollHeight - el.scrollTop - el.clientHeight < 60);
       if (!msgs.length) {
         el.innerHTML = `<div class="muted">${st.cardId ? "Noch keine Fragen zu dieser Karte." : "Schreib eine Nachricht, diktiere mit 🎤 oder füge einen Screenshot per Strg+V ein."}</div>`;
         return;
@@ -254,9 +273,10 @@
             : m.patch_applied
               ? `<div class="muted">Änderung übernommen (v:${esc(m.applied_action_version || "")}).</div>`
               : "";
+          const cancelling = m.cancel_requested === true;
           const liveHead = isLive
-            ? `<div class="live-head"><span class="muted live-st"><span class="th-dot run"></span>${esc(m.stream_status || "🟣 Denkt nach …")}</span>` +
-              `<button type="button" class="btn btn-sm btn-danger" data-cancel-chat="${esc(m.id)}">Stopp</button></div>`
+            ? `<div class="live-head"><span class="muted live-st"><span class="th-dot run"></span>${esc(cancelling ? "Bricht ab …" : (m.stream_status || "🟣 Denkt nach …"))}</span>` +
+              `<button type="button" class="btn btn-sm btn-danger" data-cancel-chat="${esc(m.id)}" ${cancelling ? "disabled" : ""}>${cancelling ? "Bricht ab …" : "Stopp"}</button></div>`
             : (Array.isArray(m.stream_steps) && m.stream_steps.length ? `<div class="msg-steps">${m.stream_steps.map((s) => esc(s)).join(" → ")}</div>` : "");
           const ansBody = m.answer ? renderMarkdown(m.answer) : isLive ? "" : `<div class="muted">(Keine Antwort)</div>`;
           return `<div class="msg">
@@ -266,19 +286,21 @@
           </div>`;
         })
         .join("");
-      el.scrollTop = el.scrollHeight;
+      if (nearBottom) el.scrollTop = el.scrollHeight;
     }
 
     async function addFiles(files) {
+      let skipped = 0;
       for (const f of Array.from(files || [])) {
         if (!f.type || !f.type.startsWith("image/")) continue;
-        if (st.attachments.length >= 3) break;
+        if (st.attachments.length >= 3) { skipped++; continue; }
         try {
           st.attachments.push(await compressImageFile(f));
         } catch (err) {
           alert(`Bild konnte nicht gelesen werden: ${err.message}`);
         }
       }
+      if (skipped > 0) alert("Maximal 3 Bilder pro Nachricht möglich.");
       renderAttachments();
     }
 
@@ -341,26 +363,29 @@
 
       const micBtn = $("chat-mic");
       const micInfo = $("chat-mic-info");
+      let micStatusText = "";
       if (micBtn && root.OctoSTT) {
         dictation = root.OctoSTT.createDictation({
+          isDeepgramEnabled: () => Boolean((deps.getData() || {}).stt_enabled),
           onState: (s) => {
             micBtn.setAttribute("aria-pressed", s === "live" || s === "live-browser" ? "true" : "false");
-            if (micInfo) {
-              micInfo.textContent =
-                s === "connecting" ? "Verbinde Mikrofon …"
-                  : s === "live" ? "🎤 Live-Diktat aktiv (Deepgram) — klicke zum Beenden"
-                    : s === "live-browser" ? "🎤 Live-Diktat aktiv (Browser)"
-                      : s === "stopping" ? "Schließe Diktat …" : "";
-            }
+            if (s === "error") return;
+            micStatusText =
+              s === "connecting" ? "Verbinde Mikrofon …"
+                : s === "live" ? "🎤 Live-Diktat aktiv (Deepgram) — klicke zum Beenden"
+                  : s === "live-browser" ? "🎤 Live-Diktat aktiv (Browser)"
+                    : s === "stopping" ? "Schließe Diktat …" : "";
+            if (micInfo) micInfo.textContent = micStatusText;
           },
           onFinal: (txt) => {
             inp.value = inp.value ? `${inp.value.trimEnd()} ${txt}` : txt;
             inp.focus();
           },
           onInterim: (txt) => {
-            if (micInfo && txt) micInfo.textContent = `🎤 … ${txt}`;
+            if (micInfo) micInfo.textContent = txt ? `🎤 … ${txt}` : micStatusText;
           },
           onError: (msg) => {
+            micStatusText = "";
             if (micInfo) micInfo.textContent = `⚠ ${msg}`;
           },
         });
@@ -370,7 +395,7 @@
       $("chat-form").addEventListener("submit", async (ev) => {
         ev.preventDefault();
         if ($("chat-send").disabled) return;
-        if (dictation && dictation.isActive()) dictation.stop();
+        if (dictation && dictation.isActive()) dictation.stop(true);
         const q = inp.value.trim();
         if (!q && !st.attachments.length) return;
         $("chat-send").disabled = true;
@@ -388,6 +413,7 @@
           });
           inp.value = "";
           st.attachments = [];
+          st.lastLogSig = "";
           renderAttachments();
           await deps.poll(true);
         } catch (err) {
@@ -398,7 +424,9 @@
       });
 
       const lb = $("img-lightbox");
-      if (lb) lb.addEventListener("click", () => lb.classList.add("hidden"));
+      const closeLb = () => { if (lb) { lb.classList.add("hidden"); $("img-lightbox-src")?.removeAttribute("src"); } };
+      if (lb) lb.addEventListener("click", closeLb);
+      document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && lb && !lb.classList.contains("hidden")) closeLb(); });
 
       document.addEventListener("click", async (ev) => {
         try {
@@ -450,7 +478,11 @@
             }).catch(() => {});
           } else if (t.dataset.cancelChat) {
             t.disabled = true;
-            await deps.api(`/api/chat/${encodeURIComponent(t.dataset.cancelChat)}/cancel`, { method: "POST", body: "{}" });
+            try {
+              await deps.api(`/api/chat/${encodeURIComponent(t.dataset.cancelChat)}/cancel`, { method: "POST", body: "{}" });
+            } catch (err) {
+              if (!String(err.message || "").startsWith("chat_not_active")) throw err;
+            }
             await deps.poll(true);
           }
         } catch (err) {

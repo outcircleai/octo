@@ -7,6 +7,7 @@
     etag: "",
     pushSyncedEndpoint: "",
     lastErrorSummary: "",
+    pollSeq: 0,
     data: { cards: [], goals: [], chat: [], rules: [], activity: [], stopps: [], health: {}, chat_config: {}, systems: [], apps: [], inventory: { updated_at: "", items: [] } },
     timer: null,
   };
@@ -54,8 +55,9 @@
       headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
     });
     if (res.status === 401) {
+      clearTimeout(state.timer);
       window.location.reload();
-      throw new Error("unauthenticated");
+      return new Promise(() => {});
     }
     if (res.status === 304) return { status: 304 };
     const body = await res.json().catch(() => ({}));
@@ -99,7 +101,7 @@
     }
     if (msgs.length > 0) {
       bannerTxt.textContent = msgs.join("  |  ");
-      discussBtn.classList.toggle("hidden", redCount === 0);
+      discussBtn.classList.toggle("hidden", redCount === 0 || isGlobalStopped());
       banner.classList.remove("hidden");
     } else {
       banner.classList.add("hidden");
@@ -132,11 +134,14 @@
   function renderCard(c) {
     const op = String((c.action && c.action.op) || "");
     const cls = Number(c.action_class || (c.action && c.action.action_class) || 3);
-    const pillCls = cls === 3 || op === "rule.upsert" ? "pill-warn" : "pill-ok";
-    const pillTxt = cls === 3 ? "1-Klick extern" : op === "rule.upsert" ? "1-Klick Regel" : "Auto-fähig";
+    const reasonStr = String(c.card_reason || "");
+    const isAirbag = reasonStr.startsWith("airbag:");
+    const pillCls = cls === 3 || op === "rule.upsert" || isAirbag ? "pill-warn" : "pill-ok";
+    const pillTxt = cls === 3 ? "1-Klick extern" : op === "rule.upsert" ? "1-Klick Regel" : isAirbag ? "1-Klick Airbag" : "1-Klick";
     const status = String(c.status || "open");
-    const disabled = status !== "open" ? "disabled" : "";
-    const statusBadge = status === "open" ? "" : `<span class="pill pill-muted">${esc(status)}</span>`;
+    const isOpen = status === "open";
+    const statusBadge = isOpen ? "" : `<span class="pill pill-muted">${esc(status)}</span>`;
+    const receipt = safeHref(c.receipt_url);
     return `
       <article class="card" data-card-id="${esc(c.id)}">
         <div class="card-head">
@@ -152,9 +157,10 @@
         ${c.card_reason ? `<div class="muted">Grund: ${esc(c.card_reason)}</div>` : ""}
         <div class="card-action">${esc(formatActionPreview(c.action))}</div>
         ${c.result_note ? `<div class="muted">${esc(c.result_note)}</div>` : ""}
+        ${receipt ? `<a href="${esc(receipt)}" target="_blank" rel="noopener noreferrer">Beleg öffnen</a>` : ""}
         <div class="card-btns">
-          <button type="button" class="btn btn-primary" data-act="approve" data-cid="${esc(c.id)}" data-ver="${esc(c.action_version || "")}" ${disabled}>Ausführen</button>
-          <button type="button" class="btn" data-act="reject" data-cid="${esc(c.id)}" ${disabled}>Ablehnen</button>
+          ${isOpen ? `<button type="button" class="btn btn-primary" data-act="approve" data-cid="${esc(c.id)}" data-ver="${esc(c.action_version || "")}" ${isGlobalStopped() ? "disabled" : ""}>Ausführen</button>
+          <button type="button" class="btn" data-act="reject" data-cid="${esc(c.id)}">Ablehnen</button>` : ""}
           <button type="button" class="btn btn-ghost" data-act="chat" data-cid="${esc(c.id)}">Chat</button>
         </div>
       </article>`;
@@ -164,7 +170,9 @@
     const cards = state.data.cards || [];
     const active = cards.filter((c) => c.status === "open" || c.status === "executing");
     const recent = cards.filter((c) => c.status !== "open" && c.status !== "executing").slice(0, 10);
-    $("cnt-cards").textContent = String(active.length);
+    const cnt = $("cnt-cards");
+    cnt.textContent = String(active.length);
+    cnt.classList.toggle("badge-red", active.length > 0);
     const el = $("panel-cards");
     if (!active.length && !recent.length) {
       el.innerHTML = `<div class="card"><div class="muted">Alles erledigt — keine offenen Karten.</div></div>`;
@@ -193,7 +201,7 @@
     }
     const bar = `<div class="goal-bar"><span class="muted">${goals.length} Goals · ${redGoals.length} RED</span><button type="button" id="btn-new-goal" class="btn btn-sm">+ Per Chat planen</button></div>`;
     if (!goals.length) {
-      el.innerHTML = bar + `<article class="card"><div class="muted">Noch keine Goals aktiv. Lege unten ein Klartext-Goal an oder nutze den Chat.</div></article>`;
+      el.innerHTML = bar + `<article class="card"><div class="muted">Noch keine Goals aktiv. Plane dein erstes Goal direkt im Brain-Chat rechts.</div></article>`;
       return;
     }
     const stopped = isGlobalStopped();
@@ -203,8 +211,6 @@
       const pillCls = st === "GREEN" ? "pill-ok" : st === "RED" ? "pill-danger" : st === "NEEDS_OWNER" ? "pill-warn" : "pill-muted";
       const pillTxt = st === "GREEN" ? "🟢 GREEN" : st === "RED" ? "🔴 RED" : st === "NEEDS_OWNER" ? "🟡 NEEDS_OWNER" : st === "PAUSED" ? "⏸ PAUSIERT" : "⚪ NEU";
       const hasCmd = Array.isArray(g.cmd) && g.cmd.length > 0;
-      const hasPrompt = typeof g.prompt === "string" && g.prompt.trim().length > 0;
-      const mcps = Array.isArray(g.mcps) ? g.mcps : [];
       const diag = g.heal_summary || g.last_summary || "";
       const healBanner = st === "RED" && diag ? `<div class="goal-diag">${esc(diag)}</div>` : g.heal_status === "auto_fixed" && g.heal_summary ? `<div class="goal-healed">Auto-gefixt: ${esc(g.heal_summary)}</div>` : "";
       const summaryLine = st !== "RED" && g.last_summary ? `<div class="muted">Letzter Lauf: ${esc(g.last_summary)}</div>` : "";
@@ -213,23 +219,21 @@
         <div class="card-head">
           <div>
             <span class="pill ${pillCls}">${pillTxt}</span>
-            <span class="pill pill-muted">${hasPrompt && !hasCmd ? "Klartext" : esc(g.scope || "all")}</span>
+            <span class="pill pill-muted">${esc(g.scope || "all")}</span>
             <span class="pill pill-muted">${esc(goalScheduleLabel(g))}</span>
             ${g.heal_enabled ? `<span class="pill pill-muted">Self-Heal</span>` : ""}
           </div>
           <span class="muted">${esc(g.last_run_at || "")}</span>
         </div>
         <div class="card-title">${esc(g.name || g.id)}</div>
-        ${hasPrompt ? `<div class="card-action">${esc(g.prompt)}</div>` : ""}
-        ${mcps.length ? `<div class="inv-scopes">${mcps.map((m) => `<span class="chip">MCP: ${esc(m)}</span>`).join("")}</div>` : ""}
         ${g.green_criterion ? `<div><strong>GRÜN:</strong> ${esc(g.green_criterion)}</div>` : ""}
         ${g.proof ? `<div class="muted">Beleg: ${esc(g.proof)}</div>` : ""}
         ${healBanner}${summaryLine}
         <div class="card-btns">
-          ${hasCmd || hasPrompt ? `<button type="button" class="btn btn-sm" data-goal-run="${esc(g.id)}" ${paused || stopped ? "disabled" : ""}>Jetzt laufen</button>` : ""}
+          ${hasCmd ? `<button type="button" class="btn btn-sm" data-goal-run="${esc(g.id)}" ${paused || stopped ? "disabled" : ""}>Jetzt laufen</button>` : ""}
           <button type="button" class="btn btn-sm" data-goal-toggle="${esc(g.id)}" data-next-paused="${!paused}">${paused ? "Aktivieren" : "Pausieren"}</button>
           <button type="button" class="${discussCls}" data-goal-discuss="${esc(g.id)}">${st === "RED" || st === "NEEDS_OWNER" ? "Im Chat besprechen" : "Chat"}</button>
-          ${!hasCmd ? `<button type="button" class="btn btn-sm btn-danger" data-goal-del="${esc(g.id)}">Entfernen</button>` : ""}
+          <button type="button" class="btn btn-sm btn-danger" data-goal-del="${esc(g.id)}">Entfernen</button>
         </div>
       </article>`;
     }).join("");
@@ -322,7 +326,7 @@
         <div class="card-title">${esc(a.name || a.id)}</div>
         ${a.description ? `<div class="muted">${esc(a.description)}</div>` : ""}
         <div class="card-btns">
-          <button type="button" class="btn btn-sm ${on ? "" : "btn-primary"}" data-app-toggle="${esc(a.id)}" data-next-enabled="${!on}">${on ? "Deaktivieren" : "Installieren"}</button>
+          <button type="button" class="btn btn-sm ${on ? "" : "btn-primary"}" data-app-toggle="${esc(a.id)}" data-next-enabled="${!on}">${on ? "Deaktivieren" : "Aktivieren"}</button>
           ${a.builtin ? "" : `<button type="button" class="btn btn-sm btn-danger" data-app-del="${esc(a.id)}">Entfernen</button>`}
         </div>
       </article>`;
@@ -406,8 +410,11 @@
   }
 
   function nextPollMs() {
-    const pending = (state.data.chat || []).some((m) => m.archived !== true && (m.status === "open" || m.status === "streaming"));
-    return pending ? 1000 : 15000;
+    const pendingChat = (state.data.chat || []).some((m) => m.archived !== true && (m.status === "open" || m.status === "streaming"));
+    if (pendingChat) return 1000;
+    const execCards = (state.data.cards || []).some((c) => c.status === "executing");
+    const queued = Number((state.data.health && state.data.health.queued_count) || 0) + Number((state.data.health && state.data.health.running_count) || 0);
+    return execCards || queued > 0 ? 1500 : 15000;
   }
 
   function schedulePoll() {
@@ -418,9 +425,11 @@
 
   async function poll(force = false) {
     if (document.hidden && !force) return;
+    const seq = ++state.pollSeq;
     try {
       const headers = force || !state.etag ? {} : { "If-None-Match": state.etag };
       const res = await api("/api/bootstrap", { headers });
+      if (seq !== state.pollSeq) return;
       if (res.status === 200) {
         state.data = res.body;
         state.etag = res.etag;
@@ -430,11 +439,14 @@
         renderBannerAndHealth();
       }
     } catch (err) {
+      if (seq !== state.pollSeq) return;
+      const pill = $("health-pill");
+      if (pill) { pill.textContent = "OFFLINE"; pill.className = "pill pill-danger"; }
       $("error-banner-text").textContent = `Verbindungsfehler: ${err.message}`;
       $("btn-discuss-error").classList.add("hidden");
       $("error-banner").classList.remove("hidden");
     } finally {
-      schedulePoll();
+      if (seq === state.pollSeq) schedulePoll();
     }
   }
 
@@ -464,6 +476,7 @@
         await poll(true);
       } else if (t.id === "btn-logout") {
         await api("/logout", { method: "POST" });
+        if ("caches" in window) caches.delete("octo-v1").catch(() => {});
         window.location.reload();
       } else if (t.id === "btn-discuss-error" && state.lastErrorSummary) {
         chatCtrl.openDiscussError(state.lastErrorSummary);
@@ -500,8 +513,10 @@
         chatCtrl.openPrompt("Ich möchte ein neues Goal anlegen:\n- Name & Bereich:\n- GRÜN-Kriterium & Beleg:\n- Takt / Zeitplan:\n");
       } else if (t.dataset.goalRun) {
         t.disabled = true;
+        t.textContent = "Gestartet …";
         await api(`/api/goals/${encodeURIComponent(t.dataset.goalRun)}/run`, { method: "POST", body: "{}" });
         await poll(true);
+        setTimeout(() => poll(true), 2500);
       } else if (t.dataset.goalToggle) {
         t.disabled = true;
         await api(`/api/goals/${encodeURIComponent(t.dataset.goalToggle)}/toggle`, {
@@ -540,93 +555,41 @@
         await poll(true);
       }
     } catch (err) {
+      t.disabled = false;
       alert(`Fehler: ${err.message}`);
       await poll(true);
     }
   });
 
-  $("form-add-goal")?.addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    const f = ev.target;
-    const btn = f.querySelector("button[type='submit']");
-    if (btn) btn.disabled = true;
-    try {
-      const fd = new FormData(f);
-      await api("/api/goals", {
-        method: "POST",
-        body: JSON.stringify({
-          name: String(fd.get("name") || "").trim(),
-          prompt: String(fd.get("prompt") || "").trim(),
-          green_criterion: String(fd.get("green_criterion") || "").trim(),
-          daily_at: String(fd.get("daily_at") || "").trim(),
-          mcps: String(fd.get("mcps") || "").trim(),
-        }),
-      });
-      f.reset();
-      const det = $("sec-add-goal");
-      if (det) det.open = false;
-      await poll(true);
-    } catch (err) {
-      alert(`Goal-Fehler: ${err.message}`);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
+  function bindMiniForm(formId, detailsId, url, errLabel, buildPayload) {
+    $(formId)?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const f = ev.target;
+      const btn = f.querySelector("button[type='submit']");
+      if (btn) btn.disabled = true;
+      try {
+        await api(url, { method: "POST", body: JSON.stringify(buildPayload(new FormData(f))) });
+        f.reset();
+        const det = $(detailsId);
+        if (det) det.open = false;
+        await poll(true);
+      } catch (err) {
+        alert(`${errLabel}: ${err.message}`);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
 
-  $("form-add-system")?.addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    const f = ev.target;
-    const btn = f.querySelector("button[type='submit']");
-    if (btn) btn.disabled = true;
-    try {
-      const fd = new FormData(f);
-      await api("/api/systems", {
-        method: "POST",
-        body: JSON.stringify({
-          name: String(fd.get("name") || "").trim(),
-          kind: String(fd.get("kind") || "mcp").trim(),
-          target: String(fd.get("target") || "").trim(),
-          secret_env: String(fd.get("secret_env") || "").trim(),
-          note: String(fd.get("note") || "").trim(),
-        }),
-      });
-      f.reset();
-      const det = $("sec-add-system");
-      if (det) det.open = false;
-      await poll(true);
-    } catch (err) {
-      alert(`System-Fehler: ${err.message}`);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
-
-  $("form-add-app")?.addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    const f = ev.target;
-    const btn = f.querySelector("button[type='submit']");
-    if (btn) btn.disabled = true;
-    try {
-      const fd = new FormData(f);
-      await api("/api/apps", {
-        method: "POST",
-        body: JSON.stringify({
-          name: String(fd.get("name") || "").trim(),
-          description: String(fd.get("description") || "").trim(),
-          url: String(fd.get("url") || "").trim(),
-          enabled: true,
-        }),
-      });
-      f.reset();
-      const det = $("sec-add-app");
-      if (det) det.open = false;
-      await poll(true);
-    } catch (err) {
-      alert(`App-Fehler: ${err.message}`);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
+  bindMiniForm("form-add-system", "sec-add-system", "/api/systems", "System-Fehler", (fd) => ({
+    name: String(fd.get("name") || "").trim(), kind: String(fd.get("kind") || "mcp").trim(),
+    target: String(fd.get("target") || "").trim(), secret_env: String(fd.get("secret_env") || "").trim(),
+    note: String(fd.get("note") || "").trim(),
+  }));
+  bindMiniForm("form-add-app", "sec-add-app", "/api/apps", "App-Fehler", (fd) => ({
+    name: String(fd.get("name") || "").trim(), description: String(fd.get("description") || "").trim(),
+    url: String(fd.get("url") || "").trim(), enabled: true,
+  }));
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) clearTimeout(state.timer);

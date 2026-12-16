@@ -39,22 +39,6 @@
             <div id="panel-cards" class="panel"></div>
             <div id="panel-goals" class="panel hidden">
               <div id="panel-goals-list" class="panel"></div>
-              <details class="sys-box" id="sec-add-goal">
-                <summary>+ Neues Klartext-Goal (ohne Python-Skript)</summary>
-                <form id="form-add-goal" class="mini-form">
-                  <input name="name" type="text" placeholder="Ziel-Name (z. B. Morgen-Check: Mail & GCP)" required maxlength="120">
-                  <textarea name="prompt" rows="3" placeholder="Was soll Octo prüfen? (z. B. Prüfe meine ungelesenen Mails & GCP-Kosten, melde Ausreißer)" required maxlength="1200"></textarea>
-                  <input name="green_criterion" type="text" placeholder="Wann ist es GRÜN? optional (z. B. Keine offenen Mahnungen & Kosten normal)" maxlength="240">
-                  <div class="mini-row">
-                    <input name="daily_at" type="text" placeholder="Täglich HH:MM (z. B. 08:00)" maxlength="5">
-                    <input name="mcps" type="text" placeholder="MCPs optional (z. B. github, gmail)" maxlength="200">
-                  </div>
-                  <div class="mini-foot">
-                    <span class="muted">Läuft nur lesend (`plan`-Modus); Aktionen immer per Policy-Gate.</span>
-                    <button type="submit" class="btn btn-primary btn-sm">Speichern</button>
-                  </div>
-                </form>
-              </details>
             </div>
             <div id="panel-system" class="panel hidden">
               <section class="sys-section">
@@ -143,7 +127,7 @@
           <div id="chat-log" class="chat-log"></div>
           <div id="chat-att-bar" class="chat-att-bar hidden"></div>
           <form id="chat-form" class="chat-form">
-            <input id="chat-file" type="file" accept="image/*" hidden>
+            <input id="chat-file" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
             <button type="button" id="chat-att-btn" class="btn btn-ghost btn-icon" title="Bild/Screenshot anhängen (oder Strg+V)">📎</button>
             <textarea id="chat-input" rows="2" placeholder="Nachricht an Brain … (Enter senden · Shift+Enter Umbruch · Strg+V Bild)"></textarea>
             <button type="button" id="chat-mic" class="btn btn-ghost btn-icon" aria-pressed="false" title="Live diktieren">🎤</button>
@@ -156,7 +140,7 @@
   </div>
 
   <div id="img-lightbox" class="img-lightbox hidden">
-    <img id="img-lightbox-src" src="" alt="Vorschau">
+    <img id="img-lightbox-src" alt="Vorschau">
   </div>
 
   <script src="/stt.js" defer></script>

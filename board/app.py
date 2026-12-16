@@ -24,13 +24,12 @@ for _cand in (HERE, HERE.parent / "core", HERE / "core"):
 from octo_policy import (
     AUTO_ELIGIBLE_OPS, VALID_RULE_SCOPES, active_stopps, is_blind_sender_rule, is_stopped,
 )
-from octo_store import is_safe_doc_id, load_config, verify_password
+from octo_store import StoreError, is_safe_doc_id, load_config, verify_password
 from store import (
-    ALLOWED_DG_HOSTS, SQLiteBoardStore, _approved_queue_doc,
-    default_deepgram_granter, delete_app_entry, delete_goal_entry, delete_system_entry,
-    enqueue_goal_run, list_systems_from_doc, make_webpush_sender, merge_apps_catalog,
-    normalize_inventory_doc, toggle_app_entry, toggle_goal_paused, upsert_app_entry,
-    upsert_goal_entry, upsert_system_entry,
+    ALLOWED_DG_HOSTS, SQLiteBoardStore, _approved_queue_doc, default_deepgram_granter, delete_app_entry,
+    delete_goal_entry, delete_system_entry, enqueue_goal_run, list_systems_from_doc,
+    make_webpush_sender, merge_apps_catalog, normalize_inventory_doc, toggle_app_entry,
+    toggle_goal_paused, upsert_app_entry, upsert_system_entry,
 )
 
 COOKIE_NAME = "octo_sess"
@@ -49,7 +48,7 @@ STATIC_ASSETS = frozenset({
     "/icon-192.png", "/icon-512.png",
 })
 STATUS_TEXT = {
-    200: "200 OK", 302: "302 Found", 304: "304 Not Modified", 308: "308 Permanent Redirect",
+    200: "200 OK", 302: "302 Found", 304: "304 Not Modified",
     400: "400 Bad Request", 401: "401 Unauthorized", 403: "403 Forbidden", 404: "404 Not Found",
     405: "405 Method Not Allowed", 409: "409 Conflict", 413: "413 Payload Too Large",
     423: "423 Locked", 429: "429 Too Many Requests", 500: "500 Internal Server Error",
@@ -117,11 +116,17 @@ def etag_matches(header: str, etag: str) -> bool:
     return any(t.strip().removeprefix("W/") == etag for t in (header or "").split(","))
 
 
+def _norm_host(proto: str, host: str) -> str:
+    h = host.strip().lower()
+    return h[:-4] if (proto == "https" and h.endswith(":443")) else (h[:-3] if (proto == "http" and h.endswith(":80")) else h)
+
+
 def same_origin(origin: str, proto: str, host: str) -> bool:
-    if not origin or not host:
+    if not origin or not host or "://" not in origin:
         return False
     p = (proto or "http").split(",")[0].strip().lower()
-    return origin.rstrip("/").lower() == f"{p}://{host.strip().lower()}"
+    op, oh = origin.rstrip("/").lower().split("://", 1)
+    return op == p and _norm_host(op, oh) == _norm_host(p, host)
 
 
 @dataclass(frozen=True)
@@ -200,7 +205,7 @@ class BoardApp:
         if len(body) > MAX_BODY_BYTES:
             return None, self._json(413, {"error": "payload_too_large"})
         scheme = headers.get("x-forwarded-proto") or str(environ.get("wsgi.url_scheme") or "http")
-        host = headers.get("host") or str(environ.get("SERVER_NAME") or "")
+        host = (headers.get("x-forwarded-host", "").split(",")[0].strip()) or headers.get("host") or str(environ.get("SERVER_NAME") or "")
         return Req(method, path, query, headers, cookies, body, scheme, host), None
 
     def _json(self, code: int, obj: Any, extra: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
@@ -242,7 +247,7 @@ class BoardApp:
         if req.path == "/api/push/notify" and req.method == "POST":
             return self._handle_push_notify(req)
         if req.method == "GET" and req.path in STATIC_ASSETS:
-            return self._serve_static(req.path.lstrip("/"))
+            return self._serve_static(req.path.lstrip("/"), req.headers.get("if-none-match", ""))
         user = self.verify_session(req.cookies.get(COOKIE_NAME, ""))
         if req.path == "/" and req.method == "GET":
             if not user:
@@ -283,9 +288,6 @@ class BoardApp:
             return self._handle_thread_archive(m.group(1)) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
         if m := re.fullmatch(r"/api/rules/([^/]+)(?:/toggle)?", req.path):
             return self._handle_rule(req, m.group(1))
-        if req.path == "/api/goals" and req.method == "POST":
-            body = self._json_body(req)
-            return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*upsert_goal_entry(self.store, body, now_s=self.clock()))
         if m := re.fullmatch(r"/api/goals/([^/]+)", req.path):
             return self._json(*delete_goal_entry(self.store, m.group(1), now_s=self.clock())) if req.method == "DELETE" else self._json(405, {"error": "method_not_allowed"})
         if m := re.fullmatch(r"/api/goals/([^/]+)/(run|toggle)", req.path):
@@ -334,8 +336,9 @@ class BoardApp:
 
     def _handle_bootstrap(self, req: Req) -> tuple[int, dict[str, str], bytes]:
         now_m = self.mono_clock()
+        fp = self.store.db_fingerprint() if hasattr(self.store, "db_fingerprint") else None
         with self._cache_lock:
-            entry = self._bootstrap_cache if (self._bootstrap_cache and self._bootstrap_cache[0] > now_m) else None
+            entry = self._bootstrap_cache if (self._bootstrap_cache and self._bootstrap_cache[0] > now_m and self._bootstrap_cache[3] == fp) else None
         if entry is None:
             try:
                 data = self.store.list_bootstrap()
@@ -348,11 +351,11 @@ class BoardApp:
             }
             raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             etag = etag_of(raw)
-            live_chat = any(m.get("archived") is not True and str(m.get("status") or "") in ("open", "streaming") for m in payload.get("chat") or [])
+            live_act = any(m.get("archived") is not True and str(m.get("status") or "") in ("open", "streaming") for m in payload.get("chat") or []) or any(str(c.get("status") or "") == "executing" for c in payload.get("cards") or [])
             with self._cache_lock:
-                self._bootstrap_cache = (now_m + (1.0 if live_chat else BOOTSTRAP_TTL_S), raw, etag)
+                self._bootstrap_cache = (now_m + (1.0 if live_act else BOOTSTRAP_TTL_S), raw, etag, fp)
         else:
-            _, raw, etag = entry
+            _, raw, etag, _ = entry
         if etag_matches(req.headers.get("if-none-match", ""), etag):
             return 304, {"ETag": etag}, b""
         return 200, {"Content-Type": "application/json; charset=utf-8", "ETag": etag}, raw
@@ -382,30 +385,25 @@ class BoardApp:
     def _handle_card_action(self, req: Req, cid: str, verb: str, user: str) -> tuple[int, dict[str, str], bytes]:
         if not is_safe_doc_id(cid) or not is_safe_doc_id(f"card-{cid}"):
             return self._json(400, {"error": "invalid_card_id"})
-        body = self._json_body(req)
-        if body is None:
+        if (body := self._json_body(req)) is None:
             return self._json(400, {"error": "invalid_json"})
         if verb == "reject":
-            code, payload = self.store.reject_card_tx(cid, user=user, note=sanitize_text(body.get("note", ""), 240), now_s=self.clock())
-            return self._json(code, payload)
+            return self._json(*self.store.reject_card_tx(cid, user=user, note=sanitize_text(body.get("note", ""), 240), now_s=self.clock()))
         stops, stop_err = self._check_global_stop()
         if stop_err or stops is None:
             return stop_err or self._json(503, {"error": "stopps_unreadable_fail_closed"})
         expected_ver = str(body.get("action_version") or "").strip()
         if not expected_ver:
             return self._json(400, {"error": "missing_action_version"})
-        code, payload = self.store.approve_card_tx(
+        return self._json(*self.store.approve_card_tx(
             cid, expected_version=expected_ver, user=user, now_s=self.clock(),
             allowed_drive_folders=self.allowed_drive_folders, stops=stops,
-        )
-        return self._json(code, payload)
+        ))
 
     def _handle_chat_post(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:
-        _, stop_err = self._check_global_stop()
-        if stop_err:
+        if stop_err := self._check_global_stop()[1]:
             return stop_err
-        body = self._json_body(req)
-        if body is None:
+        if (body := self._json_body(req)) is None:
             return self._json(400, {"error": "invalid_json"})
         question = sanitize_text(body.get("question", ""), 8000)
         atts, att_err = sanitize_attachments(body.get("attachments"))
@@ -413,37 +411,29 @@ class BoardApp:
             return self._json(400, {"error": att_err})
         if not question and not atts:
             return self._json(400, {"error": "empty_question"})
-        card_id = str(body.get("card_id") or "").strip()
+        card_id, thread_id = str(body.get("card_id") or "").strip(), str(body.get("thread_id") or "default").strip() or "default"
+        model, effort = sanitize_text(body.get("model", ""), 64), str(body.get("effort") or "").strip().lower()
         if card_id and not is_safe_doc_id(card_id):
             return self._json(400, {"error": "invalid_card_id"})
-        thread_id = str(body.get("thread_id") or "default").strip() or "default"
         if not is_safe_doc_id(thread_id):
             return self._json(400, {"error": "invalid_thread_id"})
-        model = sanitize_text(body.get("model", ""), 64)
         if model and not is_safe_doc_id(model):
             return self._json(400, {"error": "invalid_model"})
-        effort = str(body.get("effort") or "").strip().lower()
         if effort and effort not in VALID_EFFORTS:
             return self._json(400, {"error": "invalid_effort"})
         now_s, mid = self.clock(), f"msg-{int(time.time())}-{uuid.uuid4().hex[:8]}"
         doc: dict[str, Any] = {
             "question": question, "card_id": card_id, "thread_id": thread_id,
             "status": "open", "user": user, "archived": False, "created_at": now_s, "updated_at": now_s,
+            **({"model": model} if model else {}), **({"effort": effort} if effort else {}), **({"attachments": atts} if atts else {}),
         }
-        if model:
-            doc["model"] = model
-        if effort:
-            doc["effort"] = effort
-        if atts:
-            doc["attachments"] = atts
         self.store.set_doc("chat", mid, doc)
         return self._json(200, {"ok": True, "id": mid, **doc})
 
     def _handle_chat_cancel(self, mid: str) -> tuple[int, dict[str, str], bytes]:
         if not is_safe_doc_id(mid):
             return self._json(400, {"error": "invalid_chat_id"})
-        msg = self.store.get_doc("chat", mid)
-        if not msg:
+        if not (msg := self.store.get_doc("chat", mid)):
             return self._json(404, {"error": "chat_not_found"})
         if str(msg.get("status") or "") not in ("open", "streaming"):
             return self._json(409, {"error": f"chat_not_active:{msg.get('status')}"})
@@ -469,8 +459,7 @@ class BoardApp:
     def _handle_apply_patch(self, mid: str) -> tuple[int, dict[str, str], bytes]:
         if not is_safe_doc_id(mid):
             return self._json(400, {"error": "invalid_chat_id"})
-        code, payload = self.store.apply_patch_tx(mid, now_s=self.clock(), allowed_drive_folders=self.allowed_drive_folders)
-        return self._json(code, payload)
+        return self._json(*self.store.apply_patch_tx(mid, now_s=self.clock(), allowed_drive_folders=self.allowed_drive_folders))
 
     def _handle_rule(self, req: Req, rid: str) -> tuple[int, dict[str, str], bytes]:
         if not is_safe_doc_id(rid):
@@ -480,11 +469,9 @@ class BoardApp:
             return self._json(200, {"ok": True, "rule_id": rid})
         if req.method != "POST" or not req.path.endswith("/toggle"):
             return self._json(405, {"error": "method_not_allowed"})
-        body = self._json_body(req)
-        if body is None:
+        if (body := self._json_body(req)) is None:
             return self._json(400, {"error": "invalid_json"})
-        rule = self.store.get_doc("rules", rid)
-        if not rule:
+        if not (rule := self.store.get_doc("rules", rid)):
             return self._json(404, {"error": "rule_not_found"})
         patch: dict[str, Any] = {"updated_at": self.clock()}
         if "active" in body:
@@ -507,18 +494,15 @@ class BoardApp:
 
     def _handle_goal(self, req: Req, gid: str, action: str, user: str) -> tuple[int, dict[str, str], bytes]:
         if action == "run":
-            stops = self._read_stops_fail_closed()
-            if stops is None:
+            if (stops := self._read_stops_fail_closed()) is None:
                 return self._json(503, {"error": "stopps_unreadable_fail_closed"})
             return self._json(*enqueue_goal_run(self.store, gid, stops=stops, now_s=self.clock(), user=user))
-        body = self._json_body(req)
-        if body is None:
+        if (body := self._json_body(req)) is None:
             return self._json(400, {"error": "invalid_json"})
         return self._json(*toggle_goal_paused(self.store, gid, body.get("paused"), now_s=self.clock()))
 
     def _handle_stopps(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:
-        body = self._json_body(req)
-        if body is None:
+        if (body := self._json_body(req)) is None:
             return self._json(400, {"error": "invalid_json"})
         scope = str(body.get("scope") or "all").strip().lower()
         if scope not in STOP_SCOPES:
@@ -568,21 +552,26 @@ class BoardApp:
                 self.store.set_doc("system", "push_subs", {"subs": subs, "updated_at": self.clock()})
         return self._json(200, {"ok": True, "sent": sent, "pruned": len(pruned)})
 
-    def _serve_static(self, rel: str) -> tuple[int, dict[str, str], bytes]:
+    def _serve_static(self, rel: str, inm: str = "") -> tuple[int, dict[str, str], bytes]:
         target = (self.static_dir / rel).resolve()
         if not str(target).startswith(str(self.static_dir.resolve()) + os.sep) or not target.is_file():
             return self._json(404, {"error": "asset_not_found"})
         ctype = "application/manifest+json" if target.suffix == ".webmanifest" else (mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+        data = target.read_bytes()
         hdrs = {"Content-Type": ctype}
         if target.suffix in (".css", ".js", ".png", ".webmanifest"):
-            hdrs["Cache-Control"] = "public, max-age=300"
-        return 200, hdrs, target.read_bytes()
+            etag = etag_of(data)
+            hdrs["ETag"] = etag
+            hdrs["Cache-Control"] = "no-cache" if target.suffix in (".css", ".js") else "public, max-age=300"
+            if inm and etag_matches(inm, etag):
+                return 304, hdrs, b""
+        return 200, hdrs, data
 
     def _security_headers(self, hdrs: dict[str, str], *, is_https: bool) -> list[tuple[str, str]]:
         out = {
             "Cache-Control": "no-store", **hdrs,
             "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer", "Content-Security-Policy": CSP_HEADER,
+            "Referrer-Policy": "same-origin", "Content-Security-Policy": CSP_HEADER,
         }
         if is_https:
             out["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
@@ -590,7 +579,12 @@ class BoardApp:
 
     def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
         req, err_resp = self._parse_request(environ)
-        code, hdrs, body = err_resp if err_resp is not None else self._handle(req)  # type: ignore[arg-type]
+        try:
+            code, hdrs, body = err_resp if err_resp is not None else self._handle(req)  # type: ignore[arg-type]
+        except StoreError as exc:
+            code, hdrs, body = self._json(503, {"error": f"store_unavailable:{str(exc)[:120]}"})
+        except Exception as exc:
+            code, hdrs, body = self._json(500, {"error": f"internal_error:{str(exc)[:120]}"})
         is_https = bool(req and req.scheme.split(",")[0].strip().lower() == "https")
         start_response(STATUS_TEXT.get(code, f"{code} Error"), self._security_headers(hdrs, is_https=is_https))
         return [body]

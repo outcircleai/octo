@@ -141,112 +141,51 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
         self.assertFalse(worker.publish_inventory(force=False))
         self.assertEqual(calls[0], 1)
 
-    def test_klartext_goal_runs_readonly_plan_mode_and_routes_actions_via_policy_gate(self) -> None:
-        # 1) Create Klartext-Goal without cmd -> forced slow lane, no_auto_retry, heal_enabled=False
-        rc, gdoc = octo_setup.cmd_add_goal(self.store, "morning-check", {
-            "name": "Morgen-Check",
-            "scope": "mail",
-            "prompt": "Prüfe ungelesene Mails und melde Ausreißer.",
-            "green_criterion": "Keine unbezahlten Mahnungen",
-            "mcps": ["github", "gmail"],
-            "daily_at": "08:00",
-            "lane": "fast",
-            "retry_mode": "safe_auto",
-            "heal_enabled": True,
+    def test_single_script_goal_engine_rejects_prompt_only_and_supports_delete_cli(self) -> None:
+        # 1) Prompt-only goals without cmd are rejected cleanly (single Goal engine!)
+        rc_bad, err_bad = octo_setup.cmd_add_goal(self.store, "no-cmd-goal", {
+            "name": "No Cmd", "scope": "web", "daily_at": "08:00",
+        })
+        self.assertEqual(rc_bad, 1)
+        self.assertEqual(err_bad["error"], "missing_goal_cmd")
+
+        # 2) Valid script goal runs deterministically on fast lane, syncs GREEN, and can be deleted cleanly via CLI
+        ok_script = self._make_script(
+            "ok_goal.py",
+            "import json\nprint(json.dumps({'outcome': 'GREEN', 'summary': 'HTTP 200 in 0.12s'}))\n",
+        )
+        rc, gdoc = octo_setup.cmd_add_goal(self.store, "uptime-ok", {
+            "name": "Uptime OK", "scope": "web", "cmd": [sys.executable, ok_script],
+            "green_criterion": "HTTP 200", "proof": "https://example.com/", "interval_s": 3600, "retry_mode": "safe_auto",
         })
         self.assertEqual(rc, 0)
-        self.assertEqual(gdoc["lane"], "slow")
-        self.assertEqual(gdoc["retry_mode"], "no_auto_retry")
-        self.assertFalse(gdoc["heal_enabled"])
-        self.assertEqual(gdoc["mcps"], ["github", "gmail"])
-
-        # Prompt-only goals MUST NEVER trigger code-edit self-heal
-        ok_h, _, _ = octo_goals.can_enqueue_heal(
-            {"type": "goal", "retry_mode": "safe_auto", "in_flight": False},
-            self.store.get_doc("goals/morning-check"),
-            {"enabled": True, "max_attempts": 2},
-        )
-        self.assertFalse(ok_h)
-
-        # 2) Fake agy binary verifies --mode plan & --disable-slash-commands and emits structured JSON with 1 Class-3 action + 1 unknown op
-        argv_log = self.tmp_dir / "argv.json"
-        fake_agy = self._make_script(
-            "fake_agy.py",
-            f"import json, pathlib, sys\n"
-            f"pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
-            f"resp = {{\n"
-            f"  'outcome': 'NEEDS_OWNER',\n"
-            f"  'summary': '1 dringende Kunden-Mail gefunden',\n"
-            f"  'actions': [\n"
-            f"    {{'op': 'mail.send', 'params': {{'to': 'client@example.com', 'subject': 'Antwort', 'body': 'Hallo'}}, 'action_class': 3, 'retry_mode': 'no_auto_retry', 'idempotency_key': 'k1'}},\n"
-            f"    {{'op': 'shell.exec', 'params': {{'cmd': 'rm -rf /'}}}}\n"
-            f"  ]\n"
-            f"}}\n"
-            f"print('Diagnose abgeschlossen.')\n"
-            f"print(json.dumps(resp))\n",
-        )
+        self.assertEqual(gdoc["lane"], "fast")
         worker = octo_worker.SlimWorker(
-            self.store,
-            {"prompt_goals": {"bin": fake_agy, "timeout_s": 30}},
-            clock=lambda: self.now,
+            self.store, {"allowed_cmd_prefixes": [sys.executable]}, clock=lambda: self.now,
         )
-        enq = worker.ensure_scheduled_jobs()
-        self.assertEqual(enq, ["goal-morning-check-2026-12-16"])
-        # Must run on slow lane (not fast!)
-        self.assertIsNone(worker.step_lane("fast"))
-        self.assertEqual(worker.step_lane("slow"), "NEEDS_OWNER")
+        self.assertEqual(worker.ensure_scheduled_jobs(), ["per-goal-uptime-ok"])
+        self.assertEqual(worker.step_lane("fast"), "GREEN")
+        self.assertEqual(self.store.get_doc("goals/uptime-ok")["last_status"], "GREEN")
 
-        # Verify read-only sandbox flags (no --mode plan warning when slash commands disabled)
-        used_argv = json.loads(argv_log.read_text(encoding="utf-8"))
-        self.assertIn("--sandbox", used_argv)
-        self.assertNotIn("--mode", used_argv)
-        self.assertIn("--disable-slash-commands", used_argv)
-
-        # Goal outcome synced + only the valid mail.send action enqueued with owner_approved=False (shell.exec dropped!)
-        g_after = self.store.get_doc("goals/morning-check")
-        self.assertEqual(g_after["last_status"], "NEEDS_OWNER")
-        action_jobs = [j for j in self.store.list_col("queue") if j.get("type") == "action"]
-        self.assertEqual(len(action_jobs), 1)
-        self.assertFalse(action_jobs[0]["owner_approved"])
-        self.assertEqual(action_jobs[0]["action"]["op"], "mail.send")
-
-        # Running fast lane passes proposed mail.send through Policy Gate -> becomes 1-Click Card (NEVER auto-sent!)
-        self.assertEqual(worker.step_lane("fast"), "NEEDS_OWNER")
-        cards = self.store.list_col("cards")
-        self.assertEqual(len(cards), 1)
-        self.assertEqual(cards[0]["status"], "open")
-        self.assertEqual(cards[0]["action"]["op"], "mail.send")
-
-    def test_klartext_goal_fail_closed_on_bad_json_and_not_aus(self) -> None:
-        octo_setup.cmd_add_goal(self.store, "bad-json-goal", {
-            "name": "Bad Output", "scope": "ops", "prompt": "Check something", "daily_at": "08:00",
-        })
-        worker = octo_worker.SlimWorker(
-            self.store, {}, prompt_runner=lambda prompt, **kw: (True, "not json at all"), clock=lambda: self.now,
-        )
-        worker.ensure_scheduled_jobs()
-        self.assertEqual(worker.step_lane("slow"), "RED")
-        self.assertEqual(self.store.get_doc("goals/bad-json-goal")["last_status"], "RED")
-        worker.publish_health()
-        self.assertEqual(self.store.get_doc("system/health")["red_count"], 1)
-
-        # NOT-AUS blocks Klartext-Goal cleanly
-        self.store.set_doc("stopps/ops", {"scope": "ops", "active": True})
-        worker.enqueue_job({
-            "idempotency_key": "goalrun-stopped", "type": "goal", "goal_id": "bad-json-goal",
-            "lane": "slow", "scope": "ops", "prompt": "Check something",
-        })
-        self.assertEqual(worker.step_lane("slow"), "DENY")
+        rc_del, del_out = octo_setup.cmd_delete_goal(self.store, "uptime-ok")
+        self.assertEqual(rc_del, 0)
+        self.assertTrue(del_out["ok"])
+        self.assertIsNone(self.store.get_doc("goals/uptime-ok"))
+        self.assertIsNone(self.store.get_doc("queue/per-goal-uptime-ok"))
 
     def test_goal_recreate_delete_and_pause_clear_stale_red_banner(self) -> None:
+        fail_script = self._make_script(
+            "fail_goal.py",
+            "import json\nprint(json.dumps({'outcome': 'RED', 'summary': 'HTTP 500'}))\n",
+        )
         octo_setup.cmd_add_goal(self.store, "uptime-web", {
-            "name": "Web Uptime", "scope": "web", "prompt": "Check", "interval_s": 3600,
+            "name": "Web Uptime", "scope": "web", "cmd": [sys.executable, fail_script], "interval_s": 3600,
         })
         worker = octo_worker.SlimWorker(
-            self.store, {}, prompt_runner=lambda prompt, **kw: (False, "curl blocked"), clock=lambda: self.now,
+            self.store, {"allowed_cmd_prefixes": [sys.executable]}, clock=lambda: self.now,
         )
         worker.ensure_scheduled_jobs()
-        self.assertEqual(worker.step_lane("slow"), "RED")
+        self.assertEqual(worker.step_lane("fast"), "RED")
         worker.publish_health()
         h0 = self.store.get_doc("system/health")
         self.assertEqual(h0["red_count"], 1)
@@ -254,7 +193,7 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
 
         # Overwriting/re-creating the goal via CLI clears per-goal-* & RED banner immediately without touching worker heartbeat
         octo_setup.cmd_add_goal(self.store, "uptime-web", {
-            "name": "Web Uptime", "scope": "web", "cmd": ["/usr/bin/python3", "/tmp/check.py"], "interval_s": 3600,
+            "name": "Web Uptime", "scope": "web", "cmd": [sys.executable, fail_script], "interval_s": 3600,
         })
         self.assertIsNone(self.store.get_doc("queue/per-goal-uptime-web"))
         h1 = self.store.get_doc("system/health")
@@ -262,20 +201,19 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
         self.assertEqual(h1["red_items"], [])
         self.assertEqual(h1["updated_at"], orig_hb)
 
-        # Deleting a RED goal removes stale per-goal-* and resolves RED goalrun-* without leaving an eternal banner
-        octo_setup.cmd_add_goal(self.store, "tmp-goal", {"name": "Tmp", "scope": "web", "prompt": "Check", "interval_s": 3600})
+        # Deleting a RED goal removes stale per-goal-* and clears RED banner permanently
+        octo_setup.cmd_delete_goal(self.store, "uptime-web")
+        octo_setup.cmd_add_goal(self.store, "tmp-goal", {"name": "Tmp", "scope": "web", "cmd": [sys.executable, fail_script], "interval_s": 3600})
         worker.ensure_scheduled_jobs()
-        self.assertEqual(worker.step_lane("slow"), "RED")
+        self.assertEqual(worker.step_lane("fast"), "RED")
         worker.publish_health()
         self.assertEqual(self.store.get_doc("system/health")["red_count"], 1)
-        # Pause hides RED immediately; unpause restores it honestly (via real SQLiteBoardStore adapter)
         from store import SQLiteBoardStore, delete_goal_entry, toggle_goal_paused
         bstore = SQLiteBoardStore(self.store)
         toggle_goal_paused(bstore, "tmp-goal", True, now_s="2026-12-16T14:05:00Z")
         self.assertEqual(self.store.get_doc("system/health")["red_count"], 0)
         toggle_goal_paused(bstore, "tmp-goal", False, now_s="2026-12-16T14:06:00Z")
         self.assertEqual(self.store.get_doc("system/health")["red_count"], 1)
-        # Delete clears per-goal-* & RED health permanently (and publish_health stays 0)
         code, _ = delete_goal_entry(bstore, "tmp-goal", now_s="2026-12-16T14:07:00Z")
         self.assertEqual(code, 200)
         self.assertIsNone(self.store.get_doc("queue/per-goal-tmp-goal"))
@@ -303,45 +241,24 @@ class TestStage4CBoardInventoryAndPromptGoalsAPI(unittest.TestCase):
         code, _, resp = wsgi_call(self.app, method, path, headers=hdrs, body=raw)
         return code, json.loads(resp.decode("utf-8"))
 
-    def test_klartext_goal_crud_run_and_security_guards(self) -> None:
-        # Web UI MUST reject cmd and secret leaks
-        c_cmd, _ = self._call("POST", "/api/goals", {"name": "Shell", "prompt": "Hi", "cmd": ["/bin/sh"]})
-        self.assertEqual(c_cmd, 400)
-        c_sec, _ = self._call("POST", "/api/goals", {"name": "Leak", "prompt": "Use sk-live_" + "a" * 24})
-        self.assertEqual(c_sec, 400)
-        c_csrf, _ = self._call("POST", "/api/goals", {"name": "X", "prompt": "Y"}, origin="https://evil.example.org")
+    def test_script_goal_run_and_delete_via_board_api(self) -> None:
+        # POST /api/goals (legacy Klartext web form) is removed -> 404
+        c_post, _ = self._call("POST", "/api/goals", {"name": "Shell", "prompt": "Hi"})
+        self.assertEqual(c_post, 404)
+        c_csrf, _ = self._call("DELETE", "/api/goals/script-goal", origin="https://evil.example.org")
         self.assertEqual(c_csrf, 403)
 
-        # Cannot overwrite or delete script-backed goal via Web API
-        self.store.set_doc("goals/script-goal", {"name": "Script", "cmd": ["/usr/bin/true"]})
-        c_ov, _ = self._call("POST", "/api/goals", {"id": "script-goal", "name": "Script", "prompt": "Overwrite"})
-        self.assertEqual(c_ov, 409)
-        c_del_sc, _ = self._call("DELETE", "/api/goals/script-goal")
-        self.assertEqual(c_del_sc, 409)
-
-        # Valid Klartext-Goal creation -> run enqueues slow-lane prompt job -> delete works
-        c_ok, d_ok = self._call("POST", "/api/goals", {
-            "name": "Morgen-Check",
-            "prompt": "Prüfe meine Mails und GCP-Kosten",
-            "green_criterion": "Keine Ausreißer",
-            "daily_at": "08:00",
-            "mcps": "github, gmail",
-        })
-        self.assertEqual(c_ok, 200)
-        gid = d_ok["id"]
-        self.assertEqual(d_ok["lane"], "slow")
-        self.assertEqual(d_ok["mcps"], ["github", "gmail"])
-
-        c_run, d_run = self._call("POST", f"/api/goals/{gid}/run", {})
+        # Script-backed goal can be run (fast lane) and cleanly deleted via Web UI
+        self.store.set_doc("goals/script-goal", {"name": "Script", "scope": "web", "cmd": ["/usr/bin/python3", "/tmp/x.py"], "retry_mode": "safe_auto"})
+        c_run, d_run = self._call("POST", "/api/goals/script-goal/run", {})
         self.assertEqual(c_run, 200)
         qjob = self.store.get_doc(f"queue/{d_run['queue_id']}")
-        self.assertEqual(qjob["lane"], "slow")
-        self.assertEqual(qjob["prompt"], "Prüfe meine Mails und GCP-Kosten")
-        self.assertNotIn("cmd", qjob)
+        self.assertEqual(qjob["lane"], "fast")
+        self.assertEqual(qjob["cmd"], ["/usr/bin/python3", "/tmp/x.py"])
 
-        c_del, _ = self._call("DELETE", f"/api/goals/{gid}")
+        c_del, _ = self._call("DELETE", "/api/goals/script-goal")
         self.assertEqual(c_del, 200)
-        c_404, _ = self._call("DELETE", f"/api/goals/{gid}")
+        c_404, _ = self._call("DELETE", "/api/goals/script-goal")
         self.assertEqual(c_404, 404)
 
     def test_bootstrap_inventory_and_frontend_stage4c_invariants(self) -> None:
@@ -354,14 +271,16 @@ class TestStage4CBoardInventoryAndPromptGoalsAPI(unittest.TestCase):
 
         html = (REPO / "board" / "static" / "board.html").read_text(encoding="utf-8")
         js = (REPO / "board" / "static" / "board.js").read_text(encoding="utf-8")
-        for dom_id in ("panel-inventory", "inv-updated", "panel-goals-list", "sec-add-goal", "form-add-goal"):
+        for dom_id in ("panel-inventory", "inv-updated", "panel-goals-list"):
             self.assertIn(f'id="{dom_id}"', html)
-        for marker in ("renderInventory", "data-goal-del", "data-inv-discuss", "/api/goals"):
+        self.assertNotIn('id="form-add-goal"', html)
+        for marker in ("renderInventory", "data-goal-del", "data-inv-discuss", "/api/goals/"):
             self.assertIn(marker, js)
         node_bin = shutil.which("node")
         if node_bin:
-            r = subprocess.run([node_bin, "--check", str(REPO / "board" / "static" / "board.js")], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, f"board.js syntax error: {r.stderr}")
+            for js_file in ("board.js", "board-chat.js", "stt.js", "sw.js"):
+                r = subprocess.run([node_bin, "--check", str(REPO / "board" / "static" / js_file)], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"{js_file} syntax error: {r.stderr}")
 
 
 if __name__ == "__main__":

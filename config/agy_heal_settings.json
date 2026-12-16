@@ -1,0 +1,32 @@
+{
+  "allowNonWorkspaceAccess": false,
+  "permissions": {
+    "allow": [
+      "read_file",
+      "read_file(*)",
+      "edit_file",
+      "edit_file(*)",
+      "command(/usr/bin/python3*)",
+      "command(python3*)"
+    ],
+    "deny": [
+      "read_file(~/.config/octo/*)",
+      "read_file(*/.config/octo/*)",
+      "read_file(~/.ssh/*)",
+      "read_file(*/.ssh/*)",
+      "read_file(~/.aws/*)",
+      "read_file(*/.aws/*)",
+      "command(curl*)",
+      "command(wget*)",
+      "command(rm*)",
+      "command(rmdir*)",
+      "command(unlink*)",
+      "command(shred*)",
+      "command(sudo*)",
+      "command(git push*)",
+      "command(git reset --hard*)",
+      "command(ssh*)",
+      "command(scp*)"
+    ]
+  }
+}

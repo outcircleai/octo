@@ -7,7 +7,9 @@ Writes an audit receipt to `activity/*` for every executed action.
 from __future__ import annotations
 
 import hashlib
+import mimetypes
 import re
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -82,18 +84,21 @@ def execute_action(
 
     if res.ok and store is not None:
         act_id = _safe_activity_id(idem)
-        store.set_doc(
-            f"activity/{act_id}",
-            {
-                "ts": now_iso,
-                "mode": "auto" if mode == "AUTO" else "1-click",
-                "op": op,
-                "idempotency_key": idem,
-                "summary": res.summary[:240],
-                "receipt_url": res.receipt_url,
-                "undo_hint": res.undo_hint,
-            },
-        )
+        try:
+            store.set_doc(
+                f"activity/{act_id}",
+                {
+                    "ts": now_iso,
+                    "mode": "AUTO" if mode == "AUTO" else "1-CLICK",
+                    "op": op,
+                    "idempotency_key": idem,
+                    "summary": res.summary[:240],
+                    "receipt_url": res.receipt_url,
+                    "undo_hint": res.undo_hint,
+                },
+            )
+        except Exception as exc:
+            print(f"[octo_actions] audit write failed for {act_id}: {exc}", file=sys.stderr)
     return res
 
 
@@ -144,11 +149,12 @@ def _exec_drive_file_attachment(params: dict[str, Any], idem_key: str, connector
             message_id=str(params["message_id"]),
             attachment_id=str(params["attachment_id"]),
         )
+        inferred = mimetypes.guess_type(filename)[0] or str(payload.get("mime_type") or "application/pdf")
         uploaded = connectors.drive.upload_file(
             folder_id=folder_id,
             filename=filename,
             content=payload["content"],
-            mime_type=str(payload.get("mime_type") or "application/pdf"),
+            mime_type=inferred,
             octo_key=idem_key,
         )
         url = str((uploaded or {}).get("url") or "")
@@ -188,10 +194,12 @@ def _exec_calendar_internal(params: dict[str, Any], connectors: Any) -> ActionRe
 
 def _exec_rule_upsert(params: dict[str, Any], store: Any, now_iso: str) -> ActionResult:
     rid = _rule_id_from_params(params)
+    existing = store.get_doc(f"rules/{rid}")
     if bool(params.get("delete")):
+        if existing is None:
+            return ActionResult(ok=False, summary=f"rule_not_found:{rid}")
         store.delete_doc(f"rules/{rid}")
         return ActionResult(ok=True, summary=f"Regel gelöscht: {rid}", undo_hint="Regel neu anlegen.")
-    existing = store.get_doc(f"rules/{rid}")
     doc = {
         "scope": str(params["scope"]),
         "text": str(params["text"]).strip(),
@@ -208,7 +216,7 @@ def _exec_rule_upsert(params: dict[str, Any], store: Any, now_iso: str) -> Actio
     return ActionResult(
         ok=True,
         summary=f"Regel {verb} ({doc['action_type']}, Auto={'AN' if doc['auto'] else 'AUS'}): {doc['text'][:80]}",
-        undo_hint="Schalter im Tab 'Regeln & Log' umstellen oder Regel löschen.",
+        undo_hint="Schalter im Tab 'SYSTEM' unter 'Auto-Regeln' umstellen oder Regel löschen.",
         details={"rule_id": rid, "auto": doc["auto"]},
     )
 

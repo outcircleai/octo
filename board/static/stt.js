@@ -19,6 +19,7 @@
     const onFinal = opts.onFinal || (() => {});
     const onInterim = opts.onInterim || (() => {});
     const onError = opts.onError || (() => {});
+    const isDeepgramEnabled = opts.isDeepgramEnabled || (() => true);
 
     let active = false;
     let connecting = false;
@@ -60,8 +61,8 @@
       if (myGen !== gen || stopping) { cleanup("idle"); return; }
       const SR = root.SpeechRecognition || root.webkitSpeechRecognition;
       if (!SR) {
+        cleanup("error");
         onError("Diktat nicht verfügbar (weder Deepgram konfiguriert noch Browser-Spracherkennung).");
-        cleanup("idle");
         return;
       }
       recog = new SR();
@@ -81,8 +82,8 @@
       };
       recog.onerror = (ev) => {
         if (myGen !== gen) return;
+        cleanup("error");
         onError(`Spracherkennung: ${ev.error || "Fehler"}`);
-        cleanup("idle");
       };
       recog.onend = () => {
         if (myGen === gen && active && !stopping) cleanup("idle");
@@ -93,8 +94,8 @@
         active = true;
         onState("live-browser");
       } catch (err) {
+        cleanup("error");
         onError(`Spracherkennung-Start fehlgeschlagen: ${err.message}`);
-        cleanup("idle");
       }
     }
 
@@ -104,10 +105,15 @@
       connecting = true;
       stopping = false;
       onState("connecting");
+      if (!isDeepgramEnabled()) {
+        startBrowserFallback(myGen);
+        return;
+      }
       let tokenData = null;
       try {
         const res = await fetch("/api/dg-token", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: "{}" });
         if (myGen !== gen || stopping) { if (myGen === gen) cleanup("idle"); return; }
+        if (res.status === 401) { window.location.reload(); return; }
         if (res.status === 503) {
           startBrowserFallback(myGen);
           return;
@@ -116,18 +122,19 @@
         if (myGen !== gen || stopping) { if (myGen === gen) cleanup("idle"); return; }
         if (!res.ok || !tokenData.token) throw new Error(tokenData.error || `HTTP ${res.status}`);
       } catch (err) {
-        if (myGen === gen && !stopping) onError(`Diktat-Token fehlgeschlagen: ${err.message}`);
-        if (myGen === gen) cleanup("idle");
+        const show = myGen === gen && !stopping;
+        if (myGen === gen) cleanup(show ? "error" : "idle");
+        if (show) onError(`Diktat-Token fehlgeschlagen: ${err.message}`);
         return;
       }
 
       const wsBase = String(tokenData.ws_url || "").trim();
       if (!ALLOWED_WS_RE.test(wsBase)) {
-        if (myGen === gen) { onError("Ungültiger Deepgram-Endpunkt."); cleanup("idle"); }
+        if (myGen === gen) { cleanup("error"); onError("Ungültiger Deepgram-Endpunkt."); }
         return;
       }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        if (myGen === gen) { onError("Mikrofon in diesem Browser nicht verfügbar (HTTPS erforderlich)."); cleanup("idle"); }
+        if (myGen === gen) { cleanup("error"); onError("Mikrofon in diesem Browser nicht verfügbar (HTTPS erforderlich)."); }
         return;
       }
 
@@ -140,8 +147,9 @@
         }
         stream = gotStream;
       } catch (err) {
-        if (myGen === gen && !stopping) onError(`Mikrofon-Zugriff abgelehnt: ${err.message}`);
-        if (myGen === gen) cleanup("idle");
+        const show = myGen === gen && !stopping;
+        if (myGen === gen) cleanup(show ? "error" : "idle");
+        if (show) onError(`Mikrofon-Zugriff abgelehnt: ${err.message}`);
         return;
       }
 
@@ -156,7 +164,7 @@
       try {
         ws = new WebSocket(`${wsBase}?${qs.toString()}`, ["bearer", tokenData.token]);
       } catch (err) {
-        if (myGen === gen) { onError(`WebSocket-Fehler: ${err.message}`); cleanup("idle"); }
+        if (myGen === gen) { cleanup("error"); onError(`WebSocket-Fehler: ${err.message}`); }
         return;
       }
 
@@ -170,10 +178,15 @@
               ws.send(ev.data);
             }
           };
+          mr.onstop = () => {
+            if (myGen === gen && stopping && ws && ws.readyState === WebSocket.OPEN) {
+              try { ws.send(JSON.stringify({ type: "CloseStream" })); } catch (_) {}
+            }
+          };
           mr.start(250);
         } catch (err) {
+          cleanup("error");
           onError(`Audio-Aufnahme fehlgeschlagen: ${err.message}`);
-          cleanup("idle");
           return;
         }
         connecting = false;
@@ -204,24 +217,33 @@
 
       ws.onerror = () => {
         if (myGen !== gen) return;
-        if (!stopping) onError("Deepgram-Verbindung unterbrochen.");
-        cleanup("idle");
+        const show = !stopping;
+        cleanup(show ? "error" : "idle");
+        if (show) onError("Deepgram-Verbindung unterbrochen.");
       };
-      ws.onclose = () => {
-        if (myGen === gen) cleanup("idle");
+      ws.onclose = (ev) => {
+        if (myGen !== gen) return;
+        const abnormal = !stopping && ev && ev.code && ev.code !== 1000 && ev.code !== 1005;
+        cleanup(abnormal ? "error" : "idle");
+        if (abnormal) onError(`Deepgram-Verbindung getrennt (Code ${ev.code}).`);
       };
     }
 
-    function stop() {
+    function stop(immediate = false) {
       if (!active && !connecting && !ws && !recog) return;
+      if (immediate) { cleanup("idle"); return; }
+      if (stopping) return;
       stopping = true;
       if (recog || (connecting && (!ws || ws.readyState !== WebSocket.OPEN))) {
         cleanup("idle");
         return;
       }
       onState("stopping");
-      try { if (mr && mr.state !== "inactive") mr.stop(); } catch (_) {}
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      if (mr && mr.state !== "inactive") {
+        try { mr.stop(); } catch (_) {
+          if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: "CloseStream" })); } catch (__) {} }
+        }
+      } else if (ws && ws.readyState === WebSocket.OPEN) {
         try { ws.send(JSON.stringify({ type: "CloseStream" })); } catch (_) {}
       }
       stopTimer = setTimeout(() => cleanup("idle"), 900);

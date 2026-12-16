@@ -8,9 +8,13 @@
     ],
     "deny": [
       "read_file(~/.config/octo/secrets/*)",
+      "read_file(*/.config/octo/secrets/*)",
       "read_file(~/.config/octo/config.json)",
+      "read_file(*/.config/octo/config.json)",
       "read_file(~/.ssh/*)",
+      "read_file(*/.ssh/*)",
       "read_file(~/.aws/*)",
+      "read_file(*/.aws/*)",
       "command(rm*)",
       "command(rmdir*)",
       "command(unlink*)",

@@ -337,6 +337,10 @@ def cmd_init(
         cfg.setdefault("chat", {})
         cfg["chat"]["mode"] = "agent"
         cfg["chat"]["cmd"] = [cli_bin]
+        if pathlib.Path(cli_bin).name == "agy":
+            cfg["chat"]["agy_bin"] = cli_bin
+            cfg.setdefault("mail_triage", {})["agy_bin"] = cli_bin
+            cfg.setdefault("worker", {}).setdefault("self_heal", {})["agy_bin"] = cli_bin
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(cfg_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -391,8 +395,9 @@ def cmd_doctor(
     except Exception as exc:
         checks.append({"name": "config", "ok": False, "detail": str(exc)})
 
-    chat_cmd = (cfg.get("chat") or {}).get("cmd") or []
-    cli_head = str(chat_cmd[0]).strip() if isinstance(chat_cmd, list) and chat_cmd else ""
+    chat_cfg = dict(cfg.get("chat") or {})
+    chat_cmd = chat_cfg.get("cmd") or []
+    cli_head = str(chat_cfg.get("agy_bin") or (chat_cmd[0] if isinstance(chat_cmd, list) and chat_cmd else "")).strip()
     cli_ok = bool(cli_head and (pathlib.Path(cli_head).expanduser().is_file() or shutil.which(cli_head)))
     checks.append({"name": "agent_cli", "ok": cli_ok or not cli_head, "detail": cli_head if cli_ok else (f"not_found:{cli_head}" if cli_head else "not configured (optional)")})
 
@@ -441,6 +446,18 @@ def cmd_add_goal(store: Any, gid: str, raw: dict[str, Any]) -> tuple[int, dict[s
     return 0, {"ok": True, "goal_id": gid, **doc}
 
 
+def cmd_delete_goal(store: Any, gid: str) -> tuple[int, dict[str, Any]]:
+    now_s = _now_iso()
+    try:
+        if store.get_doc(f"goals/{gid}") is None:
+            return 1, {"ok": False, "error": "goal_not_found"}
+        store.delete_doc(f"goals/{gid}")
+    except (StoreError, ValueError) as exc:
+        return 1, {"ok": False, "error": str(exc)}
+    clear_goal_queue_state(store, gid, now_iso=now_s, reason="goal_deleted")
+    return 0, {"ok": True, "deleted": gid}
+
+
 def cmd_list_goals(store: Any) -> tuple[int, dict[str, Any]]:
     try:
         goals = store.list_col("goals", limit=50)
@@ -477,15 +494,15 @@ def main(argv: list[str] | None = None) -> int:
     p_ag.add_argument("--scope", default="all")
     p_ag.add_argument("--green", default="")
     p_ag.add_argument("--proof", default="")
-    p_ag.add_argument("--prompt", default="")
-    p_ag.add_argument("--mcps", default="")
-    p_ag.add_argument("--cmd-json", default="")
+    p_ag.add_argument("--cmd-json", required=True)
     p_ag.add_argument("--daily-at", default="")
     p_ag.add_argument("--interval-s", type=int, default=None)
     p_ag.add_argument("--lane", default="fast")
     p_ag.add_argument("--retry-mode", default="no_auto_retry")
     p_ag.add_argument("--heal-enabled", action="store_true")
     p_ag.add_argument("--repo-dir", default="")
+    p_dg = sub.add_parser("delete-goal")
+    p_dg.add_argument("--id", required=True)
     sub.add_parser("list-goals")
     args = ap.parse_args(argv)
 
@@ -523,13 +540,13 @@ def main(argv: list[str] | None = None) -> int:
             cmd_list = json.loads(args.cmd_json) if args.cmd_json else None
         except Exception:
             cmd_list = "invalid"
-        mcps_list = [x.strip() for x in args.mcps.split(",") if x.strip()] if args.mcps else []
         rc, out = cmd_add_goal(OctoStore(), args.id, {
             "name": args.name, "scope": args.scope, "green_criterion": args.green, "proof": args.proof,
-            "prompt": args.prompt, "mcps": mcps_list, "cmd": cmd_list, "daily_at": args.daily_at,
-            "interval_s": args.interval_s, "lane": args.lane, "retry_mode": args.retry_mode,
-            "heal_enabled": args.heal_enabled, "repo_dir": args.repo_dir,
+            "cmd": cmd_list, "daily_at": args.daily_at, "interval_s": args.interval_s,
+            "lane": args.lane, "retry_mode": args.retry_mode, "heal_enabled": args.heal_enabled, "repo_dir": args.repo_dir,
         })
+    elif args.cmd == "delete-goal":
+        rc, out = cmd_delete_goal(OctoStore(), args.id)
     elif args.cmd == "list-goals":
         rc, out = cmd_list_goals(OctoStore())
     else:

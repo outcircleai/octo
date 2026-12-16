@@ -29,7 +29,7 @@ CORE_DIR = pathlib.Path(__file__).resolve().parent
 if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
-from octo_chat import default_cli_runner
+from octo_chat import build_agy_runner, default_cli_runner
 from octo_google import build_google_connectors
 from octo_policy import action_version, active_stopps, evaluate_policy, is_stopped, validate_action
 from octo_store import OctoStore, StoreError, is_safe_doc_id
@@ -104,14 +104,16 @@ def _parse_llm_json(raw: str) -> dict[str, Any] | None:
     s = str(raw or "").strip()
     if s.startswith("```"):
         s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.S).strip()
-    start, end = s.find("{"), s.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        obj = json.loads(s[start : end + 1])
-        return obj if isinstance(obj, dict) else None
-    except json.JSONDecodeError:
-        return None
+    dec, last_obj, pos = json.JSONDecoder(), None, 0
+    while (idx := s.find("{", pos)) >= 0:
+        try:
+            obj, end = dec.raw_decode(s, idx)
+            if isinstance(obj, dict):
+                last_obj = obj
+            pos = max(idx + 1, end)
+        except json.JSONDecodeError:
+            pos = idx + 1
+    return last_obj
 
 
 def _build_triage_prompt(
@@ -220,7 +222,31 @@ def run_mail_triage(
 
     try:
         rules = store.list_col("rules", limit=200)
-        unseen = mail_conn.list_unseen(query=query, max_results=max_messages)
+        unseen: list[dict[str, Any]] = []
+        page_token, pages = "", 0
+        while len(unseen) < max_messages and pages < 5:
+            pages += 1
+            try:
+                batch = mail_conn.list_unseen(query=query, max_results=max_messages, page_token=page_token, include_next_token=True)
+            except TypeError:
+                batch = mail_conn.list_unseen(query=query, max_results=max_messages)
+                page_token = ""
+            if isinstance(batch, tuple):
+                items, page_token = list(batch[0] or []), str(batch[1] or "")
+            else:
+                items, page_token = list(batch or []), ""
+            for stub in items:
+                mid = str(stub.get("id") or "").strip()
+                if not mid:
+                    continue
+                tid = _safe_tri_id(mid)
+                if store.get_doc(f"cards/{tid}") is not None or store.get_doc(f"queue/{tid}") is not None or store.get_doc(f"activity/skip-{tid}") is not None:
+                    continue
+                unseen.append(stub)
+                if len(unseen) >= max_messages:
+                    break
+            if not page_token or not items:
+                break
     except Exception as exc:
         return {"outcome": "RED", "summary": f"mail_triage_fetch_failed:{str(exc)[:180]}", "auto_enqueued": 0, "cards_created": 0}
 
@@ -236,7 +262,10 @@ def run_mail_triage(
             continue
         tri_id = _safe_tri_id(mid)
         try:
-            if store.get_doc(f"cards/{tri_id}") is not None or store.get_doc(f"queue/{tri_id}") is not None:
+            cur_stops = active_stopps(store.list_col("stopps"))
+            if is_stopped(cur_stops, "all") or is_stopped(cur_stops, "mail"):
+                break
+            if store.get_doc(f"cards/{tri_id}") is not None or store.get_doc(f"queue/{tri_id}") is not None or store.get_doc(f"activity/skip-{tri_id}") is not None:
                 skipped += 1
                 continue
 
@@ -244,8 +273,17 @@ def run_mail_triage(
             mail_ctx = _load_mail_context(msg, mail_conn, pdf_extractor=pdf_extractor)
             prompt = _build_triage_prompt(mail_ctx, rules, allowed_folders)
             proposal = _parse_llm_json(runner(prompt))
-            if not proposal or proposal.get("skip") is True or not isinstance(proposal.get("action"), dict):
+            if not proposal:
+                errors += 1
+                err_notes.append(f"{mid}:invalid_llm_json")
+                continue
+            if proposal.get("skip") is True:
+                store.set_doc(f"activity/skip-{tri_id}", {"ts": now_s, "mode": "SKIP", "op": "mail.triage", "summary": f"Übersprungen: {str(msg.get('subject') or mid)[:160]}"})
                 skipped += 1
+                continue
+            if not isinstance(proposal.get("action"), dict):
+                errors += 1
+                err_notes.append(f"{mid}:missing_action")
                 continue
 
             raw_act = dict(proposal["action"])
@@ -256,14 +294,15 @@ def run_mail_triage(
 
             canonical, v_err = validate_action(raw_act, allowed_drive_folders=allowed_folders)
             if v_err or canonical is None:
-                skipped += 1
+                errors += 1
+                err_notes.append(f"{mid}:{v_err or 'invalid_action'}")
                 continue
 
             dec = evaluate_policy(
                 canonical,
                 scope="mail",
                 owner_approved=False,
-                stops=stops,
+                stops=cur_stops,
                 rules=rules,
                 matched_rule_id=rule_id,
                 mail_context=mail_ctx,
@@ -331,25 +370,38 @@ def run_mail_triage(
     return {"outcome": outcome, "summary": summary[:240], "auto_enqueued": auto_count, "cards_created": card_count, "errors": errors}
 
 
+def _build_triage_runner(triage_cfg: dict[str, Any], chat_cfg: dict[str, Any]) -> Callable[[str], str]:
+    raw_cmd = os.environ.get("OCTO_TRIAGE_CMD", "").strip()
+    cmd = json.loads(raw_cmd) if raw_cmd.startswith("[") else (raw_cmd.split() if raw_cmd else list(triage_cfg.get("cmd") or []))
+    timeout_s = int(triage_cfg.get("timeout_s") or 60)
+    if cmd and pathlib.Path(str(cmd[0])).name != "agy":
+        return default_cli_runner(cmd, timeout_s=timeout_s)
+    agy_bin = str((cmd[0] if cmd else "") or triage_cfg.get("agy_bin") or chat_cfg.get("agy_bin") or ((chat_cfg.get("cmd") or [""])[0] if isinstance(chat_cfg.get("cmd"), list) else "") or "agy").strip()
+    model = str(triage_cfg.get("model") or "gemini-4-carbon").strip()
+    effort = str(triage_cfg.get("effort") or "low").strip()
+    agy_run = build_agy_runner({"agy_bin": agy_bin, "readonly": True, "timeout_s": timeout_s, **({"settings_path": triage_cfg["settings_path"]} if "settings_path" in triage_cfg else {})})
+    return lambda prompt: str(agy_run(prompt, model=model, effort=effort).get("text") or "")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Octo Slim stateless Mail-Triage Goal")
-    ap.add_argument("--max-messages", type=int, default=10)
+    ap.add_argument("--max-messages", type=int, default=None)
     args = ap.parse_args()
-    store = OctoStore()
-    worker_cfg = dict(store.cfg.get("worker") or {})
-    triage_cfg = dict(store.cfg.get("mail_triage") or {})
-    raw_cmd = os.environ.get("OCTO_TRIAGE_CMD", "").strip()
-    cmd = json.loads(raw_cmd) if raw_cmd.startswith("[") else (raw_cmd.split() if raw_cmd else list(triage_cfg.get("cmd") or (store.cfg.get("chat") or {}).get("cmd") or []))
-    runner = default_cli_runner(cmd, timeout_s=int(triage_cfg.get("timeout_s") or 60))
-    connectors = build_google_connectors(store.cfg)
-    folders = {str(f).strip() for f in (worker_cfg.get("allowed_drive_folders") or []) if str(f).strip()}
-    res = run_mail_triage(
-        store=store,
-        mail_conn=connectors.mail,
-        runner=runner,
-        allowed_drive_folders=folders,
-        max_messages=int(triage_cfg.get("max_messages") or args.max_messages),
-    )
+    try:
+        store = OctoStore()
+        worker_cfg = dict(store.cfg.get("worker") or {})
+        triage_cfg = dict(store.cfg.get("mail_triage") or {})
+        runner = _build_triage_runner(triage_cfg, dict(store.cfg.get("chat") or {}))
+        connectors = build_google_connectors(store.cfg)
+        folders = {str(f).strip() for f in (worker_cfg.get("allowed_drive_folders") or []) if str(f).strip()}
+        max_msgs = int(args.max_messages if args.max_messages is not None else (triage_cfg.get("max_messages") or 10))
+        query = str(triage_cfg.get("query") or "in:inbox -label:Agent/Seen")
+        res = run_mail_triage(
+            store=store, mail_conn=connectors.mail, runner=runner,
+            allowed_drive_folders=folders, max_messages=max_msgs, query=query,
+        )
+    except Exception as exc:
+        res = {"outcome": "RED", "summary": f"mail_triage_setup_failed:{str(exc)[:180]}", "auto_enqueued": 0, "cards_created": 0, "errors": 1}
     print(json.dumps(res, ensure_ascii=False))
     return 0 if res["outcome"] != "RED" else 1
 

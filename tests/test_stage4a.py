@@ -156,7 +156,8 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         self.assertEqual(seen_att_exists, [True])
         self.assertEqual(seen_calls[0]["session_id"], "")
         self.assertEqual(seen_calls[0]["model"], "claude-opus-5-5")
-        self.assertEqual(self.store.get_doc("system", "chat_sessions")["sessions"]["th-work"], "conv-abc-123")
+        self.assertEqual(self.store.get_doc("system", "chat_sessions")["sessions"]["th-work"]["sid"], "conv-abc-123")
+        self.assertTrue(self.store.get_doc("system", "chat_sessions")["sessions"]["th-work"]["persona_hash"])
         # Verify temp attachment file was deleted after turn
         for line in seen_calls[0]["prompt"].splitlines():
             if line.startswith("- ") and "octo-att-" in line:
@@ -172,6 +173,21 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         self.assertEqual(daemon.poll_once(), ["DONE"])
         self.assertEqual(seen_calls[1]["session_id"], "conv-abc-123")
 
+        # Changing persona invalidates stale session_id and re-injects new persona + history
+        daemon.cfg["persona_text"] = "NEUE PERSONA V2"
+        self.store.set_doc("chat", "m-a2b", {
+            "question": "Neue Regel aktiv?", "thread_id": "th-work", "status": "open", "created_at": "2026-12-16T12:02:30Z",
+        })
+        self.assertEqual(daemon.poll_once(), ["DONE"])
+        self.assertEqual(seen_calls[2]["session_id"], "")
+        self.assertIn("NEUE PERSONA V2", seen_calls[2]["prompt"])
+        self.assertIn("BISHERIGER VERLAUF:", seen_calls[2]["prompt"])
+
+        # Recover orphaned streaming message on daemon restart
+        self.store.set_doc("chat", "m-orphan", {"question": "Hi", "thread_id": "default", "status": "streaming", "created_at": "2026-12-16T12:02:40Z"})
+        self.assertEqual(daemon.recover_orphaned_streaming(), 1)
+        self.assertEqual(self.store.get_doc("chat", "m-orphan")["status"], "error")
+
         # Pre-cancelled message never calls runner
         self.store.set_doc("chat", "m-a3", {
             "question": "Stop me",
@@ -181,7 +197,7 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
             "created_at": "2026-12-16T12:03:00Z",
         })
         self.assertEqual(daemon.poll_once(), ["CANCELLED"])
-        self.assertEqual(len(seen_calls), 2)
+        self.assertEqual(len(seen_calls), 3)
         self.assertEqual(self.store.get_doc("chat", "m-a3")["status"], "cancelled")
 
     def test_agy_runner_watchdog_interrupts_silent_cancel_not_aus_and_large_stderr(self) -> None:
