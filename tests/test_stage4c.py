@@ -221,6 +221,106 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
         worker.publish_health()
         self.assertEqual(self.store.get_doc("system/health")["red_count"], 0)
 
+    def test_check_goal_preflight_reports_exact_abc_approvals_and_never_leaks_secrets(self) -> None:
+        tok_dir = self.tmp_dir / "secrets"
+        tok_dir.mkdir()
+        secret_env_val = "sk-live_" + "z" * 24
+        (tok_dir / "gmail_token.json").write_text(json.dumps({
+            "access_token": "ya29." + "q" * 35,
+            "refresh_token": "1//0" + "r" * 35,
+            "expires_at": time.time() + 3600,
+            "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+        }), encoding="utf-8")
+        al_file = self.tmp_dir / "vm-chrome-allowlist.json"
+        al_file.write_text(json.dumps({"allowlist": ["*.example.com"]}), encoding="utf-8")
+        cfg = {
+            "worker": {"allowed_cmd_prefixes": [sys.executable], "allowed_drive_folders": [], "self_heal": {"enabled": False}},
+            "google": {"gmail_token_path": str(tok_dir / "gmail_token.json"), "drive_token_path": str(tok_dir / "missing_drive.json")},
+            "inventory": {"chrome_allowlist_path": str(al_file)},
+        }
+        import os
+        os.environ["OCTO_TEST_SECRET_VAR"] = secret_env_val
+        try:
+            # 1) New complex goal: Gmail active, Drive + Folder + Self-Heal + Env + Browser + External + Script missing -> A, B, C...
+            rc, res = octo_setup.cmd_check_goal(
+                cfg, self.store, scope="mail", cmd=[sys.executable, str(self.tmp_dir / "new_goal.py")],
+                retry_mode="safe_auto", heal_enabled=True,
+                needs=["gmail", "drive", "env:OCTO_TEST_SECRET_VAR", "env:OCTO_MISSING_API_KEY", "browser:app.example.com", "browser:other.org", "external:mail.send", "stripe"],
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(res["ready"])
+            raw = json.dumps(res, ensure_ascii=False)
+            for secret in (secret_env_val, "ya29.", "1//0"):
+                self.assertNotIn(secret, raw)
+            # Labels A, B, C... contiguous
+            labels = [r["label"] for r in res["required_approvals"]]
+            self.assertEqual(labels, [chr(65 + i) for i in range(len(labels))])
+            items_txt = "\n".join(r["item"] for r in res["required_approvals"])
+            self.assertIn("new_goal.py", items_txt)
+            self.assertIn("worker.self_heal.enabled", items_txt)
+            self.assertIn("Drive OAuth-Token fehlt", items_txt)
+            self.assertIn("allowed_drive_folders", items_txt)
+            self.assertIn("OCTO_MISSING_API_KEY", items_txt)
+            self.assertIn("other.org", items_txt)
+            self.assertIn("1-Klick-Karte", items_txt)
+            self.assertIn("stripe", items_txt)
+            avail_txt = "\n".join(res["available"])
+            self.assertIn("Gmail OAuth aktiv", avail_txt)
+            self.assertIn("OCTO_TEST_SECRET_VAR", avail_txt)
+            self.assertIn("app.example.com", avail_txt)
+
+            # 2) Existing healthy script goal -> ready=True, 0 required_approvals
+            ok_script = self._make_script("ready_goal.py", "import json; print(json.dumps({'outcome': 'GREEN', 'summary': 'ok'}))\n")
+            octo_setup.cmd_add_goal(self.store, "ready-g", {
+                "name": "Ready", "scope": "web", "cmd": [sys.executable, ok_script], "retry_mode": "safe_auto", "interval_s": 300,
+            })
+            rc2, res2 = octo_setup.cmd_check_goal(cfg, self.store, goal_id="ready-g")
+            self.assertEqual(rc2, 0)
+            self.assertTrue(res2["ready"])
+            self.assertEqual(res2["required_approvals"], [])
+
+            # 3) Active NOT-AUS + paused goal + tilde path are flagged honestly
+            self.store.set_doc("stopps/all", {"scope": "all", "active": True})
+            self.store.update_doc("goals/ready-g", {"paused": True})
+            rc3, res3 = octo_setup.cmd_check_goal(cfg, self.store, goal_id="ready-g")
+            self.assertEqual(rc3, 0)
+            self.assertFalse(res3["ready"])
+            t3 = "\n".join(r["item"] for r in res3["required_approvals"])
+            self.assertIn("pausiert", t3)
+            self.assertIn("NOT-AUS", t3)
+
+            rc4, res4 = octo_setup.cmd_check_goal(cfg, self.store, scope="web", cmd=[sys.executable, "~/.local/share/octo/goals/x.py"])
+            self.assertEqual(rc4, 0)
+            self.assertTrue(any("ohne '~'" in r["item"] for r in res4["required_approvals"]))
+
+            # 4) Fail-closed on unknown/malformed prefix:value needs + need-implied NOT-AUS + set-password empty secret
+            self.store.set_doc("stopps/all", {"scope": "all", "active": False})
+            self.store.set_doc("stopps/mail", {"scope": "mail", "active": True})
+            rc5, res5 = octo_setup.cmd_check_goal(
+                cfg, self.store, scope="all", cmd=[sys.executable, ok_script],
+                retry_mode="safe_auto", needs=["gmail", "mcp:demo-tool", "env:BAD-VAR"],
+            )
+            self.assertEqual(rc5, 0)
+            self.assertFalse(res5["ready"])
+            t5 = "\n".join(r["item"] for r in res5["required_approvals"])
+            self.assertIn("mcp:demo-tool", t5)
+            self.assertIn("env:BAD-VAR", t5)
+            self.assertIn("Pause/NOT-AUS aktiv (mail)", t5)
+
+            cfg_empty_sec = self.tmp_dir / "cfg_empty.json"
+            cfg_empty_sec.write_text(json.dumps({"auth": {"owner": "owner", "session_secret": "", "password_hash": ""}}), encoding="utf-8")
+            rc_pw, _ = octo_setup.cmd_set_password(cfg_empty_sec, "newpass123")
+            self.assertEqual(rc_pw, 0)
+            saved_cfg = json.loads(cfg_empty_sec.read_text(encoding="utf-8"))
+            self.assertTrue(len(saved_cfg["auth"]["session_secret"]) >= 32)
+
+            # 5) Persona mandates check-goal & hard stop before add-goal
+            persona = (REPO / "config" / "brain_persona.md").read_text(encoding="utf-8")
+            self.assertIn("check-goal", persona)
+            self.assertIn("HARTE STOP-REGEL", persona)
+        finally:
+            os.environ.pop("OCTO_TEST_SECRET_VAR", None)
+
 
 class TestStage4CBoardInventoryAndPromptGoalsAPI(unittest.TestCase):
     def setUp(self) -> None:

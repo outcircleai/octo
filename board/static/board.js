@@ -510,7 +510,7 @@
         await api(`/api/rules/${encodeURIComponent(t.dataset.ruleDel)}`, { method: "DELETE" });
         await poll(true);
       } else if (t.id === "btn-new-goal") {
-        chatCtrl.openPrompt("Ich möchte ein neues Goal anlegen:\n- Name & Bereich:\n- GRÜN-Kriterium & Beleg:\n- Takt / Zeitplan:\n");
+        chatCtrl.openPrompt("Ich möchte ein neues Goal anlegen. Bitte prüfe es sofort live auf der VM (check-goal) und sag mir direkt, welche Freigaben (A, B, C …) du dafür von mir brauchst:\n- Ziel:\n");
       } else if (t.dataset.goalRun) {
         t.disabled = true;
         t.textContent = "Gestartet …";
@@ -527,7 +527,7 @@
       } else if (t.dataset.goalDiscuss) {
         const g = (state.data.goals || []).find((x) => x.id === t.dataset.goalDiscuss) || { id: t.dataset.goalDiscuss };
         const note = g.heal_summary || g.last_summary || "Kein Fehlertext vorhanden.";
-        chatCtrl.openPrompt(`Goal '${g.name || g.id}' (${g.id}) — Status: ${g.last_status || "NEU"}\nDiagnose/Stand: ${note}\n\nBitte prüfe das Goal und schlage die Lösung vor.`);
+        chatCtrl.openPrompt(`Goal '${g.name || g.id}' (${g.id}) — Status: ${g.last_status || "NEU"}\nDiagnose/Stand: ${note}\n\nBitte prüfe das Goal live (check-goal) und sag mir sofort, welche Freigaben (A, B, C …) fehlen oder nötig sind.`);
       } else if (t.dataset.goalDel) {
         t.disabled = true;
         await api(`/api/goals/${encodeURIComponent(t.dataset.goalDel)}`, { method: "DELETE" });
