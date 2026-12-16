@@ -14,6 +14,7 @@ import hashlib
 import os
 import pathlib
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -378,12 +379,15 @@ def build_agy_heal_runner(
     cfg: dict[str, Any], *, mode: str = "accept-edits", max_out: int = 240
 ) -> Callable[..., tuple[bool, str]]:
     """Build safe bounded `agy` CLI runner (`accept-edits` for self-heal, `plan` read-only for Klartext-Goals)."""
-    binary = str(cfg.get("bin") or "agy").strip() or "agy"
+    binary = str(cfg.get("bin") or shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")).strip() or "agy"
     model = str(cfg.get("model") or "").strip()
     effort = str(cfg.get("effort") or "high").strip().lower()
     timeout_s = max(30, min(900, int(cfg.get("timeout_s") or 300)))
     default_cwd = str(pathlib.Path(str(cfg.get("cwd") or ".")).expanduser())
     safe_mode = "plan" if mode == "plan" else "accept-edits"
+    cfg_dir = pathlib.Path(__file__).resolve().parent.parent / "config"
+    raw_sp = cfg.get("settings_path") if "settings_path" in cfg else (str(cfg_dir / "agy_readonly_settings.json") if safe_mode == "plan" else "")
+    settings_path = os.path.expanduser(str(raw_sp or ""))
 
     def _run(
         prompt: str,
@@ -400,6 +404,8 @@ def build_agy_heal_runner(
         if effort in VALID_EFFORTS:
             argv += ["--effort", effort]
         argv += ["--mode", safe_mode]
+        if settings_path and os.path.isfile(settings_path):
+            argv += ["--settings", settings_path]
         if safe_mode == "plan":
             argv += ["--disable-slash-commands"]
         work_dir = cwd if (cwd and os.path.isdir(cwd)) else default_cwd
@@ -520,7 +526,8 @@ def execute_prompt_goal_job(
         + "REGELN: Nur lesend prüfen! Niemals selbst E-Mails senden, posten, zahlen oder Daten löschen.\n"
         + 'Antworte am Ende mit genau 1 JSON-Zeile: {"outcome":"GREEN|NEEDS_OWNER|RED","summary":"kurzer Klartext","actions":[]}\n'
     )
-    runner = worker.prompt_runner or build_agy_heal_runner(dict(worker.cfg.get("prompt_goals") or worker.cfg.get("self_heal") or {}), mode="plan", max_out=8192)
+    pg_cfg = dict(worker.cfg.get("prompt_goals") or {k: v for k, v in (worker.cfg.get("self_heal") or {}).items() if k != "settings_path"})
+    runner = worker.prompt_runner or build_agy_heal_runner(pg_cfg, mode="plan", max_out=8192)
     try:
         ok_run, out = runner(full_prompt, cwd=str((gdoc or {}).get("repo_dir") or ""), check_blocked=_blocked, on_heartbeat=_make_heartbeat(worker, jid))
     except Exception as exc:

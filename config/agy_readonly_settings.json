@@ -1,0 +1,32 @@
+{
+  "allowNonWorkspaceAccess": false,
+  "permissions": {
+    "allow": [
+      "read_file",
+      "search_web",
+      "command(git status*)",
+      "command(git log*)",
+      "command(ls *)"
+    ],
+    "deny": [
+      "write_file",
+      "write_file(*)",
+      "edit_file",
+      "edit_file(*)",
+      "read_file(~/.config/octo/*)",
+      "read_file(~/.local/share/octo/*)",
+      "read_file(~/.ssh/*)",
+      "read_file(~/.aws/*)",
+      "command(curl*)",
+      "command(wget*)",
+      "command(rm*)",
+      "command(rmdir*)",
+      "command(sudo*)",
+      "command(dd*)",
+      "command(mkfs*)",
+      "command(git push*)",
+      "command(ssh*)",
+      "command(scp*)"
+    ]
+  }
+}

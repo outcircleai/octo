@@ -54,7 +54,7 @@ DEFAULT_MODELS = [
     {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Standard)", "default_effort": "medium"},
     {"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "default_effort": "high"},
     {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen", "default_effort": "medium"},
-    {"id": "gemini-3.8-flash", "label": "⚡ Gemini 3.8 Flash", "default_effort": "low"},
+    {"id": "gemini-4-carbon", "label": "⚡ Gemini 4 Carbon", "default_effort": "low"},
 ]
 DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh"]
 
@@ -115,7 +115,7 @@ def resolve_agy_model(model: str, effort: str, *, allowed_models: set[str] | Non
     e = effort if effort in DEFAULT_EFFORTS else "medium"
     if raw_m in ("gemini-4-neon", "gemini-4-hydrogen"):
         return f"{raw_m}-{e}", e
-    if raw_m in ("claude-opus-5-5", "claude-sonnet-5-5", "gemini-3.8-flash"):
+    if raw_m in ("claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-carbon"):
         ec = "high" if e == "xhigh" else e
         return f"{raw_m}-{ec}", ec
     return raw_m, e
@@ -147,7 +147,8 @@ def build_agy_runner(cfg: dict[str, Any]) -> Callable[..., dict[str, Any]]:
     """Build a streaming `agy` CLI runner with stderr drain, throttled watchdog (timeout/cancel/NOT-AUS)."""
     agy_bin = str(cfg.get("agy_bin") or shutil.which("agy") or os.path.expanduser("~/.local/bin/agy"))
     cwd = os.path.expanduser(str(cfg.get("cwd") or "~"))
-    settings_path = os.path.expanduser(str(cfg.get("settings_path") or ""))
+    raw_sp = cfg.get("settings_path") if "settings_path" in cfg else str(CORE_DIR.parent / "config" / "agy_agent_settings.json")
+    settings_path = os.path.expanduser(str(raw_sp or ""))
     timeout_s = max(5, int(cfg.get("timeout_s") or AGENT_TIMEOUT_S))
     watch_s = float(cfg.get("watchdog_interval_s") or WATCHDOG_INTERVAL_S)
     models_cfg = list(cfg.get("models") or DEFAULT_MODELS)
@@ -618,10 +619,12 @@ def main() -> int:
         chat_cfg["mode"] = os.environ["OCTO_CHAT_MODE"].strip().lower()
     elif not chat_cfg.get("mode") and str(chat_cfg.get("runner") or "").lower() == "agy":
         chat_cfg["mode"] = "agent"
-    if chat_cfg.get("persona_file"):
-        pf = pathlib.Path(str(chat_cfg["persona_file"])).expanduser()
-        if pf.is_file():
-            chat_cfg["persona_text"] = pf.read_text(encoding="utf-8")[:16000]
+    if not chat_cfg.get("persona_text"):
+        raw_pf = chat_cfg["persona_file"] if "persona_file" in chat_cfg else ((CORE_DIR.parent / "config" / "brain_persona.md") if str(chat_cfg.get("mode") or "").lower() == "agent" else "")
+        if str(raw_pf or "").strip():
+            pf = pathlib.Path(str(raw_pf)).expanduser()
+            if pf.is_file():
+                chat_cfg["persona_text"] = pf.read_text(encoding="utf-8").replace("{{REPO_DIR}}", str(CORE_DIR.parent))[:16000]
     if str(chat_cfg.get("mode") or "").lower() == "agent":
         runner: Callable[..., Any] = build_agy_runner(chat_cfg)
     else:

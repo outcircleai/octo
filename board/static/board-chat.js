@@ -6,7 +6,7 @@
     { id: "gemini-4-neon", label: "Gemini 4 Neon (Standard)", default_effort: "medium" },
     { id: "claude-opus-5-5", label: "Claude Opus 5.5", default_effort: "high" },
     { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", default_effort: "medium" },
-    { id: "gemini-3.8-flash", label: "⚡ Gemini 3.8 Flash", default_effort: "low" },
+    { id: "gemini-4-carbon", label: "⚡ Gemini 4 Carbon", default_effort: "low" },
   ];
   const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh"];
 

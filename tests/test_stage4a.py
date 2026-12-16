@@ -244,6 +244,35 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         self.assertEqual(c_js, 200)
         self.assertEqual(c_stt, 200)
 
+    def test_default_onboarding_persona_settings_and_carbon_model(self) -> None:
+        self.assertEqual(octo_chat.resolve_agy_model("gemini-4-carbon", "xhigh"), ("gemini-4-carbon-high", "high"))
+        persona_file = REPO_ROOT / "config" / "brain_persona.md"
+        agent_settings = REPO_ROOT / "config" / "agy_agent_settings.json"
+        self.assertTrue(persona_file.is_file())
+        self.assertTrue(agent_settings.is_file())
+        persona_txt = persona_file.read_text(encoding="utf-8")
+        self.assertIn("{{REPO_DIR}}", persona_txt)
+        self.assertIn("add-goal", persona_txt)
+        # Verify build_agy_runner passes default --settings when unset
+        import os, stat, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            shim = pathlib.Path(td) / "agy_args.py"
+            shim.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "print(json.dumps({'type': 'result', 'result': ' '.join(sys.argv[1:])}), flush=True)\n",
+                encoding="utf-8",
+            )
+            os.chmod(shim, stat.S_IRWXU)
+            runner = octo_chat.build_agy_runner({"agy_bin": str(shim), "timeout_s": 10})
+            res = runner("hello", model="gemini-4-carbon", effort="low")
+            self.assertIn("--settings", res["text"])
+            self.assertIn("agy_agent_settings.json", res["text"])
+            self.assertIn("gemini-4-carbon-low", res["text"])
+            # Explicit empty settings_path disables default settings
+            runner_no = octo_chat.build_agy_runner({"agy_bin": str(shim), "settings_path": "", "timeout_s": 10})
+            self.assertNotIn("--settings", runner_no("hello", model="gemini-4-carbon", effort="low")["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

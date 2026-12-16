@@ -12,7 +12,8 @@
 
 ### Prerequisites
 - Linux machine with **Python 3.11+** and `git`
-- An installed & logged-in local agent CLI (e.g., `agy` or `claude`)
+- An installed & logged-in local agent CLI (e.g., `agy` or `claude`).
+  *Tip:* If you ask your agent CLI interactively to run this setup for you, launch it with `--mode auto` to avoid per-command prompts.
 
 ### 1. Clone & initialize (1 command)
 ```bash
@@ -38,16 +39,29 @@ python3 core/octo_verify.py
 python3 core/octo_setup.py systemd --install
 systemctl --user daemon-reload
 systemctl --user enable --now octo-board.service octo-worker.service octo-chat.service
+systemctl --user status octo-board octo-worker octo-chat
 ```
-
-### 4. Open your board
-Open **`http://127.0.0.1:8787`** in your browser and log in with your owner password.
-
-### Optional: Mobile Access from Your Phone (Zero Cloud Setup)
-Install [Tailscale](https://tailscale.com/) on your VM and phone, then expose your local board privately over HTTPS to your tailnet only:
+Keep background daemons running 24/7 after logout and across reboots:
 ```bash
-tailscale serve --bg http://127.0.0.1:8787
+sudo loginctl enable-linger "$USER"
 ```
+Live logs for troubleshooting: `journalctl --user -u octo-chat -f` (or `octo-worker`, `octo-board`).
+
+### 4. Open your board & onboard your first goal
+- **Directly on the VM:** Open **`http://127.0.0.1:8787`** in your browser and log in with your owner password.
+- **From a remote laptop (without Tailscale):** Forward port `8787` over SSH, then open `http://127.0.0.1:8787` locally:
+  ```bash
+  ssh -L 8787:127.0.0.1:8787 <user>@<vm-host>
+  ```
+- **First chat:** Open **Brain Chat** and tell Brain what you want to monitor or automate — it uses `config/brain_persona.md` to check your VM live, ask only for missing details (repo/URL/access/criterion), and create your first goal via `core/octo_setup.py add-goal`.
+
+### Optional: Mobile Access & Optional Connectors
+- **Mobile Access (Zero Cloud Setup):** Install [Tailscale](https://tailscale.com/) on your VM and phone, then expose your local board privately over HTTPS to your tailnet only:
+  ```bash
+  tailscale serve --bg http://127.0.0.1:8787
+  ```
+- **Optional Google Workspace / Deepgram STT:** Paths for optional local OAuth tokens (`~/.config/octo/google-oauth-desktop.json`, `~/.config/octo/secrets/*_token.json`) and speech-to-text (`DEEPGRAM_API_KEY` env var) are listed in `~/.config/octo/config.json` (see `config/octo.example.json` and `python3 core/octo_setup.py doctor`).
+- **Custom Brain Persona / Agent Permissions:** Override `chat.persona_file` or `chat.settings_path` in `~/.config/octo/config.json` (defaults: `config/brain_persona.md` and `config/agy_agent_settings.json`).
 
 ## Architecture & Verification
 - Constitution: [`ARCHITECTURE.md`](ARCHITECTURE.md)

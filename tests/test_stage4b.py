@@ -215,6 +215,26 @@ class TestStage4BGoalsAndSelfHeal(unittest.TestCase):
         self.assertIn("Pause/NOT-AUS", msg)
         self.assertLess(time.monotonic() - t0, 5.0)
 
+    def test_agy_heal_runner_applies_mode_specific_default_settings(self) -> None:
+        fake_bin = self._make_script(
+            "fake_agy_args.py",
+            "import sys\nprint(' '.join(sys.argv[1:]))\n",
+        )
+        ok_plan, out_plan = octo_goals.build_agy_heal_runner({"bin": fake_bin}, mode="plan")("check")
+        self.assertTrue(ok_plan)
+        self.assertIn("--settings", out_plan)
+        self.assertIn("agy_readonly_settings.json", out_plan)
+        # Unattended self-heal (accept-edits) MUST NOT inherit blanket agent settings by default
+        ok_heal, out_heal = octo_goals.build_agy_heal_runner({"bin": fake_bin}, mode="accept-edits")("fix")
+        self.assertTrue(ok_heal)
+        self.assertNotIn("--settings", out_heal)
+        self.assertNotIn("agy_agent_settings.json", out_heal)
+        # Read-only settings file itself must stay strictly read-only (no curl, no non-workspace access)
+        ro_cfg = json.loads((REPO / "config" / "agy_readonly_settings.json").read_text(encoding="utf-8"))
+        self.assertFalse(ro_cfg.get("allowNonWorkspaceAccess"))
+        self.assertNotIn("command(curl *)", ro_cfg.get("permissions", {}).get("allow", []))
+        self.assertIn("command(curl*)", ro_cfg.get("permissions", {}).get("deny", []))
+
     def test_interval_goal_self_heal_no_key_collision_and_post_recovery(self) -> None:
         """Blocker 1+2 regression: per-goal-<gid> interval goal heals across attempt 1 -> attempt 2 -> post-recovery."""
         flag = self.tmp_dir / "interval_ok.flag"
