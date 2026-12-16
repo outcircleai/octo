@@ -246,7 +246,11 @@ class TestIssue38GoalLifecycleAndZeitplan(unittest.TestCase):
 
             def fake_run(cmd, *a, **kw):
                 if isinstance(cmd, list) and cmd and str(cmd[0]) == str(fake_tafel):
-                    op, path, payload = cmd[1], cmd[2], json.loads(cmd[3])
+                    op, path = cmd[1], cmd[2]
+                    if op == "get":
+                        doc = store.get_doc(path)
+                        return argparse.Namespace(returncode=0 if doc else 1, stdout=json.dumps(doc or {}), stderr="")
+                    payload = json.loads(cmd[3])
                     if op == "set":
                         store.set_doc(path, payload)
                     elif op == "update":
@@ -283,7 +287,7 @@ class TestIssue38GoalLifecycleAndZeitplan(unittest.TestCase):
             gdir = ws_dir / "goals" / "release-proof"
             (gdir / "job.py").write_text(
                 '#!/usr/bin/env python3\nimport json\nPROOF_SOURCE = "https://example.com/releases.json"\n'
-                'def evaluate(count=1): return {"outcome": "GREEN" if count >= 1 else "RED", "summary": f"count={count}"}\n'
+                'def evaluate(count=1): return {"outcome": "GREEN" if count >= 1 else "RED", "kpi_current": count, "kpi_target": 1, "kpi_unit": "releases", "summary": f"count={count}"}\n'
                 'if __name__ == "__main__": print(json.dumps(evaluate(1)))\n',
                 encoding="utf-8",
             )
@@ -297,6 +301,7 @@ class TestIssue38GoalLifecycleAndZeitplan(unittest.TestCase):
                  mock.patch.object(setup, "BIN_DIR", bin_dir), \
                  mock.patch.object(setup, "TAFEL", str(fake_tafel)), \
                  mock.patch.object(setup.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(setup, "_run_goal_intelligence_review", return_value=(True, "verified")), \
                  mock.patch.dict("os.environ", {"OCTO_CONFIG": str(cfg_path)}, clear=False), \
                  redirect_stdout(out), redirect_stderr(err):
                 self.assertEqual(setup.cmd_activate_goal(argparse.Namespace(slug="release-proof", force=False)), 0, err.getvalue())
@@ -310,6 +315,10 @@ class TestIssue38GoalLifecycleAndZeitplan(unittest.TestCase):
             qdone = store.get_doc("queue/per-release-proof")
             self.assertEqual(qdone["status"], "GREEN")
             self.assertEqual(qdone["summary"], "count=1")
+            self.assertEqual(qdone["kpi_current"], 1)
+            self.assertEqual(qdone["kpi_target"], 1)
+            self.assertEqual(qdone["kpi_unit"], "releases")
+            self.assertTrue(qdone.get("kpi_last_changed_at"))
             self.assertGreaterEqual(store.schedule_refreshes, 1)
 
     def test_goals_cmd_outside_allowed_prefixes_is_rejected(self):

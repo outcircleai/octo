@@ -390,13 +390,14 @@ class QueueProcessor:
                         fup_ctx = {**(fup.get("ctx") or {}), **({"created_by_periodic": jid} if jid.startswith("per-") else {})}
                         self.enqueue_job({**fup, "ctx": fup_ctx, "owner_approved": False, "scope": str(fup.get("scope") or scope)}, overwrite=False)
             now_s = self._now_iso()
+            kpi_fields = octo_kernel.extract_kpi_fields(parsed, job, now_s)
             if outcome == "NEEDS_OWNER":
-                self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": summary, "in_flight": False, "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "NEEDS_OWNER", summary, now_s)})
+                self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": summary, "in_flight": False, "updated_at": now_s, **kpi_fields, **octo_kernel.periodic_outcome_fields(jid, "NEEDS_OWNER", summary, now_s)})
                 if parsed.get("post_card", True): self._post_needs_owner(job, summary, parsed.get("card") if isinstance(parsed.get("card"), dict) else None)
                 self._nudge_explicit(explicit_nudges, job)
                 return "NEEDS_OWNER"
             if outcome == "RED":
-                self.store.update_doc(f"queue/{jid}", {"status": "RED", "summary": summary, "in_flight": False, "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "RED", summary, now_s)})
+                self.store.update_doc(f"queue/{jid}", {"status": "RED", "summary": summary, "in_flight": False, "updated_at": now_s, **kpi_fields, **octo_kernel.periodic_outcome_fields(jid, "RED", summary, now_s)})
                 if rc == 0: self._nudge_explicit(explicit_nudges, job)
                 prio = int(job.get("priority", 2))
                 if prio == 0: self.store.notify(f"RED: {job_key}", summary)
@@ -409,7 +410,7 @@ class QueueProcessor:
                         rec_enqueued = True
                 if not (self._post_timeout_escalation(job, summary) if is_timeout else False) and (prio == 0 or not rec_enqueued): self._enqueue_brain_incident(job, summary)
                 return "RED"
-            committed = self.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": summary, "in_flight": False, "updated_at": now_s, **octo_kernel.periodic_outcome_fields(jid, "GREEN", summary, now_s)})
+            committed = self.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": summary, "in_flight": False, "updated_at": now_s, **kpi_fields, **octo_kernel.periodic_outcome_fields(jid, "GREEN", summary, now_s)})
             if committed:
                 with self._status_lock: self._slot_green_cache.pop(job_key, None)
                 matched = octo_kernel.matching_slo_periodics(job, self._effective_periodic_specs(), summary)

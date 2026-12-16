@@ -25,11 +25,14 @@ def _load(name: str, path: pathlib.Path):
 
 
 class FakeReadOnlyStore:
-    def __init__(self, queue_docs: list[dict] | None):
+    def __init__(self, queue_docs: list[dict] | None, *, goals_docs: list[dict] | None = None):
         self.queue_docs = None if queue_docs is None else list(queue_docs)
+        self.goals_docs = list(goals_docs or [])
         self.notifications: list[tuple[str, str]] = []
 
     def list_col(self, col: str, *filters: str):
+        if col == "goals":
+            return list(self.goals_docs)
         if col != "queue":
             return []
         return None if self.queue_docs is None else list(self.queue_docs)
@@ -294,6 +297,53 @@ class TestBrainOversightPhase4(unittest.TestCase):
         self.assertIn("Verlauf (demo-ops):", captured[0])
         self.assertIn("VORSCHLAG: Release ausrollen wegen Drift > 2d", captured[0])
         self.assertIn("'=0'", captured[0])
+
+    def test_kpi_stagnation_watch_flags_green_theater_and_deduplicates_weekly(self):
+        import octo_kernel as ok
+        # 1) Kernel KPI extraction preserves kpi_last_changed_at on identical values and updates on change
+        prev = {"kpi_current": 3, "kpi_target": 100, "kpi_unit": "clicks_28d", "kpi_last_changed_at": "2026-12-01T10:00:00Z"}
+        same = ok.extract_kpi_fields({"kpi_current": 3, "kpi_target": 100, "kpi_unit": "clicks_28d"}, prev, "2026-12-10T10:00:00Z")
+        self.assertEqual(same["kpi_last_changed_at"], "2026-12-01T10:00:00Z")
+        moved = ok.extract_kpi_fields({"kpi_current": 5, "kpi_target": 100, "kpi_unit": "clicks_28d"}, prev, "2026-12-10T10:00:00Z")
+        self.assertEqual(moved["kpi_last_changed_at"], "2026-12-10T10:00:00Z")
+        merged = ok.merge_periodic_last_outcome("per-demo-slo", {"status": "queued"}, {**prev, "status": "GREEN", "summary": "ok", "updated_at": "2026-12-10T10:00:00Z"})
+        self.assertEqual(merged["kpi_last_changed_at"], "2026-12-01T10:00:00Z")
+
+        # 2) Post-batch detects active periodic GREEN goal stagnant >= 7d with kpi_current < kpi_target
+        now = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+        docs = [
+            {"id": "per-seo-slo", "status": "GREEN", "scope": "seo-growth", "kpi_current": 3, "kpi_target": 100,
+             "kpi_unit": "clicks_28d", "kpi_last_changed_at": "2026-12-08T09:00:00Z", "updated_at": "2026-12-16T09:00:00Z", "summary": "3/100 clicks"},
+            # Historical one-shot non-per-* job -> MUST be ignored even if old
+            {"id": "oneshot-2026-12-01", "status": "GREEN", "scope": "historical-scope", "kpi_current": 1, "kpi_target": 10,
+             "kpi_unit": "items", "kpi_last_changed_at": "2026-12-01T09:00:00Z", "updated_at": "2026-12-16T09:00:00Z", "summary": "old oneshot"},
+            # Paused goal -> MUST be ignored
+            {"id": "per-paused-slo", "status": "GREEN", "scope": "paused-goal", "kpi_current": 0, "kpi_target": 50,
+             "kpi_unit": "leads", "kpi_last_changed_at": "2026-12-01T09:00:00Z", "updated_at": "2026-12-16T09:00:00Z", "summary": "0/50"},
+            # Moving recently -> NOT stagnant
+            {"id": "per-sales-slo", "status": "GREEN", "scope": "sales", "kpi_current": 40, "kpi_target": 200,
+             "kpi_unit": "leads", "kpi_last_changed_at": "2026-12-14T09:00:00Z", "updated_at": "2026-12-16T09:00:00Z", "summary": "40/200 leads"},
+            # Target already reached -> NOT stagnant
+            {"id": "per-done-slo", "status": "GREEN", "scope": "done-goal", "kpi_current": 10, "kpi_target": 10,
+             "kpi_unit": "posts", "kpi_last_changed_at": "2026-12-01T09:00:00Z", "updated_at": "2026-12-16T09:00:00Z", "summary": "10/10 posts"},
+        ]
+        goals = [{"id": "paused-goal", "scope": "paused-goal", "enabled": False}]
+        pb = self.brain.run_post_batch(FakeReadOnlyStore(docs, goals_docs=goals), now, "brain-post-batch-2026-12-16", managed_scopes=set())
+        self.assertEqual(pb["outcome"], "NEEDS_OWNER")
+        self.assertTrue(pb["post_card"])
+        self.assertEqual(pb["summary"], "stagnation_diagnosed:seo-growth")
+        self.assertIn("seo-growth", pb["card"]["thema"])
+        # Stagnation card MUST NOT include per-seo-slo in ack_queue_ids (must never mask subsequent hard RED!)
+        self.assertEqual(pb["card"].get("ack_queue_ids"), ["brain-post-batch-2026-12-16"])
+
+        # 3) Weekly deduplication: once flagged within 7d, stays clean (zero spam)
+        docs_flagged = docs + [{
+            "id": "brain-post-batch-2026-12-16", "type": "brain_oversight", "status": "NEEDS_OWNER",
+            "scope": "brain", "summary": "stagnation_diagnosed:seo-growth", "updated_at": "2026-12-16T10:05:00Z",
+        }]
+        pb2 = self.brain.run_post_batch(FakeReadOnlyStore(docs_flagged, goals_docs=goals), now + timedelta(days=1), "brain-post-batch-2026-12-17", managed_scopes=set())
+        self.assertEqual(pb2["outcome"], "GREEN")
+        self.assertIn("post_batch_clean", pb2["summary"])
 
 
 if __name__ == "__main__":

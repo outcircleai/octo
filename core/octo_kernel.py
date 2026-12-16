@@ -814,6 +814,43 @@ def _is_overdue_deadline(doc: dict[str, Any], ref_now: datetime) -> bool:
 
 
 _PERIODIC_TERMINAL_OUTCOMES = frozenset({"GREEN", "NEEDS_OWNER", "RED", "ACKNOWLEDGED"})
+_KPI_FIELDS = ("kpi_current", "kpi_target", "kpi_unit", "kpi_last_changed_at")
+
+
+def _finite_number(val: Any) -> float | int | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if val != val or val in (float("inf"), float("-inf")):
+        return None
+    return val
+
+
+def extract_kpi_fields(
+    parsed: dict[str, Any] | None,
+    prev_doc: dict[str, Any] | None,
+    now_s: str,
+) -> dict[str, Any]:
+    """Extract structured outcome KPI telemetry and track `kpi_last_changed_at` on the queue doc."""
+    if not isinstance(parsed, dict):
+        return {}
+    cur = _finite_number(parsed.get("kpi_current"))
+    tgt = _finite_number(parsed.get("kpi_target"))
+    unit = str(parsed.get("kpi_unit") or "").strip()[:48]
+    if cur is None or tgt is None or tgt < 0 or not unit:
+        return {}
+    prev_cur = _finite_number(prev_doc.get("kpi_current")) if isinstance(prev_doc, dict) else None
+    prev_unit = str(prev_doc.get("kpi_unit") or "").strip()[:48] if isinstance(prev_doc, dict) else ""
+    prev_changed = str(prev_doc.get("kpi_last_changed_at") or "").strip() if isinstance(prev_doc, dict) else ""
+    if prev_cur is not None and float(prev_cur) == float(cur) and prev_unit == unit and prev_changed:
+        changed_at = prev_changed
+    else:
+        changed_at = now_s
+    return {
+        "kpi_current": cur,
+        "kpi_target": tgt,
+        "kpi_unit": unit,
+        "kpi_last_changed_at": changed_at,
+    }
 
 
 def periodic_outcome_fields(jid: str, outcome: str, summary: str, now_s: str) -> dict[str, Any]:
@@ -824,7 +861,7 @@ def periodic_outcome_fields(jid: str, outcome: str, summary: str, now_s: str) ->
 
 
 def merge_periodic_last_outcome(key: str, doc: dict[str, Any], existing: dict[str, Any] | None) -> dict[str, Any]:
-    """Preserve `last_outcome` fields on canonical `per-*` docs across re-queues (no mid-tick amnesia)."""
+    """Preserve `last_outcome` and KPI telemetry fields on canonical `per-*` docs across re-queues."""
     if not str(key or "").startswith("per-") or not isinstance(existing, dict):
         return doc
     prev_st = str(existing.get("status") or "").strip().upper()
@@ -837,6 +874,9 @@ def merge_periodic_last_outcome(key: str, doc: dict[str, Any], existing: dict[st
         doc["last_outcome"] = prev_last
         doc["last_summary"] = str(existing.get("last_summary") or "")
         doc["last_outcome_at"] = str(existing.get("last_outcome_at") or "")
+    for kf in _KPI_FIELDS:
+        if kf in existing and existing.get(kf) is not None and existing.get(kf) != "":
+            doc[kf] = existing[kf]
     return doc
 
 

@@ -1601,7 +1601,8 @@ def build_prompt(
             "- Stelle kurz & nacheinander genau 4 Fragen (kein Takt-Gefrickel!): "
             "1) Ziel-Name & Bereich, 2) Objektives GRÜN-Kriterium + Live-Proof-Quelle (API/URL/Sitemap/DB/Datei), 3) Was darf intern automatisch laufen vs. bleibt immer 1-Klick, 4) Reversible interne Routine (2 = alles per 1-Klick, 3 = reversible interne Routine per expliziter Regel automatisch; Externes/Credits/Löschen bleibt IMMER 1-Klick).\n"
             "- Zeige eine 4-Zeilen-Zusammenfassung und führe erst nach Bestätigung aus: "
-            "`octo-setup add-goal --non-interactive --name \"...\" --arm \"...\" --green \"...\" --proof \"...\" --auto \"...\" --click \"...\" --max-stage <2|3>` gefolgt von `octo-schedule-view`.\n"
+            "`octo-setup add-goal --non-interactive --name \"...\" --arm \"...\" --green \"...\" --proof \"...\" --auto \"...\" --click \"...\" --max-stage <2|3>`.\n"
+            "- Danach implementiere `job.py` intelligent (echte Outcome-KPI `kpi_current`/`kpi_target`/`kpi_unit`, reale Blocker-/Quellen-Prüfung, dynamische Hebel statt statischer Liste) + echten Negativ-Test `test_job.py`, und aktiviere über `octo-setup activate-goal <slug>` (lehnt dumme/Grün-Theater-Goals automatisch ab) gefolgt von `octo-schedule-view`.\n"
         )
         learning_hint = (
             "\nLERNEN AUS KARTEN-CHAT (WICHTIG):\n"

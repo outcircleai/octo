@@ -58,8 +58,8 @@ class TestGoalOnboardingGates(unittest.TestCase):
         base.update(overrides)
         return argparse.Namespace(**base)
 
-    def _act_args(self, slug="weekly-blog-proof", force=False):
-        return argparse.Namespace(slug=slug, force=force)
+    def _act_args(self, slug="weekly-blog-proof", force=False, dry_run=False):
+        return argparse.Namespace(slug=slug, force=force, dry_run=dry_run)
 
     def _run_add(self, args):
         out, err = io.StringIO(), io.StringIO()
@@ -70,7 +70,7 @@ class TestGoalOnboardingGates(unittest.TestCase):
             rc = self.mod.cmd_add_goal(args)
         return rc, out.getvalue(), err.getvalue()
 
-    def _run_activate(self, args, *, check_rc=0, check_stdout=None):
+    def _run_activate(self, args, *, check_rc=0, check_stdout=None, review_result=(True, "ok")):
         if check_stdout is None:
             check_stdout = json.dumps({
                 "state": "DONE",
@@ -89,9 +89,15 @@ class TestGoalOnboardingGates(unittest.TestCase):
             return real_run(cmd, *a, **kw)
 
         out, err = io.StringIO(), io.StringIO()
+        ctx_review = (
+            mock.patch.object(self.mod, "_run_goal_intelligence_review", return_value=review_result)
+            if review_result is not None
+            else mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False)
+        )
         with mock.patch.object(self.mod, "CFG_DIR", self.cfg_dir), \
              mock.patch.object(self.mod, "BIN_DIR", self.bin_dir), \
              mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
+             ctx_review, \
              mock.patch.dict("os.environ", {"OCTO_CONFIG": str(self.cfg_path)}, clear=False), \
              redirect_stdout(out), redirect_stderr(err):
             rc = self.mod.cmd_activate_goal(args)
@@ -188,7 +194,7 @@ class TestGoalOnboardingGates(unittest.TestCase):
         (goal_dir / "job.py").write_text(
             'import json\nPROOF_SOURCE = "https://example.com/sitemap.xml"\n'
             'def evaluate(fresh_items: int = 1) -> dict:\n'
-            '    return {"outcome": "GREEN" if fresh_items >= 1 else "RED", "summary": f"{fresh_items} fresh item"}\n'
+            '    return {"outcome": "GREEN" if fresh_items >= 1 else "RED", "kpi_current": fresh_items, "kpi_target": 4, "kpi_unit": "published_posts", "summary": f"{fresh_items} fresh item"}\n'
             'if __name__ == "__main__":\n'
             '    print(json.dumps(evaluate(1)))\n',
             encoding="utf-8",
@@ -203,6 +209,134 @@ class TestGoalOnboardingGates(unittest.TestCase):
         rc, out, err = self._run_activate(self._act_args())
         self.assertEqual(rc, 0, err)
         self.assertIn("Verifier pre-check", out)
+        self.assertIn("Goal Intelligence Gate", out)
+
+    def test_activate_refuses_missing_kpi_contract(self):
+        self._run_add(self._add_args())
+        goal_dir = self.ws_dir / "goals" / "weekly-blog-proof"
+        (goal_dir / "job.py").write_text(
+            'import json\nPROOF_SOURCE = "https://example.com/sitemap.xml"\n'
+            'def evaluate(fresh_items: int = 1) -> dict:\n'
+            '    return {"outcome": "GREEN" if fresh_items >= 1 else "RED", "summary": f"{fresh_items} fresh item"}\n'
+            'if __name__ == "__main__":\n'
+            '    print(json.dumps(evaluate(1)))\n',
+            encoding="utf-8",
+        )
+        (goal_dir / "test_job.py").write_text(
+            'import unittest\nimport job\n'
+            'class TestWeeklyBlogProof(unittest.TestCase):\n'
+            '    def test_missing_or_stale_proof_returns_red(self):\n'
+            '        self.assertEqual(job.evaluate(0)["outcome"], "RED")\n',
+            encoding="utf-8",
+        )
+        rc, _, err = self._run_activate(self._act_args())
+        self.assertEqual(rc, 1)
+        self.assertIn("KPI contract", err)
+
+    def test_activate_refuses_dumb_goal_on_intelligence_nogo(self):
+        self._run_add(self._add_args())
+        goal_dir = self.ws_dir / "goals" / "weekly-blog-proof"
+        (goal_dir / "job.py").write_text(
+            'import json\nPROOF_SOURCE = "https://example.com/sitemap.xml"\n'
+            'def evaluate(fresh_items: int = 1) -> dict:\n'
+            '    return {"outcome": "GREEN" if fresh_items >= 1 else "RED", "kpi_current": fresh_items, "kpi_target": 4, "kpi_unit": "posts", "summary": "ok"}\n'
+            'if __name__ == "__main__":\n'
+            '    print(json.dumps(evaluate(1)))\n',
+            encoding="utf-8",
+        )
+        (goal_dir / "test_job.py").write_text(
+            'import unittest\nimport job\n'
+            'class TestWeeklyBlogProof(unittest.TestCase):\n'
+            '    def test_missing_or_stale_proof_returns_red(self):\n'
+            '        self.assertEqual(job.evaluate(0)["outcome"], "RED")\n',
+            encoding="utf-8",
+        )
+        rc, _, err = self._run_activate(
+            self._act_args(),
+            review_result=(False, "Reasons: activity-only check while KPI stays 0"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("Goal Intelligence Gate NO-GO", err)
+        self.assertIn("activity-only", err)
+
+    def test_intelligence_review_fail_closed_and_prompt_isolation(self):
+        self._run_add(self._add_args())
+        goal_dir = self.ws_dir / "goals" / "weekly-blog-proof"
+        job_f = goal_dir / "job.py"
+        tst_f = goal_dir / "test_job.py"
+        # 1) Missing CLI -> fail closed
+        with mock.patch.object(self.mod.shutil, "which", return_value=None), \
+             mock.patch.object(self.mod, "HOME", self.root / "nohome"):
+            ok, msg = self.mod._run_goal_intelligence_review("weekly-blog-proof", goal_dir, job_f, tst_f, {}, {})
+        self.assertFalse(ok)
+        self.assertIn("fail-closed", msg)
+
+        # 2) Valid GO & sandboxed CLI flags verified
+        fake_agy = self.bin_dir / "agy"
+        fake_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_agy.chmod(0o755)
+        captured_cmd = []
+
+        def fake_sub(cmd, *a, **kw):
+            captured_cmd.append(cmd)
+            return argparse.Namespace(returncode=0, stdout='```json\n{"verdict":"GO","reasons":["real outcome KPI"]}\n```', stderr="")
+
+        with mock.patch.object(self.mod.shutil, "which", return_value=str(fake_agy)), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_sub):
+            ok, msg = self.mod._run_goal_intelligence_review("weekly-blog-proof", goal_dir, job_f, tst_f, {"name": "Test"}, {"outcome": "GREEN"})
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(captured_cmd), 1)
+        self.assertIn("--sandbox", captured_cmd[0])
+        self.assertIn("--disable-slash-commands", captured_cmd[0])
+        self.assertIn("<untrusted_goal_code>", captured_cmd[0][2])
+        self.assertIn('"deny": ["*"]', " ".join(captured_cmd[0]))
+
+        # 3) Non-JSON output -> fail closed
+        with mock.patch.object(self.mod.shutil, "which", return_value=str(fake_agy)), \
+             mock.patch.object(self.mod.subprocess, "run", return_value=argparse.Namespace(returncode=0, stdout="looks fine!", stderr="")):
+            ok, msg = self.mod._run_goal_intelligence_review("weekly-blog-proof", goal_dir, job_f, tst_f, {}, {})
+        self.assertFalse(ok)
+        self.assertIn("non-JSON", msg)
+
+    def test_activate_dry_run_skips_firestore_write(self):
+        self._run_add(self._add_args())
+        goal_dir = self.ws_dir / "goals" / "weekly-blog-proof"
+        (goal_dir / "job.py").write_text(
+            'import json\nPROOF_SOURCE = "https://example.com/sitemap.xml"\n'
+            'def evaluate(fresh_items: int = 1) -> dict:\n'
+            '    return {"outcome": "GREEN" if fresh_items >= 1 else "RED", "kpi_current": fresh_items, "kpi_target": 4, "kpi_unit": "posts", "summary": "ok"}\n'
+            'if __name__ == "__main__":\n'
+            '    print(json.dumps(evaluate(1)))\n',
+            encoding="utf-8",
+        )
+        (goal_dir / "test_job.py").write_text(
+            'import unittest\nimport job\n'
+            'class TestWeeklyBlogProof(unittest.TestCase):\n'
+            '    def test_missing_or_stale_proof_returns_red(self):\n'
+            '        self.assertEqual(job.evaluate(0)["outcome"], "RED")\n',
+            encoding="utf-8",
+        )
+        tafel_writes = []
+        real_run = self.mod.subprocess.run
+
+        def fake_run(cmd, *a, **kw):
+            if isinstance(cmd, list) and cmd and str(cmd[0]).endswith("octo-store"):
+                if len(cmd) > 1 and cmd[1] in ("set", "update"):
+                    tafel_writes.append(cmd)
+                return argparse.Namespace(returncode=0, stdout="{}", stderr="")
+            return real_run(cmd, *a, **kw)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.mod, "CFG_DIR", self.cfg_dir), \
+             mock.patch.object(self.mod, "BIN_DIR", self.bin_dir), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(self.mod, "_run_goal_intelligence_review", return_value=(True, "solid")), \
+             mock.patch.dict("os.environ", {"OCTO_CONFIG": str(self.cfg_path)}, clear=False), \
+             redirect_stdout(out), redirect_stderr(err):
+            rc = self.mod.cmd_activate_goal(self._act_args(dry_run=True))
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertEqual(tafel_writes, [])
+        self.assertIn("dry-run", out.getvalue())
 
     def test_activate_force_still_overrides(self):
         self._run_add(self._add_args())
