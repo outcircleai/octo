@@ -188,18 +188,88 @@ class FakeConnectors:
 
 class TestGuardLocCaps(unittest.TestCase):
     def test_file_over_650_lines_blocked(self) -> None:
-        findings, _ = octo_guard.check_loc_caps([("core/big.py", 651)])
+        findings, _ = octo_guard.check_loc_caps([("core/big.py", octo_guard.MAX_FILE_LINES + 1)])
         self.assertTrue(any("LOC cap exceeded" in f for f in findings))
 
-    def test_file_count_over_20_blocked(self) -> None:
-        files = [(f"core/f{i}.py", 10) for i in range(21)]
+    def test_file_count_over_cap_blocked(self) -> None:
+        files = [(f"core/f{i}.py", 10) for i in range(octo_guard.MAX_CORE_BOARD_FILES + 1)]
         findings, _ = octo_guard.check_loc_caps(files)
         self.assertTrue(any("File count cap exceeded" in f for f in findings))
 
-    def test_total_lines_over_7500_blocked(self) -> None:
-        files = [(f"core/f{i}.py", 600) for i in range(13)]  # 7,800 LOC
+    def test_total_lines_over_cap_blocked(self) -> None:
+        files = [(f"core/f{i}.py", 600) for i in range(16)]  # 9,600 LOC > 9,000
         findings, _ = octo_guard.check_loc_caps(files)
         self.assertTrue(any("Total LOC cap exceeded" in f for f in findings))
+
+    def test_stdlib_only_firewall_blocks_third_party_imports(self) -> None:
+        findings = octo_guard.check_architecture_sources(
+            {
+                "core/octo_store.py": "import flask\n",
+                "board/store.py": "import pywebpush\n",
+            },
+            module_layers={"core/octo_store.py": "L0", "board/store.py": "L4"},
+        )
+        self.assertTrue(any("Non-stdlib import forbidden" in f and "flask" in f for f in findings), findings)
+        self.assertTrue(any("Non-stdlib import forbidden" in f and "pywebpush" in f for f in findings), findings)
+
+    def test_layer_firewall_and_cycle_detection_block_violations(self) -> None:
+        # Board importing actions (Principle 4 breach) + circular import between L3 modules
+        findings = octo_guard.check_architecture_sources(
+            {
+                "core/octo_actions.py": "def run():\n    return 1\n",
+                "board/app.py": "import octo_actions\n",
+                "core/octo_worker.py": "import octo_setup\n",
+                "core/octo_setup.py": "import octo_worker\n",
+                "core/rogue.py": "x = 1\n",
+            },
+            module_layers={
+                "core/octo_actions.py": "L2",
+                "board/app.py": "L4",
+                "core/octo_worker.py": "L3",
+                "core/octo_setup.py": "L3",
+            },
+        )
+        self.assertTrue(any("Layer violation: board/app.py" in f for f in findings), findings)
+        self.assertTrue(any("Circular import forbidden" in f for f in findings), findings)
+        self.assertTrue(any("Undeclared module layer" in f and "core/rogue.py" in f for f in findings), findings)
+
+    def test_relative_imports_cannot_bypass_firewalls(self) -> None:
+        findings = octo_guard.check_architecture_sources(
+            {
+                "core/octo_store.py": "from . import octo_actions\nfrom . import flask\nfrom .json import loads\n",
+                "core/octo_actions.py": "x = 1\n",
+                "board/store.py": "from . import app\n",
+                "board/app.py": "import store\nfrom .. import octo_actions\n",
+            },
+            module_layers={
+                "core/octo_store.py": "L0",
+                "core/octo_actions.py": "L2",
+                "board/store.py": "L4",
+                "board/app.py": "L4",
+            },
+        )
+        self.assertTrue(any("Layer violation: core/octo_store.py" in f for f in findings), findings)
+        self.assertTrue(any("Layer violation: board/app.py" in f for f in findings), findings)
+        self.assertTrue(any("Circular import forbidden" in f for f in findings), findings)
+        self.assertTrue(any("Unresolved relative import forbidden" in f and ".flask" in f for f in findings), findings)
+        self.assertTrue(any("Unresolved relative import forbidden" in f and ".json" in f for f in findings), findings)
+
+    def test_anti_god_function_and_anti_code_golf_guards(self) -> None:
+        long_body = "\n".join(f"    x = {i}" for i in range(85))
+        complex_body = "\n".join(f"    if x == {i}:\n        return {i}" for i in range(35))
+        findings = octo_guard.check_architecture_sources(
+            {
+                "core/octo_store.py": (
+                    f"def too_long():\n{long_body}\n    return x\n\n"
+                    f"def too_complex(x):\n{complex_body}\n    return 0\n\n"
+                    "def golfed():\n    a = 1; b = 2\n    return a + b\n"
+                ),
+            },
+            module_layers={"core/octo_store.py": "L0"},
+        )
+        self.assertTrue(any("Function too long" in f and "too_long()" in f for f in findings), findings)
+        self.assertTrue(any("Function too complex" in f and "too_complex()" in f for f in findings), findings)
+        self.assertTrue(any("Code-golf semicolon forbidden" in f for f in findings), findings)
 
     def test_repo_passes_guard(self) -> None:
         findings, stats = octo_guard.check_working_tree(REPO_ROOT)

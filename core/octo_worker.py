@@ -32,7 +32,7 @@ from octo_goals import (
     collect_red_health, execute_heal_job,
     iter_goal_schedules, maybe_enqueue_heal, sync_goal_outcome,
 )
-from octo_policy import action_version, active_stopps, evaluate_policy, is_stopped, validate_action
+from octo_policy import action_version, active_stopps, evaluate_policy, is_cmd_allowed, is_stopped, validate_action
 from octo_store import OctoStore, StoreError, is_safe_doc_id
 
 LEASE_TTL_S = 180
@@ -62,23 +62,6 @@ def parse_iso(val: str | None) -> datetime | None:
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
-
-
-def is_cmd_allowed(argv: list[str], allowed_prefixes: list[str]) -> bool:
-    if not argv or not isinstance(argv[0], str):
-        return False
-    try:
-        exe = str(pathlib.Path(argv[0]).expanduser().resolve())
-    except OSError:
-        return False
-    for pref in allowed_prefixes:
-        try:
-            rp = str(pathlib.Path(pref).expanduser().resolve())
-        except OSError:
-            continue
-        if exe == rp or exe.startswith(rp + os.sep):
-            return True
-    return False
 
 
 class SlimWorker:
@@ -613,7 +596,7 @@ def main() -> int:
     args = ap.parse_args()
     store = OctoStore()
     from octo_google import build_google_connectors
-    from octo_setup import collect_live_inventory
+    from octo_preflight import collect_live_inventory
     worker = SlimWorker(
         store, store.cfg.get("worker") or {}, connectors=build_google_connectors(store.cfg),
         inventory_collector=lambda: collect_live_inventory(store.cfg, resolve_live_accounts=True),

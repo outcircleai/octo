@@ -2,7 +2,7 @@
 """octo_verify.py: Mechanical verification runner for Octo Slim.
 
 Runs:
-  1. core/octo_guard.py (OSS neutrality, secrets, <=650 LOC/file, <=20 files, <=7,500 LOC)
+  1. core/octo_guard.py (stdlib-only, acyclic layers, <=650 LOC/file, <=26 files, <=9,000 LOC, <=80 LOC/fn, CC<=30, 0 semicolons, syntax & secrets)
   2. Unit/security/airbag/worker test suite under tests/
   3. Optional live SQLite health check when --live is passed
 """
@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--live", action="store_true", help="Also verify live SQLite system/health")
     args = ap.parse_args(argv)
 
-    ok = run_step("octo_guard (secrets + 650 LOC/file + total budget)", [sys.executable, str(CORE_DIR / "octo_guard.py")])
+    ok = run_step("octo_guard (architecture, complexity, anti-code-golf, budget & secrets)", [sys.executable, str(CORE_DIR / "octo_guard.py")])
     if not ok:
         return 1
     ok = run_step("unittest suite", [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"])

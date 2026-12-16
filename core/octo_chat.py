@@ -11,7 +11,17 @@ Implements ARCHITECTURE.md Principles 1, 2, 3, 5:
 """
 from __future__ import annotations
 
-import argparse, base64, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import re
+import signal
+import sys
+import tempfile
+import threading
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -19,26 +29,27 @@ CORE_DIR = pathlib.Path(__file__).resolve().parent
 if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
+from octo_agy import (
+    AGENT_TIMEOUT_S,
+    DEFAULT_EFFORTS,
+    DEFAULT_MODELS,
+    MAX_STDERR_BYTES,
+    RUNNER_TIMEOUT_S,
+    WATCHDOG_INTERVAL_S,
+    build_agy_runner,
+    default_cli_runner,
+    format_step_label as _format_step_label,
+    kill_proc_group as _kill_proc_group,
+    resolve_agy_model,
+)
 from octo_policy import action_version, active_stopps, is_stopped, required_scopes_for_action, validate_action_patch
 from octo_store import OctoStore, StoreError, is_safe_doc_id
 
 POLL_INTERVAL_S = 2.0
-WATCHDOG_INTERVAL_S = 2.0
-RUNNER_TIMEOUT_S = 90
-AGENT_TIMEOUT_S = 1800
 MAX_HISTORY_TURNS = 8
 MAX_ANSWER_CHARS = 32000
-MAX_STDERR_BYTES = 16384
 ACTION_PATCH_RE = re.compile(r"<ACTION_PATCH>\s*(\{.*?\})\s*</ACTION_PATCH>", re.S)
 DATA_IMG_B64_RE = re.compile(r"^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$")
-
-DEFAULT_MODELS = [
-    {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Standard)", "default_effort": "medium"},
-    {"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "default_effort": "high"},
-    {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen", "default_effort": "medium"},
-    {"id": "gemini-4-carbon", "label": "⚡ Gemini 4 Carbon", "default_effort": "low"},
-]
-DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh"]
 
 READONLY_SYSTEM_PROMPT = (
     "Du bist Octo Brain im strikten Read-Only-Chat-Modus.\n"
@@ -80,224 +91,6 @@ def extract_action_patch(raw_reply: str) -> tuple[str, dict[str, Any] | None, st
     return cleaned, obj, None
 
 
-def _kill_proc_group(proc: subprocess.Popen[str], lock: threading.Lock | None = None) -> None:
-    def _do() -> None:
-        if proc.poll() is not None:
-            return
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                return
-            except Exception:
-                continue
-            try:
-                proc.wait(timeout=3 if sig == signal.SIGTERM else 1); return
-            except Exception:
-                pass
-    if lock is not None:
-        with lock:
-            _do()
-    else:
-        _do()
-
-
-def resolve_agy_model(model: str, effort: str, *, allowed_models: set[str] | None = None) -> tuple[str, str]:
-    raw_m = str(model or "").strip()
-    if not is_safe_doc_id(raw_m) or (allowed_models and raw_m not in allowed_models):
-        raw_m = "gemini-4-neon"
-    e = effort if effort in DEFAULT_EFFORTS else "medium"
-    if raw_m in ("gemini-4-neon", "gemini-4-hydrogen"):
-        return f"{raw_m}-{e}", e
-    if raw_m in ("claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-carbon"):
-        ec = "high" if e == "xhigh" else e
-        return f"{raw_m}-{ec}", ec
-    return raw_m, e
-
-
-def default_cli_runner(cmd: list[str], timeout_s: int = RUNNER_TIMEOUT_S) -> Callable[[str], str]:
-    if not cmd or not isinstance(cmd[0], str):
-        raise ValueError("chat runner cmd must be a non-empty argv list")
-    def _run(prompt: str) -> str:
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-        try:
-            out, err = proc.communicate(input=prompt, timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_proc_group(proc); raise RuntimeError(f"chat_runner_timeout_{timeout_s}s")
-        finally:
-            for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                if pipe:
-                    try:
-                        pipe.close()
-                    except Exception:
-                        pass
-        if proc.returncode != 0:
-            raise RuntimeError(f"chat_runner_failed_rc_{proc.returncode}:{(err or out).strip()[:200]}")
-        return out.strip()
-    return _run
-
-
-def _format_step_label(src: dict[str, Any]) -> str:
-    stype = str(src.get("step_type") or "").strip().lower()
-    if stype in ("user_input", "system_message", "ephemeral_message", "checkpoint"):
-        return ""
-    tname = str(src.get("tool_name") or src.get("tool") or "").strip()
-    if stype == "tool" or tname:
-        params = (src.get("tool_info") or {}).get("parameters") if isinstance(src.get("tool_info"), dict) else None
-        detail = ""
-        if isinstance(params, dict):
-            detail = str(params.get("toolSummary") or "").strip()
-            if not detail and isinstance(params.get("Path"), str) and params["Path"].strip():
-                detail = os.path.basename(params["Path"].strip())
-        icon = "⚙️" if tname == "run_command" else ("🔎" if tname in ("read_file", "view_file", "list_dir", "grep_search", "find_by_name", "search_web") else ("✏️" if tname in ("write_file", "edit_file", "replace_file_content") else "🔧"))
-        return f"{icon} {(detail or tname or 'Tool')[:56]}"
-    if stype == "agent_response":
-        return "✍️ Antwortet …" if src.get("text_delta") else "🟣 Denkt nach …"
-    return str(src.get("summary") or stype or src.get("status") or "Arbeitet …")[:56]
-
-
-def build_agy_runner(cfg: dict[str, Any]) -> Callable[..., dict[str, Any]]:
-    """Build a streaming `agy` CLI runner with stderr drain, throttled watchdog (timeout/cancel/NOT-AUS)."""
-    raw_cmd = cfg.get("cmd")
-    cmd_agy = str(raw_cmd[0]).strip() if (isinstance(raw_cmd, list) and raw_cmd and pathlib.Path(str(raw_cmd[0])).name == "agy") else ""
-    agy_bin = str(cfg.get("agy_bin") or cmd_agy or shutil.which("agy") or os.path.expanduser("~/.local/bin/agy"))
-    readonly = cfg.get("readonly") is True
-    cwd = os.path.expanduser(str(cfg.get("cwd") or (tempfile.gettempdir() if readonly else "~")))
-    def_sp = str(CORE_DIR.parent / "config" / ("agy_readonly_settings.json" if readonly else "agy_agent_settings.json"))
-    raw_sp = cfg.get("settings_path") if "settings_path" in cfg else def_sp
-    settings_path = os.path.expanduser(str(raw_sp or ""))
-    timeout_s = max(5, int(cfg.get("timeout_s") or AGENT_TIMEOUT_S))
-    watch_s = float(cfg.get("watchdog_interval_s") or WATCHDOG_INTERVAL_S)
-    models_cfg = list(cfg.get("models") or DEFAULT_MODELS)
-    allowed_models = {str(m.get("id") or "").strip() for m in models_cfg if isinstance(m, dict) and is_safe_doc_id(str(m.get("id") or "").strip())}
-
-    def _run(
-        prompt: str, *, model: str = "", effort: str = "", session_id: str = "",
-        on_status: Callable[[str], None] | None = None,
-        is_cancelled: Callable[[], bool] | None = None,
-        check_blocked: Callable[[], str | None] | None = None,
-    ) -> dict[str, Any]:
-        if settings_path and not os.path.isfile(settings_path):
-            raise RuntimeError(f"agy_settings_missing:{settings_path}")
-        rmodel, reffort = resolve_agy_model(model, effort, allowed_models=allowed_models or None)
-        safe_sid = "" if readonly else (str(session_id or "").strip() if is_safe_doc_id(str(session_id or "").strip()) else "")
-        cmd = [
-            agy_bin, "-p", prompt, "--model", rmodel, "--effort", reffort,
-            *(["--sandbox"] if readonly else ["--mode", "accept-edits"]),
-            "--output-format", "stream-json", "--disable-slash-commands", "--print-timeout", f"{timeout_s}s",
-        ]
-        if settings_path:
-            cmd.extend(["--settings", settings_path])
-        if safe_sid:
-            cmd.extend(["--conversation", safe_sid])
-        proc = subprocess.Popen(
-            cmd, cwd=cwd if os.path.isdir(cwd) else None,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,
-        )
-        done_ev, proc_lock = threading.Event(), threading.Lock()
-        err_buf, err_len = [], [0]
-        abort: dict[str, Any] = {"cancelled": False, "timed_out": False, "blocked": None}
-        t0 = time.monotonic()
-
-        def _drain_stderr() -> None:
-            assert proc.stderr is not None
-            try:
-                for chunk in iter(lambda: proc.stderr.read(2048), ""):
-                    if err_len[0] < MAX_STDERR_BYTES:
-                        err_buf.append(chunk[: MAX_STDERR_BYTES - err_len[0]])
-                        err_len[0] += len(err_buf[-1])
-            except Exception:
-                pass
-
-        def _watchdog() -> None:
-            while not done_ev.wait(watch_s):
-                if proc.poll() is not None:
-                    return
-                if (time.monotonic() - t0) > timeout_s:
-                    abort["timed_out"] = True
-                elif is_cancelled and is_cancelled():
-                    abort["cancelled"] = True
-                elif check_blocked and (blk := check_blocked()):
-                    abort["blocked"] = blk
-                else:
-                    continue
-                _kill_proc_group(proc, proc_lock)
-                return
-
-        t_err, t_wd = threading.Thread(target=_drain_stderr, daemon=True), threading.Thread(target=_watchdog, daemon=True)
-        t_err.start(); t_wd.start()
-        last_ping, final_text, result_err, out_sid = 0.0, "", "", safe_sid
-        delta_chunks, msg_chunks, steps = [], [], []
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                try:
-                    ev = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                etype = str(ev.get("event") or ev.get("type") or "")
-                sub = ev.get(etype) if etype in ("result", "step_update", "error") and isinstance(ev.get(etype), dict) else None
-                sid = str((sub or ev).get("conversation_id") or ev.get("conversation_id") or ev.get("session_id") or "").strip()
-                if sid and is_safe_doc_id(sid):
-                    out_sid = sid
-                if etype == "result":
-                    if sub is not None:
-                        if isinstance(sub.get("response"), str) and sub["response"].strip():
-                            final_text = sub["response"].strip()
-                        if sub.get("error"):
-                            result_err = str(sub["error"])
-                        elif str(sub.get("status") or "").upper() == "ERROR":
-                            result_err = result_err or "agy_result_error"
-                    elif isinstance(ev.get("result"), str) and ev["result"].strip():
-                        final_text = ev["result"].strip()
-                elif etype == "error":
-                    result_err = str((sub or ev).get("message") or (sub or ev).get("error") or "agy_error")
-                elif etype in ("assistant", "message") and isinstance(ev.get("text"), str) and ev["text"]:
-                    msg_chunks.append(ev["text"])
-                elif etype == "step_update":
-                    src = sub or ev
-                    if isinstance(src.get("text_delta"), str) and src["text_delta"]:
-                        delta_chunks.append(src["text_delta"])
-                    lbl = _format_step_label(src)
-                    changed = bool(lbl and (not steps or steps[-1] != lbl))
-                    if changed:
-                        steps.append(lbl)
-                    if on_status and steps and (changed or (time.monotonic() - last_ping) >= 1.0):
-                        on_status(" → ".join(steps[-4:])[:180])
-                        last_ping = time.monotonic()
-            with proc_lock:
-                rc = proc.wait(timeout=5) if proc.poll() is None else int(proc.returncode or 0)
-        except subprocess.TimeoutExpired:
-            _kill_proc_group(proc, proc_lock)
-            rc = int(proc.returncode or -9)
-        finally:
-            done_ev.set(); t_wd.join(timeout=1.0); _kill_proc_group(proc, proc_lock); t_err.join(timeout=1.0)
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe:
-                    try:
-                        pipe.close()
-                    except Exception:
-                        pass
-
-        if abort["blocked"]:
-            return {"text": "", "session_id": out_sid, "cancelled": False, "blocked": str(abort["blocked"])}
-        if abort["cancelled"]:
-            return {"text": "", "session_id": out_sid, "cancelled": True, "blocked": None}
-        if abort["timed_out"]:
-            raise RuntimeError(f"agy_timeout_{timeout_s}s")
-        text = (final_text or "".join(delta_chunks) or "\n".join(msg_chunks)).strip()
-        err_txt = "".join(err_buf).strip()
-        if result_err or rc != 0 or (not text and err_txt):
-            raise RuntimeError(f"agy_failed_rc_{rc}:{(result_err or err_txt or 'empty_output').strip()[:200]}")
-        return {"text": text, "session_id": out_sid, "steps": steps[-8:], "cancelled": False, "blocked": None}
-
-    _run._supports_controls = True  # type: ignore[attr-defined]
-    return _run
-
-
 def _materialize_attachments(mid: str, raw_atts: Any) -> list[pathlib.Path]:
     paths: list[pathlib.Path] = []
     if not isinstance(raw_atts, list):
@@ -315,9 +108,11 @@ def _materialize_attachments(mid: str, raw_atts: Any) -> list[pathlib.Path]:
         fd, name = tempfile.mkstemp(prefix=f"octo-att-{mid[:24]}-{i}-", suffix=f".{m.group(1)}")
         try:
             with os.fdopen(fd, "wb") as fh:
-                os.chmod(name, 0o600); fh.write(raw)
+                os.chmod(name, 0o600)
+                fh.write(raw)
         except Exception:
-            pathlib.Path(name).unlink(missing_ok=True); raise
+            pathlib.Path(name).unlink(missing_ok=True)
+            raise
         paths.append(pathlib.Path(name))
     return paths
 
@@ -492,6 +287,30 @@ class SlimChatDaemon:
             res = self.runner(prompt, **kwargs)
         return res if isinstance(res, dict) else {"text": str(res or ""), "session_id": sid, "cancelled": False, "blocked": None}
 
+    def _run_with_session_retry(
+        self,
+        mid: str,
+        msg: dict[str, Any],
+        card: dict[str, Any] | None,
+        thread_id: str,
+        history: list[dict[str, Any]],
+        att_paths: list[pathlib.Path],
+        sid: str,
+        sys_prompt: str,
+    ) -> dict[str, Any]:
+        prompt = self._build_prompt(msg, card, history, att_paths, has_session=bool(sid), sys_prompt=sys_prompt)
+        try:
+            return self._invoke_runner(mid, prompt, msg, sid, card)
+        except Exception as first_exc:
+            err_s = str(first_exc)
+            if not sid or "agy_timeout_" in err_s or "agy_settings_missing" in err_s:
+                raise
+            self._clear_thread_session(thread_id)
+            if self._is_cancel_requested(mid) or self._blocked_scopes(self._read_stops(), card):
+                raise
+            fresh = self._build_prompt(msg, card, history, att_paths, has_session=False, sys_prompt=sys_prompt)
+            return self._invoke_runner(mid, fresh, msg, "", card)
+
     def process_message(self, msg: dict[str, Any]) -> str:
         mid = str(msg.get("id") or "").strip()
         if not is_safe_doc_id(mid):
@@ -504,10 +323,16 @@ class SlimChatDaemon:
         try:
             card = self._load_card(card_id) if card_id else None
         except StoreError:
-            self.store.update_doc(f"chat/{mid}", {"status": "blocked", "answer": "Karten-Kontext nicht lesbar (fail-closed) — Chat pausiert.", "updated_at": self.clock()})
+            self.store.update_doc(
+                f"chat/{mid}",
+                {"status": "blocked", "answer": "Karten-Kontext nicht lesbar (fail-closed) — Chat pausiert.", "updated_at": self.clock()},
+            )
             return "BLOCKED"
         if blocked := self._blocked_scopes(self._read_stops(), card):
-            self.store.update_doc(f"chat/{mid}", {"status": "blocked", "answer": f"NOT-AUS aktiv ({blocked}) — Chat pausiert.", "updated_at": self.clock()})
+            self.store.update_doc(
+                f"chat/{mid}",
+                {"status": "blocked", "answer": f"NOT-AUS aktiv ({blocked}) — Chat pausiert.", "updated_at": self.clock()},
+            )
             return "BLOCKED"
         self.store.update_doc(f"chat/{mid}", {"status": "streaming", "stream_status": "🟣 Denkt nach …", "updated_at": self.clock()})
         sys_prompt, persona_hash = self._persona_text_and_hash()
@@ -516,58 +341,73 @@ class SlimChatDaemon:
         att_paths: list[pathlib.Path] = []
         try:
             att_paths = _materialize_attachments(mid, msg.get("attachments"))
-            prompt = self._build_prompt(msg, card, history, att_paths, has_session=bool(sid), sys_prompt=sys_prompt)
-            try:
-                res = self._invoke_runner(mid, prompt, msg, sid, card)
-            except Exception as first_exc:
-                err_s = str(first_exc)
-                if not sid or "agy_timeout_" in err_s or "agy_settings_missing" in err_s:
-                    raise
-                self._clear_thread_session(thread_id)
-                if self._is_cancel_requested(mid) or self._blocked_scopes(self._read_stops(), card):
-                    raise
-                sid = ""
-                prompt = self._build_prompt(msg, card, history, att_paths, has_session=False, sys_prompt=sys_prompt)
-                res = self._invoke_runner(mid, prompt, msg, "", card)
+            res = self._run_with_session_retry(mid, msg, card, thread_id, history, att_paths, sid, sys_prompt)
         except Exception as exc:
-            self.store.update_doc(f"chat/{mid}", {"status": "error", "answer": f"Chat-Fehler: {str(exc)[:240]}", "stream_status": "", "updated_at": self.clock()})
+            self.store.update_doc(
+                f"chat/{mid}",
+                {"status": "error", "answer": f"Chat-Fehler: {str(exc)[:240]}", "stream_status": "", "updated_at": self.clock()},
+            )
             return "ERROR"
         finally:
             for p in att_paths:
                 pathlib.Path(p).unlink(missing_ok=True)
+        return self._finalize_reply(mid, thread_id, persona_hash, card, res)
+
+    def _finalize_reply(
+        self,
+        mid: str,
+        thread_id: str,
+        persona_hash: str,
+        card: dict[str, Any] | None,
+        res: dict[str, Any],
+    ) -> str:
         if res.get("blocked"):
-            self.store.update_doc(f"chat/{mid}", {"status": "blocked", "answer": f"NOT-AUS aktiv ({res['blocked']}) — Chat abgebrochen.", "stream_status": "", "updated_at": self.clock()})
+            self.store.update_doc(
+                f"chat/{mid}",
+                {"status": "blocked", "answer": f"NOT-AUS aktiv ({res['blocked']}) — Chat abgebrochen.", "stream_status": "", "updated_at": self.clock()},
+            )
             return "BLOCKED"
         if res.get("cancelled"):
-            self.store.update_doc(f"chat/{mid}", {"status": "cancelled", "answer": "Vom Owner abgebrochen.", "stream_status": "", "updated_at": self.clock()})
+            self.store.update_doc(
+                f"chat/{mid}",
+                {"status": "cancelled", "answer": "Vom Owner abgebrochen.", "stream_status": "", "updated_at": self.clock()},
+            )
             return "CANCELLED"
         if res.get("session_id"):
             self._save_thread_session(thread_id, str(res["session_id"]), persona_hash)
         answer, patch_obj, parse_err = extract_action_patch(str(res.get("text") or ""))
         tool_steps = [str(s)[:64] for s in (res.get("steps") or []) if isinstance(s, str) and not s.startswith(("🟣", "✍️"))][-6:]
-        update: dict[str, Any] = {"status": "done", "answer": answer or "(Keine Antwort)", "stream_status": "", "stream_steps": tool_steps, "updated_at": self.clock()}
+        update: dict[str, Any] = {
+            "status": "done", "answer": answer or "(Keine Antwort)", "stream_status": "",
+            "stream_steps": tool_steps, "updated_at": self.clock(),
+        }
         if parse_err:
             update["patch_rejected"] = parse_err
         elif patch_obj is not None:
             self._attach_validated_patch(update, card, patch_obj)
-
         self.store.update_doc(f"chat/{mid}", update)
         return "DONE"
 
     def _attach_validated_patch(self, update: dict[str, Any], card: dict[str, Any] | None, patch_obj: dict[str, Any]) -> None:
         if not isinstance(card, dict):
-            update["patch_rejected"] = "no_card_context"; return
+            update["patch_rejected"] = "no_card_context"
+            return
         if str(card.get("status") or "") != "open":
-            update["patch_rejected"] = f"card_not_open:{card.get('status')}"; return
+            update["patch_rejected"] = f"card_not_open:{card.get('status')}"
+            return
         cur_action, base_ver = card.get("action"), str(card.get("action_version") or "").strip()
         if not isinstance(cur_action, dict) or not base_ver:
-            update["patch_rejected"] = "card_missing_action" if not isinstance(cur_action, dict) else "card_missing_action_version"; return
+            update["patch_rejected"] = "card_missing_action" if not isinstance(cur_action, dict) else "card_missing_action_version"
+            return
         patched, err = validate_action_patch(cur_action, patch_obj, allowed_drive_folders=self.allowed_drive_folders)
         if err or patched is None:
             update["patch_rejected"] = str(err or "invalid_patch")
             update["answer"] = (update["answer"] + f"\n\n[Vorschlag abgelehnt: {update['patch_rejected']}]").strip()[:MAX_ANSWER_CHARS]
             return
-        update.update({"proposed_patch": {"params": dict(patch_obj["params"])}, "base_action_version": base_ver, "preview_action": patched, "preview_action_version": action_version(patched), "patch_applied": False})
+        update.update({
+            "proposed_patch": {"params": dict(patch_obj["params"])}, "base_action_version": base_ver,
+            "preview_action": patched, "preview_action_version": action_version(patched), "patch_applied": False,
+        })
 
     def poll_once(self) -> list[str]:
         try:
@@ -604,11 +444,7 @@ class SlimChatDaemon:
         return 0
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Octo Slim Brain-Chat daemon")
-    ap.add_argument("--once", action="store_true")
-    args = ap.parse_args()
-    store = OctoStore()
+def _load_chat_cfg(store: OctoStore) -> dict[str, Any]:
     chat_cfg = dict(store.cfg.get("chat") or {})
     worker_cfg = dict(store.cfg.get("worker") or {})
     if "allowed_drive_folders" not in chat_cfg and "allowed_drive_folders" in worker_cfg:
@@ -618,23 +454,35 @@ def main() -> int:
     elif not chat_cfg.get("mode") and str(chat_cfg.get("runner") or "").lower() == "agy":
         chat_cfg["mode"] = "agent"
     if not chat_cfg.get("persona_text"):
-        raw_pf = chat_cfg["persona_file"] if "persona_file" in chat_cfg else ((CORE_DIR.parent / "config" / "brain_persona.md") if str(chat_cfg.get("mode") or "").lower() == "agent" else "")
+        is_agent = str(chat_cfg.get("mode") or "").lower() == "agent"
+        default_pf = (CORE_DIR.parent / "config" / "brain_persona.md") if is_agent else ""
+        raw_pf = chat_cfg["persona_file"] if "persona_file" in chat_cfg else default_pf
         if str(raw_pf or "").strip():
             pf = pathlib.Path(str(raw_pf)).expanduser()
             if pf.is_file():
                 chat_cfg["persona_file_resolved"] = str(pf)
                 chat_cfg["persona_text"] = pf.read_text(encoding="utf-8").replace("{{REPO_DIR}}", str(CORE_DIR.parent))[:16000]
+    return chat_cfg
+
+
+def _build_chat_runner(chat_cfg: dict[str, Any]) -> Callable[..., Any]:
     mode = str(chat_cfg.get("mode") or "readonly").lower()
     if mode == "agent":
-        runner: Callable[..., Any] = build_agy_runner(chat_cfg)
-    else:
-        raw_cmd = os.environ.get("OCTO_CHAT_CMD", "").strip()
-        cmd = json.loads(raw_cmd) if raw_cmd.startswith("[") else (raw_cmd.split() if raw_cmd else list(chat_cfg.get("cmd") or []))
-        if cmd and pathlib.Path(str(cmd[0])).name == "agy":
-            runner = build_agy_runner({**chat_cfg, "agy_bin": str(cmd[0]), "readonly": True})
-        else:
-            runner = default_cli_runner(cmd, timeout_s=int(chat_cfg.get("timeout_s") or RUNNER_TIMEOUT_S))
-    daemon = SlimChatDaemon(store, runner=runner, cfg=chat_cfg)
+        return build_agy_runner(chat_cfg)
+    raw_cmd = os.environ.get("OCTO_CHAT_CMD", "").strip()
+    cmd = json.loads(raw_cmd) if raw_cmd.startswith("[") else (raw_cmd.split() if raw_cmd else list(chat_cfg.get("cmd") or []))
+    if cmd and pathlib.Path(str(cmd[0])).name == "agy":
+        return build_agy_runner({**chat_cfg, "agy_bin": str(cmd[0]), "readonly": True})
+    return default_cli_runner(cmd, timeout_s=int(chat_cfg.get("timeout_s") or RUNNER_TIMEOUT_S))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Octo Slim Brain-Chat daemon")
+    ap.add_argument("--once", action="store_true")
+    args = ap.parse_args()
+    store = OctoStore()
+    chat_cfg = _load_chat_cfg(store)
+    daemon = SlimChatDaemon(store, runner=_build_chat_runner(chat_cfg), cfg=chat_cfg)
     if args.once:
         print(json.dumps({"results": daemon.poll_once()}, ensure_ascii=False))
         return 0

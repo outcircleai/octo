@@ -9,9 +9,20 @@ Implements ARCHITECTURE.md Principles 1, 2, 3, 4, 5, 7:
 """
 from __future__ import annotations
 
-import base64, hashlib, hmac, html, http.cookies, json, mimetypes, os, pathlib, re, socketserver, sys, threading, time, urllib.parse, uuid
-from dataclasses import dataclass
-from datetime import datetime, timezone
+import base64
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import pathlib
+import re
+import socketserver
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
 from typing import Any, Callable
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
 
@@ -21,6 +32,33 @@ for _cand in (HERE, HERE.parent / "core", HERE / "core"):
     if _cand.is_dir() and str(_cand) not in sys.path:
         sys.path.insert(0, str(_cand))
 
+from http_utils import (
+    COOKIE_NAME,
+    CSP_HEADER,
+    DATA_IMG_RE,
+    LOGIN_FORM,
+    LOGIN_HTML,
+    MAX_ATTACHMENTS,
+    MAX_ATTACHMENT_TOTAL_CHARS,
+    MAX_BODY_BYTES,
+    SESSION_TTL_S,
+    STATIC_ASSETS,
+    STATUS_TEXT,
+    Req,
+    check_csrf,
+    cookie_attrs,
+    decode_json_body,
+    etag_matches,
+    etag_of,
+    json_response,
+    now_iso,
+    parse_wsgi_request,
+    render_login_html,
+    same_origin,
+    sanitize_attachments,
+    sanitize_text,
+    security_headers,
+)
 from octo_policy import (
     AUTO_ELIGIBLE_OPS, VALID_RULE_SCOPES, active_stopps, is_blind_sender_rule, is_stopped,
 )
@@ -32,107 +70,11 @@ from store import (
     toggle_goal_paused, upsert_app_entry, upsert_system_entry,
 )
 
-COOKIE_NAME = "octo_sess"
-SESSION_TTL_S = 30 * 24 * 3600
-MAX_BODY_BYTES = 1024 * 1024
 BOOTSTRAP_TTL_S = 15.0
 STOP_SCOPES = frozenset({"all", "mail", "drive", "calendar"})
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
-DATA_IMG_RE = re.compile(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$")
-MAX_ATTACHMENTS = 3
-MAX_ATTACHMENT_TOTAL_CHARS = 600_000
 LOGIN_FAIL_LIMIT = 10
 LOGIN_FAIL_WINDOW_S = 60.0
-STATIC_ASSETS = frozenset({
-    "/manifest.webmanifest", "/sw.js", "/board.css", "/board.js", "/board-chat.js", "/stt.js",
-    "/icon-192.png", "/icon-512.png",
-})
-STATUS_TEXT = {
-    200: "200 OK", 302: "302 Found", 304: "304 Not Modified",
-    400: "400 Bad Request", 401: "401 Unauthorized", 403: "403 Forbidden", 404: "404 Not Found",
-    405: "405 Method Not Allowed", 409: "409 Conflict", 413: "413 Payload Too Large",
-    423: "423 Locked", 429: "429 Too Many Requests", 500: "500 Internal Server Error",
-    502: "502 Bad Gateway", 503: "503 Service Unavailable",
-}
-LOGIN_HTML = (
-    '<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-    "<title>Octo. BOARD — Login</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f5f4f0;color:#111;"
-    "font:15px/1.5 system-ui,-apple-system,sans-serif}.box{background:#fff;border:2px solid #111;box-shadow:6px 6px 0 #111;padding:28px 32px;"
-    "text-align:center;max-width:360px;width:90%%}h1{font-size:22px;font-weight:900;letter-spacing:-.03em;margin:0 0 6px}h1 span{color:#e30613}"
-    "p{color:#52525b;font-size:13px;margin:0 0 18px}form{display:grid;gap:10px}input{padding:10px 12px;border:2px solid #111;font:inherit}"
-    "button{padding:10px 14px;border:2px solid #111;background:#111;color:#fff;font:700 14px/1 system-ui;cursor:pointer}.err{color:#b91c1c;font-weight:700}</style>"
-    '<div class="box"><h1>Octo<span>.</span> BOARD</h1><p>Lokaler Owner-Login.</p>%s</div></html>'
-)
-LOGIN_FORM = (
-    '%s<form method="POST" action="/auth/login">'
-    '<input type="password" name="password" placeholder="Owner-Passwort" autocomplete="current-password" autofocus required>'
-    '<button type="submit">Anmelden</button></form>'
-)
-CSP_HEADER = (
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-    "style-src 'self' 'unsafe-inline'; font-src 'none'; frame-src 'none'; "
-    "connect-src 'self' wss://api.deepgram.com wss://api.eu.deepgram.com; "
-    "media-src 'self' blob: data:; img-src 'self' data: blob:; frame-ancestors 'none'"
-)
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def sanitize_text(val: Any, max_len: int = 1000) -> str:
-    if not isinstance(val, str):
-        return ""
-    bad = "\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff"
-    return "".join(ch for ch in val if ch in ("\n", "\t") or (ch.isprintable() and ch not in bad)).strip()[:max_len]
-
-
-def sanitize_attachments(raw: Any) -> tuple[list[dict[str, str]], str | None]:
-    if raw is None:
-        return [], None
-    if not isinstance(raw, list) or len(raw) > MAX_ATTACHMENTS:
-        return [], "invalid_attachments_count"
-    out: list[dict[str, str]] = []
-    total = 0
-    for item in raw:
-        if not isinstance(item, dict):
-            return [], "invalid_attachment_item"
-        data_url = str(item.get("data_url") or "").strip()
-        if not DATA_IMG_RE.fullmatch(data_url):
-            return [], "invalid_attachment_image_format"
-        total += len(data_url)
-        if total > MAX_ATTACHMENT_TOTAL_CHARS:
-            return [], "attachments_too_large"
-        name = sanitize_text(item.get("name", "image.png"), 80) or "image.png"
-        out.append({"name": name, "data_url": data_url})
-    return out, None
-
-
-def etag_of(body: bytes) -> str:
-    return '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
-
-
-def etag_matches(header: str, etag: str) -> bool:
-    return any(t.strip().removeprefix("W/") == etag for t in (header or "").split(","))
-
-
-def _norm_host(proto: str, host: str) -> str:
-    h = host.strip().lower()
-    return h[:-4] if (proto == "https" and h.endswith(":443")) else (h[:-3] if (proto == "http" and h.endswith(":80")) else h)
-
-
-def same_origin(origin: str, proto: str, host: str) -> bool:
-    if not origin or not host or "://" not in origin:
-        return False
-    p = (proto or "http").split(",")[0].strip().lower()
-    op, oh = origin.rstrip("/").lower().split("://", 1)
-    return op == p and _norm_host(op, oh) == _norm_host(p, host)
-
-
-@dataclass(frozen=True)
-class Req:
-    method: str; path: str; query: dict[str, list[str]]; headers: dict[str, str]
-    cookies: dict[str, str]; body: bytes; scheme: str; host: str
 
 
 class BoardApp:
@@ -181,63 +123,22 @@ class BoardApp:
             return None
 
     def _parse_request(self, environ: dict[str, Any]) -> tuple[Req | None, tuple[int, dict[str, str], bytes] | None]:
-        method, path = str(environ.get("REQUEST_METHOD") or "GET").upper(), str(environ.get("PATH_INFO") or "/")
-        query = urllib.parse.parse_qs(str(environ.get("QUERY_STRING") or ""))
-        headers = {k[5:].replace("_", "-").lower(): str(v) for k, v in environ.items() if k.startswith("HTTP_")}
-        if environ.get("CONTENT_TYPE"):
-            headers["content-type"] = str(environ["CONTENT_TYPE"])
-        cookies: dict[str, str] = {}
-        if headers.get("cookie"):
-            try:
-                jar = http.cookies.SimpleCookie()
-                jar.load(headers["cookie"])
-                cookies = {k: m.value for k, m in jar.items()}
-            except http.cookies.CookieError:
-                cookies = {}
-        try:
-            clen = int(environ.get("CONTENT_LENGTH") or 0)
-        except ValueError:
-            clen = 0
-        if clen < 0 or clen > MAX_BODY_BYTES:
-            return None, self._json(413, {"error": "payload_too_large"})
-        stream = environ.get("wsgi.input")
-        body = stream.read(min(clen, MAX_BODY_BYTES + 1)) if (stream and clen > 0) else b""
-        if len(body) > MAX_BODY_BYTES:
-            return None, self._json(413, {"error": "payload_too_large"})
-        scheme = headers.get("x-forwarded-proto") or str(environ.get("wsgi.url_scheme") or "http")
-        host = (headers.get("x-forwarded-host", "").split(",")[0].strip()) or headers.get("host") or str(environ.get("SERVER_NAME") or "")
-        return Req(method, path, query, headers, cookies, body, scheme, host), None
+        return parse_wsgi_request(environ)
 
     def _json(self, code: int, obj: Any, extra: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
-        raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return code, {"Content-Type": "application/json; charset=utf-8", **(extra or {})}, raw
+        return json_response(code, obj, extra)
 
     def _json_body(self, req: Req) -> dict[str, Any] | None:
-        if not req.body:
-            return {}
-        try:
-            val = json.loads(req.body.decode("utf-8"))
-            return val if isinstance(val, dict) else None
-        except Exception:
-            return None
+        return decode_json_body(req)
 
     def _check_csrf(self, req: Req) -> bool:
-        origin = req.headers.get("origin", "")
-        if origin:
-            return same_origin(origin, req.scheme, req.host)
-        ref = req.headers.get("referer", "")
-        ref_origin = "/".join(ref.split("/", 3)[:3]) if ref.startswith(("http://", "https://")) else ""
-        return bool(ref_origin and same_origin(ref_origin, req.scheme, req.host))
+        return check_csrf(req)
 
     def _cookie_attrs(self, req: Req, *, max_age: int) -> str:
-        sec = "; Secure" if req.scheme.split(",")[0].strip().lower() == "https" else ""
-        return f"Max-Age={max_age}; Path=/; HttpOnly{sec}; SameSite=Lax"
+        return cookie_attrs(req, max_age=max_age)
 
     def _render_login(self, err_msg: str = "") -> bytes:
-        if not self.password_hash:
-            return (LOGIN_HTML % "<p class='err'>Kein Owner-Passwort gesetzt. Bitte <code>python3 core/octo_setup.py init</code> ausführen.</p>").encode("utf-8")
-        err_html = f"<p class='err'>{html.escape(err_msg)}</p>" if err_msg else ""
-        return (LOGIN_HTML % (LOGIN_FORM % err_html)).encode("utf-8")
+        return render_login_html(self.password_hash, err_msg)
 
     def _handle(self, req: Req) -> tuple[int, dict[str, str], bytes]:
         if req.path in ("/healthz", "/readyz", "/api/health") and req.method == "GET":
@@ -267,46 +168,54 @@ class BoardApp:
             self._clear_cache()
         return res
 
+    def _require_method(self, req: Req, expected: str) -> tuple[int, dict[str, str], bytes] | None:
+        return None if req.method == expected else self._json(405, {"error": "method_not_allowed"})
+
     def _route_api(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:
-        if req.path == "/api/bootstrap" and req.method == "GET":
-            return self._handle_bootstrap(req)
-        if req.path == "/api/chat" and req.method == "POST":
-            return self._handle_chat_post(req, user)
-        if req.path == "/api/dg-token" and req.method == "POST":
-            return self._handle_dg_token()
-        if req.path == "/api/stopps" and req.method == "POST":
-            return self._handle_stopps(req, user)
-        if req.path == "/api/push/subscribe" and req.method == "POST":
-            return self._handle_push_subscribe(req)
+        exact: dict[tuple[str, str], Callable[[], tuple[int, dict[str, str], bytes]]] = {
+            ("GET", "/api/bootstrap"): lambda: self._handle_bootstrap(req),
+            ("POST", "/api/chat"): lambda: self._handle_chat_post(req, user),
+            ("POST", "/api/dg-token"): self._handle_dg_token,
+            ("POST", "/api/stopps"): lambda: self._handle_stopps(req, user),
+            ("POST", "/api/push/subscribe"): lambda: self._handle_push_subscribe(req),
+            ("POST", "/api/systems"): lambda: self._handle_upsert_entry(req, upsert_system_entry),
+            ("POST", "/api/apps"): lambda: self._handle_upsert_entry(req, upsert_app_entry),
+        }
+        if handler := exact.get((req.method, req.path)):
+            return handler()
+        return self._route_resource_api(req, user)
+
+    def _handle_upsert_entry(self, req: Req, fn: Callable[..., tuple[int, dict[str, Any]]]) -> tuple[int, dict[str, str], bytes]:
+        body = self._json_body(req)
+        return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*fn(self.store, body, now_s=self.clock()))
+
+    def _route_resource_api(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:
         if m := re.fullmatch(r"/api/cards/([^/]+)/(approve|reject)", req.path):
-            return self._handle_card_action(req, m.group(1), m.group(2), user) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
+            return self._require_method(req, "POST") or self._handle_card_action(req, m.group(1), m.group(2), user)
         if m := re.fullmatch(r"/api/chat/([^/]+)/apply-patch", req.path):
-            return self._handle_apply_patch(m.group(1)) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
+            return self._require_method(req, "POST") or self._handle_apply_patch(m.group(1))
         if m := re.fullmatch(r"/api/chat/([^/]+)/cancel", req.path):
-            return self._handle_chat_cancel(m.group(1)) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
+            return self._require_method(req, "POST") or self._handle_chat_cancel(m.group(1))
         if m := re.fullmatch(r"/api/chat/thread/([^/]+)/archive", req.path):
-            return self._handle_thread_archive(m.group(1)) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
+            return self._require_method(req, "POST") or self._handle_thread_archive(m.group(1))
         if m := re.fullmatch(r"/api/rules/([^/]+)(?:/toggle)?", req.path):
             return self._handle_rule(req, m.group(1))
+        return self._route_entity_api(req, user)
+
+    def _route_entity_api(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:
         if m := re.fullmatch(r"/api/goals/([^/]+)", req.path):
-            return self._json(*delete_goal_entry(self.store, m.group(1), now_s=self.clock())) if req.method == "DELETE" else self._json(405, {"error": "method_not_allowed"})
+            return self._require_method(req, "DELETE") or self._json(*delete_goal_entry(self.store, m.group(1), now_s=self.clock()))
         if m := re.fullmatch(r"/api/goals/([^/]+)/(run|toggle)", req.path):
-            return self._handle_goal(req, m.group(1), m.group(2), user) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
-        if req.path == "/api/systems" and req.method == "POST":
-            body = self._json_body(req)
-            return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*upsert_system_entry(self.store, body, now_s=self.clock()))
+            return self._require_method(req, "POST") or self._handle_goal(req, m.group(1), m.group(2), user)
         if m := re.fullmatch(r"/api/systems/([^/]+)", req.path):
-            return self._json(*delete_system_entry(self.store, m.group(1), now_s=self.clock())) if req.method == "DELETE" else self._json(405, {"error": "method_not_allowed"})
-        if req.path == "/api/apps" and req.method == "POST":
-            body = self._json_body(req)
-            return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*upsert_app_entry(self.store, body, now_s=self.clock()))
+            return self._require_method(req, "DELETE") or self._json(*delete_system_entry(self.store, m.group(1), now_s=self.clock()))
         if m := re.fullmatch(r"/api/apps/([^/]+)/toggle", req.path):
-            if req.method != "POST":
-                return self._json(405, {"error": "method_not_allowed"})
+            if err := self._require_method(req, "POST"):
+                return err
             body = self._json_body(req)
             return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*toggle_app_entry(self.store, m.group(1), body.get("enabled"), now_s=self.clock()))
         if m := re.fullmatch(r"/api/apps/([^/]+)", req.path):
-            return self._json(*delete_app_entry(self.store, m.group(1), now_s=self.clock())) if req.method == "DELETE" else self._json(405, {"error": "method_not_allowed"})
+            return self._require_method(req, "DELETE") or self._json(*delete_app_entry(self.store, m.group(1), now_s=self.clock()))
         return self._json(404, {"error": "not_found"})
 
     def _handle_login(self, req: Req) -> tuple[int, dict[str, str], bytes]:
@@ -543,7 +452,8 @@ class BoardApp:
                     continue
                 try:
                     if self.push_sender(sub, title, msg) is False:
-                        pruned.append(k); subs.pop(k, None)
+                        pruned.append(k)
+                        subs.pop(k, None)
                     else:
                         sent += 1
                 except Exception:
@@ -568,14 +478,7 @@ class BoardApp:
         return 200, hdrs, data
 
     def _security_headers(self, hdrs: dict[str, str], *, is_https: bool) -> list[tuple[str, str]]:
-        out = {
-            "Cache-Control": "no-store", **hdrs,
-            "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "same-origin", "Content-Security-Policy": CSP_HEADER,
-        }
-        if is_https:
-            out["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-        return list(out.items())
+        return security_headers(hdrs, is_https=is_https)
 
     def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
         req, err_resp = self._parse_request(environ)

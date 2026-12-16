@@ -10,6 +10,8 @@ import copy
 import email.utils
 import hashlib
 import json
+import os
+import pathlib
 import re
 import time
 from dataclasses import dataclass
@@ -179,58 +181,81 @@ def validate_action(
     return canonical, None
 
 
+def _validate_labels_and_dups(params: dict[str, Any]) -> str | None:
+    labels = params.get("labels") or []
+    if not isinstance(labels, list):
+        return "labels_not_list"
+    for lbl in labels:
+        s = str(lbl or "").strip()
+        if s.upper() in FORBIDDEN_LABELS or not s.startswith("Agent/"):
+            return f"forbidden_label:{s}"
+    if "duplicate_copy_ids" in params:
+        dups = params["duplicate_copy_ids"]
+        if not isinstance(dups, list) or not all(isinstance(x, str) and x.strip() for x in dups):
+            return "invalid_duplicate_copy_ids"
+    return None
+
+
+def _validate_drive_params(params: dict[str, Any], allowed_drive_folders: set[str] | None) -> str | None:
+    if err := _validate_labels_and_dups(params):
+        return err
+    if "archive_after" in params and not isinstance(params["archive_after"], bool):
+        return "invalid_archive_after_bool"
+    fn = str(params.get("filename") or "").strip()
+    if "/" in fn or "\\" in fn or ".." in fn or not SAFE_FILENAME_RE.fullmatch(fn):
+        return "invalid_filename"
+    fid = str(params.get("folder_id") or "").strip()
+    if not SAFE_FOLDER_ID_RE.fullmatch(fid):
+        return "invalid_folder_id"
+    if allowed_drive_folders is not None and fid not in allowed_drive_folders:
+        return f"folder_not_allowlisted:{fid}"
+    return None
+
+
+def _validate_mail_message_params(params: dict[str, Any]) -> str | None:
+    for hdr in ("to", "subject", "in_reply_to", "references"):
+        if params.get(hdr) is not None:
+            if err := _check_header_safe(hdr, params[hdr]):
+                return err
+    if not EMAIL_SIMPLE_RE.fullmatch(str(params["to"]).strip()):
+        return "invalid_to_email"
+    if not isinstance(params.get("body"), str) or not params["body"].strip():
+        return "invalid_body"
+    return None
+
+
+def _validate_rule_upsert_params(params: dict[str, Any]) -> str | None:
+    if "auto" in params and not isinstance(params["auto"], bool):
+        return "invalid_auto_bool"
+    if "delete" in params and not isinstance(params["delete"], bool):
+        return "invalid_delete_bool"
+    if str(params.get("scope") or "") not in VALID_RULE_SCOPES:
+        return "invalid_rule_scope"
+    at = str(params.get("action_type") or "")
+    if at not in AUTO_ELIGIBLE_OPS:
+        return f"rule_action_type_not_auto_eligible:{at}"
+    if is_blind_sender_rule(str(params.get("text") or "")):
+        return "blind_sender_rule_forbidden"
+    return None
+
+
 def _validate_op_params(op: str, params: dict[str, Any], *, allowed_drive_folders: set[str] | None) -> str | None:
-    if op in ("mail.archive", "drive.file_attachment"):
-        labels = params.get("labels") or []
-        if not isinstance(labels, list):
-            return "labels_not_list"
-        for lbl in labels:
-            s = str(lbl or "").strip()
-            if s.upper() in FORBIDDEN_LABELS or not s.startswith("Agent/"):
-                return f"forbidden_label:{s}"
-        if "duplicate_copy_ids" in params:
-            dups = params["duplicate_copy_ids"]
-            if not isinstance(dups, list) or not all(isinstance(x, str) and x.strip() for x in dups):
-                return "invalid_duplicate_copy_ids"
+    if op == "mail.archive":
+        return _validate_labels_and_dups(params)
     if op == "drive.file_attachment":
-        if "archive_after" in params and not isinstance(params["archive_after"], bool):
-            return "invalid_archive_after_bool"
-        fn = str(params.get("filename") or "").strip()
-        if "/" in fn or "\\" in fn or ".." in fn or not SAFE_FILENAME_RE.fullmatch(fn):
-            return "invalid_filename"
-        fid = str(params.get("folder_id") or "").strip()
-        if not SAFE_FOLDER_ID_RE.fullmatch(fid):
-            return "invalid_folder_id"
-        if allowed_drive_folders is not None and fid not in allowed_drive_folders:
-            return f"folder_not_allowlisted:{fid}"
+        return _validate_drive_params(params, allowed_drive_folders)
     if op in ("mail.draft", "mail.send"):
-        for hdr in ("to", "subject", "in_reply_to", "references"):
-            if params.get(hdr) is not None:
-                if err := _check_header_safe(hdr, params[hdr]):
-                    return err
-        if not EMAIL_SIMPLE_RE.fullmatch(str(params["to"]).strip()):
-            return "invalid_to_email"
-        if not isinstance(params.get("body"), str) or not params["body"].strip():
-            return "invalid_body"
+        return _validate_mail_message_params(params)
     if op == "calendar.create_internal":
-        if "attendees" in params:
-            return "internal_calendar_forbids_attendees"
+        return "internal_calendar_forbids_attendees" if "attendees" in params else None
     if op == "calendar.invite":
         atts = params.get("attendees")
-        if not isinstance(atts, list) or not atts or not all(isinstance(a, str) and EMAIL_SIMPLE_RE.fullmatch(a.strip()) for a in atts):
-            return "invalid_attendees"
+        valid = isinstance(atts, list) and bool(atts) and all(
+            isinstance(a, str) and EMAIL_SIMPLE_RE.fullmatch(a.strip()) for a in atts
+        )
+        return None if valid else "invalid_attendees"
     if op == "rule.upsert":
-        if "auto" in params and not isinstance(params["auto"], bool):
-            return "invalid_auto_bool"
-        if "delete" in params and not isinstance(params["delete"], bool):
-            return "invalid_delete_bool"
-        if str(params.get("scope") or "") not in VALID_RULE_SCOPES:
-            return "invalid_rule_scope"
-        at = str(params.get("action_type") or "")
-        if at not in AUTO_ELIGIBLE_OPS:
-            return f"rule_action_type_not_auto_eligible:{at}"
-        if is_blind_sender_rule(str(params.get("text") or "")):
-            return "blind_sender_rule_forbidden"
+        return _validate_rule_upsert_params(params)
     return None
 
 
@@ -304,6 +329,19 @@ def required_scopes_for_action(canonical: dict[str, Any]) -> tuple[str, ...]:
     return ("all",)
 
 
+def _target_matches(op: str, target: str, params: dict[str, Any]) -> bool:
+    if op == "drive.file_attachment":
+        return str(params.get("folder_id") or "") == target
+    if op == "mail.archive":
+        return target in [str(x) for x in (params.get("labels") or [])]
+    if op == "mail.draft":
+        to_addr, tgt = str(params.get("to") or "").strip().lower(), target.lower()
+        return to_addr.endswith(tgt) if tgt.startswith("@") else (to_addr == tgt)
+    if op == "calendar.create_internal":
+        return str(params.get("calendar_id") or "primary") == target
+    return True
+
+
 def rule_matches_action(rule: dict[str, Any], action: dict[str, Any], scope: str) -> bool:
     """Strictly bind an Auto rule to action_type, scope, and optional allowed_target."""
     if not isinstance(rule, dict) or rule.get("auto") is not True or rule.get("active", True) is False:
@@ -317,23 +355,25 @@ def rule_matches_action(rule: dict[str, Any], action: dict[str, Any], scope: str
     if is_blind_sender_rule(str(rule.get("text") or "")):
         return False
     target = str(rule.get("allowed_target") or "").strip()
-    if target:
-        params = action.get("params") or {}
-        if op == "drive.file_attachment" and str(params.get("folder_id") or "") != target:
-            return False
-        if op == "mail.archive" and target not in [str(x) for x in (params.get("labels") or [])]:
-            return False
-        if op == "mail.draft":
-            to_addr = str(params.get("to") or "").strip().lower()
-            tgt = target.lower()
-            if tgt.startswith("@"):
-                if not to_addr.endswith(tgt):
-                    return False
-            elif to_addr != tgt:
-                return False
-        if op == "calendar.create_internal" and str(params.get("calendar_id") or "primary") != target:
-            return False
-    return True
+    return _target_matches(op, target, action.get("params") or {}) if target else True
+
+
+def is_cmd_allowed(argv: list[str], allowed_prefixes: list[str]) -> bool:
+    """Return True iff argv[0] resolves to or inside an allowlisted executable prefix."""
+    if not argv or not isinstance(argv[0], str):
+        return False
+    try:
+        exe = str(pathlib.Path(argv[0]).expanduser().resolve())
+    except OSError:
+        return False
+    for pref in allowed_prefixes:
+        try:
+            rp = str(pathlib.Path(pref).expanduser().resolve())
+        except OSError:
+            continue
+        if exe == rp or exe.startswith(rp + os.sep):
+            return True
+    return False
 
 
 def _parse_mail_ts(date_header: str) -> float | None:
@@ -346,6 +386,47 @@ def _parse_mail_ts(date_header: str) -> float | None:
         return None
 
 
+def _collect_read_and_truncated(
+    atts: list[dict[str, Any]],
+    att_texts: list[dict[str, Any]],
+) -> tuple[dict[str, int], list[str]]:
+    read_counts: dict[str, int] = {}
+    truncated: list[str] = []
+    for t in att_texts:
+        fn = str(t.get("filename") or "").strip()
+        if bool(t.get("truncated")) or bool(t.get("pages_truncated")):
+            truncated.append(fn or "PDF")
+            continue
+        if t.get("text_extracted") is not False and len(str(t.get("text") or "").strip()) >= PDF_EXTRACT_MIN_CHARS and fn:
+            read_counts[fn] = read_counts.get(fn, 0) + 1
+    for a in atts:
+        fn = str(a.get("filename") or "").strip()
+        if bool(a.get("truncated")) or bool(a.get("pages_truncated")):
+            truncated.append(fn or "Anhang")
+    return read_counts, truncated
+
+
+def _check_airbag_attachments(atts: list[dict[str, Any]], att_texts: list[dict[str, Any]], op: str) -> str | None:
+    read_counts, truncated = _collect_read_and_truncated(atts, att_texts)
+    if truncated:
+        return f"Dokument-Anhang gekürzt/unvollständig gelesen ({', '.join(truncated[:3])})"
+    if op == "drive.file_attachment" and sum(read_counts.values()) == 0:
+        return "Kein ausgelesener Anhang-Text für Drive-Ablage"
+    unread: list[str] = []
+    for a in atts:
+        fn = str(a.get("filename") or "").strip()
+        if not (DOC_ATTACHMENT_EXT_RE.search(fn) or "pdf" in str(a.get("mimeType") or "").lower()):
+            continue
+        pst = str(a.get("pdf_status") or "").strip()
+        if a.get("text_extracted") is False or (pst and pst != "read") or not fn or read_counts.get(fn, 0) <= 0:
+            unread.append(fn or "PDF")
+            continue
+        read_counts[fn] -= 1
+    if unread:
+        return f"Nicht vollständig ausgelesener Dokument-Anhang ({', '.join(unread[:3])})"
+    return None
+
+
 def check_mail_airbag(
     mail: dict[str, Any],
     reason: str,
@@ -353,28 +434,22 @@ def check_mail_airbag(
     op: str = "",
     now_ts: float | None = None,
 ) -> str | None:
-    """Deterministic post-LLM safety airbag for ALL mail-triggered Auto Class 2 actions.
-
-    Asymmetric by design: returns a block reason to force 1-Click Card, never authorizes Auto.
-    """
+    """Deterministic post-LLM safety airbag for ALL mail-triggered Auto Class 2 actions."""
     if not str(reason or "").strip():
         return "Fehlende Begründung für Auto-Aktion"
     subj = str(mail.get("subject") or "").strip()
     body = str(mail.get("body") or mail.get("snippet") or "").strip()
     if not subj and not body:
         return "Unvollständiger Mail-Kontext (Betreff und Inhalt fehlen)"
-    raw_atts = mail.get("attachments")
-    raw_texts = mail.get("attachment_texts")
+    raw_atts, raw_texts = mail.get("attachments"), mail.get("attachment_texts")
     if (raw_atts is not None and not isinstance(raw_atts, list)) or (raw_texts is not None and not isinstance(raw_texts, list)):
         return "Ungültige Anhang-Metadaten"
-    atts = raw_atts or []
-    att_texts = raw_texts or []
+    atts, att_texts = raw_atts or [], raw_texts or []
     if any(not isinstance(a, dict) for a in atts) or any(not isinstance(t, dict) for t in att_texts):
         return "Ungültige Anhang-Einträge"
     att_names = " ".join(str(a.get("filename") or "") for a in atts)
     pdf_joined = "\n".join(str(t.get("text") or "") for t in att_texts if str(t.get("text") or "").strip())
     haystack = f"{subj}\n{att_names}\n{body}\n{pdf_joined}"
-
     if m := CRITICAL_AIRBAG_RE.search(haystack):
         return f"Kritischer Inhalt erkannt ({m.group(0)})"
     if (pm := MANUAL_PAYMENT_REQUIRED_RE.search(haystack)) and not AUTOPAY_OR_PAID_RE.search(haystack):
@@ -384,46 +459,7 @@ def check_mail_airbag(
         mts = _parse_mail_ts(str(mail.get("date") or ""))
         if mts is None or (cur - mts) < FRESH_VERIFICATION_MAX_AGE_S:
             return f"Frische Verifizierungsmail <24h ({vm.group(0)})"
-
-    # Blind-PDF, truncated-PDF & duplicate-filename PDF airbag (unconditional downgrade to CARD)
-    read_counts: dict[str, int] = {}
-    truncated_files: list[str] = []
-    for t in att_texts:
-        fn = str(t.get("filename") or "").strip()
-        if bool(t.get("truncated")) or bool(t.get("pages_truncated")):
-            truncated_files.append(fn or "PDF")
-            continue
-        if t.get("text_extracted") is False:
-            continue
-        if len(str(t.get("text") or "").strip()) >= PDF_EXTRACT_MIN_CHARS and fn:
-            read_counts[fn] = read_counts.get(fn, 0) + 1
-    for a in atts:
-        fn = str(a.get("filename") or "").strip()
-        if bool(a.get("truncated")) or bool(a.get("pages_truncated")):
-            truncated_files.append(fn or "Anhang")
-    if truncated_files:
-        return f"Dokument-Anhang gekürzt/unvollständig gelesen ({', '.join(truncated_files[:3])})"
-    if op == "drive.file_attachment" and sum(read_counts.values()) == 0:
-        return "Kein ausgelesener Anhang-Text für Drive-Ablage"
-
-    doc_atts = [
-        (a, str(a.get("filename") or "").strip())
-        for a in atts
-        if DOC_ATTACHMENT_EXT_RE.search(str(a.get("filename") or "")) or "pdf" in str(a.get("mimeType") or "").lower()
-    ]
-    unread: list[str] = []
-    for a, fn in doc_atts:
-        pst = str(a.get("pdf_status") or "").strip()
-        if a.get("text_extracted") is False or (pst and pst != "read"):
-            unread.append(fn or "PDF")
-            continue
-        if fn and read_counts.get(fn, 0) > 0:
-            read_counts[fn] -= 1
-            continue
-        unread.append(fn or "PDF")
-    if unread:
-        return f"Nicht vollständig ausgelesener Dokument-Anhang ({', '.join(unread[:3])})"
-    return None
+    return _check_airbag_attachments(atts, att_texts, op)
 
 
 def evaluate_policy(

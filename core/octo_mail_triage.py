@@ -29,7 +29,7 @@ CORE_DIR = pathlib.Path(__file__).resolve().parent
 if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
-from octo_chat import build_agy_runner, default_cli_runner
+from octo_agy import build_agy_runner, default_cli_runner
 from octo_google import build_google_connectors
 from octo_policy import action_version, active_stopps, evaluate_policy, is_stopped, validate_action
 from octo_store import OctoStore, StoreError, is_safe_doc_id
@@ -199,6 +199,101 @@ def _load_mail_context(
     }
 
 
+def _already_triaged(store: Any, tid: str) -> bool:
+    return (
+        store.get_doc(f"cards/{tid}") is not None
+        or store.get_doc(f"queue/{tid}") is not None
+        or store.get_doc(f"activity/skip-{tid}") is not None
+    )
+
+
+def _fetch_unseen_stubs(store: Any, mail_conn: Any, *, query: str, max_messages: int) -> list[dict[str, Any]]:
+    unseen: list[dict[str, Any]] = []
+    page_token, pages = "", 0
+    while len(unseen) < max_messages and pages < 5:
+        pages += 1
+        try:
+            batch = mail_conn.list_unseen(query=query, max_results=max_messages, page_token=page_token, include_next_token=True)
+        except TypeError:
+            batch = mail_conn.list_unseen(query=query, max_results=max_messages)
+            page_token = ""
+        if isinstance(batch, tuple):
+            items, page_token = list(batch[0] or []), str(batch[1] or "")
+        else:
+            items, page_token = list(batch or []), ""
+        for stub in items:
+            mid = str(stub.get("id") or "").strip()
+            if not mid or _already_triaged(store, _safe_tri_id(mid)):
+                continue
+            unseen.append(stub)
+            if len(unseen) >= max_messages:
+                break
+        if not page_token or not items:
+            break
+    return unseen
+
+
+def _triage_single_message(
+    mid: str,
+    tri_id: str,
+    *,
+    store: Any,
+    mail_conn: Any,
+    runner: Callable[[str], str],
+    rules: list[dict[str, Any]],
+    allowed_folders: set[str],
+    cur_stops: set[str] | None,
+    pdf_extractor: Callable[[bytes], tuple[str, bool, bool]],
+    now_s: str,
+    now_ts: float,
+) -> tuple[str, str]:
+    msg = mail_conn.get_message(mid)
+    mail_ctx = _load_mail_context(msg, mail_conn, pdf_extractor=pdf_extractor)
+    proposal = _parse_llm_json(runner(_build_triage_prompt(mail_ctx, rules, allowed_folders)))
+    if not proposal:
+        return "error", f"{mid}:invalid_llm_json"
+    if proposal.get("skip") is True:
+        subj = str(msg.get("subject") or mid)[:160]
+        store.set_doc(f"activity/skip-{tri_id}", {"ts": now_s, "mode": "SKIP", "op": "mail.triage", "summary": f"Übersprungen: {subj}"})
+        return "skip", ""
+    if not isinstance(proposal.get("action"), dict):
+        return "error", f"{mid}:missing_action"
+    raw_act = dict(proposal["action"])
+    raw_act.setdefault("idempotency_key", tri_id)
+    if not raw_act.get("idempotency_key"):
+        raw_act["idempotency_key"] = tri_id
+    rule_id, reason = str(proposal.get("rule_id") or "").strip(), str(proposal.get("reason") or "")
+    canonical, v_err = validate_action(raw_act, allowed_drive_folders=allowed_folders)
+    if v_err or canonical is None:
+        return "error", f"{mid}:{v_err or 'invalid_action'}"
+    dec = evaluate_policy(
+        canonical, scope="mail", owner_approved=False, stops=cur_stops, rules=rules,
+        matched_rule_id=rule_id, mail_context=mail_ctx, reason=reason,
+        allowed_drive_folders=allowed_folders, now_ts=now_ts,
+    )
+    if dec.mode == "DENY":
+        return "skip", ""
+    if dec.mode == "AUTO":
+        store.set_doc(f"queue/{tri_id}", {
+            "idempotency_key": tri_id, "type": "action", "status": "queued", "lane": "fast", "priority": 1,
+            "run_at": now_s, "scope": "mail", "action": canonical, "retry_mode": canonical["retry_mode"],
+            "owner_approved": False, "matched_rule_id": dec.rule_id, "mail_context": mail_ctx,
+            "reason": reason[:240], "in_flight": False, "attempt": 0, "updated_at": now_s,
+        })
+        return "auto", ""
+    if dec.mode == "CARD":
+        title = str(proposal.get("title") or msg.get("subject") or "Neue Mail-Aktion").strip()[:120]
+        summary = str(proposal.get("summary") or msg.get("snippet") or "").strip()[:400]
+        store.set_doc(f"cards/{tri_id}", {
+            "title": title, "summary": summary, "scope": "mail", "source": "Gmail", "status": "open",
+            "action": canonical, "action_class": canonical["action_class"], "action_version": action_version(canonical),
+            "card_reason": dec.reason[:200], "message_id": mid, "source_context": mail_ctx,
+            "created_at": now_s, "updated_at": now_s,
+        })
+        return "card", ""
+    return "skip", ""
+
+
 def run_mail_triage(
     *,
     store: Any,
@@ -216,46 +311,18 @@ def run_mail_triage(
         stops = active_stopps(store.list_col("stopps"))
     except StoreError as exc:
         return {"outcome": "RED", "summary": f"stopps_unreadable_fail_closed:{exc}", "auto_enqueued": 0, "cards_created": 0}
-
     if is_stopped(stops, "all") or is_stopped(stops, "mail"):
         return {"outcome": "GREEN", "summary": "NOT-AUS aktiv — Mail-Triage pausiert.", "auto_enqueued": 0, "cards_created": 0}
-
     try:
         rules = store.list_col("rules", limit=200)
-        unseen: list[dict[str, Any]] = []
-        page_token, pages = "", 0
-        while len(unseen) < max_messages and pages < 5:
-            pages += 1
-            try:
-                batch = mail_conn.list_unseen(query=query, max_results=max_messages, page_token=page_token, include_next_token=True)
-            except TypeError:
-                batch = mail_conn.list_unseen(query=query, max_results=max_messages)
-                page_token = ""
-            if isinstance(batch, tuple):
-                items, page_token = list(batch[0] or []), str(batch[1] or "")
-            else:
-                items, page_token = list(batch or []), ""
-            for stub in items:
-                mid = str(stub.get("id") or "").strip()
-                if not mid:
-                    continue
-                tid = _safe_tri_id(mid)
-                if store.get_doc(f"cards/{tid}") is not None or store.get_doc(f"queue/{tid}") is not None or store.get_doc(f"activity/skip-{tid}") is not None:
-                    continue
-                unseen.append(stub)
-                if len(unseen) >= max_messages:
-                    break
-            if not page_token or not items:
-                break
+        unseen = _fetch_unseen_stubs(store, mail_conn, query=query, max_messages=max_messages)
     except Exception as exc:
         return {"outcome": "RED", "summary": f"mail_triage_fetch_failed:{str(exc)[:180]}", "auto_enqueued": 0, "cards_created": 0}
 
     allowed_folders = set(allowed_drive_folders or set())
-    auto_count, card_count, skipped, errors = 0, 0, 0, 0
+    counts = {"auto": 0, "card": 0, "skip": 0, "error": 0}
     err_notes: list[str] = []
-    now_s = clock()
-    now_ts = now_ts_fn()
-
+    now_s, now_ts = clock(), now_ts_fn()
     for stub in unseen[:max_messages]:
         mid = str(stub.get("id") or "").strip()
         if not mid:
@@ -265,109 +332,32 @@ def run_mail_triage(
             cur_stops = active_stopps(store.list_col("stopps"))
             if is_stopped(cur_stops, "all") or is_stopped(cur_stops, "mail"):
                 break
-            if store.get_doc(f"cards/{tri_id}") is not None or store.get_doc(f"queue/{tri_id}") is not None or store.get_doc(f"activity/skip-{tri_id}") is not None:
-                skipped += 1
+            if _already_triaged(store, tri_id):
+                counts["skip"] += 1
                 continue
-
-            msg = mail_conn.get_message(mid)
-            mail_ctx = _load_mail_context(msg, mail_conn, pdf_extractor=pdf_extractor)
-            prompt = _build_triage_prompt(mail_ctx, rules, allowed_folders)
-            proposal = _parse_llm_json(runner(prompt))
-            if not proposal:
-                errors += 1
-                err_notes.append(f"{mid}:invalid_llm_json")
-                continue
-            if proposal.get("skip") is True:
-                store.set_doc(f"activity/skip-{tri_id}", {"ts": now_s, "mode": "SKIP", "op": "mail.triage", "summary": f"Übersprungen: {str(msg.get('subject') or mid)[:160]}"})
-                skipped += 1
-                continue
-            if not isinstance(proposal.get("action"), dict):
-                errors += 1
-                err_notes.append(f"{mid}:missing_action")
-                continue
-
-            raw_act = dict(proposal["action"])
-            if not raw_act.get("idempotency_key"):
-                raw_act["idempotency_key"] = tri_id
-            rule_id = str(proposal.get("rule_id") or "").strip()
-            reason = str(proposal.get("reason") or "")
-
-            canonical, v_err = validate_action(raw_act, allowed_drive_folders=allowed_folders)
-            if v_err or canonical is None:
-                errors += 1
-                err_notes.append(f"{mid}:{v_err or 'invalid_action'}")
-                continue
-
-            dec = evaluate_policy(
-                canonical,
-                scope="mail",
-                owner_approved=False,
-                stops=cur_stops,
-                rules=rules,
-                matched_rule_id=rule_id,
-                mail_context=mail_ctx,
-                reason=reason,
-                allowed_drive_folders=allowed_folders,
-                now_ts=now_ts,
+            kind, note = _triage_single_message(
+                mid, tri_id, store=store, mail_conn=mail_conn, runner=runner, rules=rules,
+                allowed_folders=allowed_folders, cur_stops=cur_stops, pdf_extractor=pdf_extractor,
+                now_s=now_s, now_ts=now_ts,
             )
-            if dec.mode == "DENY":
-                skipped += 1
-                continue
-
-            if dec.mode == "AUTO":
-                store.set_doc(
-                    f"queue/{tri_id}",
-                    {
-                        "idempotency_key": tri_id,
-                        "type": "action",
-                        "status": "queued",
-                        "lane": "fast",
-                        "priority": 1,
-                        "run_at": now_s,
-                        "scope": "mail",
-                        "action": canonical,
-                        "retry_mode": canonical["retry_mode"],
-                        "owner_approved": False,
-                        "matched_rule_id": dec.rule_id,
-                        "mail_context": mail_ctx,
-                        "reason": reason[:240],
-                        "in_flight": False,
-                        "attempt": 0,
-                        "updated_at": now_s,
-                    },
-                )
-                auto_count += 1
-            elif dec.mode == "CARD":
-                title = str(proposal.get("title") or msg.get("subject") or "Neue Mail-Aktion").strip()[:120]
-                summary = str(proposal.get("summary") or msg.get("snippet") or "").strip()[:400]
-                store.set_doc(
-                    f"cards/{tri_id}",
-                    {
-                        "title": title,
-                        "summary": summary,
-                        "scope": "mail",
-                        "source": "Gmail",
-                        "status": "open",
-                        "action": canonical,
-                        "action_class": canonical["action_class"],
-                        "action_version": action_version(canonical),
-                        "card_reason": dec.reason[:200],
-                        "message_id": mid,
-                        "source_context": mail_ctx,
-                        "created_at": now_s,
-                        "updated_at": now_s,
-                    },
-                )
-                card_count += 1
+            counts[kind] += 1
+            if note:
+                err_notes.append(note)
         except Exception as exc:
-            errors += 1
+            counts["error"] += 1
             err_notes.append(f"{mid}:{str(exc)[:80]}")
 
-    outcome = "RED" if errors > 0 else ("NEEDS_OWNER" if card_count > 0 else "GREEN")
-    summary = f"Mail-Triage: {len(unseen)} geprüft, {auto_count} Auto-Queue, {card_count} Karten, {skipped} übersprungen"
-    if errors > 0:
-        summary += f", {errors} Fehler ({'; '.join(err_notes[:2])})"
-    return {"outcome": outcome, "summary": summary[:240], "auto_enqueued": auto_count, "cards_created": card_count, "errors": errors}
+    outcome = "RED" if counts["error"] > 0 else ("NEEDS_OWNER" if counts["card"] > 0 else "GREEN")
+    summary = (
+        f"Mail-Triage: {len(unseen)} geprüft, {counts['auto']} Auto-Queue, "
+        f"{counts['card']} Karten, {counts['skip']} übersprungen"
+    )
+    if counts["error"] > 0:
+        summary += f", {counts['error']} Fehler ({'; '.join(err_notes[:2])})"
+    return {
+        "outcome": outcome, "summary": summary[:240],
+        "auto_enqueued": counts["auto"], "cards_created": counts["card"], "errors": counts["error"],
+    }
 
 
 def _build_triage_runner(triage_cfg: dict[str, Any], chat_cfg: dict[str, Any]) -> Callable[[str], str]:

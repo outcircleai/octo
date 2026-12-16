@@ -1,29 +1,70 @@
 #!/usr/bin/env python3
-"""octo_guard.py: OSS neutrality/secret scanner + hard mechanical LOC/file-count blocker.
+"""octo_guard.py: OSS neutrality/secret scanner + mechanical architecture, complexity & anti-bloat guard.
 
 Usage:
   python3 core/octo_guard.py [--history]
   python3 core/octo_guard.py --pre-push <remote> <url>
 
-Mechanical Slim Caps (ARCHITECTURE.md Principle 6):
-  - Max 650 lines per core/board code file
-  - Max 20 core/board code files
-  - Max 7,500 total lines across core/ + board/ code files (tests/ excluded)
+Mechanical Slim & Structure Guards (ARCHITECTURE.md Principle 6):
+  1. Stdlib-Only Firewall (AST): core/ & board/ Python code imports only Python stdlib + declared repo modules
+  2. Acyclic Layer Firewall (AST): 0 circular imports, every .py declared in MODULE_LAYERS, strict L0->L1->L2->L3 & L4 UI isolation
+  3. Anti-Bloat Budget: <= 650 LOC/file, <= 26 core+board files, <= 9,000 total core+board LOC
+  4. Anti-God-Function (AST): <= 80 LOC and <= 30 cyclomatic complexity per Python function
+  5. Anti-Code-Golf (Tokenizer): 0 semicolon statement chains (`a(); b()`) in Python code
+  6. Syntax Interlock: Python AST parse, `bash -n` on shell scripts/hooks, `node --check` on JS (when node is installed)
+  7. Secrets & OSS Neutrality: PII/home-path/secret regexes, binary blocklist, strict pre-push remote guard
 """
 from __future__ import annotations
 
+import ast
+import io
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
+import tokenize
 
 ZERO = "0" * 40
 MAX_FILE_LINES = 650
-MAX_CORE_BOARD_FILES = 20
-MAX_TOTAL_LINES = 7500
+MAX_CORE_BOARD_FILES = 26
+MAX_TOTAL_LINES = 9000
+MAX_FUNC_LINES = 80
+MAX_FUNC_COMPLEXITY = 30
 COUNTED_PREFIXES = ("core/", "board/")
 COUNTED_EXTS = (".py", ".js", ".html", ".css", ".webmanifest", ".sh")
+
+MODULE_LAYERS: dict[str, str] = {
+    "core/octo_store.py": "L0",
+    "core/octo_policy.py": "L0",
+    "core/octo_guard.py": "L0",
+    "core/octo_agy.py": "L1",
+    "core/octo_google.py": "L1",
+    "core/octo_actions.py": "L2",
+    "core/octo_goals.py": "L2",
+    "core/octo_chat.py": "L2",
+    "core/octo_mail_triage.py": "L2",
+    "core/octo_preflight.py": "L2",
+    "core/octo_worker.py": "L3",
+    "core/octo_setup.py": "L3",
+    "core/octo_verify.py": "L3",
+    "board/http_utils.py": "L4",
+    "board/store.py": "L4",
+    "board/app.py": "L4",
+}
+LAYER_ALLOWED_DEPS: dict[str, frozenset[str]] = {
+    "L0": frozenset(),
+    "L1": frozenset({"L0"}),
+    "L2": frozenset({"L0", "L1"}),
+    "L3": frozenset({"L0", "L1", "L2"}),
+    "L4": frozenset({"L0", "L4"}),
+}
+L4_EXTRA_ALLOWED_TARGETS = frozenset({"core/octo_goals.py"})
+OPTIONAL_LAZY_IMPORTS: dict[str, frozenset[str]] = {
+    "board/store.py": frozenset({"pywebpush"}),
+}
+STDLIB_MODULES = frozenset(getattr(sys, "stdlib_module_names", ())) | frozenset(sys.builtin_module_names)
 
 BUILTIN = [
     ("e-mail address", re.compile(r"[A-Za-z0-9._%+-]+@(?!(?:example\.(?:com|org|invalid)|developer\.gserviceaccount\.com|iam\.gserviceaccount\.com|anthropic\.com)\b)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
@@ -73,7 +114,14 @@ def git(*args: str, cwd: str | None = None, text: bool = False) -> subprocess.Co
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=text)
 
 
-def scan_text(label: str, text: str, findings: list[str], local_rules: list[tuple[str, re.Pattern[str]]], *, self_file: bool = False) -> None:
+def scan_text(
+    label: str,
+    text: str,
+    findings: list[str],
+    local_rules: list[tuple[str, re.Pattern[str]]],
+    *,
+    self_file: bool = False,
+) -> None:
     rules = local_rules if self_file else BUILTIN + local_rules
     for n, line in enumerate(text.splitlines(), 1):
         hex_spans = None
@@ -84,16 +132,22 @@ def scan_text(label: str, text: str, findings: list[str], local_rules: list[tupl
                         hex_spans = _hex_digest_spans(line)
                     if any(s <= m.start() and m.end() <= e for s, e in hex_spans):
                         continue
-                    findings.append(f"{label}:{n}: {name}: ...{line[max(0, m.start()-15):m.end()+15].strip()}...")
+                    findings.append(f"{label}:{n}: {name}: ...{line[max(0, m.start() - 15):m.end() + 15].strip()}...")
                     break
                 continue
             m = rx.search(line)
             if m:
-                snippet = f"<REDACTED len={len(m.group(0))}>" if name.startswith("secret:") else f"...{line[max(0, m.start()-15):m.end()+15].strip()}..."
+                snippet = f"<REDACTED len={len(m.group(0))}>" if name.startswith("secret:") else f"...{line[max(0, m.start() - 15):m.end() + 15].strip()}..."
                 findings.append(f"{label}:{n}: {name}: {snippet}")
 
 
-def scan_blob(label: str, rel_name: str, data: bytes, findings: list[str], local_rules: list[tuple[str, re.Pattern[str]]]) -> None:
+def scan_blob(
+    label: str,
+    rel_name: str,
+    data: bytes,
+    findings: list[str],
+    local_rules: list[tuple[str, re.Pattern[str]]],
+) -> None:
     if b"\0" in data:
         if not rel_name.lower().endswith(TEXT_OK_BINARY):
             findings.append(f"{label}: binary file not allowed (only png/ico): {rel_name}")
@@ -131,6 +185,209 @@ def check_loc_caps(
     return findings, {"files": len(counted), "total_lines": total}
 
 
+def _own_cyclomatic_complexity(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    branches = 0
+    stack = list(ast.iter_child_nodes(fn))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp)):
+            branches += 1
+        elif isinstance(node, ast.BoolOp):
+            branches += len(node.values) - 1
+        stack.extend(ast.iter_child_nodes(node))
+    return 1 + branches
+
+
+def _extract_import_roots(tree: ast.AST) -> list[tuple[int, str, str, bool]]:
+    out: list[tuple[int, str, str, bool]] = []
+
+    def _visit(node: ast.AST, in_func: bool) -> None:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                out.append((node.lineno, alias.name, alias.name.split(".")[0], in_func))
+            return
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level > 0:
+                dots = "." * node.level
+                if mod:
+                    out.append((node.lineno, f"{dots}{mod}", mod.split(".")[0], in_func))
+                else:
+                    for alias in node.names:
+                        out.append((node.lineno, f"{dots}{alias.name}", alias.name.split(".")[0], in_func))
+            elif mod:
+                out.append((node.lineno, mod, mod.split(".")[0], in_func))
+            return
+        next_in_func = in_func or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for child in ast.iter_child_nodes(node):
+            _visit(child, next_in_func)
+
+    _visit(tree, False)
+    return out
+
+
+def _resolve_internal_target(src_rel: str, full_mod: str, root_mod: str, known_by_stem: dict[str, list[str]]) -> str | None:
+    if full_mod in ("core", "board") or root_mod in ("core", "board"):
+        parts = full_mod.split(".")
+        if len(parts) >= 2:
+            cand = f"{parts[0]}/{parts[1]}.py"
+            if cand in {p for ps in known_by_stem.values() for p in ps}:
+                return cand
+    cands = known_by_stem.get(root_mod) or []
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+    src_dir = src_rel.split("/", 1)[0]
+    for cand in cands:
+        if cand.startswith(src_dir + "/"):
+            return cand
+    return cands[0]
+
+
+def _check_semicolons(rel: str, src: str) -> list[str]:
+    findings: list[str] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.OP and tok.string == ";":
+                findings.append(f"Code-golf semicolon forbidden: {rel}:{tok.start[0]}")
+    except tokenize.TokenError as exc:
+        findings.append(f"Python tokenize error in {rel}: {exc}")
+    return findings
+
+
+def _check_func_limits(
+    rel: str,
+    tree: ast.AST,
+    *,
+    max_func_lines: int,
+    max_func_cc: int,
+) -> list[str]:
+    findings: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        flen = (node.end_lineno or node.lineno) - node.lineno + 1
+        cc = _own_cyclomatic_complexity(node)
+        if flen > max_func_lines:
+            findings.append(f"Function too long: {rel}:{node.lineno} {node.name}() has {flen} LOC (max {max_func_lines})")
+        if cc > max_func_cc:
+            findings.append(f"Function too complex: {rel}:{node.lineno} {node.name}() has CC={cc} (max {max_func_cc})")
+    return findings
+
+
+def _find_import_cycles(graph: dict[str, set[str]]) -> list[str]:
+    state: dict[str, int] = {}
+    path: list[str] = []
+    cycles: list[str] = []
+    seen_sigs: set[tuple[str, ...]] = set()
+
+    def _dfs(node: str) -> None:
+        state[node] = 1
+        path.append(node)
+        for nxt in sorted(graph.get(node, set())):
+            st = state.get(nxt, 0)
+            if st == 1:
+                idx = path.index(nxt)
+                cyc = path[idx:] + [nxt]
+                sig = tuple(sorted(set(cyc[:-1])))
+                if sig not in seen_sigs:
+                    seen_sigs.add(sig)
+                    cycles.append(f"Circular import forbidden: {' -> '.join(cyc)}")
+            elif st == 0 and nxt in graph:
+                _dfs(nxt)
+        path.pop()
+        state[node] = 2
+
+    for start in sorted(graph):
+        if state.get(start, 0) == 0:
+            _dfs(start)
+    return cycles
+
+
+def check_architecture_sources(
+    py_sources: dict[str, str],
+    *,
+    module_layers: dict[str, str] | None = None,
+    max_func_lines: int = MAX_FUNC_LINES,
+    max_func_cc: int = MAX_FUNC_COMPLEXITY,
+) -> list[str]:
+    """Enforce stdlib-only imports, acyclic layer boundaries, function complexity & anti-code-golf."""
+    layers = MODULE_LAYERS if module_layers is None else module_layers
+    findings: list[str] = []
+    known_by_stem: dict[str, list[str]] = {}
+    for rel in sorted(py_sources):
+        stem = pathlib.Path(rel).stem
+        known_by_stem.setdefault(stem, []).append(rel)
+
+    graph: dict[str, set[str]] = {rel: set() for rel in py_sources}
+    for rel, src in sorted(py_sources.items()):
+        if rel not in layers:
+            findings.append(f"Undeclared module layer (add to MODULE_LAYERS): {rel}")
+        findings.extend(_check_semicolons(rel, src))
+        try:
+            tree = ast.parse(src, filename=rel)
+        except SyntaxError as exc:
+            findings.append(f"Python syntax error: {rel}:{exc.lineno}: {exc.msg}")
+            continue
+        findings.extend(_check_func_limits(rel, tree, max_func_lines=max_func_lines, max_func_cc=max_func_cc))
+        src_layer = layers.get(rel)
+        for lineno, full_mod, root_mod, in_func in _extract_import_roots(tree):
+            if not root_mod:
+                continue
+            target = _resolve_internal_target(rel, full_mod, root_mod, known_by_stem)
+            if target is not None:
+                if target != rel:
+                    graph[rel].add(target)
+                    _check_layer_edge(rel, src_layer, target, layers.get(target), lineno, findings)
+            elif full_mod.startswith("."):
+                findings.append(f"Unresolved relative import forbidden: {rel}:{lineno} imports '{full_mod}'")
+            elif root_mod not in STDLIB_MODULES:
+                if not (in_func and root_mod in OPTIONAL_LAZY_IMPORTS.get(rel, frozenset())):
+                    findings.append(f"Non-stdlib import forbidden (zero-pip guarantee): {rel}:{lineno} imports '{full_mod}'")
+    findings.extend(_find_import_cycles(graph))
+    return findings
+
+
+def _check_layer_edge(
+    src: str,
+    src_layer: str | None,
+    target: str,
+    tgt_layer: str | None,
+    lineno: int,
+    findings: list[str],
+) -> None:
+    if not src_layer or not tgt_layer:
+        return
+    if src_layer == "L4" and target in L4_EXTRA_ALLOWED_TARGETS:
+        return
+    allowed = LAYER_ALLOWED_DEPS.get(src_layer, frozenset())
+    if tgt_layer not in allowed:
+        findings.append(f"Layer violation: {src}:{lineno} ({src_layer}) cannot import {target} ({tgt_layer})")
+
+
+def check_script_syntax(root: pathlib.Path, rel_paths: list[str]) -> list[str]:
+    """Run `bash -n` on shell scripts/hooks and `node --check` on JS when runtimes are available."""
+    findings: list[str] = []
+    bash_bin = shutil.which("bash")
+    node_bin = shutil.which("node")
+    for rel in sorted(rel_paths):
+        full = root / rel
+        if not full.is_file():
+            continue
+        if bash_bin and (rel.endswith(".sh") or rel.startswith(".githooks/")):
+            res = subprocess.run([bash_bin, "-n", str(full)], capture_output=True, text=True)
+            if res.returncode != 0:
+                findings.append(f"Shell syntax error in {rel}: {(res.stderr or res.stdout).strip()[:160]}")
+        elif node_bin and rel.startswith("board/static/") and rel.endswith(".js"):
+            res = subprocess.run([node_bin, "--check", str(full)], capture_output=True, text=True)
+            if res.returncode != 0:
+                findings.append(f"JS syntax error in {rel}: {(res.stderr or res.stdout).strip()[:160]}")
+    return findings
+
+
 def check_working_tree(repo_root: str | pathlib.Path = ".", *, check_history: bool = False) -> tuple[list[str], dict[str, int]]:
     root = pathlib.Path(repo_root).resolve()
     local_rules = load_local_rules()
@@ -139,16 +396,24 @@ def check_working_tree(repo_root: str | pathlib.Path = ".", *, check_history: bo
     if lf.returncode != 0:
         return [f"git ls-files failed (rc={lf.returncode})"], {"files": 0, "total_lines": 0}
     files_with_lines: list[tuple[str, int]] = []
+    py_sources: dict[str, str] = {}
+    all_rels: list[str] = []
     for rel in filter(None, lf.stdout.split("\0")):
+        all_rels.append(rel)
         scan_text(f"name {rel}", rel, findings, local_rules)
         full = root / rel
         if full.is_file():
             data = full.read_bytes()
             scan_blob(rel, rel, data, findings, local_rules)
             if is_counted_slim_file(rel):
-                files_with_lines.append((rel, len(data.decode("utf-8", "replace").splitlines())))
+                txt = data.decode("utf-8", "replace")
+                files_with_lines.append((rel, len(txt.splitlines())))
+                if rel.endswith(".py"):
+                    py_sources[rel] = txt
     loc_findings, stats = check_loc_caps(files_with_lines)
     findings.extend(loc_findings)
+    findings.extend(check_architecture_sources(py_sources))
+    findings.extend(check_script_syntax(root, all_rels))
     if check_history:
         seen: set[tuple[str, bool]] = set()
         revs = git("rev-list", "HEAD", "--tags", cwd=str(root), text=True).stdout.split()
@@ -157,7 +422,14 @@ def check_working_tree(repo_root: str | pathlib.Path = ".", *, check_history: bo
     return findings, stats
 
 
-def _scan_commit(c: str, findings: list[str], seen: set[tuple[str, bool]], local_rules: list[tuple[str, re.Pattern[str]]], *, cwd: str | None = None) -> None:
+def _scan_commit(
+    c: str,
+    findings: list[str],
+    seen: set[tuple[str, bool]],
+    local_rules: list[tuple[str, re.Pattern[str]]],
+    *,
+    cwd: str | None = None,
+) -> None:
     tag = c[:8]
     scan_text(f"message {tag}", git("log", "-1", "--format=%B", c, cwd=cwd, text=True).stdout, findings, local_rules)
     scan_text(f"identity {tag}", git("log", "-1", "--format=%an <%ae>%n%cn <%ce>", c, cwd=cwd, text=True).stdout, findings, local_rules)

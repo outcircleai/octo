@@ -10,22 +10,39 @@ Implements ARCHITECTURE.md Principles 1, 2, 4, 5:
 """
 from __future__ import annotations
 
-import hashlib, json, os, pathlib, re, shutil, subprocess, threading, time
+import hashlib
+import re
 from datetime import timedelta
 from typing import Any, Callable
 
-from octo_chat import _kill_proc_group, resolve_agy_model
+from octo_agy import VALID_EFFORTS, build_agy_heal_runner, resolve_agy_model
 from octo_store import StoreError, is_safe_doc_id
 
 MAX_HEAL_CAP = 2
 DAILY_AT_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 SAFE_SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
-VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 VALID_OUTCOMES = frozenset({"GREEN", "NEEDS_OWNER", "RED"})
 
 
-def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[dict[str, Any] | None, str]:
-    """Validate and normalize a `goals/<gid>` document before writing."""
+def _parse_goal_schedule(raw: dict[str, Any]) -> tuple[str, int | None, str]:
+    daily_at = str(raw.get("daily_at") or "").strip()
+    if daily_at and not DAILY_AT_RE.fullmatch(daily_at):
+        return "", None, "invalid_daily_at"
+    interval_s = raw.get("interval_s")
+    if interval_s is None or interval_s == "":
+        return daily_at, None, ""
+    if isinstance(interval_s, bool):
+        return "", None, "invalid_interval_s"
+    try:
+        clean_interval = int(interval_s)
+    except (TypeError, ValueError):
+        return "", None, "invalid_interval_s"
+    if clean_interval < 60:
+        return "", None, "interval_s_min_60"
+    return daily_at, clean_interval, ""
+
+
+def _validate_goal_fields(gid: str, raw: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     if not is_safe_doc_id(gid):
         return None, "invalid_goal_id"
     if not isinstance(raw, dict):
@@ -45,25 +62,22 @@ def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[d
     cmd_raw = raw.get("cmd")
     if not isinstance(cmd_raw, list) or not cmd_raw or not all(isinstance(x, str) and x.strip() for x in cmd_raw):
         return None, "missing_goal_cmd" if not cmd_raw else "invalid_goal_cmd"
-    cmd = [x.strip() for x in cmd_raw]
-    daily_at = str(raw.get("daily_at") or "").strip()
-    if daily_at and not DAILY_AT_RE.fullmatch(daily_at):
-        return None, "invalid_daily_at"
-    interval_s = raw.get("interval_s")
-    clean_interval: int | None = None
-    if interval_s is not None and interval_s != "":
-        if isinstance(interval_s, bool):
-            return None, "invalid_interval_s"
-        try:
-            clean_interval = int(interval_s)
-        except (TypeError, ValueError):
-            return None, "invalid_interval_s"
-        if clean_interval < 60:
-            return None, "interval_s_min_60"
-    heal_enabled = raw.get("heal_enabled") is True and retry_mode == "safe_auto"
+    return {"name": name, "scope": scope, "lane": lane, "retry_mode": retry_mode, "cmd": [x.strip() for x in cmd_raw]}, ""
+
+
+def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[dict[str, Any] | None, str]:
+    """Validate and normalize a `goals/<gid>` document before writing."""
+    base, err = _validate_goal_fields(gid, raw)
+    if err or base is None:
+        return None, err
+    daily_at, clean_interval, sched_err = _parse_goal_schedule(raw)
+    if sched_err:
+        return None, sched_err
     doc: dict[str, Any] = {
-        "name": name, "scope": scope, "lane": lane, "retry_mode": retry_mode, "heal_enabled": heal_enabled,
-        "paused": raw.get("paused") is True, "updated_at": now_iso, "cmd": cmd,
+        **base,
+        "heal_enabled": raw.get("heal_enabled") is True and base["retry_mode"] == "safe_auto",
+        "paused": raw.get("paused") is True,
+        "updated_at": now_iso,
         "green_criterion": str(raw.get("green_criterion") or "").strip()[:240],
         "proof": str(raw.get("proof") or "").strip()[:240],
         "tz": str(raw.get("tz") or "Europe/Berlin").strip()[:64] or "Europe/Berlin",
@@ -338,136 +352,6 @@ def maybe_enqueue_heal(
     return key
 
 
-def build_agy_heal_runner(cfg: dict[str, Any], *, max_out: int = 240) -> Callable[..., tuple[bool, str]]:
-    """Build least-privilege bounded `agy` CLI runner (`accept-edits` + `stream-json` + heal settings)."""
-    binary = str(cfg.get("agy_bin") or cfg.get("bin") or shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")).strip() or "agy"
-    raw_m, raw_e = str(cfg.get("model") or "").strip(), str(cfg.get("effort") or "high").strip().lower()
-    model, effort = resolve_agy_model(raw_m, raw_e) if raw_m else ("", raw_e if raw_e in VALID_EFFORTS else "high")
-    timeout_s = max(30, min(900, int(cfg.get("timeout_s") or 300)))
-    default_cwd = str(pathlib.Path(str(cfg.get("cwd") or ".")).expanduser())
-    default_sp = str(pathlib.Path(__file__).resolve().parent.parent / "config" / "agy_heal_settings.json")
-    raw_sp = cfg["settings_path"] if "settings_path" in cfg else default_sp
-    settings_path = os.path.expanduser(str(raw_sp or ""))
-
-    def _run(
-        prompt: str, *, cwd: str = "",
-        check_blocked: Callable[[], bool] | None = None,
-        on_heartbeat: Callable[[], None] | None = None,
-    ) -> tuple[bool, str]:
-        if check_blocked and check_blocked():
-            return False, "Pause/NOT-AUS aktiv — abgebrochen."
-        if settings_path and not os.path.isfile(settings_path):
-            return False, f"Heal-Settings fehlen (fail-closed): {settings_path}"
-        argv = [
-            binary, "-p", f"Task:\n{prompt}", "--mode", "accept-edits",
-            "--output-format", "stream-json", "--disable-slash-commands", "--print-timeout", f"{timeout_s}s",
-        ]
-        if model and is_safe_doc_id(model):
-            argv += ["--model", model]
-        if effort in VALID_EFFORTS:
-            argv += ["--effort", effort]
-        if settings_path:
-            argv += ["--settings", settings_path]
-        work_dir = cwd if (cwd and os.path.isdir(cwd)) else default_cwd
-        try:
-            proc = subprocess.Popen(
-                argv, cwd=work_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", start_new_session=True,
-            )
-        except OSError as exc:
-            return False, f"Heal-Runner fehlgeschlagen: {exc}"
-        done_ev, proc_lock = threading.Event(), threading.Lock()
-        abort: dict[str, str] = {}
-        err_chunks: list[str] = []
-
-        def _drain_err() -> None:
-            if not proc.stderr:
-                return
-            try:
-                for line in proc.stderr:
-                    if sum(len(c) for c in err_chunks) < 8192:
-                        err_chunks.append(line)
-            except Exception:
-                pass
-
-        def _watchdog() -> None:
-            deadline, last_hb = time.monotonic() + timeout_s, time.monotonic()
-            while not done_ev.wait(1.0) and proc.poll() is None:
-                if check_blocked and check_blocked():
-                    abort["reason"] = "Pause/NOT-AUS aktiv — Self-Heal abgebrochen."
-                    _kill_proc_group(proc, proc_lock)
-                    return
-                now_m = time.monotonic()
-                if on_heartbeat and (now_m - last_hb) >= 45.0:
-                    last_hb = now_m
-                    try:
-                        on_heartbeat()
-                    except Exception:
-                        pass
-                if now_m > deadline:
-                    abort["reason"] = f"Self-Heal Timeout nach {timeout_s}s."
-                    _kill_proc_group(proc, proc_lock)
-                    return
-
-        t_err, t_wd = threading.Thread(target=_drain_err, daemon=True), threading.Thread(target=_watchdog, daemon=True)
-        t_err.start()
-        t_wd.start()
-        final_text, result_err, raw_lines = "", "", []
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    ev = json.loads(s)
-                except Exception:
-                    if len(raw_lines) < 32:
-                        raw_lines.append(s[:512])
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                etype = str(ev.get("event") or ev.get("type") or "")
-                sub = ev.get(etype) if etype in ("result", "error") and isinstance(ev.get(etype), dict) else None
-                if etype == "result":
-                    if sub is not None:
-                        if isinstance(sub.get("response"), str) and sub["response"].strip():
-                            final_text = sub["response"].strip()
-                        if sub.get("error"):
-                            result_err = str(sub["error"])
-                        elif str(sub.get("status") or "").upper() == "ERROR":
-                            result_err = result_err or "agy_result_error"
-                    elif isinstance(ev.get("result"), str) and ev["result"].strip():
-                        final_text = ev["result"].strip()
-                elif etype == "error":
-                    result_err = str((sub or ev).get("message") or (sub or ev).get("error") or "agy_error")
-            with proc_lock:
-                if proc.poll() is None:
-                    proc.wait(timeout=5)
-        except Exception:
-            _kill_proc_group(proc, proc_lock)
-        finally:
-            done_ev.set()
-            t_wd.join(timeout=1.0)
-            _kill_proc_group(proc, proc_lock)
-            t_err.join(timeout=1.0)
-            for pipe in (proc.stdout, proc.stderr):
-                try:
-                    if pipe:
-                        pipe.close()
-                except Exception:
-                    pass
-        if abort.get("reason"):
-            return False, abort["reason"]
-        err_txt = (result_err or "".join(err_chunks)).strip()
-        text = (final_text or ("\n".join(raw_lines))).strip()
-        ok = (proc.returncode == 0) and not result_err and (bool(text) or not err_txt)
-        diag = (text.splitlines()[-1] if (ok and text) else (err_txt or text or f"rc={proc.returncode}"))[:max_out]
-        return ok, diag
-
-    return _run
-
-
 def _make_heartbeat(worker: Any, jid: str) -> Callable[[], None]:
     def _hb() -> None:
         lease = (worker.clock() + timedelta(seconds=worker.lease_ttl_s)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -483,14 +367,57 @@ def _clear_active_heal(store: Any, gid: str, now_s: str, status: str = "") -> No
         pass
 
 
+def _verify_and_record_heal(
+    worker: Any,
+    job: dict[str, Any],
+    lane: str,
+    *,
+    jid: str,
+    gid: str,
+    cmd: list[str],
+    ok_run: bool,
+    diag: str,
+    parse_last_json_fn: Callable[[str], dict[str, Any]],
+) -> str:
+    if ok_run:
+        rc, out, err = worker._run_subprocess(jid, cmd, {**job, "type": "goal"}, lane)
+        parsed = parse_last_json_fn(out)
+        verify_outcome = str(parsed.get("outcome") or "").upper()
+        verify_summary = str(parsed.get("summary") or err or f"rc={rc}")[:240]
+        if rc == 0 and verify_outcome == "GREEN":
+            done_s, fix_note = worker._now_iso(), (diag or verify_summary)[:220]
+            extra = {"heal_status": "auto_fixed", "heal_summary": fix_note, "heal_attempts": 0, "active_heal_job_id": ""}
+            sync_goal_outcome(worker.store, gid, outcome="GREEN", summary=verify_summary, job_id=jid, now_iso=done_s, extra=extra)
+            worker.store.set_doc(f"activity/heal-{jid[:80]}", {"ts": done_s, "mode": "HEAL", "op": "goal.heal", "summary": f"Auto-gefixt ({gid}): {fix_note}"[:240]})
+            worker.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": f"Auto-gefixt: {fix_note}"[:240], "updated_at": done_s})
+            return "GREEN"
+        if rc == 0 and verify_outcome == "NEEDS_OWNER":
+            done_s = worker._now_iso()
+            extra = {"heal_status": "escalated", "heal_summary": verify_summary, "active_heal_job_id": ""}
+            sync_goal_outcome(worker.store, gid, outcome="NEEDS_OWNER", summary=verify_summary, job_id=jid, now_iso=done_s, extra=extra)
+            worker.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": verify_summary, "updated_at": done_s})
+            return "NEEDS_OWNER"
+        diag = f"Fix-Check noch {verify_outcome or f'rc={rc}'}: {verify_summary}"[:240]
+    done_s, esc_note = worker._now_iso(), (diag or "Self-Heal konnte Fehler nicht beheben.")[:240]
+    extra = {"heal_status": "escalated", "heal_summary": esc_note, "active_heal_job_id": ""}
+    sync_goal_outcome(worker.store, gid, outcome="RED", summary=esc_note, job_id=jid, now_iso=done_s, extra=extra)
+    worker.store.update_doc(f"queue/{jid}", {"status": "RED", "reason": esc_note, "updated_at": done_s})
+    worker.store.notify(f"Goal RED nach Self-Heal: {gid}", esc_note[:200])
+    return "RED"
+
+
 def execute_heal_job(
-    worker: Any, job: dict[str, Any], lane: str, *,
+    worker: Any,
+    job: dict[str, Any],
+    lane: str,
+    *,
     is_cmd_allowed_fn: Callable[[list[str], list[str]], bool],
     parse_last_json_fn: Callable[[str], dict[str, Any]],
     is_stopped_fn: Callable[[set[str] | None, str], bool],
 ) -> str:
     """Execute a visible bounded `heal` job and honestly re-verify the real goal command."""
-    jid, gid, scope, cmd, now_s = str(job.get("id") or ""), str(job.get("goal_id") or "").strip(), str(job.get("scope") or "all"), list(job.get("cmd") or []), worker._now_iso()
+    jid, gid = str(job.get("id") or ""), str(job.get("goal_id") or "").strip()
+    scope, cmd, now_s = str(job.get("scope") or "all"), list(job.get("cmd") or []), worker._now_iso()
     if not is_safe_doc_id(gid) or not is_cmd_allowed_fn(cmd, worker.allowed_prefixes):
         worker.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": "disallowed_heal_cmd", "updated_at": now_s})
         if is_safe_doc_id(gid):
@@ -516,7 +443,9 @@ def execute_heal_job(
         f"Goal '{gid}' failed and needs a safe, minimal local fix (attempt {job.get('heal_attempt', 1)}).\n"
         f"Command: {' '.join(cmd)}\nError: {str(job.get('reason') or '')[:240]}\n"
         f"Stderr tail:\n{str(job.get('summary') or '')[:1200]}\n"
-        "Fix only local/reversible bugs using read/edit tools. Do not run shell commands (Octo re-runs the goal command automatically to verify). Never send external messages, pay, publish, or delete user data. Reply with a concise 1-line diagnosis."
+        "Fix only local/reversible bugs using read/edit tools. Do not run shell commands "
+        "(Octo re-runs the goal command automatically to verify). Never send external messages, "
+        "pay, publish, or delete user data. Reply with a concise 1-line diagnosis."
     )
     cwd, hb = str(job.get("repo_dir") or ""), _make_heartbeat(worker, jid)
     try:
@@ -531,26 +460,9 @@ def execute_heal_job(
     if _blocked():
         done_s = worker._now_iso()
         worker.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"not_aus:{scope}", "updated_at": done_s})
-        sync_goal_outcome(worker.store, gid, outcome="RED", summary="Self-Heal durch Pause gestoppt.", job_id=jid, now_iso=done_s, extra={"heal_status": "escalated", "heal_summary": "Self-Heal durch Pause gestoppt.", "active_heal_job_id": ""})
+        extra = {"heal_status": "escalated", "heal_summary": "Self-Heal durch Pause gestoppt.", "active_heal_job_id": ""}
+        sync_goal_outcome(worker.store, gid, outcome="RED", summary="Self-Heal durch Pause gestoppt.", job_id=jid, now_iso=done_s, extra=extra)
         return "DENY"
-    if ok_run:
-        rc, out, err = worker._run_subprocess(jid, cmd, {**job, "type": "goal"}, lane)
-        parsed = parse_last_json_fn(out)
-        verify_outcome, verify_summary = str(parsed.get("outcome") or "").upper(), str(parsed.get("summary") or err or f"rc={rc}")[:240]
-        if rc == 0 and verify_outcome == "GREEN":
-            done_s, fix_note = worker._now_iso(), (diag or verify_summary)[:220]
-            sync_goal_outcome(worker.store, gid, outcome="GREEN", summary=verify_summary, job_id=jid, now_iso=done_s, extra={"heal_status": "auto_fixed", "heal_summary": fix_note, "heal_attempts": 0, "active_heal_job_id": ""})
-            worker.store.set_doc(f"activity/heal-{jid[:80]}", {"ts": done_s, "mode": "HEAL", "op": "goal.heal", "summary": f"Auto-gefixt ({gid}): {fix_note}"[:240]})
-            worker.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": f"Auto-gefixt: {fix_note}"[:240], "updated_at": done_s})
-            return "GREEN"
-        if rc == 0 and verify_outcome == "NEEDS_OWNER":
-            done_s = worker._now_iso()
-            sync_goal_outcome(worker.store, gid, outcome="NEEDS_OWNER", summary=verify_summary, job_id=jid, now_iso=done_s, extra={"heal_status": "escalated", "heal_summary": verify_summary, "active_heal_job_id": ""})
-            worker.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": verify_summary, "updated_at": done_s})
-            return "NEEDS_OWNER"
-        diag = f"Fix-Check noch {verify_outcome or f'rc={rc}'}: {verify_summary}"[:240]
-    done_s, esc_note = worker._now_iso(), (diag or "Self-Heal konnte Fehler nicht beheben.")[:240]
-    sync_goal_outcome(worker.store, gid, outcome="RED", summary=esc_note, job_id=jid, now_iso=done_s, extra={"heal_status": "escalated", "heal_summary": esc_note, "active_heal_job_id": ""})
-    worker.store.update_doc(f"queue/{jid}", {"status": "RED", "reason": esc_note, "updated_at": done_s})
-    worker.store.notify(f"Goal RED nach Self-Heal: {gid}", esc_note[:200])
-    return "RED"
+    return _verify_and_record_heal(
+        worker, job, lane, jid=jid, gid=gid, cmd=cmd, ok_run=ok_run, diag=diag, parse_last_json_fn=parse_last_json_fn,
+    )

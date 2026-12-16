@@ -52,7 +52,8 @@ def merge_apps_catalog(raw_doc: dict[str, Any] | None) -> list[dict[str, Any]]:
     stored = dict((raw_doc or {}).get("items") or {}) if isinstance(raw_doc, dict) else {}
     out, seen = [], set()
     for base in BUILTIN_APPS:
-        aid = base["id"]; seen.add(aid)
+        aid = base["id"]
+        seen.add(aid)
         ov = stored.get(aid) if isinstance(stored.get(aid), dict) else {}
         out.append({
             **base, "enabled": ov.get("enabled") if isinstance(ov.get("enabled"), bool) else base["enabled"],

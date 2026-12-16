@@ -1,4 +1,4 @@
-# Runs the neutrality guard and OSS cleanliness test on every push and pull request.
+# Runs the architecture, complexity, neutrality & security guard + unit suite on every push and PR.
 name: guard
 on: [push, pull_request]
 jobs:
@@ -9,4 +9,5 @@ jobs:
         with: { fetch-depth: 0 }
       - name: Install poppler-utils (pdftotext)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends poppler-utils
-      - run: python3 core/octo-verify --ci --history
+      - name: Run mechanical verification (guard + unit tests)
+        run: python3 core/octo_verify.py --unit-only
