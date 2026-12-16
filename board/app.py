@@ -2,10 +2,10 @@
 """board/app.py: Minimal, zero-Flask WSGI Board server for Octo Slim (v4-slim).
 
 Implements ARCHITECTURE.md Principles 1, 3, 4, 5:
-- Single 8-collection slim API (cards, chat, rules, activity, stopps, system/health)
-- Transactional 1-click approval (`open -> executing` + `queue/card-<cid>`) with `action_version` & fail-closed NOT-AUS
+- Single 8-collection slim API (cards, chat + threads/attachments/cancel, rules, activity, stopps, system)
+- Transactional 1-click approval (`open -> executing` + `queue/card-<cid>`) with `action_version` & fail-closed Pause
 - Transactional `<ACTION_PATCH>` apply verifying `base_action_version` & `octo_policy.validate_action_patch`
-- Google Sign-In + signed HttpOnly cookie, uniform Same-Origin CSRF, ReadCache + strong ETag/304
+- Google Sign-In + signed HttpOnly cookie, uniform Same-Origin CSRF, ReadCache + strong ETag/304, Deepgram STT token
 """
 from __future__ import annotations
 
@@ -16,28 +16,37 @@ from typing import Any, Callable
 
 HERE = pathlib.Path(__file__).resolve().parent
 STATIC_DIR = HERE / "static"
-for _cand in (HERE.parent / "core", HERE / "core"):
+for _cand in (HERE, HERE.parent / "core", HERE / "core"):
     if _cand.is_dir() and str(_cand) not in sys.path:
         sys.path.insert(0, str(_cand))
 
 from octo_policy import (
-    AUTO_ELIGIBLE_OPS, VALID_RULE_SCOPES, action_version, active_stopps,
-    is_blind_sender_rule, is_stopped, required_scopes_for_action,
-    validate_action, validate_action_patch,
+    AUTO_ELIGIBLE_OPS, VALID_RULE_SCOPES, active_stopps, is_blind_sender_rule, is_stopped,
 )
-from octo_store import StoreError, is_safe_doc_id
+from octo_store import is_safe_doc_id
+from store import (
+    ALLOWED_DG_HOSTS, FirestoreBoardStore, _approved_queue_doc, _default_google_verifier,
+    default_deepgram_granter, make_webpush_sender,
+)
 
 COOKIE_NAME = "octo_sess"
 SESSION_TTL_S = 30 * 24 * 3600
 MAX_BODY_BYTES = 1024 * 1024
 BOOTSTRAP_TTL_S = 15.0
 STOP_SCOPES = frozenset({"all", "mail", "drive", "calendar"})
-STATIC_ASSETS = frozenset({"/manifest.webmanifest", "/sw.js", "/board.css", "/board.js", "/icon-192.png", "/icon-512.png"})
+VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+DATA_IMG_RE = re.compile(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$")
+MAX_ATTACHMENTS = 3
+MAX_ATTACHMENT_TOTAL_CHARS = 600_000
+STATIC_ASSETS = frozenset({
+    "/manifest.webmanifest", "/sw.js", "/board.css", "/board.js", "/board-chat.js", "/stt.js",
+    "/icon-192.png", "/icon-512.png",
+})
 STATUS_TEXT = {
     200: "200 OK", 302: "302 Found", 304: "304 Not Modified", 308: "308 Permanent Redirect",
     400: "400 Bad Request", 401: "401 Unauthorized", 403: "403 Forbidden", 404: "404 Not Found",
     405: "405 Method Not Allowed", 409: "409 Conflict", 413: "413 Payload Too Large",
-    423: "423 Locked", 500: "500 Internal Server Error", 503: "503 Service Unavailable",
+    423: "423 Locked", 500: "500 Internal Server Error", 502: "502 Bad Gateway", 503: "503 Service Unavailable",
 }
 LOGIN_HTML = (
     '<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -57,8 +66,9 @@ GOOGLE_BTN = (
 CSP_HEADER = (
     "default-src 'self'; script-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/client; "
     "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; font-src 'none'; "
-    "frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; "
-    "img-src 'self' data:; frame-ancestors 'none'"
+    "frame-src https://accounts.google.com/gsi/; "
+    "connect-src 'self' https://accounts.google.com/gsi/ wss://api.deepgram.com wss://api.eu.deepgram.com; "
+    "media-src 'self' blob: data:; img-src 'self' data: blob:; frame-ancestors 'none'"
 )
 
 
@@ -71,6 +81,27 @@ def sanitize_text(val: Any, max_len: int = 1000) -> str:
         return ""
     bad = "\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff"
     return "".join(ch for ch in val if ch in ("\n", "\t") or (ch.isprintable() and ch not in bad)).strip()[:max_len]
+
+
+def sanitize_attachments(raw: Any) -> tuple[list[dict[str, str]], str | None]:
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list) or len(raw) > MAX_ATTACHMENTS:
+        return [], "invalid_attachments_count"
+    out: list[dict[str, str]] = []
+    total = 0
+    for item in raw:
+        if not isinstance(item, dict):
+            return [], "invalid_attachment_item"
+        data_url = str(item.get("data_url") or "").strip()
+        if not DATA_IMG_RE.fullmatch(data_url):
+            return [], "invalid_attachment_image_format"
+        total += len(data_url)
+        if total > MAX_ATTACHMENT_TOTAL_CHARS:
+            return [], "attachments_too_large"
+        name = sanitize_text(item.get("name", "image.png"), 80) or "image.png"
+        out.append({"name": name, "data_url": data_url})
+    return out, None
 
 
 def etag_of(body: bytes) -> str:
@@ -88,15 +119,6 @@ def same_origin(origin: str, proto: str, host: str) -> bool:
     return origin.rstrip("/").lower() == f"{p}://{host.strip().lower()}"
 
 
-def _approved_queue_doc(cid: str, canonical: dict[str, Any], scope: str, now_s: str) -> dict[str, Any]:
-    return {
-        "idempotency_key": f"card-{cid}", "type": "action", "status": "queued", "lane": "fast",
-        "priority": 0, "run_at": now_s, "scope": scope, "card_id": cid, "action": canonical,
-        "retry_mode": canonical["retry_mode"], "owner_approved": True, "in_flight": False,
-        "attempt": 0, "updated_at": now_s,
-    }
-
-
 @dataclass(frozen=True)
 class Req:
     method: str
@@ -109,168 +131,14 @@ class Req:
     host: str
 
 
-class FirestoreBoardStore:
-    """Cloud Run Firestore backend using server-side filters and native transactions."""
-
-    def __init__(self, client: Any | None = None):
-        from google.cloud import firestore  # type: ignore[import-untyped]
-        self._fs = firestore
-        self.db = client or firestore.Client(database=os.environ.get("FIRESTORE_DATABASE") or "(default)")
-
-    def _rows(self, q: Any) -> list[dict[str, Any]]:
-        return [{"id": d.id, **(d.to_dict() or {})} for d in q.stream()]
-
-    def list_bootstrap(self) -> dict[str, Any]:
-        desc = self._fs.Query.DESCENDING
-        active = self._rows(self.db.collection("cards").where("status", "in", ["open", "executing"]).limit(100))
-        recent = self._rows(self.db.collection("cards").order_by("updated_at", direction=desc).limit(40))
-        by_id = {c["id"]: c for c in recent}
-        by_id.update({c["id"]: c for c in active})
-        cards = sorted(by_id.values(), key=lambda c: str(c.get("updated_at") or ""), reverse=True)[:100]
-        chat = list(reversed(self._rows(self.db.collection("chat").order_by("created_at", direction=desc).limit(60))))
-        rules = self._rows(self.db.collection("rules").limit(200))
-        activity = self._rows(self.db.collection("activity").order_by("ts", direction=desc).limit(80))
-        stopps = self._rows(self.db.collection("stopps").limit(20))
-        hdoc = self.db.collection("system").document("health").get()
-        return {"cards": cards, "chat": chat, "rules": rules, "activity": activity, "stopps": stopps, "health": hdoc.to_dict() if hdoc.exists else {}}
-
-    def list_stopps(self) -> list[dict[str, Any]]:
-        try:
-            return self._rows(self.db.collection("stopps").limit(20))
-        except Exception as exc:
-            raise StoreError(f"stopps read failed: {exc}") from exc
-
-    def get_doc(self, col: str, doc_id: str) -> dict[str, Any] | None:
-        snap = self.db.collection(col).document(doc_id).get()
-        return {"id": snap.id, **(snap.to_dict() or {})} if snap.exists else None
-
-    def set_doc(self, col: str, doc_id: str, data: dict[str, Any]) -> None:
-        self.db.collection(col).document(doc_id).set({k: v for k, v in data.items() if k != "id"})
-
-    def update_doc(self, col: str, doc_id: str, patch: dict[str, Any]) -> None:
-        self.db.collection(col).document(doc_id).set({k: v for k, v in patch.items() if k != "id"}, merge=True)
-
-    def delete_doc(self, col: str, doc_id: str) -> None:
-        self.db.collection(col).document(doc_id).delete()
-
-    def approve_card_tx(
-        self, cid: str, *, expected_version: str, user: str, now_s: str,
-        allowed_drive_folders: set[str], stops: set[str],
-    ) -> tuple[int, dict[str, Any]]:
-        card_ref = self.db.collection("cards").document(cid)
-        q_ref = self.db.collection("queue").document(f"card-{cid}")
-
-        @self._fs.transactional
-        def _tx(tx: Any) -> tuple[int, dict[str, Any]]:
-            csnap = card_ref.get(transaction=tx)
-            if not csnap.exists:
-                return 404, {"error": "card_not_found"}
-            card = csnap.to_dict() or {}
-            if str(card.get("status") or "") != "open":
-                return 409, {"error": f"card_not_open:{card.get('status')}"}
-            if not expected_version or str(card.get("action_version") or "") != expected_version:
-                return 409, {"error": "action_version_mismatch"}
-            canonical, err = validate_action(card.get("action") or {}, allowed_drive_folders=allowed_drive_folders)
-            if err or canonical is None:
-                return 400, {"error": f"invalid_action:{err}"}
-            if action_version(canonical) != expected_version:
-                return 409, {"error": "action_version_mismatch"}
-            scope = str(card.get("scope") or card.get("source") or "all").strip().lower() or "all"
-            src_scope = str(card.get("source") or "").strip().lower()
-            if is_stopped(stops, scope) or (src_scope and is_stopped(stops, src_scope)) or any(is_stopped(stops, sc) for sc in required_scopes_for_action(canonical)):
-                return 423, {"error": "not_aus_active"}
-            if q_ref.get(transaction=tx).exists:
-                return 409, {"error": "queue_job_exists"}
-            tx.update(card_ref, {"status": "executing", "approved_by": user, "updated_at": now_s})
-            tx.create(q_ref, _approved_queue_doc(cid, canonical, scope, now_s))
-            return 200, {"ok": True, "card_id": cid, "queue_id": f"card-{cid}"}
-
-        return _tx(self.db.transaction())
-
-    def reject_card_tx(self, cid: str, *, user: str, note: str, now_s: str) -> tuple[int, dict[str, Any]]:
-        card_ref = self.db.collection("cards").document(cid)
-
-        @self._fs.transactional
-        def _tx(tx: Any) -> tuple[int, dict[str, Any]]:
-            csnap = card_ref.get(transaction=tx)
-            if not csnap.exists:
-                return 404, {"error": "card_not_found"}
-            card = csnap.to_dict() or {}
-            if str(card.get("status") or "") != "open":
-                return 409, {"error": f"card_not_open:{card.get('status')}"}
-            tx.update(card_ref, {"status": "rejected", "rejected_by": user, "result_note": note[:240], "updated_at": now_s})
-            return 200, {"ok": True, "card_id": cid}
-
-        return _tx(self.db.transaction())
-
-    def apply_patch_tx(self, mid: str, *, now_s: str, allowed_drive_folders: set[str]) -> tuple[int, dict[str, Any]]:
-        msg_ref = self.db.collection("chat").document(mid)
-        msnap = msg_ref.get()
-        if not msnap.exists:
-            return 404, {"error": "chat_not_found"}
-        cid = str((msnap.to_dict() or {}).get("card_id") or "").strip()
-        if not is_safe_doc_id(cid):
-            return 400, {"error": "invalid_card_id"}
-        card_ref = self.db.collection("cards").document(cid)
-
-        @self._fs.transactional
-        def _tx(tx: Any) -> tuple[int, dict[str, Any]]:
-            m = msg_ref.get(transaction=tx).to_dict() or {}
-            if str(m.get("card_id") or "").strip() != cid:
-                return 409, {"error": "card_id_mismatch"}
-            if m.get("patch_applied") is True:
-                return 409, {"error": "patch_already_applied"}
-            patch, base_ver = m.get("proposed_patch"), str(m.get("base_action_version") or "").strip()
-            if not isinstance(patch, dict) or not base_ver:
-                return 400, {"error": "no_proposed_patch"}
-            csnap = card_ref.get(transaction=tx)
-            if not csnap.exists:
-                return 404, {"error": "card_not_found"}
-            card = csnap.to_dict() or {}
-            if str(card.get("status") or "") != "open":
-                return 409, {"error": f"card_not_open:{card.get('status')}"}
-            if str(card.get("action_version") or "") != base_ver:
-                return 409, {"error": "action_version_mismatch"}
-            patched, err = validate_action_patch(card.get("action") or {}, patch, allowed_drive_folders=allowed_drive_folders)
-            if err or patched is None:
-                return 400, {"error": f"invalid_patch:{err}"}
-            new_ver = action_version(patched)
-            tx.update(card_ref, {"action": patched, "action_version": new_ver, "updated_at": now_s})
-            tx.update(msg_ref, {"patch_applied": True, "applied_action_version": new_ver, "updated_at": now_s})
-            return 200, {"ok": True, "card_id": cid, "action_version": new_ver, "action": patched}
-
-        return _tx(self.db.transaction())
-
-
-def _default_google_verifier(credential: str, client_id: str) -> dict[str, Any]:
-    from google.auth.transport import requests as grequests  # type: ignore[import-untyped]
-    from google.oauth2 import id_token  # type: ignore[import-untyped]
-    return dict(id_token.verify_oauth2_token(credential, grequests.Request(), client_id))
-
-
-def make_webpush_sender(vapid_private_key: str, vapid_subject: str) -> Callable[[dict[str, Any], str, str], bool]:
-    """Build production pywebpush sender; returns False when a subscription is dead (404/410)."""
-    def _send(sub: dict[str, Any], title: str, body: str) -> bool:
-        from pywebpush import WebPushException, webpush  # type: ignore[import-untyped]
-        payload = json.dumps({"title": title, "body": body}, ensure_ascii=False)
-        try:
-            webpush(subscription_info={"endpoint": sub["endpoint"], "keys": sub.get("keys") or {}},
-                    data=payload, vapid_private_key=vapid_private_key, vapid_claims={"sub": vapid_subject}, ttl=3600)
-            return True
-        except WebPushException as exc:
-            status = getattr(getattr(exc, "response", None), "status_code", 0)
-            if status in (404, 410):
-                return False
-            raise
-    return _send
-
-
 class BoardApp:
     """Zero-Flask WSGI application for Octo Slim Board."""
 
     def __init__(
         self, store: Any, *, secret: bytes, allowed_emails: set[str], google_client_id: str = "",
         canonical_url: str = "", allowed_drive_folders: set[str] | None = None, vapid_public_key: str = "",
+        deepgram_api_key: str = "", deepgram_host: str = "api.deepgram.com",
+        deepgram_granter: Callable[[str, str], dict[str, Any]] = default_deepgram_granter,
         google_verifier: Callable[[str, str], dict[str, Any]] = _default_google_verifier,
         push_sender: Callable[[dict[str, Any], str, str], Any] | None = None,
         clock: Callable[[], str] = now_iso, mono_clock: Callable[[], float] = time.monotonic,
@@ -282,6 +150,9 @@ class BoardApp:
         self.allowed_emails = {e.strip().lower() for e in allowed_emails if e.strip()}
         self.google_client_id, self.canonical_url = google_client_id.strip(), canonical_url.rstrip("/")
         self.allowed_drive_folders, self.vapid_public_key = set(allowed_drive_folders or set()), vapid_public_key.strip()
+        self.deepgram_api_key = deepgram_api_key.strip()
+        self.deepgram_host = deepgram_host.strip() if deepgram_host.strip() in ALLOWED_DG_HOSTS else "api.deepgram.com"
+        self.deepgram_granter = deepgram_granter
         self.google_verifier, self.push_sender = google_verifier, push_sender
         self.clock, self.mono_clock, self.static_dir = clock, mono_clock, static_dir
         self._cache_lock = threading.Lock()
@@ -395,7 +266,7 @@ class BoardApp:
             return 200, {"Content-Type": "application/json", "Set-Cookie": f"{COOKIE_NAME}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax"}, b'{"ok":true}'
 
         res = self._route_api(req, user)
-        if req.method not in ("GET", "HEAD", "OPTIONS") and req.path != "/api/push/subscribe" and res[0] < 400:
+        if req.method not in ("GET", "HEAD", "OPTIONS") and req.path not in ("/api/push/subscribe", "/api/dg-token") and res[0] < 400:
             self._clear_cache()
         return res
 
@@ -404,6 +275,8 @@ class BoardApp:
             return self._handle_bootstrap(req)
         if req.path == "/api/chat" and req.method == "POST":
             return self._handle_chat_post(req, user)
+        if req.path == "/api/dg-token" and req.method == "POST":
+            return self._handle_dg_token()
         if req.path == "/api/stopps" and req.method == "POST":
             return self._handle_stopps(req, user)
         if req.path == "/api/push/subscribe" and req.method == "POST":
@@ -412,6 +285,10 @@ class BoardApp:
             return self._handle_card_action(req, m.group(1), m.group(2), user) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
         if m := re.fullmatch(r"/api/chat/([^/]+)/apply-patch", req.path):
             return self._handle_apply_patch(m.group(1)) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
+        if m := re.fullmatch(r"/api/chat/([^/]+)/cancel", req.path):
+            return self._handle_chat_cancel(m.group(1)) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
+        if m := re.fullmatch(r"/api/chat/thread/([^/]+)/archive", req.path):
+            return self._handle_thread_archive(m.group(1)) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
         if m := re.fullmatch(r"/api/rules/([^/]+)(?:/toggle)?", req.path):
             return self._handle_rule(req, m.group(1))
         return self._json(404, {"error": "not_found"})
@@ -441,7 +318,7 @@ class BoardApp:
                 data = self.store.list_bootstrap()
             except Exception as exc:
                 return self._json(503, {"error": f"store_unavailable:{str(exc)[:120]}"})
-            payload = {**data, "vapid_public_key": self.vapid_public_key}
+            payload = {**data, "vapid_public_key": self.vapid_public_key, "stt_enabled": bool(self.deepgram_api_key)}
             raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             etag = etag_of(raw)
             with self._cache_lock:
@@ -451,6 +328,14 @@ class BoardApp:
         if etag_matches(req.headers.get("if-none-match", ""), etag):
             return 304, {"ETag": etag}, b""
         return 200, {"Content-Type": "application/json; charset=utf-8", "ETag": etag}, raw
+
+    def _handle_dg_token(self) -> tuple[int, dict[str, str], bytes]:
+        if not self.deepgram_api_key:
+            return self._json(503, {"error": "stt_not_configured"})
+        try:
+            return self._json(200, self.deepgram_granter(self.deepgram_api_key, self.deepgram_host))
+        except Exception as exc:
+            return self._json(502, {"error": f"deepgram_failed:{str(exc)[:120]}"})
 
     def _read_stops_fail_closed(self) -> set[str] | None:
         try:
@@ -494,16 +379,65 @@ class BoardApp:
         body = self._json_body(req)
         if body is None:
             return self._json(400, {"error": "invalid_json"})
-        question = sanitize_text(body.get("question", ""), 4000)
-        if not question:
+        question = sanitize_text(body.get("question", ""), 8000)
+        atts, att_err = sanitize_attachments(body.get("attachments"))
+        if att_err:
+            return self._json(400, {"error": att_err})
+        if not question and not atts:
             return self._json(400, {"error": "empty_question"})
         card_id = str(body.get("card_id") or "").strip()
         if card_id and not is_safe_doc_id(card_id):
             return self._json(400, {"error": "invalid_card_id"})
+        thread_id = str(body.get("thread_id") or "default").strip() or "default"
+        if not is_safe_doc_id(thread_id):
+            return self._json(400, {"error": "invalid_thread_id"})
+        model = sanitize_text(body.get("model", ""), 64)
+        if model and not is_safe_doc_id(model):
+            return self._json(400, {"error": "invalid_model"})
+        effort = str(body.get("effort") or "").strip().lower()
+        if effort and effort not in VALID_EFFORTS:
+            return self._json(400, {"error": "invalid_effort"})
         now_s, mid = self.clock(), f"msg-{int(time.time())}-{uuid.uuid4().hex[:8]}"
-        doc = {"question": question, "card_id": card_id, "status": "open", "user": user, "created_at": now_s, "updated_at": now_s}
+        doc: dict[str, Any] = {
+            "question": question, "card_id": card_id, "thread_id": thread_id,
+            "status": "open", "user": user, "archived": False, "created_at": now_s, "updated_at": now_s,
+        }
+        if model:
+            doc["model"] = model
+        if effort:
+            doc["effort"] = effort
+        if atts:
+            doc["attachments"] = atts
         self.store.set_doc("chat", mid, doc)
         return self._json(200, {"ok": True, "id": mid, **doc})
+
+    def _handle_chat_cancel(self, mid: str) -> tuple[int, dict[str, str], bytes]:
+        if not is_safe_doc_id(mid):
+            return self._json(400, {"error": "invalid_chat_id"})
+        msg = self.store.get_doc("chat", mid)
+        if not msg:
+            return self._json(404, {"error": "chat_not_found"})
+        if str(msg.get("status") or "") not in ("open", "streaming"):
+            return self._json(409, {"error": f"chat_not_active:{msg.get('status')}"})
+        self.store.update_doc("chat", mid, {"cancel_requested": True, "updated_at": self.clock()})
+        return self._json(200, {"ok": True, "id": mid})
+
+    def _handle_thread_archive(self, tid: str) -> tuple[int, dict[str, str], bytes]:
+        if not is_safe_doc_id(tid):
+            return self._json(400, {"error": "invalid_thread_id"})
+        now_s = self.clock()
+        if hasattr(self.store, "archive_chat_thread"):
+            count = int(self.store.archive_chat_thread(tid, now_s=now_s))
+        else:
+            count = 0
+            for m in self.store.list_col("chat"):
+                if m.get("archived") is not True and not str(m.get("card_id") or "").strip() and (str(m.get("thread_id") or "default") == tid):
+                    patch: dict[str, Any] = {"archived": True, "updated_at": now_s}
+                    if str(m.get("status") or "") in ("open", "streaming"):
+                        patch["cancel_requested"] = True
+                    self.store.update_doc("chat", m["id"], patch)
+                    count += 1
+        return self._json(200, {"ok": True, "thread_id": tid, "archived": count})
 
     def _handle_apply_patch(self, mid: str) -> tuple[int, dict[str, str], bytes]:
         if not is_safe_doc_id(mid):
@@ -637,6 +571,8 @@ def create_app(store: Any | None = None) -> BoardApp:
         google_client_id=os.environ.get("GOOGLE_CLIENT_ID", ""),
         canonical_url=os.environ.get("CANONICAL_URL", ""),
         allowed_drive_folders=folders, vapid_public_key=vapid_pub, push_sender=sender,
+        deepgram_api_key=os.environ.get("DEEPGRAM_API_KEY", ""),
+        deepgram_host=os.environ.get("DEEPGRAM_HOST", "api.deepgram.com"),
     )
 
 

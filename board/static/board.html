@@ -11,7 +11,10 @@
 <body>
   <div class="page-wrap">
     <div class="cockpit">
-      <div id="error-banner" class="banner hidden" role="alert"></div>
+      <div id="error-banner" class="banner hidden" role="alert">
+        <span id="error-banner-text"></span>
+        <button type="button" id="btn-discuss-error" class="btn btn-sm banner-btn hidden">Im Chat besprechen</button>
+      </div>
 
       <header class="topbar">
         <div class="brand">
@@ -20,7 +23,7 @@
         </div>
         <div class="controls">
           <button type="button" id="btn-push" class="btn btn-ghost btn-sm hidden">Push an</button>
-          <button type="button" id="btn-stop" class="stop-btn">NOT-AUS</button>
+          <button type="button" id="btn-stop" class="stop-btn" title="Alle Hintergrund-Jobs & Auto-Aktionen pausieren">⏸ Pause</button>
           <button type="button" id="btn-logout" class="btn btn-ghost btn-sm">Abmelden</button>
         </div>
       </header>
@@ -29,34 +32,55 @@
         <section class="main-col">
           <nav class="tabs" aria-label="Bereiche">
             <button type="button" class="tab active" data-tab="cards">AKTIONEN <span id="cnt-cards" class="badge">0</span></button>
-            <button type="button" class="tab" data-tab="rules">REGELN <span id="cnt-rules" class="badge">0</span></button>
-            <button type="button" class="tab" data-tab="activity">AKTIVITÄT</button>
+            <button type="button" class="tab" data-tab="goals">GOALS</button>
+            <button type="button" class="tab" data-tab="system">SYSTEM</button>
           </nav>
           <div class="panels-scroll">
             <div id="panel-cards" class="panel"></div>
-            <div id="panel-rules" class="panel hidden"></div>
-            <div id="panel-activity" class="panel hidden"></div>
+            <div id="panel-goals" class="panel hidden"></div>
+            <div id="panel-system" class="panel hidden">
+              <div id="panel-activity" class="panel"></div>
+              <details class="sys-box" id="sec-rules">
+                <summary>Auto-Regeln (<span id="cnt-rules">0</span> aktiv)</summary>
+                <div id="panel-rules" class="panel" style="margin-top:10px"></div>
+              </details>
+            </div>
           </div>
         </section>
 
-        <aside class="chat-col" aria-label="Chat">
+        <aside class="chat-col" aria-label="Brain-Chat">
           <div class="chat-head">
-            <div class="chat-title-wrap">
-              <strong id="chat-title">BRAIN-CHAT</strong>
-              <span id="chat-scope" class="muted">Allgemein</span>
+            <div class="chat-ctrl">
+              <select id="chat-model" aria-label="Modell"></select>
+              <select id="chat-effort" aria-label="Thinking-Level"></select>
             </div>
-            <button type="button" id="btn-chat-clear-card" class="btn btn-ghost btn-sm hidden">Alle</button>
+          </div>
+          <div id="chat-threads" class="chat-threads" aria-label="Chat-Threads"></div>
+          <div id="chat-ctx-bar" class="chat-ctx-bar hidden">
+            <span id="chat-ctx-label"></span>
+            <button type="button" id="btn-chat-clear-card" class="btn-x" title="Karten-Kontext schließen">×</button>
           </div>
           <div id="chat-log" class="chat-log"></div>
+          <div id="chat-att-bar" class="chat-att-bar hidden"></div>
           <form id="chat-form" class="chat-form">
-            <textarea id="chat-input" rows="2" placeholder="Frage stellen oder Karten-Änderung vorschlagen …" required></textarea>
+            <input id="chat-file" type="file" accept="image/*" hidden>
+            <button type="button" id="chat-att-btn" class="btn btn-ghost btn-icon" title="Bild/Screenshot anhängen (oder Strg+V)">📎</button>
+            <textarea id="chat-input" rows="2" placeholder="Nachricht an Brain … (Enter senden · Shift+Enter Umbruch · Strg+V Bild)"></textarea>
+            <button type="button" id="chat-mic" class="btn btn-ghost btn-icon" aria-pressed="false" title="Live diktieren">🎤</button>
             <button type="submit" id="chat-send" class="btn btn-primary">Senden</button>
           </form>
+          <div id="chat-mic-info" class="mic-info"></div>
         </aside>
       </main>
     </div>
   </div>
 
+  <div id="img-lightbox" class="img-lightbox hidden">
+    <img id="img-lightbox-src" src="" alt="Vorschau">
+  </div>
+
+  <script src="/stt.js" defer></script>
+  <script src="/board-chat.js" defer></script>
   <script src="/board.js" defer></script>
 </body>
 </html>

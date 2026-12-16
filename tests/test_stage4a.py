@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Stage 4A verification suite: Brain-Chat agent mode, threads, attachments, cancel, Deepgram STT & Swiss UI."""
+from __future__ import annotations
+
+import base64
+import json
+import pathlib
+import sys
+import unittest
+from typing import Any
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "core"))
+sys.path.insert(0, str(REPO_ROOT / "board"))
+sys.path.insert(0, str(REPO_ROOT / "tests"))
+
+import app as board_app_mod
+import octo_chat
+from test_stage2 import MemoryBoardStore, wsgi_call
+
+TINY_PNG_DATA_URL = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\nFAKEPNGDATA").decode("ascii")
+
+
+class TestStage4ABrainChatAndSTT(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = MemoryBoardStore()
+        self.secret = b"stage4a-unit-test-secret-0123456789"
+        self.dg_calls: list[tuple[str, str]] = []
+        self.app = board_app_mod.BoardApp(
+            self.store,
+            secret=self.secret,
+            allowed_emails={"owner@example.com"},
+            deepgram_api_key="dg-test-key",
+            deepgram_host="api.eu.deepgram.com",
+            deepgram_granter=self._fake_dg,
+            clock=lambda: "2026-12-16T12:00:00Z",
+            mono_clock=lambda: 100.0,
+        )
+        self.cookie = self.app.sign_session("owner@example.com")
+        self.csrf = {"Origin": "https://octo.example.com"}
+
+    def _fake_dg(self, key: str, host: str) -> dict[str, Any]:
+        self.dg_calls.append((key, host))
+        return {"token": "ephemeral-jwt", "ws_url": f"wss://{host}/v1/listen", "host": host}
+
+    def test_chat_threads_attachments_cancel_and_archive(self) -> None:
+        # Reject invalid attachment format (XSS svg / javascript)
+        c_bad, _, _ = wsgi_call(
+            self.app, "POST", "/api/chat",
+            body={"question": "Look", "attachments": [{"name": "x.svg", "data_url": "data:image/svg+xml;base64,PHN2Zz4="}]},
+            headers=self.csrf, cookie=self.cookie,
+        )
+        self.assertEqual(c_bad, 400)
+
+        # Reject CLI flag injection in model
+        c_flag, _, _ = wsgi_call(
+            self.app, "POST", "/api/chat",
+            body={"question": "Hi", "model": "--dangerously-skip-permissions"},
+            headers=self.csrf, cookie=self.cookie,
+        )
+        self.assertEqual(c_flag, 400)
+        self.assertEqual(octo_chat.resolve_agy_model("--evil-flag", "high")[0], "gemini-4-neon-high")
+
+        # Reject invalid effort
+        c_eff, _, _ = wsgi_call(
+            self.app, "POST", "/api/chat",
+            body={"question": "Hi", "effort": "turbo"},
+            headers=self.csrf, cookie=self.cookie,
+        )
+        self.assertEqual(c_eff, 400)
+
+        # Valid thread message with model, effort & PNG attachment
+        c_ok, _, raw = wsgi_call(
+            self.app, "POST", "/api/chat",
+            body={
+                "question": "Check screenshot",
+                "thread_id": "th-demo1",
+                "model": "gemini-4-neon",
+                "effort": "high",
+                "attachments": [{"name": "shot.png", "data_url": TINY_PNG_DATA_URL}],
+            },
+            headers=self.csrf, cookie=self.cookie,
+        )
+        self.assertEqual(c_ok, 200)
+        msg = json.loads(raw)
+        mid = msg["id"]
+        self.assertEqual(msg["thread_id"], "th-demo1")
+        self.assertEqual(msg["model"], "gemini-4-neon")
+        self.assertEqual(msg["effort"], "high")
+        self.assertEqual(len(msg["attachments"]), 1)
+
+        # Cancel active turn sets cancel_requested=True
+        c_can, _, _ = wsgi_call(self.app, "POST", f"/api/chat/{mid}/cancel", body={}, headers=self.csrf, cookie=self.cookie)
+        self.assertEqual(c_can, 200)
+        self.assertIs(self.store.get_doc("chat", mid)["cancel_requested"], True)
+
+        # Archive thread marks archived=True
+        c_arch, _, araw = wsgi_call(self.app, "POST", "/api/chat/thread/th-demo1/archive", body={}, headers=self.csrf, cookie=self.cookie)
+        self.assertEqual(c_arch, 200)
+        self.assertEqual(json.loads(araw)["archived"], 1)
+        self.assertIs(self.store.get_doc("chat", mid)["archived"], True)
+
+    def test_deepgram_token_endpoint_and_503_when_unconfigured(self) -> None:
+        c_ok, _, raw = wsgi_call(self.app, "POST", "/api/dg-token", body={}, headers=self.csrf, cookie=self.cookie)
+        self.assertEqual(c_ok, 200)
+        body = json.loads(raw)
+        self.assertEqual(body["token"], "ephemeral-jwt")
+        self.assertEqual(body["ws_url"], "wss://api.eu.deepgram.com/v1/listen")
+        self.assertEqual(self.dg_calls, [("dg-test-key", "api.eu.deepgram.com")])
+
+        # Without Deepgram key -> 503 (triggers browser SpeechRecognition fallback in stt.js)
+        app_no_dg = board_app_mod.BoardApp(self.store, secret=self.secret, allowed_emails={"owner@example.com"})
+        tok = app_no_dg.sign_session("owner@example.com")
+        c_503, _, _ = wsgi_call(app_no_dg, "POST", "/api/dg-token", body={}, headers=self.csrf, cookie=tok)
+        self.assertEqual(c_503, 503)
+
+        # Unallowed Deepgram host falls back to api.deepgram.com
+        app_bad_host = board_app_mod.BoardApp(
+            self.store, secret=self.secret, allowed_emails={"owner@example.com"},
+            deepgram_api_key="k", deepgram_host="evil.example.com",
+        )
+        self.assertEqual(app_bad_host.deepgram_host, "api.deepgram.com")
+
+    def test_agent_mode_session_persistence_attachments_and_cancel(self) -> None:
+        seen_calls: list[dict[str, Any]] = []
+        seen_att_exists: list[bool] = []
+
+        def fake_agent(prompt: str, *, model: str, effort: str, session_id: str, on_status: Any, is_cancelled: Any) -> dict[str, Any]:
+            seen_calls.append({"prompt": prompt, "model": model, "effort": effort, "session_id": session_id})
+            on_status("Liest Repo …")
+            for line in prompt.splitlines():
+                if line.startswith("- ") and "octo-att-" in line:
+                    seen_att_exists.append(pathlib.Path(line[2:].strip()).is_file())
+            return {"text": "## Ergebnis\nAlles **grün**.", "session_id": "conv-abc-123", "cancelled": False}
+
+        daemon = octo_chat.SlimChatDaemon(
+            self.store,
+            runner=fake_agent,
+            cfg={"mode": "agent", "default_model": "gemini-4-neon", "default_effort": "medium"},
+            clock=lambda: "2026-12-16T12:05:00Z",
+        )
+        daemon.publish_chat_config()
+        self.assertEqual(self.store.get_doc("system", "chat_config")["mode"], "agent")
+
+        # Turn 1 with attachment -> temp file exists during call and is cleaned up after
+        self.store.set_doc("chat", "m-a1", {
+            "question": "Sieh dir das Bild an",
+            "thread_id": "th-work",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "attachments": [{"name": "ui.png", "data_url": TINY_PNG_DATA_URL}],
+            "status": "open",
+            "created_at": "2026-12-16T12:01:00Z",
+        })
+        self.assertEqual(daemon.poll_once(), ["DONE"])
+        self.assertEqual(seen_att_exists, [True])
+        self.assertEqual(seen_calls[0]["session_id"], "")
+        self.assertEqual(seen_calls[0]["model"], "claude-opus-5-5")
+        self.assertEqual(self.store.get_doc("system", "chat_sessions")["sessions"]["th-work"], "conv-abc-123")
+        # Verify temp attachment file was deleted after turn
+        for line in seen_calls[0]["prompt"].splitlines():
+            if line.startswith("- ") and "octo-att-" in line:
+                self.assertFalse(pathlib.Path(line[2:].strip()).exists())
+
+        # Turn 2 in same thread resumes session_id="conv-abc-123"
+        self.store.set_doc("chat", "m-a2", {
+            "question": "Und weiter?",
+            "thread_id": "th-work",
+            "status": "open",
+            "created_at": "2026-12-16T12:02:00Z",
+        })
+        self.assertEqual(daemon.poll_once(), ["DONE"])
+        self.assertEqual(seen_calls[1]["session_id"], "conv-abc-123")
+
+        # Pre-cancelled message never calls runner
+        self.store.set_doc("chat", "m-a3", {
+            "question": "Stop me",
+            "thread_id": "th-work",
+            "status": "open",
+            "cancel_requested": True,
+            "created_at": "2026-12-16T12:03:00Z",
+        })
+        self.assertEqual(daemon.poll_once(), ["CANCELLED"])
+        self.assertEqual(len(seen_calls), 2)
+        self.assertEqual(self.store.get_doc("chat", "m-a3")["status"], "cancelled")
+
+    def test_agy_runner_watchdog_interrupts_silent_cancel_not_aus_and_large_stderr(self) -> None:
+        import os
+        import stat
+        import tempfile
+
+        # Create a tiny executable python shim pretending to be `agy`
+        with tempfile.TemporaryDirectory() as td:
+            shim = pathlib.Path(td) / "fake_agy.py"
+            shim.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys, time\n"
+                "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+                "if 'SILENT_HANG' in prompt:\n"
+                "    time.sleep(30)\n"
+                "elif 'BIG_STDERR' in prompt:\n"
+                "    sys.stderr.write('E' * 120000)\n"
+                "    sys.stderr.flush()\n"
+                "    print('{\"type\":\"result\",\"result\":\"ok_after_stderr\",\"conversation_id\":\"conv-err-1\"}', flush=True)\n",
+                encoding="utf-8",
+            )
+            os.chmod(shim, stat.S_IRWXU)
+
+            runner = octo_chat.build_agy_runner({"agy_bin": str(shim), "timeout_s": 10, "watchdog_interval_s": 0.1})
+
+            # 1. >100 KB stderr does not deadlock
+            r_err = runner("BIG_STDERR", model="gemini-4-neon", effort="low")
+            self.assertEqual(r_err["text"], "ok_after_stderr")
+            self.assertEqual(r_err["session_id"], "conv-err-1")
+
+            # 2. Silent hung turn is interrupted immediately by mid-turn cancel
+            cancel_flag = [False]
+            import threading
+            threading.Timer(0.2, lambda: cancel_flag.__setitem__(0, True)).start()
+            r_can = runner("SILENT_HANG", model="gemini-4-neon", effort="low", is_cancelled=lambda: cancel_flag[0])
+            self.assertIs(r_can["cancelled"], True)
+
+            # 3. Silent hung turn is interrupted immediately by mid-turn NOT-AUS
+            stop_flag = [None]
+            threading.Timer(0.2, lambda: stop_flag.__setitem__(0, "all")).start()
+            r_blk = runner("SILENT_HANG", model="gemini-4-neon", effort="low", check_blocked=lambda: stop_flag[0])
+            self.assertEqual(r_blk["blocked"], "all")
+
+    def test_frontend_stage4a_assets_and_security_invariants(self) -> None:
+        html_txt = (REPO_ROOT / "board" / "static" / "board.html").read_text(encoding="utf-8")
+        chat_js = (REPO_ROOT / "board" / "static" / "board-chat.js").read_text(encoding="utf-8")
+        stt_js = (REPO_ROOT / "board" / "static" / "stt.js").read_text(encoding="utf-8")
+        self.assertIn("btn-discuss-error", html_txt)
+        self.assertIn("/stt.js", html_txt)
+        self.assertIn("/board-chat.js", html_txt)
+        self.assertIn("data-copy-block", chat_js)
+        self.assertIn("safeDataImg", chat_js)
+        self.assertIn("ALLOWED_WS_RE", stt_js)
+        self.assertIn("if (active || connecting) return;", stt_js)
+        self.assertIn("/api/dg-token", stt_js)
+        # Ensure CSP allows Deepgram WSS and static assets are served
+        c_js, _, _ = wsgi_call(self.app, "GET", "/board-chat.js")
+        c_stt, _, _ = wsgi_call(self.app, "GET", "/stt.js")
+        self.assertEqual(c_js, 200)
+        self.assertEqual(c_stt, 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

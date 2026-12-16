@@ -1,13 +1,13 @@
-/* Octo Slim Board UI: 1 single card format, ETag/304 + hidden-tab poll pause, safe XSS escaping */
+/* Octo Slim Board UI: 1 single card format, 3 clean tabs (Aktionen/Goals/System), ETag/304 + hidden-tab pause. */
 (() => {
   "use strict";
 
   const state = {
     tab: "cards",
-    chatCardId: "",
     etag: "",
     pushSyncedEndpoint: "",
-    data: { cards: [], chat: [], rules: [], activity: [], stopps: [], health: {} },
+    lastErrorSummary: "",
+    data: { cards: [], chat: [], rules: [], activity: [], stopps: [], health: {}, chat_config: {} },
     timer: null,
   };
 
@@ -84,16 +84,22 @@
     const redCount = Number(h.red_count || 0);
     const activeStops = (state.data.stopps || []).filter((s) => s && s.active !== false);
     const banner = $("error-banner");
+    const bannerTxt = $("error-banner-text");
+    const discussBtn = $("btn-discuss-error");
     const msgs = [];
+    state.lastErrorSummary = "";
     if (activeStops.length > 0) {
-      msgs.push(`NOT-AUS aktiv (${activeStops.map((s) => s.scope || s.id).join(", ")})`);
+      msgs.push(`Pausiert (${activeStops.map((s) => s.scope || s.id).join(", ")})`);
     }
     if (redCount > 0) {
       const items = (h.red_items || []).map((i) => `${i.id}: ${i.reason || "RED"}`).join(" · ");
-      msgs.push(`${redCount} System-Fehler (RED)${items ? " — " + items : ""}`);
+      const redMsg = `${redCount} System-Fehler (RED)${items ? " — " + items : ""}`;
+      msgs.push(redMsg);
+      state.lastErrorSummary = redMsg;
     }
     if (msgs.length > 0) {
-      banner.textContent = msgs.join("  |  ");
+      bannerTxt.textContent = msgs.join("  |  ");
+      discussBtn.classList.toggle("hidden", redCount === 0);
       banner.classList.remove("hidden");
     } else {
       banner.classList.add("hidden");
@@ -103,7 +109,7 @@
     const hTs = h.updated_at ? Date.parse(h.updated_at) : NaN;
     const hStale = !Number.isFinite(hTs) || Date.now() - hTs > 10 * 60 * 1000;
     if (activeStops.length > 0) {
-      pill.textContent = "NOT-AUS";
+      pill.textContent = "PAUSIERT";
       pill.className = "pill pill-danger";
     } else if (redCount > 0) {
       pill.textContent = `${redCount} RED`;
@@ -112,17 +118,17 @@
       pill.textContent = "Worker-Status veraltet";
       pill.className = "pill pill-warn";
     } else {
-      pill.textContent = `OK · ${Number(h.queued_count || 0)} Queue`;
+      pill.textContent = `LIVE · ${Number(h.queued_count || 0)} Queue`;
       pill.className = "pill pill-ok";
     }
 
     const stopBtn = $("btn-stop");
     const stopped = isGlobalStopped();
-    stopBtn.textContent = stopped ? "NOT-AUS aufheben" : "NOT-AUS";
+    stopBtn.textContent = stopped ? "▶ Weiter" : "⏸ Pause";
     stopBtn.classList.toggle("active", stopped);
   }
 
-  /* Single Card Format (ARCHITECTURE.md Principle 3) — zero legacy layout branches */
+  /* Single Card Format (ARCHITECTURE.md Principle 3) — zero legacy layout branches, zero Snooze */
   function renderCard(c) {
     const op = String((c.action && c.action.op) || "");
     const cls = Number(c.action_class || (c.action && c.action.action_class) || 3);
@@ -161,7 +167,7 @@
     $("cnt-cards").textContent = String(active.length);
     const el = $("panel-cards");
     if (!active.length && !recent.length) {
-      el.innerHTML = `<div class="card"><div class="muted">Keine offenen Karten.</div></div>`;
+      el.innerHTML = `<div class="card"><div class="muted">Alles erledigt — keine offenen Karten.</div></div>`;
       return;
     }
     el.innerHTML =
@@ -169,12 +175,22 @@
       (recent.length ? `<div class="muted">Zuletzt erledigt</div>` + recent.map(renderCard).join("") : "");
   }
 
+  function renderGoals() {
+    const el = $("panel-goals");
+    if (!el) return;
+    el.innerHTML = `
+      <article class="card">
+        <div class="card-head"><strong>Aktive Goals</strong><span class="pill pill-muted">Etappe 4B</span></div>
+        <div class="muted">Hier erscheinen deine Goals mit ehrlicher 3-State-Ampel (GREEN / NEEDS_OWNER / RED) und direkter „Im Chat besprechen“-Diagnose.</div>
+      </article>`;
+  }
+
   function renderRules() {
     const rules = state.data.rules || [];
-    $("cnt-rules").textContent = String(rules.filter((r) => r.active !== false).length);
+    $("cnt-rules").textContent = String(rules.filter((r) => r.active !== false && r.auto === true).length);
     const el = $("panel-rules");
     if (!rules.length) {
-      el.innerHTML = `<div class="card"><div class="muted">Noch keine Regeln gespeichert.</div></div>`;
+      el.innerHTML = `<div class="muted">Keine Auto-Regeln aktiv.</div>`;
       return;
     }
     el.innerHTML = rules
@@ -229,50 +245,20 @@
       .join("");
   }
 
-  function renderChat() {
-    const cid = state.chatCardId;
-    $("chat-scope").textContent = cid ? `Karte: ${cid}` : "Allgemein";
-    $("btn-chat-clear-card").classList.toggle("hidden", !cid);
-    const msgs = (state.data.chat || []).filter((m) => (cid ? m.card_id === cid : !m.card_id));
-    const el = $("chat-log");
-    if (!msgs.length) {
-      el.innerHTML = `<div class="muted">${cid ? "Noch keine Fragen zu dieser Karte." : "Noch keine Chat-Nachrichten."}</div>`;
-      return;
-    }
-    el.innerHTML = msgs
-      .map((m) => {
-        const hasPatch = m.proposed_patch && !m.patch_applied && m.base_action_version;
-        const patchHtml = hasPatch
-          ? `<div class="patch-box">
-               <div class="muted">Vorgeschlagene Karten-Änderung (v:${esc(m.preview_action_version || "")}):</div>
-               <div class="card-action">${esc(formatActionPreview(m.preview_action || m.proposed_patch))}</div>
-               <button type="button" class="btn btn-primary btn-sm" data-apply-patch="${esc(m.id)}">Änderung übernehmen</button>
-             </div>`
-          : m.patch_applied
-            ? `<div class="muted">Änderung übernommen (v:${esc(m.applied_action_version || "")}).</div>`
-            : "";
-        return `
-          <div class="msg">
-            <div class="msg-q">${esc(m.question || "")}</div>
-            <div class="msg-a">${esc(m.answer || (m.status === "open" || m.status === "streaming" ? "Denkt nach …" : ""))}</div>
-            ${patchHtml}
-          </div>`;
-      })
-      .join("");
-    el.scrollTop = el.scrollHeight;
-  }
+  let chatCtrl = null;
 
   function renderAll() {
     renderBannerAndHealth();
     renderCards();
+    renderGoals();
     renderRules();
     renderActivity();
-    renderChat();
+    if (chatCtrl) chatCtrl.render(state.data);
   }
 
   function nextPollMs() {
-    const pending = (state.data.chat || []).some((m) => m.status === "open" || m.status === "streaming");
-    return pending ? 3000 : 15000;
+    const pending = (state.data.chat || []).some((m) => m.archived !== true && (m.status === "open" || m.status === "streaming"));
+    return pending ? 2500 : 15000;
   }
 
   function schedulePoll() {
@@ -295,7 +281,8 @@
         renderBannerAndHealth();
       }
     } catch (err) {
-      $("error-banner").textContent = `Verbindungsfehler: ${err.message}`;
+      $("error-banner-text").textContent = `Verbindungsfehler: ${err.message}`;
+      $("btn-discuss-error").classList.add("hidden");
       $("error-banner").classList.remove("hidden");
     } finally {
       schedulePoll();
@@ -305,8 +292,15 @@
   function setTab(name) {
     state.tab = name;
     document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-    ["cards", "rules", "activity"].forEach((t) => $(`panel-${t}`).classList.toggle("hidden", t !== name));
+    ["cards", "goals", "system"].forEach((t) => $(`panel-${t}`).classList.toggle("hidden", t !== name));
   }
+
+  chatCtrl = window.OctoChat.createChatController({
+    api,
+    poll,
+    getData: () => state.data,
+    formatActionPreview,
+  });
 
   document.addEventListener("click", async (ev) => {
     const t = ev.target.closest("button");
@@ -322,9 +316,8 @@
       } else if (t.id === "btn-logout") {
         await api("/logout", { method: "POST" });
         window.location.reload();
-      } else if (t.id === "btn-chat-clear-card") {
-        state.chatCardId = "";
-        renderChat();
+      } else if (t.id === "btn-discuss-error" && state.lastErrorSummary) {
+        chatCtrl.openDiscussError(state.lastErrorSummary);
       } else if (t.dataset.act === "approve") {
         t.disabled = true;
         await api(`/api/cards/${encodeURIComponent(t.dataset.cid)}/approve`, {
@@ -340,9 +333,7 @@
         });
         await poll(true);
       } else if (t.dataset.act === "chat") {
-        state.chatCardId = t.dataset.cid;
-        renderChat();
-        $("chat-input").focus();
+        chatCtrl.openCardChat(t.dataset.cid);
       } else if (t.dataset.applyPatch) {
         t.disabled = true;
         await api(`/api/chat/${encodeURIComponent(t.dataset.applyPatch)}/apply-patch`, { method: "POST", body: "{}" });
@@ -360,23 +351,6 @@
     } catch (err) {
       alert(`Fehler: ${err.message}`);
       await poll(true);
-    }
-  });
-
-  $("chat-form").addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    const input = $("chat-input");
-    const q = input.value.trim();
-    if (!q) return;
-    $("chat-send").disabled = true;
-    try {
-      await api("/api/chat", { method: "POST", body: JSON.stringify({ question: q, card_id: state.chatCardId }) });
-      input.value = "";
-      await poll(true);
-    } catch (err) {
-      alert(`Chat-Fehler: ${err.message}`);
-    } finally {
-      $("chat-send").disabled = false;
     }
   });
 
