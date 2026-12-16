@@ -41,10 +41,10 @@ STATUS_TEXT = {
 }
 LOGIN_HTML = (
     '<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-    "<title>Octo — Login</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111317;color:#eceef2;"
-    "font:15px/1.5 system-ui,-apple-system,sans-serif}.box{background:#1b1f27;border:1px solid #2b313d;border-radius:14px;padding:28px 32px;"
-    "text-align:center;max-width:360px}h1{font-size:20px;margin:0 0 6px}p{color:#9aa3b2;font-size:13px;margin:0 0 18px}</style>"
-    '<div class="box"><h1>Octo</h1><p>Bitte mit Google anmelden.</p>%s</div></html>'
+    "<title>Octo. BOARD — Login</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f5f4f0;color:#111;"
+    "font:15px/1.5 system-ui,-apple-system,sans-serif}.box{background:#fff;border:2px solid #111;box-shadow:6px 6px 0 #111;padding:28px 32px;"
+    "text-align:center;max-width:360px}h1{font-size:22px;font-weight:900;letter-spacing:-.03em;margin:0 0 6px}h1 span{color:#e30613}p{color:#52525b;font-size:13px;margin:0 0 18px}</style>"
+    '<div class="box"><h1>Octo<span>.</span> BOARD</h1><p>Bitte mit Google anmelden.</p>%s</div></html>'
 )
 GOOGLE_BTN = (
     '<script src="https://accounts.google.com/gsi/client" async></script>'

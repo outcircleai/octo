@@ -1,55 +1,61 @@
 <!doctype html>
-<html lang="de">
+<html lang="de" data-theme="swiss">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#0f1116">
-  <title>Octo Slim</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f5f4f0">
+  <title>Octo. BOARD</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/board.css">
 </head>
 <body>
-  <div id="error-banner" class="banner hidden" role="alert"></div>
+  <div class="page-wrap">
+    <div class="cockpit">
+      <div id="error-banner" class="banner hidden" role="alert"></div>
 
-  <header class="topbar">
-    <div class="brand">
-      <strong>Octo</strong>
-      <span id="health-pill" class="pill pill-muted">Lade …</span>
-    </div>
-    <nav class="tabs" aria-label="Bereiche">
-      <button type="button" class="tab active" data-tab="cards">Karten <span id="cnt-cards" class="badge">0</span></button>
-      <button type="button" class="tab" data-tab="rules">Regeln <span id="cnt-rules" class="badge">0</span></button>
-      <button type="button" class="tab" data-tab="activity">Aktivität</button>
-    </nav>
-    <div class="controls">
-      <button type="button" id="btn-push" class="btn btn-ghost hidden">Push an</button>
-      <button type="button" id="btn-stop" class="btn btn-danger">NOT-AUS</button>
-      <button type="button" id="btn-logout" class="btn btn-ghost">Abmelden</button>
-    </div>
-  </header>
-
-  <main class="layout">
-    <section class="main-col">
-      <div id="panel-cards" class="panel"></div>
-      <div id="panel-rules" class="panel hidden"></div>
-      <div id="panel-activity" class="panel hidden"></div>
-    </section>
-
-    <aside class="chat-col" aria-label="Chat">
-      <div class="chat-head">
-        <div class="chat-title-wrap">
-          <strong id="chat-title">Brain-Chat</strong>
-          <span id="chat-scope" class="muted">Allgemein</span>
+      <header class="topbar">
+        <div class="brand">
+          <h1>Octo<span class="dot-red">.</span><span class="sub">BOARD</span></h1>
+          <span id="health-pill" class="pill pill-muted">Lade …</span>
         </div>
-        <button type="button" id="btn-chat-clear-card" class="btn btn-ghost btn-sm hidden">Alle</button>
-      </div>
-      <div id="chat-log" class="chat-log"></div>
-      <form id="chat-form" class="chat-form">
-        <textarea id="chat-input" rows="2" placeholder="Frage stellen oder Karten-Änderung vorschlagen …" required></textarea>
-        <button type="submit" id="chat-send" class="btn btn-primary">Senden</button>
-      </form>
-    </aside>
-  </main>
+        <div class="controls">
+          <button type="button" id="btn-push" class="btn btn-ghost btn-sm hidden">Push an</button>
+          <button type="button" id="btn-stop" class="stop-btn">NOT-AUS</button>
+          <button type="button" id="btn-logout" class="btn btn-ghost btn-sm">Abmelden</button>
+        </div>
+      </header>
+
+      <main class="layout">
+        <section class="main-col">
+          <nav class="tabs" aria-label="Bereiche">
+            <button type="button" class="tab active" data-tab="cards">AKTIONEN <span id="cnt-cards" class="badge">0</span></button>
+            <button type="button" class="tab" data-tab="rules">REGELN <span id="cnt-rules" class="badge">0</span></button>
+            <button type="button" class="tab" data-tab="activity">AKTIVITÄT</button>
+          </nav>
+          <div class="panels-scroll">
+            <div id="panel-cards" class="panel"></div>
+            <div id="panel-rules" class="panel hidden"></div>
+            <div id="panel-activity" class="panel hidden"></div>
+          </div>
+        </section>
+
+        <aside class="chat-col" aria-label="Chat">
+          <div class="chat-head">
+            <div class="chat-title-wrap">
+              <strong id="chat-title">BRAIN-CHAT</strong>
+              <span id="chat-scope" class="muted">Allgemein</span>
+            </div>
+            <button type="button" id="btn-chat-clear-card" class="btn btn-ghost btn-sm hidden">Alle</button>
+          </div>
+          <div id="chat-log" class="chat-log"></div>
+          <form id="chat-form" class="chat-form">
+            <textarea id="chat-input" rows="2" placeholder="Frage stellen oder Karten-Änderung vorschlagen …" required></textarea>
+            <button type="submit" id="chat-send" class="btn btn-primary">Senden</button>
+          </form>
+        </aside>
+      </main>
+    </div>
+  </div>
 
   <script src="/board.js" defer></script>
 </body>
