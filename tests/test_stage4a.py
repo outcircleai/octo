@@ -273,6 +273,54 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
             runner_no = octo_chat.build_agy_runner({"agy_bin": str(shim), "settings_path": "", "timeout_s": 10})
             self.assertNotIn("--settings", runner_no("hello", model="gemini-4-carbon", effort="low")["text"])
 
+    def test_agy_runner_parses_real_agy_stream_json_events_and_errors(self) -> None:
+        import os, stat, tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            shim = pathlib.Path(td) / "agy_stream.py"
+            shim.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+                "if 'REAL_RESULT' in prompt:\n"
+                "    print(json.dumps({'event': 'init', 'conversation_id': 'conv-real-1'}), flush=True)\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-real-1', 'step_type': 'agent_response', 'text_delta': 'Hal'}}), flush=True)\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-real-1', 'step_type': 'agent_response', 'text_delta': 'lo'}}), flush=True)\n"
+                "    print(json.dumps({'event': 'result', 'result': {'conversation_id': 'conv-real-1', 'status': 'SUCCESS', 'response': 'Hallo Welt!\\n'}}), flush=True)\n"
+                "elif 'DELTA_ONLY' in prompt:\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-delta-2', 'text_delta': 'Ste'}}), flush=True)\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-delta-2', 'text_delta': 'p OK'}}), flush=True)\n"
+                "elif 'RESULT_ERR' in prompt:\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'text_delta': 'partial'}}), flush=True)\n"
+                "    print(json.dumps({'event': 'result', 'result': {'conversation_id': '', 'status': 'ERROR', 'response': '', 'error': 'authentication failed'}}), flush=True)\n"
+                "elif 'EMPTY_ERR' in prompt:\n"
+                "    print(json.dumps({'event': 'result', 'result': {'conversation_id': '', 'status': 'ERROR', 'response': '', 'error': ''}}), flush=True)\n"
+                "elif 'MID_CRASH' in prompt:\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'text_delta': 'partial'}}), flush=True)\n"
+                "    sys.stderr.write('boom\\n')\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            os.chmod(shim, stat.S_IRWXU)
+            runner = octo_chat.build_agy_runner({"agy_bin": str(shim), "timeout_s": 10})
+            statuses: list[str] = []
+            r1 = runner("REAL_RESULT", model="gemini-4-neon", effort="medium", on_status=statuses.append)
+            self.assertEqual(r1["text"], "Hallo Welt!")
+            self.assertEqual(r1["session_id"], "conv-real-1")
+            self.assertTrue(statuses)
+            r2 = runner("DELTA_ONLY", model="gemini-4-neon", effort="medium")
+            self.assertEqual(r2["text"], "Step OK")
+            self.assertEqual(r2["session_id"], "conv-delta-2")
+            with self.assertRaises(RuntimeError) as ctx:
+                runner("RESULT_ERR", model="gemini-4-neon", effort="medium")
+            self.assertIn("authentication failed", str(ctx.exception))
+            with self.assertRaises(RuntimeError) as ctx2:
+                runner("EMPTY_ERR", model="gemini-4-neon", effort="medium")
+            self.assertIn("agy_result_error", str(ctx2.exception))
+            with self.assertRaises(RuntimeError) as ctx3:
+                runner("MID_CRASH", model="gemini-4-neon", effort="medium")
+            self.assertIn("boom", str(ctx3.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

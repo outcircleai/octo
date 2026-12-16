@@ -218,32 +218,39 @@ def build_agy_runner(cfg: dict[str, Any]) -> Callable[..., dict[str, Any]]:
         t_err.start()
         t_wd.start()
 
-        last_ping, final_text, out_sid = 0.0, "", safe_sid
+        last_ping, final_text, result_err, out_sid = 0.0, "", "", safe_sid
         chunks: list[str] = []
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
-                s = line.strip()
-                if not s:
-                    continue
                 try:
-                    ev = json.loads(s)
+                    ev = json.loads(line)
                 except Exception:
                     continue
                 if not isinstance(ev, dict):
                     continue
-                sid = str(ev.get("conversation_id") or ev.get("session_id") or "").strip()
+                etype = str(ev.get("event") or ev.get("type") or "")
+                sub = ev.get(etype) if etype in ("result", "step_update") and isinstance(ev.get(etype), dict) else None
+                sid = str((sub or ev).get("conversation_id") or ev.get("conversation_id") or ev.get("session_id") or "").strip()
                 if sid and is_safe_doc_id(sid):
                     out_sid = sid
-                etype = str(ev.get("type") or "")
-                if etype == "result" and isinstance(ev.get("result"), str):
-                    final_text = ev["result"]
+                if etype == "result":
+                    if sub is not None:
+                        if isinstance(sub.get("response"), str) and sub["response"]:
+                            final_text = sub["response"]
+                        result_err = sub["error"] if isinstance(sub.get("error"), str) and sub["error"] else ("agy_result_error" if str(sub.get("status") or "").upper() == "ERROR" else result_err)
+                    elif isinstance(ev.get("result"), str):
+                        final_text = ev["result"]
                 elif etype in ("assistant", "message") and isinstance(ev.get("text"), str):
-                    chunks.append(ev["text"])
-                elif etype == "step_update" and on_status and (time.monotonic() - last_ping) >= 2.0:
-                    label = str(ev.get("tool") or ev.get("summary") or ev.get("status") or "Arbeitet …")[:120]
-                    on_status(label)
-                    last_ping = time.monotonic()
+                    chunks.append(("\n" if chunks else "") + ev["text"])
+                elif etype == "step_update":
+                    src = sub or ev
+                    if isinstance(src.get("text_delta"), str) and src["text_delta"]:
+                        chunks.append(src["text_delta"])
+                    if on_status and (time.monotonic() - last_ping) >= 2.0:
+                        label = str(src.get("tool") or src.get("summary") or src.get("step_type") or src.get("status") or "Arbeitet …")[:120]
+                        on_status(label)
+                        last_ping = time.monotonic()
             try:
                 rc = proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -268,9 +275,9 @@ def build_agy_runner(cfg: dict[str, Any]) -> Callable[..., dict[str, Any]]:
             return {"text": "", "session_id": out_sid, "cancelled": True, "blocked": None}
         if abort["timed_out"]:
             raise RuntimeError(f"agy_timeout_{timeout_s}s")
-        text = (final_text or "\n".join(chunks)).strip()
-        if rc != 0 and not text:
-            raise RuntimeError(f"agy_failed_rc_{rc}:{''.join(err_buf).strip()[:200]}")
+        text = (final_text or "".join(chunks)).strip()
+        if result_err or (rc != 0 and not final_text):
+            raise RuntimeError(f"agy_failed_rc_{rc}:{(result_err or ''.join(err_buf)).strip()[:200]}")
         return {"text": text, "session_id": out_sid, "cancelled": False, "blocked": None}
 
     return _run
