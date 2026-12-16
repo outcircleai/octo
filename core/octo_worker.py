@@ -28,7 +28,10 @@ if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
 from octo_actions import execute_action
-from octo_goals import collect_red_goals, execute_heal_job, iter_goal_schedules, maybe_enqueue_heal, sync_goal_outcome
+from octo_goals import (
+    collect_red_goals, execute_heal_job, execute_prompt_goal_job,
+    iter_goal_schedules, maybe_enqueue_heal, sync_goal_outcome,
+)
 from octo_policy import action_version, active_stopps, evaluate_policy, is_stopped, validate_action
 from octo_store import FirestoreStore, StoreError, is_safe_doc_id
 
@@ -39,6 +42,7 @@ LANE_TIMEOUT_S = {"fast": 90, "slow": 900}
 POLL_INTERVAL_S = {"fast": 15.0, "slow": 45.0}
 REAPER_INTERVAL_S = 60.0
 GC_INTERVAL_S = 3600.0
+INVENTORY_INTERVAL_S = 600.0
 VALID_OUTCOMES = ("GREEN", "NEEDS_OWNER", "RED")
 
 
@@ -81,28 +85,17 @@ class SlimWorker:
     """Single-daemon 2-lane queue processor with zero goal business logic."""
 
     def __init__(
-        self,
-        store: Any,
-        cfg: dict[str, Any] | None = None,
-        *,
-        connectors: Any = None,
-        heal_runner: Any = None,
-        clock=now_utc,
-        lease_ttl_s: int = LEASE_TTL_S,
-        heartbeat_s: int = HEARTBEAT_S,
+        self, store: Any, cfg: dict[str, Any] | None = None, *, connectors: Any = None,
+        heal_runner: Any = None, prompt_runner: Any = None, inventory_collector: Any = None,
+        clock=now_utc, lease_ttl_s: int = LEASE_TTL_S, heartbeat_s: int = HEARTBEAT_S,
     ):
-        self.store = store
-        self.cfg = dict(cfg or {})
-        self.connectors = connectors
-        self.heal_runner = heal_runner
-        self.clock = clock
-        self.lease_ttl_s = lease_ttl_s
-        self.heartbeat_s = heartbeat_s
-        self._lock = threading.Lock()
-        self._stop = threading.Event()
+        self.store, self.cfg, self.connectors = store, dict(cfg or {}), connectors
+        self.heal_runner, self.prompt_runner, self.inventory_collector = heal_runner, prompt_runner, inventory_collector
+        self.clock, self.lease_ttl_s, self.heartbeat_s = clock, lease_ttl_s, heartbeat_s
+        self._lock, self._stop = threading.Lock(), threading.Event()
         self._active_jobs: set[str] = set()
         self._active_resources: set[str] = set()
-        self._last_gc_mono = -1e9
+        self._last_gc_mono, self._last_inv_mono = -1e9, -1e9
         self.allowed_prefixes = list(self.cfg.get("allowed_cmd_prefixes") or [str(CORE_DIR)])
         folders = self.cfg.get("allowed_drive_folders")
         self.allowed_drive_folders: set[str] = {str(f).strip() for f in folders if str(f).strip()} if isinstance(folders, list) else set()
@@ -122,25 +115,15 @@ class SlimWorker:
             raise ValueError(f"invalid idempotency_key: {key}")
         if not overwrite and self.store.get_doc(f"queue/{key}") is not None:
             return key
-        doc = {
-            "idempotency_key": key,
-            "type": str(job.get("type") or "action"),
-            "status": "queued",
-            "lane": str(job.get("lane") or "fast"),
-            "priority": int(job.get("priority", 2)),
-            "run_at": str(job.get("run_at") or self._now_iso()),
-            "resource": str(job.get("resource") or ""),
-            "scope": str(job.get("scope") or "all"),
-            "retry_mode": str(job.get("retry_mode") or "no_auto_retry"),
-            "attempt": int(job.get("attempt") or 0),
-            "in_flight": False,
-            "owner_approved": job.get("owner_approved") is True,
-            "updated_at": self._now_iso(),
-        }
-        for opt in ("action", "cmd", "card_id", "matched_rule_id", "mail_context", "reason", "timeout_s", "source", "title", "summary", "goal_id", "failed_job_id", "heal_attempt", "repo_dir"):
-            if opt in job and job[opt] is not None:
-                doc[opt] = job[opt]
-        self.store.set_doc(f"queue/{key}", doc)
+        self.store.set_doc(f"queue/{key}", {
+            "idempotency_key": key, "type": str(job.get("type") or "action"), "status": "queued",
+            "lane": str(job.get("lane") or "fast"), "priority": int(job.get("priority", 2)),
+            "run_at": str(job.get("run_at") or self._now_iso()), "resource": str(job.get("resource") or ""),
+            "scope": str(job.get("scope") or "all"), "retry_mode": str(job.get("retry_mode") or "no_auto_retry"),
+            "attempt": int(job.get("attempt") or 0), "in_flight": False,
+            "owner_approved": job.get("owner_approved") is True, "updated_at": self._now_iso(),
+            **{opt: job[opt] for opt in ("action", "cmd", "prompt", "mcps", "card_id", "matched_rule_id", "mail_context", "reason", "timeout_s", "source", "title", "summary", "goal_id", "failed_job_id", "heal_attempt", "repo_dir") if opt in job and job[opt] is not None},
+        })
         return key
 
     def reap_expired_leases(self) -> int:
@@ -247,20 +230,15 @@ class SlimWorker:
             raw_id = str(canonical_action.get("idempotency_key") or job.get("id") or "card")
             cid = raw_id if is_safe_doc_id(raw_id) else f"card-{action_version(canonical_action)}"
         if self.store.get_doc(f"cards/{cid}") is None:
-            card = {
+            now_s = self._now_iso()
+            self.store.set_doc(f"cards/{cid}", {
                 "title": str(job.get("title") or f"{canonical_action['op']}"),
                 "summary": str(job.get("summary") or reason)[:400],
                 "source": str(job.get("source") or job.get("scope") or "Octo"),
-                "source_context": job.get("mail_context") or {},
-                "action": canonical_action,
-                "action_class": canonical_action["action_class"],
-                "action_version": action_version(canonical_action),
-                "card_reason": reason[:240],
-                "status": "open",
-                "created_at": self._now_iso(),
-                "updated_at": self._now_iso(),
-            }
-            self.store.set_doc(f"cards/{cid}", card)
+                "source_context": job.get("mail_context") or {}, "action": canonical_action,
+                "action_class": canonical_action["action_class"], "action_version": action_version(canonical_action),
+                "card_reason": reason[:240], "status": "open", "created_at": now_s, "updated_at": now_s,
+            })
         return cid
 
     def execute_job(self, job: dict[str, Any], lane: str) -> str:
@@ -304,15 +282,10 @@ class SlimWorker:
         approved = job.get("owner_approved") is True
         rules = [] if approved else self.store.list_col("rules")
         dec = evaluate_policy(
-            canonical,
-            stops=stops,
-            scope=scope,
-            owner_approved=approved,
-            rules=rules,
+            canonical, stops=stops, scope=scope, owner_approved=approved, rules=rules,
             matched_rule_id=str(job.get("matched_rule_id") or ""),
             mail_context=job.get("mail_context") if isinstance(job.get("mail_context"), dict) else None,
-            reason=str(job.get("reason") or ""),
-            allowed_drive_folders=self.allowed_drive_folders,
+            reason=str(job.get("reason") or ""), allowed_drive_folders=self.allowed_drive_folders,
             now_ts=self.clock().timestamp(),
         )
         if dec.mode == "DENY":
@@ -338,14 +311,7 @@ class SlimWorker:
                 return "NEEDS_OWNER"
 
         try:
-            ares = execute_action(
-                canonical,
-                store=self.store,
-                connectors=self.connectors,
-                mode=dec.mode,
-                now_iso=self._now_iso(),
-                allowed_drive_folders=self.allowed_drive_folders,
-            )
+            ares = execute_action(canonical, store=self.store, connectors=self.connectors, mode=dec.mode, now_iso=self._now_iso(), allowed_drive_folders=self.allowed_drive_folders)
         except Exception as exc:
             return self._handle_exec_failure(job, rm, str(exc))
 
@@ -386,6 +352,8 @@ class SlimWorker:
     def _execute_goal_job(self, job: dict[str, Any], lane: str) -> str:
         jid = str(job.get("id") or "")
         argv = list(job.get("cmd") or [])
+        if not argv and str(job.get("prompt") or "").strip():
+            return execute_prompt_goal_job(self, job, parse_last_json_fn=_parse_last_json, is_stopped_fn=is_stopped)
         if not is_cmd_allowed(argv, self.allowed_prefixes):
             self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": "disallowed_cmd", "updated_at": self._now_iso()})
             return "DENY"
@@ -500,16 +468,10 @@ class SlimWorker:
             seen_red = {f"goal:{d['goal_id']}" for d in red if d.get("goal_id")} | {i["id"] for i in red_items}
             extra_goals = collect_red_goals(self.store, seen_red)
             all_red = (red_items + extra_goals)[:10]
-            self.store.update_doc(
-                "system/health",
-                {
-                    "updated_at": self._now_iso(),
-                    "running_count": len(running),
-                    "queued_count": len(queued),
-                    "red_count": len(red) + len(extra_goals),
-                    "red_items": all_red,
-                },
-            )
+            self.store.update_doc("system/health", {
+                "updated_at": self._now_iso(), "running_count": len(running), "queued_count": len(queued),
+                "red_count": len(red) + len(extra_goals), "red_items": all_red,
+            })
             return True
         except StoreError:
             return False
@@ -573,11 +535,28 @@ class SlimWorker:
         self.publish_health()
         return res
 
+    def publish_inventory(self, *, force: bool = False) -> bool:
+        if not self.inventory_collector:
+            return False
+        now_m = time.monotonic()
+        if not force and (now_m - self._last_inv_mono) < INVENTORY_INTERVAL_S:
+            return False
+        try:
+            inv = self.inventory_collector()
+            if isinstance(inv, dict):
+                self.store.set_doc("system/inventory", inv)
+                self._last_inv_mono = now_m
+                return True
+        except Exception:
+            pass
+        return False
+
     def run_once(self) -> dict[str, Any]:
         reaped = self.reap_expired_leases()
         scheduled = self.ensure_scheduled_jobs()
         out = {"reaped": reaped, "scheduled": scheduled, "fast": self.step_lane("fast"), "slow": self.step_lane("slow")}
         self.publish_health()
+        self.publish_inventory(force=True)
         return out
 
     def run_daemon(self) -> int:
@@ -601,6 +580,7 @@ class SlimWorker:
                 self.reap_expired_leases()
                 self.ensure_scheduled_jobs()
                 self.publish_health()
+                self.publish_inventory()
                 self.gc_old_docs()
             except Exception as exc:
                 print(f"[octo_worker/reaper] err: {exc}", file=sys.stderr)
@@ -629,7 +609,11 @@ def main() -> int:
     args = ap.parse_args()
     store = FirestoreStore()
     from octo_google import build_google_connectors
-    worker = SlimWorker(store, store.cfg.get("worker") or {}, connectors=build_google_connectors(store.cfg))
+    from octo_setup import collect_live_inventory
+    worker = SlimWorker(
+        store, store.cfg.get("worker") or {}, connectors=build_google_connectors(store.cfg),
+        inventory_collector=lambda: collect_live_inventory(store.cfg, resolve_live_accounts=True),
+    )
     if args.once:
         print(json.dumps(worker.run_once(), ensure_ascii=False))
         return 0

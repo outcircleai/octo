@@ -37,11 +37,37 @@
           </nav>
           <div class="panels-scroll">
             <div id="panel-cards" class="panel"></div>
-            <div id="panel-goals" class="panel hidden"></div>
+            <div id="panel-goals" class="panel hidden">
+              <div id="panel-goals-list" class="panel"></div>
+              <details class="sys-box" id="sec-add-goal">
+                <summary>+ Neues Klartext-Goal (ohne Python-Skript)</summary>
+                <form id="form-add-goal" class="mini-form">
+                  <input name="name" type="text" placeholder="Ziel-Name (z. B. Morgen-Check: Mail & GCP)" required maxlength="120">
+                  <textarea name="prompt" rows="3" placeholder="Was soll Octo prüfen? (z. B. Prüfe meine ungelesenen Mails & GCP-Kosten, melde Ausreißer)" required maxlength="1200"></textarea>
+                  <input name="green_criterion" type="text" placeholder="Wann ist es GRÜN? optional (z. B. Keine offenen Mahnungen & Kosten normal)" maxlength="240">
+                  <div class="mini-row">
+                    <input name="daily_at" type="text" placeholder="Täglich HH:MM (z. B. 08:00)" maxlength="5">
+                    <input name="mcps" type="text" placeholder="MCPs optional (z. B. github, gmail)" maxlength="200">
+                  </div>
+                  <div class="mini-foot">
+                    <span class="muted">Läuft nur lesend (`plan`-Modus); Aktionen immer per Policy-Gate.</span>
+                    <button type="submit" class="btn btn-primary btn-sm">Speichern</button>
+                  </div>
+                </form>
+              </details>
+            </div>
             <div id="panel-system" class="panel hidden">
               <section class="sys-section">
                 <div class="sec-head">
-                  <strong>Angeschlossene Systeme</strong>
+                  <strong>Live-Inventar (VM)</strong>
+                  <span id="inv-updated" class="muted">Accounts · MCP · OAuth · CLI · Browser</span>
+                </div>
+                <div id="panel-inventory" class="panel"></div>
+              </section>
+
+              <section class="sys-section">
+                <div class="sec-head">
+                  <strong>Eigene Systeme &amp; Notizen</strong>
                   <span class="muted">Webseiten · APIs · MCPs · OAuth</span>
                 </div>
                 <div id="panel-systems" class="panel"></div>

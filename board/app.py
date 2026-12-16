@@ -26,9 +26,10 @@ from octo_policy import (
 from octo_store import is_safe_doc_id
 from store import (
     ALLOWED_DG_HOSTS, FirestoreBoardStore, _approved_queue_doc, _default_google_verifier,
-    default_deepgram_granter, delete_app_entry, delete_system_entry, enqueue_goal_run,
-    list_systems_from_doc, make_webpush_sender, merge_apps_catalog, toggle_app_entry,
-    toggle_goal_paused, upsert_app_entry, upsert_system_entry,
+    default_deepgram_granter, delete_app_entry, delete_goal_entry, delete_system_entry,
+    enqueue_goal_run, list_systems_from_doc, make_webpush_sender, merge_apps_catalog,
+    normalize_inventory_doc, toggle_app_entry, toggle_goal_paused, upsert_app_entry,
+    upsert_goal_entry, upsert_system_entry,
 )
 
 COOKIE_NAME = "octo_sess"
@@ -293,6 +294,11 @@ class BoardApp:
             return self._handle_thread_archive(m.group(1)) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
         if m := re.fullmatch(r"/api/rules/([^/]+)(?:/toggle)?", req.path):
             return self._handle_rule(req, m.group(1))
+        if req.path == "/api/goals" and req.method == "POST":
+            body = self._json_body(req)
+            return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*upsert_goal_entry(self.store, body, now_s=self.clock()))
+        if m := re.fullmatch(r"/api/goals/([^/]+)", req.path):
+            return self._json(*delete_goal_entry(self.store, m.group(1))) if req.method == "DELETE" else self._json(405, {"error": "method_not_allowed"})
         if m := re.fullmatch(r"/api/goals/([^/]+)/(run|toggle)", req.path):
             return self._handle_goal(req, m.group(1), m.group(2), user) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
         if req.path == "/api/systems" and req.method == "POST":
@@ -341,6 +347,7 @@ class BoardApp:
                 "goals": [],
                 "systems": list_systems_from_doc(None),
                 "apps": merge_apps_catalog(None),
+                "inventory": normalize_inventory_doc(None),
                 **data,
                 "vapid_public_key": self.vapid_public_key,
                 "stt_enabled": bool(self.deepgram_api_key),

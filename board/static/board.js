@@ -7,7 +7,7 @@
     etag: "",
     pushSyncedEndpoint: "",
     lastErrorSummary: "",
-    data: { cards: [], goals: [], chat: [], rules: [], activity: [], stopps: [], health: {}, chat_config: {}, systems: [], apps: [] },
+    data: { cards: [], goals: [], chat: [], rules: [], activity: [], stopps: [], health: {}, chat_config: {}, systems: [], apps: [], inventory: { updated_at: "", items: [] } },
     timer: null,
   };
 
@@ -182,7 +182,7 @@
   }
 
   function renderGoals() {
-    const el = $("panel-goals");
+    const el = $("panel-goals-list") || $("panel-goals");
     if (!el) return;
     const goals = state.data.goals || [];
     const redGoals = goals.filter((g) => g && g.paused !== true && String(g.last_status || "").toUpperCase() === "RED");
@@ -191,9 +191,9 @@
       cnt.textContent = String(redGoals.length > 0 ? redGoals.length : goals.length);
       cnt.classList.toggle("badge-red", redGoals.length > 0);
     }
-    const bar = `<div class="goal-bar"><span class="muted">${goals.length} Goals · ${redGoals.length} RED</span><button type="button" id="btn-new-goal" class="btn btn-sm">+ Neues Goal per Chat</button></div>`;
+    const bar = `<div class="goal-bar"><span class="muted">${goals.length} Goals · ${redGoals.length} RED</span><button type="button" id="btn-new-goal" class="btn btn-sm">+ Per Chat planen</button></div>`;
     if (!goals.length) {
-      el.innerHTML = bar + `<article class="card"><div class="muted">Noch keine Goals registriert. Klicke „+ Neues Goal per Chat“ oder nutze <code>octo_setup.py add-goal</code>.</div></article>`;
+      el.innerHTML = bar + `<article class="card"><div class="muted">Noch keine Goals aktiv. Lege unten ein Klartext-Goal an oder nutze den Chat.</div></article>`;
       return;
     }
     const stopped = isGlobalStopped();
@@ -203,35 +203,66 @@
       const pillCls = st === "GREEN" ? "pill-ok" : st === "RED" ? "pill-danger" : st === "NEEDS_OWNER" ? "pill-warn" : "pill-muted";
       const pillTxt = st === "GREEN" ? "🟢 GREEN" : st === "RED" ? "🔴 RED" : st === "NEEDS_OWNER" ? "🟡 NEEDS_OWNER" : st === "PAUSED" ? "⏸ PAUSIERT" : "⚪ NEU";
       const hasCmd = Array.isArray(g.cmd) && g.cmd.length > 0;
+      const hasPrompt = typeof g.prompt === "string" && g.prompt.trim().length > 0;
+      const mcps = Array.isArray(g.mcps) ? g.mcps : [];
       const diag = g.heal_summary || g.last_summary || "";
-      const healBanner = st === "RED" && diag
-        ? `<div class="goal-diag">${esc(diag)}</div>`
-        : g.heal_status === "auto_fixed" && g.heal_summary
-          ? `<div class="goal-healed">Auto-gefixt: ${esc(g.heal_summary)}</div>`
-          : "";
+      const healBanner = st === "RED" && diag ? `<div class="goal-diag">${esc(diag)}</div>` : g.heal_status === "auto_fixed" && g.heal_summary ? `<div class="goal-healed">Auto-gefixt: ${esc(g.heal_summary)}</div>` : "";
       const summaryLine = st !== "RED" && g.last_summary ? `<div class="muted">Letzter Lauf: ${esc(g.last_summary)}</div>` : "";
       const discussCls = st === "RED" || st === "NEEDS_OWNER" ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
-      const discussTxt = st === "RED" || st === "NEEDS_OWNER" ? "Im Chat besprechen" : "Chat";
       return `<article class="card" data-goal-id="${esc(g.id)}">
         <div class="card-head">
           <div>
             <span class="pill ${pillCls}">${pillTxt}</span>
-            <span class="pill pill-muted">${esc(g.scope || "all")}</span>
+            <span class="pill pill-muted">${hasPrompt && !hasCmd ? "Klartext" : esc(g.scope || "all")}</span>
             <span class="pill pill-muted">${esc(goalScheduleLabel(g))}</span>
             ${g.heal_enabled ? `<span class="pill pill-muted">Self-Heal</span>` : ""}
           </div>
           <span class="muted">${esc(g.last_run_at || "")}</span>
         </div>
         <div class="card-title">${esc(g.name || g.id)}</div>
-        ${g.green_criterion ? `<div><strong>Ziel:</strong> ${esc(g.green_criterion)}</div>` : ""}
+        ${hasPrompt ? `<div class="card-action">${esc(g.prompt)}</div>` : ""}
+        ${mcps.length ? `<div class="inv-scopes">${mcps.map((m) => `<span class="chip">MCP: ${esc(m)}</span>`).join("")}</div>` : ""}
+        ${g.green_criterion ? `<div><strong>GRÜN:</strong> ${esc(g.green_criterion)}</div>` : ""}
         ${g.proof ? `<div class="muted">Beleg: ${esc(g.proof)}</div>` : ""}
-        ${healBanner}
-        ${summaryLine}
+        ${healBanner}${summaryLine}
         <div class="card-btns">
-          ${hasCmd ? `<button type="button" class="btn btn-sm" data-goal-run="${esc(g.id)}" ${paused || stopped ? "disabled" : ""}>Jetzt laufen</button>` : ""}
+          ${hasCmd || hasPrompt ? `<button type="button" class="btn btn-sm" data-goal-run="${esc(g.id)}" ${paused || stopped ? "disabled" : ""}>Jetzt laufen</button>` : ""}
           <button type="button" class="btn btn-sm" data-goal-toggle="${esc(g.id)}" data-next-paused="${!paused}">${paused ? "Aktivieren" : "Pausieren"}</button>
-          <button type="button" class="${discussCls}" data-goal-discuss="${esc(g.id)}">${discussTxt}</button>
+          <button type="button" class="${discussCls}" data-goal-discuss="${esc(g.id)}">${st === "RED" || st === "NEEDS_OWNER" ? "Im Chat besprechen" : "Chat"}</button>
+          ${!hasCmd ? `<button type="button" class="btn btn-sm btn-danger" data-goal-del="${esc(g.id)}">Entfernen</button>` : ""}
         </div>
+      </article>`;
+    }).join("");
+  }
+
+  function renderInventory() {
+    const el = $("panel-inventory");
+    if (!el) return;
+    const inv = state.data.inventory || { updated_at: "", items: [] };
+    const upd = $("inv-updated");
+    if (upd) upd.textContent = inv.updated_at ? `Stand: ${inv.updated_at}` : "Noch kein VM-Scan";
+    const items = Array.isArray(inv.items) ? inv.items : [];
+    if (!items.length) {
+      el.innerHTML = `<div class="card"><div class="muted">Noch kein Live-Inventar von der VM gemeldet. Starte <code>octo_worker.py</code> oder <code>octo_setup.py inventory --publish</code>.</div></div>`;
+      return;
+    }
+    el.innerHTML = items.map((it) => {
+      const st = String(it.status || "connected").toLowerCase();
+      const stCls = st === "connected" ? "pill-ok" : st === "red" ? "pill-danger" : "pill-muted";
+      const stTxt = st === "connected" ? "🟢 Aktiv" : st === "red" ? "🔴 Fehler" : "⏸ Aus";
+      const href = safeHref(it.target);
+      const scopes = Array.isArray(it.scopes) ? it.scopes : [];
+      const accLine = it.account ? `<div><strong>Account:</strong> <code>${esc(it.account)}</code></div>` : it.kind === "oauth" ? `<div class="muted">🚩 Account nicht aufgelöst</div>` : "";
+      return `<article class="card">
+        <div class="card-head">
+          <div><span class="pill pill-muted">${esc(String(it.kind || "sys").toUpperCase())}</span> <span class="pill ${stCls}">${stTxt}</span></div>
+          <span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(it.target || "")}</span>
+        </div>
+        <div class="card-title">${esc(it.name || it.id)}</div>
+        ${accLine}
+        ${scopes.length ? `<div class="inv-scopes">${scopes.map((s) => `<span class="chip">${esc(s)}</span>`).join("")}</div>` : ""}
+        ${it.detail ? `<div class="${st === "red" ? "goal-diag" : "muted"}">${esc(it.detail)}</div>` : ""}
+        ${st === "red" ? `<div class="card-btns"><button type="button" class="btn btn-primary btn-sm" data-inv-discuss="${esc(it.id)}">Im Chat besprechen</button></div>` : ""}
       </article>`;
     }).join("");
   }
@@ -366,6 +397,7 @@
     renderBannerAndHealth();
     renderCards();
     renderGoals();
+    renderInventory();
     renderSystems();
     renderApps();
     renderRules();
@@ -481,6 +513,13 @@
         const g = (state.data.goals || []).find((x) => x.id === t.dataset.goalDiscuss) || { id: t.dataset.goalDiscuss };
         const note = g.heal_summary || g.last_summary || "Kein Fehlertext vorhanden.";
         chatCtrl.openPrompt(`Goal '${g.name || g.id}' (${g.id}) — Status: ${g.last_status || "NEU"}\nDiagnose/Stand: ${note}\n\nBitte prüfe das Goal und schlage die Lösung vor.`);
+      } else if (t.dataset.goalDel) {
+        t.disabled = true;
+        await api(`/api/goals/${encodeURIComponent(t.dataset.goalDel)}`, { method: "DELETE" });
+        await poll(true);
+      } else if (t.dataset.invDiscuss) {
+        const it = ((state.data.inventory && state.data.inventory.items) || []).find((x) => x.id === t.dataset.invDiscuss) || { id: t.dataset.invDiscuss };
+        chatCtrl.openPrompt(`VM-Verbindung '${it.name || it.id}' (${it.kind || "sys"}, Account: ${it.account || "unbekannt"}) meldet Fehler: ${it.detail || "RED"}. Bitte prüfe das.`);
       } else if (t.dataset.sysDiscuss) {
         const s = (state.data.systems || []).find((x) => x.id === t.dataset.sysDiscuss) || { id: t.dataset.sysDiscuss };
         chatCtrl.openPrompt(`System '${s.name || s.id}' (${s.kind || "api"}, Ziel: ${s.target || "-"}) meldet RED. Bitte prüfe die Verbindung.`);
@@ -503,6 +542,34 @@
     } catch (err) {
       alert(`Fehler: ${err.message}`);
       await poll(true);
+    }
+  });
+
+  $("form-add-goal")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    const btn = f.querySelector("button[type='submit']");
+    if (btn) btn.disabled = true;
+    try {
+      const fd = new FormData(f);
+      await api("/api/goals", {
+        method: "POST",
+        body: JSON.stringify({
+          name: String(fd.get("name") || "").trim(),
+          prompt: String(fd.get("prompt") || "").trim(),
+          green_criterion: String(fd.get("green_criterion") || "").trim(),
+          daily_at: String(fd.get("daily_at") || "").trim(),
+          mcps: String(fd.get("mcps") || "").trim(),
+        }),
+      });
+      f.reset();
+      const det = $("sec-add-goal");
+      if (det) det.open = false;
+      await poll(true);
+    } catch (err) {
+      alert(`Goal-Fehler: ${err.message}`);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
 

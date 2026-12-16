@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
+from octo_goals import sanitize_goal_doc
 from octo_policy import (
     action_version,
     is_stopped,
@@ -80,6 +81,14 @@ def list_systems_from_doc(raw_doc: dict[str, Any] | None) -> list[dict[str, Any]
     items = dict((raw_doc or {}).get("items") or {}) if isinstance(raw_doc, dict) else {}
     out = [{"id": k, **v} for k, v in items.items() if isinstance(v, dict) and is_safe_doc_id(k)]
     return sorted(out, key=lambda x: (str(x.get("kind") or ""), str(x.get("name") or "").lower()))
+
+
+def normalize_inventory_doc(raw_doc: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw_doc, dict):
+        return {"updated_at": "", "items": []}
+    raw_items = raw_doc.get("items") if isinstance(raw_doc.get("items"), list) else []
+    items = [dict(x) for x in raw_items[:40] if isinstance(x, dict) and str(x.get("name") or "").strip()]
+    return {"updated_at": str(raw_doc.get("updated_at") or ""), "items": items}
 
 
 def upsert_system_entry(store: Any, body: dict[str, Any], *, now_s: str) -> tuple[int, dict[str, Any]]:
@@ -186,7 +195,9 @@ def enqueue_goal_run(store: Any, gid: str, *, stops: set[str], now_s: str, user:
     if is_stopped(stops, scope):
         return 423, {"error": "not_aus_active"}
     cmd = goal.get("cmd")
-    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x.strip() for x in cmd):
+    has_cmd = isinstance(cmd, list) and bool(cmd) and all(isinstance(x, str) and x.strip() for x in cmd)
+    prompt = str(goal.get("prompt") or "").strip()[:1200]
+    if not has_cmd and not prompt:
         return 400, {"error": "goal_has_no_runnable_cmd"}
     ts_tag = re.sub(r"[^0-9]", "", now_s)[:14] or "now"
     qid = f"goalrun-{gid[:60]}-{ts_tag}"
@@ -194,23 +205,19 @@ def enqueue_goal_run(store: Any, gid: str, *, stops: set[str], now_s: str, user:
         qid = f"goalrun-{hashlib.sha256(f'{gid}:{now_s}'.encode('utf-8')).hexdigest()[:12]}"
     if store.get_doc("queue", qid) is not None:
         return 409, {"error": "goal_run_already_queued"}
-    qdoc = {
-        "idempotency_key": qid,
-        "type": "goal",
-        "goal_id": gid,
-        "status": "queued",
-        "lane": "slow" if str(goal.get("lane") or "") == "slow" else "fast",
-        "priority": 0,
-        "run_at": now_s,
-        "scope": scope,
-        "cmd": [str(x) for x in cmd],
-        "retry_mode": "safe_auto" if str(goal.get("retry_mode") or "") == "safe_auto" else "no_auto_retry",
-        "attempt": 0,
-        "in_flight": False,
-        "owner_approved": True,
-        "requested_by": user,
-        "updated_at": now_s,
+    qdoc: dict[str, Any] = {
+        "idempotency_key": qid, "type": "goal", "goal_id": gid, "status": "queued",
+        "lane": "slow" if (not has_cmd or str(goal.get("lane") or "") == "slow") else "fast",
+        "priority": 0, "run_at": now_s, "scope": scope,
+        "retry_mode": "safe_auto" if (has_cmd and str(goal.get("retry_mode") or "") == "safe_auto") else "no_auto_retry",
+        "attempt": 0, "in_flight": False, "owner_approved": True, "requested_by": user, "updated_at": now_s,
     }
+    if has_cmd:
+        qdoc["cmd"] = [str(x) for x in cmd]
+    else:
+        qdoc["prompt"] = prompt
+        if isinstance(goal.get("mcps"), list) and goal["mcps"]:
+            qdoc["mcps"] = [str(m) for m in goal["mcps"][:10]]
     if goal.get("timeout_s"):
         try:
             qdoc["timeout_s"] = max(10, min(1800, int(goal["timeout_s"])))
@@ -218,6 +225,44 @@ def enqueue_goal_run(store: Any, gid: str, *, stops: set[str], now_s: str, user:
             pass
     store.set_doc("queue", qid, qdoc)
     return 200, {"ok": True, "goal_id": gid, "queue_id": qid}
+
+
+def upsert_goal_entry(store: Any, body: dict[str, Any], *, now_s: str) -> tuple[int, dict[str, Any]]:
+    if body.get("cmd") is not None:
+        return 400, {"error": "cmd_not_allowed_from_web_ui"}
+    prompt = str(body.get("prompt") or "").strip()[:1200]
+    name = str(body.get("name") or "").strip()[:120]
+    if not name or not prompt:
+        return 400, {"error": "missing_goal_name_or_prompt"}
+    if SECRET_LEAK_RE.search(f"{name}\n{prompt}\n{body.get('green_criterion') or ''}\n{body.get('proof') or ''}"):
+        return 400, {"error": "secret_not_allowed_in_firestore"}
+    raw_gid = str(body.get("id") or re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "goal")[:48]
+    gid = raw_gid if is_safe_doc_id(raw_gid) else f"goal-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:8]}"
+    existing = store.get_doc("goals", gid)
+    if isinstance(existing, dict) and existing.get("cmd"):
+        return 409, {"error": "cannot_overwrite_script_goal"}
+    doc, err = sanitize_goal_doc(gid, {
+        "name": name, "scope": body.get("scope") or "all", "prompt": prompt, "mcps": body.get("mcps"),
+        "green_criterion": body.get("green_criterion") or "", "proof": body.get("proof") or "",
+        "daily_at": body.get("daily_at") or "", "interval_s": body.get("interval_s"),
+        "lane": "slow", "retry_mode": "no_auto_retry", "heal_enabled": False, "paused": body.get("paused") is True,
+    }, now_iso=now_s)
+    if err or doc is None:
+        return 400, {"error": err or "invalid_goal"}
+    store.set_doc("goals", gid, doc)
+    return 200, {"ok": True, "id": gid, **doc}
+
+
+def delete_goal_entry(store: Any, gid: str) -> tuple[int, dict[str, Any]]:
+    if not is_safe_doc_id(gid):
+        return 400, {"error": "invalid_goal_id"}
+    existing = store.get_doc("goals", gid)
+    if existing is None:
+        return 404, {"error": "goal_not_found"}
+    if isinstance(existing, dict) and existing.get("cmd"):
+        return 409, {"error": "cannot_delete_script_goal"}
+    store.delete_doc("goals", gid)
+    return 200, {"ok": True, "deleted": gid}
 
 
 def toggle_goal_paused(store: Any, gid: str, paused: Any, *, now_s: str) -> tuple[int, dict[str, Any]]:
@@ -277,17 +322,14 @@ class FirestoreBoardStore:
         cdoc = self.db.collection("system").document("chat_config").get()
         sdoc = self.db.collection("system").document("systems").get()
         adoc = self.db.collection("system").document("apps").get()
+        idoc = self.db.collection("system").document("inventory").get()
         return {
-            "cards": cards,
-            "goals": goals,
-            "chat": chat,
-            "rules": rules,
-            "activity": activity,
-            "stopps": stopps,
+            "cards": cards, "goals": goals, "chat": chat, "rules": rules, "activity": activity, "stopps": stopps,
             "health": hdoc.to_dict() if hdoc.exists else {},
             "chat_config": cdoc.to_dict() if cdoc.exists else {},
             "systems": list_systems_from_doc(sdoc.to_dict() if sdoc.exists else None),
             "apps": merge_apps_catalog(adoc.to_dict() if adoc.exists else None),
+            "inventory": normalize_inventory_doc(idoc.to_dict() if idoc.exists else None),
         }
 
     def list_stopps(self) -> list[dict[str, Any]]:
