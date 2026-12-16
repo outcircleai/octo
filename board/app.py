@@ -115,7 +115,7 @@ class FirestoreBoardStore:
     def __init__(self, client: Any | None = None):
         from google.cloud import firestore  # type: ignore[import-untyped]
         self._fs = firestore
-        self.db = client or firestore.Client()
+        self.db = client or firestore.Client(database=os.environ.get("FIRESTORE_DATABASE") or "(default)")
 
     def _rows(self, q: Any) -> list[dict[str, Any]]:
         return [{"id": d.id, **(d.to_dict() or {})} for d in q.stream()]

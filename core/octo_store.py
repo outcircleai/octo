@@ -108,7 +108,8 @@ class FirestoreStore:
         self.project = str(self.cfg["project"])
         self.url = str(self.cfg.get("url") or "")
         self.secret_dir = os.path.expanduser(str(self.cfg.get("secret_dir") or ""))
-        self.db_root = f"projects/{self.project}/databases/(default)/documents"
+        self.database = str(self.cfg.get("database") or os.environ.get("FIRESTORE_DATABASE") or "(default)")
+        self.db_root = f"projects/{self.project}/databases/{self.database}/documents"
         self.base = f"https://firestore.googleapis.com/v1/{self.db_root}"
         self.token_cache = os.path.expanduser("~/.cache/octo/gcloud-token.json")
 
