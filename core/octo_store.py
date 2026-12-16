@@ -181,7 +181,14 @@ class FirestoreStore:
                 return None
             raise
 
-    def list_col(self, col: str, *filters: str, limit: int | None = None) -> list[dict[str, Any]]:
+    def list_col(
+        self,
+        col: str,
+        *filters: str,
+        limit: int | None = None,
+        order_by: str | None = None,
+        descending: bool = False,
+    ) -> list[dict[str, Any]]:
         if not is_safe_doc_id(col):
             raise ValueError(f"invalid collection: {col}")
         sq: dict[str, Any] = {"from": [{"collectionId": col}]}
@@ -193,8 +200,12 @@ class FirestoreStore:
             ]
             sq["where"] = {"compositeFilter": {"op": "AND", "filters": clauses}} if len(clauses) > 1 else clauses[0]
             ineq_fields = [k for k, op, _ in parsed if op != "="]
-            if ineq_fields:
+            if ineq_fields and not order_by:
                 sq["orderBy"] = [{"field": {"fieldPath": ineq_fields[0]}, "direction": "ASCENDING"}]
+        if order_by:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", order_by):
+                raise ValueError(f"invalid order_by: {order_by}")
+            sq["orderBy"] = [{"field": {"fieldPath": order_by}, "direction": "DESCENDING" if descending else "ASCENDING"}]
         if limit is not None:
             sq["limit"] = int(limit)
         rows = self._call("POST", f"{self.base}:runQuery", {"structuredQuery": sq}) or []
