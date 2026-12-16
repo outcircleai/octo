@@ -196,10 +196,10 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
         self.assertIsNone(worker.step_lane("fast"))
         self.assertEqual(worker.step_lane("slow"), "NEEDS_OWNER")
 
-        # Verify read-only plan mode flags
+        # Verify read-only sandbox flags (no --mode plan warning when slash commands disabled)
         used_argv = json.loads(argv_log.read_text(encoding="utf-8"))
-        self.assertIn("--mode", used_argv)
-        self.assertEqual(used_argv[used_argv.index("--mode") + 1], "plan")
+        self.assertIn("--sandbox", used_argv)
+        self.assertNotIn("--mode", used_argv)
         self.assertIn("--disable-slash-commands", used_argv)
 
         # Goal outcome synced + only the valid mail.send action enqueued with owner_approved=False (shell.exec dropped!)

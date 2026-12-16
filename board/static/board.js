@@ -407,7 +407,7 @@
 
   function nextPollMs() {
     const pending = (state.data.chat || []).some((m) => m.archived !== true && (m.status === "open" || m.status === "streaming"));
-    return pending ? 2500 : 15000;
+    return pending ? 1000 : 15000;
   }
 
   function schedulePoll() {

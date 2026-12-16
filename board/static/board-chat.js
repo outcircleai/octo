@@ -255,9 +255,9 @@
               ? `<div class="muted">Änderung übernommen (v:${esc(m.applied_action_version || "")}).</div>`
               : "";
           const liveHead = isLive
-            ? `<div class="live-head"><span class="muted">${esc(m.stream_status || "Denkt nach …")}</span>` +
+            ? `<div class="live-head"><span class="muted live-st"><span class="th-dot run"></span>${esc(m.stream_status || "🟣 Denkt nach …")}</span>` +
               `<button type="button" class="btn btn-sm btn-danger" data-cancel-chat="${esc(m.id)}">Stopp</button></div>`
-            : "";
+            : (Array.isArray(m.stream_steps) && m.stream_steps.length ? `<div class="msg-steps">${m.stream_steps.map((s) => esc(s)).join(" → ")}</div>` : "");
           const ansBody = m.answer ? renderMarkdown(m.answer) : isLive ? "" : `<div class="muted">(Keine Antwort)</div>`;
           return `<div class="msg">
             <div class="msg-q">${esc(m.question || "")}${atts}</div>

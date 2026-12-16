@@ -403,11 +403,9 @@ def build_agy_heal_runner(
             argv += ["--model", model]
         if effort in VALID_EFFORTS:
             argv += ["--effort", effort]
-        argv += ["--mode", safe_mode]
+        argv += ["--sandbox", "--disable-slash-commands"] if safe_mode == "plan" else ["--mode", safe_mode]
         if settings_path and os.path.isfile(settings_path):
             argv += ["--settings", settings_path]
-        if safe_mode == "plan":
-            argv += ["--disable-slash-commands"]
         work_dir = cwd if (cwd and os.path.isdir(cwd)) else default_cwd
         try:
             proc = subprocess.Popen(

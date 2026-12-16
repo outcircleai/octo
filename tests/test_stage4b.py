@@ -222,6 +222,8 @@ class TestStage4BGoalsAndSelfHeal(unittest.TestCase):
         )
         ok_plan, out_plan = octo_goals.build_agy_heal_runner({"bin": fake_bin}, mode="plan")("check")
         self.assertTrue(ok_plan)
+        self.assertIn("--sandbox", out_plan)
+        self.assertNotIn("--mode", out_plan)
         self.assertIn("--settings", out_plan)
         self.assertIn("agy_readonly_settings.json", out_plan)
         # Unattended self-heal (accept-edits) MUST NOT inherit blanket agent settings by default

@@ -143,6 +143,25 @@ def default_cli_runner(cmd: list[str], timeout_s: int = RUNNER_TIMEOUT_S) -> Cal
     return _run
 
 
+def _format_step_label(src: dict[str, Any]) -> str:
+    stype = str(src.get("step_type") or "").strip().lower()
+    if stype == "user_input":
+        return ""
+    tname = str(src.get("tool_name") or src.get("tool") or "").strip()
+    if stype == "tool" or tname:
+        params = (src.get("tool_info") or {}).get("parameters") if isinstance(src.get("tool_info"), dict) else None
+        detail = ""
+        if isinstance(params, dict):
+            detail = str(params.get("toolSummary") or "").strip()
+            if not detail and isinstance(params.get("Path"), str) and params["Path"].strip():
+                detail = os.path.basename(params["Path"].strip())
+        icon = "⚙️" if tname == "run_command" else ("🔎" if tname in ("read_file", "view_file", "list_dir", "grep_search", "find_by_name", "search_web") else ("✏️" if tname in ("write_file", "edit_file", "replace_file_content") else "🔧"))
+        return f"{icon} {(detail or tname or 'Tool')[:56]}"
+    if stype == "agent_response":
+        return "✍️ Antwortet …" if src.get("text_delta") else "🟣 Denkt nach …"
+    return str(src.get("summary") or stype or src.get("status") or "Arbeitet …")[:56]
+
+
 def build_agy_runner(cfg: dict[str, Any]) -> Callable[..., dict[str, Any]]:
     """Build a streaming `agy` CLI runner with stderr drain, throttled watchdog (timeout/cancel/NOT-AUS)."""
     agy_bin = str(cfg.get("agy_bin") or shutil.which("agy") or os.path.expanduser("~/.local/bin/agy"))
@@ -220,6 +239,7 @@ def build_agy_runner(cfg: dict[str, Any]) -> Callable[..., dict[str, Any]]:
 
         last_ping, final_text, result_err, out_sid = 0.0, "", "", safe_sid
         chunks: list[str] = []
+        steps: list[str] = []
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
@@ -236,20 +256,23 @@ def build_agy_runner(cfg: dict[str, Any]) -> Callable[..., dict[str, Any]]:
                     out_sid = sid
                 if etype == "result":
                     if sub is not None:
-                        if isinstance(sub.get("response"), str) and sub["response"]:
-                            final_text = sub["response"]
+                        if isinstance(sub.get("response"), str) and sub["response"].strip():
+                            final_text = sub["response"].strip()
                         result_err = sub["error"] if isinstance(sub.get("error"), str) and sub["error"] else ("agy_result_error" if str(sub.get("status") or "").upper() == "ERROR" else result_err)
-                    elif isinstance(ev.get("result"), str):
-                        final_text = ev["result"]
-                elif etype in ("assistant", "message") and isinstance(ev.get("text"), str):
+                    elif isinstance(ev.get("result"), str) and ev["result"].strip():
+                        final_text = ev["result"].strip()
+                elif etype in ("assistant", "message") and isinstance(ev.get("text"), str) and ev["text"]:
                     chunks.append(("\n" if chunks else "") + ev["text"])
                 elif etype == "step_update":
                     src = sub or ev
                     if isinstance(src.get("text_delta"), str) and src["text_delta"]:
                         chunks.append(src["text_delta"])
-                    if on_status and (time.monotonic() - last_ping) >= 2.0:
-                        label = str(src.get("tool") or src.get("summary") or src.get("step_type") or src.get("status") or "Arbeitet …")[:120]
-                        on_status(label)
+                    lbl = _format_step_label(src)
+                    changed = bool(lbl and (not steps or steps[-1] != lbl))
+                    if changed:
+                        steps.append(lbl)
+                    if on_status and steps and (changed or (time.monotonic() - last_ping) >= 1.0):
+                        on_status(" → ".join(steps[-4:])[:180])
                         last_ping = time.monotonic()
             try:
                 rc = proc.wait(timeout=5)
@@ -278,7 +301,7 @@ def build_agy_runner(cfg: dict[str, Any]) -> Callable[..., dict[str, Any]]:
         text = (final_text or "".join(chunks)).strip()
         if result_err or (rc != 0 and not final_text):
             raise RuntimeError(f"agy_failed_rc_{rc}:{(result_err or ''.join(err_buf)).strip()[:200]}")
-        return {"text": text, "session_id": out_sid, "cancelled": False, "blocked": None}
+        return {"text": text, "session_id": out_sid, "steps": steps[-8:], "cancelled": False, "blocked": None}
 
     return _run
 
@@ -316,14 +339,7 @@ def _materialize_attachments(mid: str, raw_atts: Any) -> list[pathlib.Path]:
 class SlimChatDaemon:
     """Interactive chat daemon processing open `chat/*` messages (readonly or agent mode)."""
 
-    def __init__(
-        self,
-        store: Any,
-        *,
-        runner: Callable[..., Any],
-        cfg: dict[str, Any] | None = None,
-        clock: Callable[[], str] = now_iso,
-    ):
+    def __init__(self, store: Any, *, runner: Callable[..., Any], cfg: dict[str, Any] | None = None, clock: Callable[[], str] = now_iso):
         self.store = store
         self.runner = runner
         self.cfg = dict(cfg or {})
@@ -339,17 +355,12 @@ class SlimChatDaemon:
 
     def publish_chat_config(self) -> None:
         try:
-            self.store.update_doc(
-                "system/chat_config",
-                {
-                    "mode": self.mode,
-                    "default_model": str(self.cfg.get("default_model") or "gemini-4-neon"),
-                    "default_effort": str(self.cfg.get("default_effort") or "medium"),
-                    "models": list(self.cfg.get("models") or DEFAULT_MODELS),
-                    "efforts": list(self.cfg.get("efforts") or DEFAULT_EFFORTS),
-                    "updated_at": self.clock(),
-                },
-            )
+            self.store.update_doc("system/chat_config", {
+                "mode": self.mode, "default_model": str(self.cfg.get("default_model") or "gemini-4-neon"),
+                "default_effort": str(self.cfg.get("default_effort") or "medium"),
+                "models": list(self.cfg.get("models") or DEFAULT_MODELS),
+                "efforts": list(self.cfg.get("efforts") or DEFAULT_EFFORTS), "updated_at": self.clock(),
+            })
         except StoreError:
             pass
 
@@ -465,7 +476,7 @@ class SlimChatDaemon:
         if self.mode == "agent":
             def _on_status(lbl: str) -> None:
                 try:
-                    self.store.update_doc(f"chat/{mid}", {"stream_status": lbl[:120], "updated_at": self.clock()})
+                    self.store.update_doc(f"chat/{mid}", {"stream_status": lbl[:180], "updated_at": self.clock()})
                 except StoreError:
                     pass
 
@@ -504,20 +515,12 @@ class SlimChatDaemon:
         try:
             card = self._load_card(card_id) if card_id else None
         except StoreError:
-            self.store.update_doc(
-                f"chat/{mid}",
-                {"status": "blocked", "answer": "Karten-Kontext nicht lesbar (fail-closed) — Chat pausiert.", "updated_at": self.clock()},
-            )
+            self.store.update_doc(f"chat/{mid}", {"status": "blocked", "answer": "Karten-Kontext nicht lesbar (fail-closed) — Chat pausiert.", "updated_at": self.clock()})
             return "BLOCKED"
-
         if blocked := self._blocked_scopes(self._read_stops(), card):
-            self.store.update_doc(
-                f"chat/{mid}",
-                {"status": "blocked", "answer": f"NOT-AUS aktiv ({blocked}) — Chat pausiert.", "updated_at": self.clock()},
-            )
+            self.store.update_doc(f"chat/{mid}", {"status": "blocked", "answer": f"NOT-AUS aktiv ({blocked}) — Chat pausiert.", "updated_at": self.clock()})
             return "BLOCKED"
-
-        self.store.update_doc(f"chat/{mid}", {"status": "streaming", "stream_status": "Denkt nach …", "updated_at": self.clock()})
+        self.store.update_doc(f"chat/{mid}", {"status": "streaming", "stream_status": "🟣 Denkt nach …", "updated_at": self.clock()})
         sid = self._load_thread_session(thread_id)
         history = self._recent_thread(card_id, thread_id, mid)
         att_paths: list[pathlib.Path] = []
@@ -526,10 +529,7 @@ class SlimChatDaemon:
             prompt = self._build_prompt(msg, card, history, att_paths, has_session=bool(sid))
             res = self._invoke_runner(mid, prompt, msg, sid, card)
         except Exception as exc:
-            self.store.update_doc(
-                f"chat/{mid}",
-                {"status": "error", "answer": f"Chat-Fehler: {str(exc)[:240]}", "stream_status": "", "updated_at": self.clock()},
-            )
+            self.store.update_doc(f"chat/{mid}", {"status": "error", "answer": f"Chat-Fehler: {str(exc)[:240]}", "stream_status": "", "updated_at": self.clock()})
             return "ERROR"
         finally:
             for p in att_paths:
@@ -537,26 +537,17 @@ class SlimChatDaemon:
                     p.unlink(missing_ok=True)
                 except OSError:
                     pass
-
         if res.get("blocked"):
-            self.store.update_doc(
-                f"chat/{mid}",
-                {"status": "blocked", "answer": f"NOT-AUS aktiv ({res['blocked']}) — Chat abgebrochen.", "stream_status": "", "updated_at": self.clock()},
-            )
+            self.store.update_doc(f"chat/{mid}", {"status": "blocked", "answer": f"NOT-AUS aktiv ({res['blocked']}) — Chat abgebrochen.", "stream_status": "", "updated_at": self.clock()})
             return "BLOCKED"
         if res.get("cancelled"):
             self.store.update_doc(f"chat/{mid}", {"status": "cancelled", "answer": "Vom Owner abgebrochen.", "stream_status": "", "updated_at": self.clock()})
             return "CANCELLED"
         if res.get("session_id"):
             self._save_thread_session(thread_id, str(res["session_id"]))
-
         answer, patch_obj, parse_err = extract_action_patch(str(res.get("text") or ""))
-        update: dict[str, Any] = {
-            "status": "done",
-            "answer": answer or "(Keine Antwort)",
-            "stream_status": "",
-            "updated_at": self.clock(),
-        }
+        tool_steps = [str(s)[:64] for s in (res.get("steps") or []) if isinstance(s, str) and not s.startswith(("🟣", "✍️"))][-6:]
+        update: dict[str, Any] = {"status": "done", "answer": answer or "(Keine Antwort)", "stream_status": "", "stream_steps": tool_steps, "updated_at": self.clock()}
         if parse_err:
             update["patch_rejected"] = parse_err
         elif patch_obj is not None:

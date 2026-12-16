@@ -348,8 +348,9 @@ class BoardApp:
             }
             raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             etag = etag_of(raw)
+            live_chat = any(m.get("archived") is not True and str(m.get("status") or "") in ("open", "streaming") for m in payload.get("chat") or [])
             with self._cache_lock:
-                self._bootstrap_cache = (now_m + BOOTSTRAP_TTL_S, raw, etag)
+                self._bootstrap_cache = (now_m + (1.0 if live_chat else BOOTSTRAP_TTL_S), raw, etag)
         else:
             _, raw, etag = entry
         if etag_matches(req.headers.get("if-none-match", ""), etag):

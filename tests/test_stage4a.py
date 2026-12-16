@@ -253,6 +253,8 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         persona_txt = persona_file.read_text(encoding="utf-8")
         self.assertIn("{{REPO_DIR}}", persona_txt)
         self.assertIn("add-goal", persona_txt)
+        self.assertIn("Jetzt laufen", persona_txt)
+        self.assertIn("urllib.request", persona_txt)
         # Verify build_agy_runner passes default --settings when unset
         import os, stat, tempfile
         with tempfile.TemporaryDirectory() as td:
@@ -284,6 +286,9 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
                 "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
                 "if 'REAL_RESULT' in prompt:\n"
                 "    print(json.dumps({'event': 'init', 'conversation_id': 'conv-real-1'}), flush=True)\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-real-1', 'step_type': 'user_input'}}), flush=True)\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-real-1', 'step_type': 'tool', 'tool_name': 'run_command', 'tool_info': {'parameters': {'toolSummary': 'Check uptime', 'CommandLine': 'SECRET_TOKEN=xyz curl https://x'}}}}), flush=True)\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-real-1', 'step_type': 'tool', 'tool_name': 'read_file', 'tool_info': {'parameters': {'Path': '/etc/hostname'}}}}), flush=True)\n"
                 "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-real-1', 'step_type': 'agent_response', 'text_delta': 'Hal'}}), flush=True)\n"
                 "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-real-1', 'step_type': 'agent_response', 'text_delta': 'lo'}}), flush=True)\n"
                 "    print(json.dumps({'event': 'result', 'result': {'conversation_id': 'conv-real-1', 'status': 'SUCCESS', 'response': 'Hallo Welt!\\n'}}), flush=True)\n"
@@ -308,6 +313,10 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
             self.assertEqual(r1["text"], "Hallo Welt!")
             self.assertEqual(r1["session_id"], "conv-real-1")
             self.assertTrue(statuses)
+            self.assertTrue(any("Check uptime" in s and "hostname" in s for s in statuses))
+            self.assertFalse(any("SECRET_TOKEN" in s for s in statuses))
+            self.assertIn("⚙️ Check uptime", r1["steps"])
+            self.assertIn("🔎 hostname", r1["steps"])
             r2 = runner("DELTA_ONLY", model="gemini-4-neon", effort="medium")
             self.assertEqual(r2["text"], "Step OK")
             self.assertEqual(r2["session_id"], "conv-delta-2")
@@ -320,6 +329,28 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx3:
                 runner("MID_CRASH", model="gemini-4-neon", effort="medium")
             self.assertIn("boom", str(ctx3.exception))
+
+    def test_live_chat_bootstrap_ttl_and_stream_steps_persistence(self) -> None:
+        now = [100.0]
+        self.app.mono_clock = lambda: now[0]
+        self.store.set_doc("chat", "m-live", {"question": "Check?", "thread_id": "default", "status": "streaming", "stream_status": "⚙️ Check", "created_at": "2026-12-16T12:10:00Z"})
+        c1, h1, _ = wsgi_call(self.app, "GET", "/api/bootstrap", cookie=self.cookie)
+        self.assertEqual(c1, 200)
+        self.store.set_doc("chat", "m-live", {"question": "Check?", "thread_id": "default", "status": "streaming", "stream_status": "🔎 config.json", "created_at": "2026-12-16T12:10:00Z"})
+        now[0] += 1.5
+        c2, _, b2 = wsgi_call(self.app, "GET", "/api/bootstrap", headers={"If-None-Match": h1["etag"]}, cookie=self.cookie)
+        self.assertEqual(c2, 200)
+        self.assertIn("config.json", b2.decode("utf-8"))
+        # Daemon persists tool-only stream_steps on done
+        self.store.set_doc("chat", "m-steps", {"question": "Run", "thread_id": "default", "status": "open", "created_at": "2026-12-16T12:11:00Z"})
+        daemon = octo_chat.SlimChatDaemon(
+            self.store,
+            runner=lambda p, **kw: {"text": "Fertig", "session_id": "s1", "steps": ["🟣 Denkt nach …", "⚙️ Check", "✍️ Antwortet …"], "cancelled": False, "blocked": None},
+            cfg={"mode": "agent"},
+        )
+        self.assertEqual(daemon.poll_once(), ["DONE"])
+        doc = self.store.get_doc("chat", "m-steps")
+        self.assertEqual(doc["stream_steps"], ["⚙️ Check"])
 
 
 if __name__ == "__main__":
