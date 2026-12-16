@@ -28,6 +28,7 @@ if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
 from octo_actions import execute_action
+from octo_goals import collect_red_goals, execute_heal_job, iter_goal_schedules, maybe_enqueue_heal, sync_goal_outcome
 from octo_policy import action_version, active_stopps, evaluate_policy, is_stopped, validate_action
 from octo_store import FirestoreStore, StoreError, is_safe_doc_id
 
@@ -85,6 +86,7 @@ class SlimWorker:
         cfg: dict[str, Any] | None = None,
         *,
         connectors: Any = None,
+        heal_runner: Any = None,
         clock=now_utc,
         lease_ttl_s: int = LEASE_TTL_S,
         heartbeat_s: int = HEARTBEAT_S,
@@ -92,6 +94,7 @@ class SlimWorker:
         self.store = store
         self.cfg = dict(cfg or {})
         self.connectors = connectors
+        self.heal_runner = heal_runner
         self.clock = clock
         self.lease_ttl_s = lease_ttl_s
         self.heartbeat_s = heartbeat_s
@@ -134,7 +137,7 @@ class SlimWorker:
             "owner_approved": job.get("owner_approved") is True,
             "updated_at": self._now_iso(),
         }
-        for opt in ("action", "cmd", "card_id", "matched_rule_id", "mail_context", "reason", "timeout_s", "source", "title", "summary"):
+        for opt in ("action", "cmd", "card_id", "matched_rule_id", "mail_context", "reason", "timeout_s", "source", "title", "summary", "goal_id", "failed_job_id", "heal_attempt", "repo_dir"):
             if opt in job and job[opt] is not None:
                 doc[opt] = job[opt]
         self.store.set_doc(f"queue/{key}", doc)
@@ -158,6 +161,8 @@ class SlimWorker:
             if bool(job.get("in_flight")):
                 self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": "lease_expired_in_flight", "updated_at": now_s})
                 self._mark_card_terminal(job, "failed", "Abgebrochen während Ausführung (in_flight) — bitte prüfen.")
+                if job.get("goal_id"):
+                    sync_goal_outcome(self.store, str(job["goal_id"]), outcome="NEEDS_OWNER", summary="Lease abgelaufen (in_flight)", job_id=jid, now_iso=now_s)
                 self.store.notify(f"Abbruch (in_flight): {jid}", "Ausführung wurde unterbrochen — 0 Auto-Retries.")
                 continue
             rm = str(job.get("retry_mode") or "no_auto_retry")
@@ -168,6 +173,8 @@ class SlimWorker:
             else:
                 self.store.update_doc(f"queue/{jid}", {"status": "RED", "reason": "lease_expired", "updated_at": now_s})
                 self._mark_card_terminal(job, "failed", "Timeout nach Retry-Limit.")
+                if job.get("goal_id"):
+                    sync_goal_outcome(self.store, str(job["goal_id"]), outcome="RED", summary="Job-Lease nach Retry-Limit abgelaufen", job_id=jid, now_iso=now_s)
                 self.store.notify(f"Fehler (RED): {jid}", "Job-Lease nach Retry-Limit abgelaufen.")
         return reaped
 
@@ -272,8 +279,14 @@ class SlimWorker:
                 self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"not_aus:{scope}", "updated_at": self._now_iso()})
                 self._mark_card_terminal(job, "failed", "NOT-AUS aktiv — nicht ausgeführt.")
                 return "DENY"
-            if str(job.get("type") or "action") == "goal":
+            jtype = str(job.get("type") or "action")
+            if jtype == "goal":
                 return self._execute_goal_job(job, lane)
+            if jtype == "heal":
+                return execute_heal_job(
+                    self, job, lane, is_cmd_allowed_fn=is_cmd_allowed,
+                    parse_last_json_fn=_parse_last_json, is_stopped_fn=is_stopped,
+                )
             return self._execute_action_job(job, stops)
         finally:
             self._release(jid, res)
@@ -391,11 +404,22 @@ class SlimWorker:
         parsed = _parse_last_json(out)
         outcome = str(parsed.get("outcome") or "").upper()
         summary = str(parsed.get("summary") or err or f"rc={rc}")[:240]
+        gid = str(job.get("goal_id") or "").strip()
         if rc != 0 or outcome not in VALID_OUTCOMES:
-            return self._handle_exec_failure(job, rm, summary)
-        self.store.update_doc(f"queue/{jid}", {"status": outcome, "in_flight": False, "summary": summary, "updated_at": self._now_iso()})
+            res = self._handle_exec_failure(job, rm, summary)
+            if gid and res in ("RED", "NEEDS_OWNER"):
+                sync_goal_outcome(self.store, gid, outcome=res, summary=summary, job_id=jid, now_iso=self._now_iso())
+            if gid and res == "RED":
+                maybe_enqueue_heal(self, job, error_summary=summary, stderr_tail=err)
+            return res
+        now_s = self._now_iso()
+        self.store.update_doc(f"queue/{jid}", {"status": outcome, "in_flight": False, "summary": summary, "updated_at": now_s})
+        if gid:
+            sync_goal_outcome(self.store, gid, outcome=outcome, summary=summary, job_id=jid, now_iso=now_s)
         if outcome == "RED":
-            self.store.notify(f"Goal RED: {jid}", summary)
+            healed = maybe_enqueue_heal(self, job, error_summary=summary, stderr_tail=err) if gid else None
+            if not healed:
+                self.store.notify(f"Goal RED: {jid}", summary)
         return outcome
 
     def _run_subprocess(self, jid: str, argv: list[str], job: dict[str, Any], lane: str) -> tuple[int, str, str]:
@@ -439,9 +463,9 @@ class SlimWorker:
             return []
         enqueued: list[str] = []
         now_dt = self.clock()
-        for sp in list(self.cfg.get("schedules") or []):
-            if not isinstance(sp, dict):
-                continue
+        static_scheds = [sp for sp in list(self.cfg.get("schedules") or []) if isinstance(sp, dict)]
+        seen_names = {str(sp.get("name") or "") for sp in static_scheds if sp.get("name")}
+        for sp in static_scheds + iter_goal_schedules(self.store, seen_names):
             scope = str(sp.get("scope") or "all")
             if is_stopped(stops, scope):
                 continue
@@ -472,14 +496,18 @@ class SlimWorker:
             running = self.store.list_col("queue", "status=running")
             queued = self.store.list_col("queue", "status=queued")
             red = self.store.list_col("queue", "status=RED")
+            red_items = [{"id": str(d.get("id") or ""), "scope": str(d.get("scope") or ""), "reason": str(d.get("reason") or d.get("summary") or "")[:160]} for d in red[:10]]
+            seen_red = {f"goal:{d['goal_id']}" for d in red if d.get("goal_id")} | {i["id"] for i in red_items}
+            extra_goals = collect_red_goals(self.store, seen_red)
+            all_red = (red_items + extra_goals)[:10]
             self.store.update_doc(
                 "system/health",
                 {
                     "updated_at": self._now_iso(),
                     "running_count": len(running),
                     "queued_count": len(queued),
-                    "red_count": len(red),
-                    "red_items": [{"id": str(d.get("id") or ""), "scope": str(d.get("scope") or ""), "reason": str(d.get("reason") or d.get("summary") or "")[:160]} for d in red[:10]],
+                    "red_count": len(red) + len(extra_goals),
+                    "red_items": all_red,
                 },
             )
             return True

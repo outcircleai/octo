@@ -2,7 +2,7 @@
 """board/app.py: Minimal, zero-Flask WSGI Board server for Octo Slim (v4-slim).
 
 Implements ARCHITECTURE.md Principles 1, 3, 4, 5:
-- Single 8-collection slim API (cards, chat + threads/attachments/cancel, rules, activity, stopps, system)
+- Single 9-collection slim API (cards, goals, chat + threads/attachments/cancel, rules, activity, stopps, system)
 - Transactional 1-click approval (`open -> executing` + `queue/card-<cid>`) with `action_version` & fail-closed Pause
 - Transactional `<ACTION_PATCH>` apply verifying `base_action_version` & `octo_policy.validate_action_patch`
 - Google Sign-In + signed HttpOnly cookie, uniform Same-Origin CSRF, ReadCache + strong ETag/304, Deepgram STT token
@@ -26,7 +26,9 @@ from octo_policy import (
 from octo_store import is_safe_doc_id
 from store import (
     ALLOWED_DG_HOSTS, FirestoreBoardStore, _approved_queue_doc, _default_google_verifier,
-    default_deepgram_granter, make_webpush_sender,
+    default_deepgram_granter, delete_app_entry, delete_system_entry, enqueue_goal_run,
+    list_systems_from_doc, make_webpush_sender, merge_apps_catalog, toggle_app_entry,
+    toggle_goal_paused, upsert_app_entry, upsert_system_entry,
 )
 
 COOKIE_NAME = "octo_sess"
@@ -291,6 +293,23 @@ class BoardApp:
             return self._handle_thread_archive(m.group(1)) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
         if m := re.fullmatch(r"/api/rules/([^/]+)(?:/toggle)?", req.path):
             return self._handle_rule(req, m.group(1))
+        if m := re.fullmatch(r"/api/goals/([^/]+)/(run|toggle)", req.path):
+            return self._handle_goal(req, m.group(1), m.group(2), user) if req.method == "POST" else self._json(405, {"error": "method_not_allowed"})
+        if req.path == "/api/systems" and req.method == "POST":
+            body = self._json_body(req)
+            return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*upsert_system_entry(self.store, body, now_s=self.clock()))
+        if m := re.fullmatch(r"/api/systems/([^/]+)", req.path):
+            return self._json(*delete_system_entry(self.store, m.group(1), now_s=self.clock())) if req.method == "DELETE" else self._json(405, {"error": "method_not_allowed"})
+        if req.path == "/api/apps" and req.method == "POST":
+            body = self._json_body(req)
+            return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*upsert_app_entry(self.store, body, now_s=self.clock()))
+        if m := re.fullmatch(r"/api/apps/([^/]+)/toggle", req.path):
+            if req.method != "POST":
+                return self._json(405, {"error": "method_not_allowed"})
+            body = self._json_body(req)
+            return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*toggle_app_entry(self.store, m.group(1), body.get("enabled"), now_s=self.clock()))
+        if m := re.fullmatch(r"/api/apps/([^/]+)", req.path):
+            return self._json(*delete_app_entry(self.store, m.group(1), now_s=self.clock())) if req.method == "DELETE" else self._json(405, {"error": "method_not_allowed"})
         return self._json(404, {"error": "not_found"})
 
     def _handle_google_login(self, req: Req) -> tuple[int, dict[str, str], bytes]:
@@ -318,7 +337,14 @@ class BoardApp:
                 data = self.store.list_bootstrap()
             except Exception as exc:
                 return self._json(503, {"error": f"store_unavailable:{str(exc)[:120]}"})
-            payload = {**data, "vapid_public_key": self.vapid_public_key, "stt_enabled": bool(self.deepgram_api_key)}
+            payload = {
+                "goals": [],
+                "systems": list_systems_from_doc(None),
+                "apps": merge_apps_catalog(None),
+                **data,
+                "vapid_public_key": self.vapid_public_key,
+                "stt_enabled": bool(self.deepgram_api_key),
+            }
             raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             etag = etag_of(raw)
             with self._cache_lock:
@@ -477,6 +503,17 @@ class BoardApp:
             patch["auto"] = body["auto"]
         self.store.update_doc("rules", rid, patch)
         return self._json(200, {"ok": True, "rule_id": rid, **patch})
+
+    def _handle_goal(self, req: Req, gid: str, action: str, user: str) -> tuple[int, dict[str, str], bytes]:
+        if action == "run":
+            stops = self._read_stops_fail_closed()
+            if stops is None:
+                return self._json(503, {"error": "stopps_unreadable_fail_closed"})
+            return self._json(*enqueue_goal_run(self.store, gid, stops=stops, now_s=self.clock(), user=user))
+        body = self._json_body(req)
+        if body is None:
+            return self._json(400, {"error": "invalid_json"})
+        return self._json(*toggle_goal_paused(self.store, gid, body.get("paused"), now_s=self.clock()))
 
     def _handle_stopps(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:
         body = self._json_body(req)

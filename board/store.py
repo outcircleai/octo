@@ -2,9 +2,12 @@
 """board/store.py: Firestore backend + Google Auth/WebPush/Deepgram helpers for Octo Slim Board."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
@@ -18,6 +21,212 @@ from octo_policy import (
 from octo_store import StoreError, is_safe_doc_id
 
 ALLOWED_DG_HOSTS = frozenset({"api.deepgram.com", "api.eu.deepgram.com"})
+SYSTEM_KINDS = frozenset({"mcp", "api", "website", "oauth"})
+SYSTEM_STATUSES = frozenset({"connected", "unchecked", "red"})
+ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+SECRET_LEAK_RE = re.compile(
+    r"(?i)(?:sk-(?:live_|test_)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|GOCSPX-[0-9A-Za-z_-]{16,}|"
+    r"AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"ya29\.[0-9A-Za-z._-]{20,}|1//0[0-9A-Za-z_-]{20,}|bearer\s+[A-Za-z0-9._~+/-]{20,}|-----BEGIN)"
+)
+BUILTIN_APPS: tuple[dict[str, Any], ...] = (
+    {"id": "meeting", "name": "Meeting-Assistent", "description": "Live-Briefing, Mitschrift & offene Fragen für Calls.", "url": "", "builtin": True, "enabled": False},
+    {"id": "chrome-bridge", "name": "VM Chrome Bridge", "description": "24/7 authentifizierter Browser auf der VM (Allowlist-geschützt).", "url": "", "builtin": True, "enabled": False},
+    {"id": "mail-triage", "name": "Mail-Triage", "description": "Gmail & Drive Beleg-Sortierung mit deterministischem Sicherheits-Airbag.", "url": "", "builtin": True, "enabled": True},
+)
+
+
+def _safe_https_url(val: str) -> str:
+    s = str(val or "").strip()
+    if not s or len(s) > 400 or any(c.isspace() for c in s):
+        return ""
+    p = urllib.parse.urlparse(s)
+    if p.scheme.lower() != "https" or not p.netloc or p.username or p.password:
+        return ""
+    return s
+
+
+def merge_apps_catalog(raw_doc: dict[str, Any] | None) -> list[dict[str, Any]]:
+    stored = dict((raw_doc or {}).get("items") or {}) if isinstance(raw_doc, dict) else {}
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for base in BUILTIN_APPS:
+        aid = base["id"]
+        seen.add(aid)
+        ov = stored.get(aid) if isinstance(stored.get(aid), dict) else {}
+        out.append({
+            **base,
+            "enabled": ov.get("enabled") if isinstance(ov.get("enabled"), bool) else base["enabled"],
+            "url": _safe_https_url(str(ov.get("url") or base["url"])),
+            "updated_at": str(ov.get("updated_at") or ""),
+        })
+    for aid, rec in sorted(stored.items()):
+        if aid in seen or not isinstance(rec, dict) or not is_safe_doc_id(aid):
+            continue
+        out.append({
+            "id": aid,
+            "name": str(rec.get("name") or aid)[:80],
+            "description": str(rec.get("description") or "")[:200],
+            "url": _safe_https_url(str(rec.get("url") or "")),
+            "builtin": False,
+            "enabled": rec.get("enabled") is True,
+            "updated_at": str(rec.get("updated_at") or ""),
+        })
+    return out
+
+
+def list_systems_from_doc(raw_doc: dict[str, Any] | None) -> list[dict[str, Any]]:
+    items = dict((raw_doc or {}).get("items") or {}) if isinstance(raw_doc, dict) else {}
+    out = [{"id": k, **v} for k, v in items.items() if isinstance(v, dict) and is_safe_doc_id(k)]
+    return sorted(out, key=lambda x: (str(x.get("kind") or ""), str(x.get("name") or "").lower()))
+
+
+def upsert_system_entry(store: Any, body: dict[str, Any], *, now_s: str) -> tuple[int, dict[str, Any]]:
+    name = str(body.get("name") or "").strip()[:80]
+    kind = str(body.get("kind") or "").strip().lower()
+    target = str(body.get("target") or "").strip()[:400]
+    note = str(body.get("note") or "").strip()[:200]
+    secret_env = str(body.get("secret_env") or "").strip()
+    status = str(body.get("status") or "unchecked").strip().lower()
+    if not name or kind not in SYSTEM_KINDS or not target:
+        return 400, {"error": "invalid_system_fields"}
+    if status not in SYSTEM_STATUSES:
+        return 400, {"error": "invalid_system_status"}
+    if SECRET_LEAK_RE.search(f"{name}\n{target}\n{note}\n{secret_env}"):
+        return 400, {"error": "secret_not_allowed_in_firestore"}
+    if secret_env and not ENV_NAME_RE.fullmatch(secret_env):
+        return 400, {"error": "invalid_secret_env_name"}
+    if kind in ("website", "api"):
+        if not _safe_https_url(target):
+            return 400, {"error": "target_must_be_https_url"}
+    elif kind == "mcp":
+        if not (_safe_https_url(target) or SLUG_RE.fullmatch(target)):
+            return 400, {"error": "invalid_mcp_target"}
+    raw_sid = str(body.get("id") or re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "sys")[:48]
+    sid = raw_sid if is_safe_doc_id(raw_sid) else f"sys-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:8]}"
+    cur = dict((store.get_doc("system", "systems") or {}).get("items") or {})
+    if sid not in cur and len(cur) >= 40:
+        return 400, {"error": "systems_limit_reached"}
+    rec = {"name": name, "kind": kind, "target": target, "note": note, "secret_env": secret_env, "status": status, "updated_at": now_s}
+    cur[sid] = rec
+    store.set_doc("system", "systems", {"items": cur, "updated_at": now_s})
+    return 200, {"ok": True, "id": sid, **rec}
+
+
+def delete_system_entry(store: Any, sid: str, *, now_s: str) -> tuple[int, dict[str, Any]]:
+    if not is_safe_doc_id(sid):
+        return 400, {"error": "invalid_system_id"}
+    cur = dict((store.get_doc("system", "systems") or {}).get("items") or {})
+    if sid not in cur:
+        return 404, {"error": "system_not_found"}
+    cur.pop(sid, None)
+    store.set_doc("system", "systems", {"items": cur, "updated_at": now_s})
+    return 200, {"ok": True, "deleted": sid}
+
+
+def upsert_app_entry(store: Any, body: dict[str, Any], *, now_s: str) -> tuple[int, dict[str, Any]]:
+    name = str(body.get("name") or "").strip()[:80]
+    desc = str(body.get("description") or "").strip()[:200]
+    url_raw = str(body.get("url") or "").strip()
+    url = _safe_https_url(url_raw) if url_raw else ""
+    if not name or (url_raw and not url):
+        return 400, {"error": "invalid_app_fields"}
+    if SECRET_LEAK_RE.search(f"{name}\n{desc}\n{url}"):
+        return 400, {"error": "secret_not_allowed_in_firestore"}
+    raw_aid = str(body.get("id") or re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "app")[:48]
+    if not is_safe_doc_id(raw_aid):
+        return 400, {"error": "invalid_app_id"}
+    cur = dict((store.get_doc("system", "apps") or {}).get("items") or {})
+    if raw_aid not in cur and len(cur) >= 30:
+        return 400, {"error": "apps_limit_reached"}
+    rec = {"name": name, "description": desc, "url": url, "enabled": body.get("enabled") is not False, "updated_at": now_s}
+    cur[raw_aid] = rec
+    store.set_doc("system", "apps", {"items": cur, "updated_at": now_s})
+    return 200, {"ok": True, "id": raw_aid, **rec}
+
+
+def toggle_app_entry(store: Any, aid: str, enabled: Any, *, now_s: str) -> tuple[int, dict[str, Any]]:
+    if not is_safe_doc_id(aid) or not isinstance(enabled, bool):
+        return 400, {"error": "invalid_app_toggle"}
+    builtin_ids = {b["id"] for b in BUILTIN_APPS}
+    cur = dict((store.get_doc("system", "apps") or {}).get("items") or {})
+    if aid not in builtin_ids and aid not in cur:
+        return 404, {"error": "app_not_found"}
+    rec = dict(cur.get(aid) or {})
+    rec["enabled"] = enabled
+    rec["updated_at"] = now_s
+    cur[aid] = rec
+    store.set_doc("system", "apps", {"items": cur, "updated_at": now_s})
+    return 200, {"ok": True, "id": aid, "enabled": enabled}
+
+
+def delete_app_entry(store: Any, aid: str, *, now_s: str) -> tuple[int, dict[str, Any]]:
+    if not is_safe_doc_id(aid):
+        return 400, {"error": "invalid_app_id"}
+    if aid in {b["id"] for b in BUILTIN_APPS}:
+        return 400, {"error": "builtin_app_cannot_be_deleted"}
+    cur = dict((store.get_doc("system", "apps") or {}).get("items") or {})
+    if aid not in cur:
+        return 404, {"error": "app_not_found"}
+    cur.pop(aid, None)
+    store.set_doc("system", "apps", {"items": cur, "updated_at": now_s})
+    return 200, {"ok": True, "deleted": aid}
+
+
+def enqueue_goal_run(store: Any, gid: str, *, stops: set[str], now_s: str, user: str) -> tuple[int, dict[str, Any]]:
+    if not is_safe_doc_id(gid):
+        return 400, {"error": "invalid_goal_id"}
+    goal = store.get_doc("goals", gid)
+    if not isinstance(goal, dict):
+        return 404, {"error": "goal_not_found"}
+    if goal.get("paused") is True:
+        return 409, {"error": "goal_paused"}
+    scope = str(goal.get("scope") or "all").strip().lower() or "all"
+    if is_stopped(stops, scope):
+        return 423, {"error": "not_aus_active"}
+    cmd = goal.get("cmd")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x.strip() for x in cmd):
+        return 400, {"error": "goal_has_no_runnable_cmd"}
+    ts_tag = re.sub(r"[^0-9]", "", now_s)[:14] or "now"
+    qid = f"goalrun-{gid[:60]}-{ts_tag}"
+    if not is_safe_doc_id(qid):
+        qid = f"goalrun-{hashlib.sha256(f'{gid}:{now_s}'.encode('utf-8')).hexdigest()[:12]}"
+    if store.get_doc("queue", qid) is not None:
+        return 409, {"error": "goal_run_already_queued"}
+    qdoc = {
+        "idempotency_key": qid,
+        "type": "goal",
+        "goal_id": gid,
+        "status": "queued",
+        "lane": "slow" if str(goal.get("lane") or "") == "slow" else "fast",
+        "priority": 0,
+        "run_at": now_s,
+        "scope": scope,
+        "cmd": [str(x) for x in cmd],
+        "retry_mode": "safe_auto" if str(goal.get("retry_mode") or "") == "safe_auto" else "no_auto_retry",
+        "attempt": 0,
+        "in_flight": False,
+        "owner_approved": True,
+        "requested_by": user,
+        "updated_at": now_s,
+    }
+    if goal.get("timeout_s"):
+        try:
+            qdoc["timeout_s"] = max(10, min(1800, int(goal["timeout_s"])))
+        except (TypeError, ValueError):
+            pass
+    store.set_doc("queue", qid, qdoc)
+    return 200, {"ok": True, "goal_id": gid, "queue_id": qid}
+
+
+def toggle_goal_paused(store: Any, gid: str, paused: Any, *, now_s: str) -> tuple[int, dict[str, Any]]:
+    if not is_safe_doc_id(gid) or not isinstance(paused, bool):
+        return 400, {"error": "invalid_goal_toggle"}
+    if store.get_doc("goals", gid) is None:
+        return 404, {"error": "goal_not_found"}
+    store.update_doc("goals", gid, {"paused": paused, "updated_at": now_s})
+    return 200, {"ok": True, "goal_id": gid, "paused": paused}
 
 
 def _approved_queue_doc(cid: str, canonical: dict[str, Any], scope: str, now_s: str) -> dict[str, Any]:
@@ -61,18 +270,24 @@ class FirestoreBoardStore:
         raw_chat = list(reversed(self._rows(self.db.collection("chat").order_by("created_at", direction=desc).limit(160))))
         chat = [m for m in raw_chat if m.get("archived") is not True]
         rules = self._rows(self.db.collection("rules").limit(200))
+        goals = self._rows(self.db.collection("goals").limit(50))
         activity = self._rows(self.db.collection("activity").order_by("ts", direction=desc).limit(80))
         stopps = self._rows(self.db.collection("stopps").limit(20))
         hdoc = self.db.collection("system").document("health").get()
         cdoc = self.db.collection("system").document("chat_config").get()
+        sdoc = self.db.collection("system").document("systems").get()
+        adoc = self.db.collection("system").document("apps").get()
         return {
             "cards": cards,
+            "goals": goals,
             "chat": chat,
             "rules": rules,
             "activity": activity,
             "stopps": stopps,
             "health": hdoc.to_dict() if hdoc.exists else {},
             "chat_config": cdoc.to_dict() if cdoc.exists else {},
+            "systems": list_systems_from_doc(sdoc.to_dict() if sdoc.exists else None),
+            "apps": merge_apps_catalog(adoc.to_dict() if adoc.exists else None),
         }
 
     def list_stopps(self) -> list[dict[str, Any]]:

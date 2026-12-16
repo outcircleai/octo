@@ -289,7 +289,7 @@
       $("chat-input").focus();
     }
 
-    function openDiscussError(summary) {
+    function openPrompt(text) {
       const tid = `th-${Date.now().toString(36)}`;
       st.cardId = "";
       st.customThreads.push(tid);
@@ -298,8 +298,12 @@
       st.lastLogSig = "";
       render(deps.getData());
       const inp = $("chat-input");
-      inp.value = `Bitte analysiere und behebe diesen System-Fehler:\n${summary}`;
+      inp.value = String(text || "");
       inp.focus();
+    }
+
+    function openDiscussError(summary) {
+      openPrompt(`Bitte analysiere und behebe diesen System-Fehler:\n${summary}`);
     }
 
     function bindEvents() {
@@ -457,7 +461,7 @@
     }
 
     bindEvents();
-    return { render, openCardChat, openDiscussError };
+    return { render, openCardChat, openDiscussError, openPrompt };
   }
 
   root.OctoChat = { createChatController, renderMarkdown };

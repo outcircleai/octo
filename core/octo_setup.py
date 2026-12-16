@@ -23,6 +23,7 @@ REPO_ROOT = CORE_DIR.parent
 if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
+from octo_goals import sanitize_goal_doc
 from octo_guard import check_working_tree
 from octo_policy import active_stopps
 from octo_store import FirestoreStore, StoreError
@@ -136,6 +137,25 @@ def cmd_stop_toggle(store: Any, scope: str, active: bool) -> tuple[int, dict[str
     return 0, {"ok": True, **doc}
 
 
+def cmd_add_goal(store: Any, gid: str, raw: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    doc, err = sanitize_goal_doc(gid, raw, now_iso=_now_iso())
+    if err or doc is None:
+        return 1, {"ok": False, "error": err}
+    try:
+        store.set_doc(f"goals/{gid}", doc)
+    except StoreError as exc:
+        return 1, {"ok": False, "error": str(exc)}
+    return 0, {"ok": True, "goal_id": gid, **doc}
+
+
+def cmd_list_goals(store: Any) -> tuple[int, dict[str, Any]]:
+    try:
+        goals = store.list_col("goals", limit=50)
+    except StoreError as exc:
+        return 1, {"ok": False, "error": str(exc)}
+    return 0, {"ok": True, "goals": goals}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Octo Slim setup & ops CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -149,6 +169,20 @@ def main(argv: list[str] | None = None) -> int:
     p_stop.add_argument("scope", nargs="?", default="all")
     p_res = sub.add_parser("resume")
     p_res.add_argument("scope", nargs="?", default="all")
+    p_ag = sub.add_parser("add-goal")
+    p_ag.add_argument("--id", required=True)
+    p_ag.add_argument("--name", required=True)
+    p_ag.add_argument("--scope", default="all")
+    p_ag.add_argument("--green", default="")
+    p_ag.add_argument("--proof", default="")
+    p_ag.add_argument("--cmd-json", default="")
+    p_ag.add_argument("--daily-at", default="")
+    p_ag.add_argument("--interval-s", type=int, default=None)
+    p_ag.add_argument("--lane", default="fast")
+    p_ag.add_argument("--retry-mode", default="no_auto_retry")
+    p_ag.add_argument("--heal-enabled", action="store_true")
+    p_ag.add_argument("--repo-dir", default="")
+    sub.add_parser("list-goals")
     args = ap.parse_args(argv)
 
     cfg_path = pathlib.Path(os.environ.get("OCTO_CONFIG", "~/.config/octo/config.json")).expanduser()
@@ -168,6 +202,18 @@ def main(argv: list[str] | None = None) -> int:
             rc, out = 0, {"ok": True, "units": units}
     elif args.cmd in ("stop", "resume"):
         rc, out = cmd_stop_toggle(FirestoreStore(), args.scope, active=(args.cmd == "stop"))
+    elif args.cmd == "add-goal":
+        try:
+            cmd_list = json.loads(args.cmd_json) if args.cmd_json else None
+        except Exception:
+            cmd_list = "invalid"
+        rc, out = cmd_add_goal(FirestoreStore(), args.id, {
+            "name": args.name, "scope": args.scope, "green_criterion": args.green, "proof": args.proof,
+            "cmd": cmd_list, "daily_at": args.daily_at, "interval_s": args.interval_s, "lane": args.lane,
+            "retry_mode": args.retry_mode, "heal_enabled": args.heal_enabled, "repo_dir": args.repo_dir,
+        })
+    elif args.cmd == "list-goals":
+        rc, out = cmd_list_goals(FirestoreStore())
     else:
         rc, out = 1, {"ok": False, "error": "unknown_cmd"}
 

@@ -7,7 +7,7 @@
     etag: "",
     pushSyncedEndpoint: "",
     lastErrorSummary: "",
-    data: { cards: [], chat: [], rules: [], activity: [], stopps: [], health: {}, chat_config: {} },
+    data: { cards: [], goals: [], chat: [], rules: [], activity: [], stopps: [], health: {}, chat_config: {}, systems: [], apps: [] },
     timer: null,
   };
 
@@ -175,14 +175,127 @@
       (recent.length ? `<div class="muted">Zuletzt erledigt</div>` + recent.map(renderCard).join("") : "");
   }
 
+  function goalScheduleLabel(g) {
+    if (g.daily_at) return `Täglich ${g.daily_at}`;
+    if (g.interval_s) return Number(g.interval_s) >= 3600 ? `Alle ${Math.round(Number(g.interval_s) / 3600)} Std` : `Alle ${Math.max(1, Math.round(Number(g.interval_s) / 60))} Min`;
+    return "Manuell";
+  }
+
   function renderGoals() {
     const el = $("panel-goals");
     if (!el) return;
-    el.innerHTML = `
-      <article class="card">
-        <div class="card-head"><strong>Aktive Goals</strong><span class="pill pill-muted">Etappe 4B</span></div>
-        <div class="muted">Hier erscheinen deine Goals mit ehrlicher 3-State-Ampel (GREEN / NEEDS_OWNER / RED) und direkter „Im Chat besprechen“-Diagnose.</div>
+    const goals = state.data.goals || [];
+    const redGoals = goals.filter((g) => g && g.paused !== true && String(g.last_status || "").toUpperCase() === "RED");
+    const cnt = $("cnt-goals");
+    if (cnt) {
+      cnt.textContent = String(redGoals.length > 0 ? redGoals.length : goals.length);
+      cnt.classList.toggle("badge-red", redGoals.length > 0);
+    }
+    const bar = `<div class="goal-bar"><span class="muted">${goals.length} Goals · ${redGoals.length} RED</span><button type="button" id="btn-new-goal" class="btn btn-sm">+ Neues Goal per Chat</button></div>`;
+    if (!goals.length) {
+      el.innerHTML = bar + `<article class="card"><div class="muted">Noch keine Goals registriert. Klicke „+ Neues Goal per Chat“ oder nutze <code>octo_setup.py add-goal</code>.</div></article>`;
+      return;
+    }
+    const stopped = isGlobalStopped();
+    el.innerHTML = bar + goals.map((g) => {
+      const paused = g.paused === true;
+      const st = paused ? "PAUSED" : String(g.last_status || "NEW").toUpperCase();
+      const pillCls = st === "GREEN" ? "pill-ok" : st === "RED" ? "pill-danger" : st === "NEEDS_OWNER" ? "pill-warn" : "pill-muted";
+      const pillTxt = st === "GREEN" ? "🟢 GREEN" : st === "RED" ? "🔴 RED" : st === "NEEDS_OWNER" ? "🟡 NEEDS_OWNER" : st === "PAUSED" ? "⏸ PAUSIERT" : "⚪ NEU";
+      const hasCmd = Array.isArray(g.cmd) && g.cmd.length > 0;
+      const diag = g.heal_summary || g.last_summary || "";
+      const healBanner = st === "RED" && diag
+        ? `<div class="goal-diag">${esc(diag)}</div>`
+        : g.heal_status === "auto_fixed" && g.heal_summary
+          ? `<div class="goal-healed">Auto-gefixt: ${esc(g.heal_summary)}</div>`
+          : "";
+      const summaryLine = st !== "RED" && g.last_summary ? `<div class="muted">Letzter Lauf: ${esc(g.last_summary)}</div>` : "";
+      const discussCls = st === "RED" || st === "NEEDS_OWNER" ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+      const discussTxt = st === "RED" || st === "NEEDS_OWNER" ? "Im Chat besprechen" : "Chat";
+      return `<article class="card" data-goal-id="${esc(g.id)}">
+        <div class="card-head">
+          <div>
+            <span class="pill ${pillCls}">${pillTxt}</span>
+            <span class="pill pill-muted">${esc(g.scope || "all")}</span>
+            <span class="pill pill-muted">${esc(goalScheduleLabel(g))}</span>
+            ${g.heal_enabled ? `<span class="pill pill-muted">Self-Heal</span>` : ""}
+          </div>
+          <span class="muted">${esc(g.last_run_at || "")}</span>
+        </div>
+        <div class="card-title">${esc(g.name || g.id)}</div>
+        ${g.green_criterion ? `<div><strong>Ziel:</strong> ${esc(g.green_criterion)}</div>` : ""}
+        ${g.proof ? `<div class="muted">Beleg: ${esc(g.proof)}</div>` : ""}
+        ${healBanner}
+        ${summaryLine}
+        <div class="card-btns">
+          ${hasCmd ? `<button type="button" class="btn btn-sm" data-goal-run="${esc(g.id)}" ${paused || stopped ? "disabled" : ""}>Jetzt laufen</button>` : ""}
+          <button type="button" class="btn btn-sm" data-goal-toggle="${esc(g.id)}" data-next-paused="${!paused}">${paused ? "Aktivieren" : "Pausieren"}</button>
+          <button type="button" class="${discussCls}" data-goal-discuss="${esc(g.id)}">${discussTxt}</button>
+        </div>
       </article>`;
+    }).join("");
+  }
+
+  function renderSystems() {
+    const el = $("panel-systems");
+    if (!el) return;
+    const rows = state.data.systems || [];
+    if (!rows.length) {
+      el.innerHTML = `<div class="card"><div class="muted">Noch keine externen Systeme hinterlegt (Webseiten, APIs, MCPs, OAuth).</div></div>`;
+      return;
+    }
+    el.innerHTML = rows.map((s) => {
+      const st = String(s.status || "unchecked").toLowerCase();
+      const stCls = st === "connected" ? "pill-ok" : st === "red" ? "pill-danger" : "pill-muted";
+      const stTxt = st === "connected" ? "🟢 Verbunden" : st === "red" ? "🔴 Fehler" : "⚪ Ungeprüft";
+      const href = safeHref(s.target);
+      return `<article class="card">
+        <div class="card-head">
+          <div>
+            <span class="pill pill-muted">${esc(String(s.kind || "api").toUpperCase())}</span>
+            <span class="pill ${stCls}">${stTxt}</span>
+            ${s.secret_env ? `<span class="pill pill-muted">Env: ${esc(s.secret_env)}</span>` : ""}
+          </div>
+          <span class="muted">${esc(s.updated_at || "")}</span>
+        </div>
+        <div class="card-title">${esc(s.name || s.id)}</div>
+        <div>${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : `<code>${esc(s.target || "")}</code>`}</div>
+        ${s.note ? `<div class="muted">${esc(s.note)}</div>` : ""}
+        <div class="card-btns">
+          ${st === "red" ? `<button type="button" class="btn btn-primary btn-sm" data-sys-discuss="${esc(s.id)}">Im Chat besprechen</button>` : ""}
+          <button type="button" class="btn btn-sm btn-danger" data-sys-del="${esc(s.id)}">Entfernen</button>
+        </div>
+      </article>`;
+    }).join("");
+  }
+
+  function renderApps() {
+    const el = $("panel-apps");
+    if (!el) return;
+    const apps = state.data.apps || [];
+    if (!apps.length) {
+      el.innerHTML = `<div class="card"><div class="muted">Keine Apps verfügbar.</div></div>`;
+      return;
+    }
+    el.innerHTML = apps.map((a) => {
+      const on = a.enabled === true;
+      const href = safeHref(a.url);
+      return `<article class="card">
+        <div class="card-head">
+          <div>
+            <span class="pill ${on ? "pill-ok" : "pill-muted"}">${on ? "Aktiv" : "Inaktiv"}</span>
+            <span class="pill pill-muted">${a.builtin ? "Octo App" : "Eigene App"}</span>
+          </div>
+          ${on && href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">Öffnen ↗</a>` : ""}
+        </div>
+        <div class="card-title">${esc(a.name || a.id)}</div>
+        ${a.description ? `<div class="muted">${esc(a.description)}</div>` : ""}
+        <div class="card-btns">
+          <button type="button" class="btn btn-sm ${on ? "" : "btn-primary"}" data-app-toggle="${esc(a.id)}" data-next-enabled="${!on}">${on ? "Deaktivieren" : "Installieren"}</button>
+          ${a.builtin ? "" : `<button type="button" class="btn btn-sm btn-danger" data-app-del="${esc(a.id)}">Entfernen</button>`}
+        </div>
+      </article>`;
+    }).join("");
   }
 
   function renderRules() {
@@ -221,6 +334,8 @@
 
   function renderActivity() {
     const rows = state.data.activity || [];
+    const cnt = $("cnt-activity");
+    if (cnt) cnt.textContent = String(rows.length);
     const el = $("panel-activity");
     if (!rows.length) {
       el.innerHTML = `<div class="card"><div class="muted">Noch keine Aktivitäten protokolliert.</div></div>`;
@@ -251,6 +366,8 @@
     renderBannerAndHealth();
     renderCards();
     renderGoals();
+    renderSystems();
+    renderApps();
     renderRules();
     renderActivity();
     if (chatCtrl) chatCtrl.render(state.data);
@@ -347,10 +464,100 @@
       } else if (t.dataset.ruleDel) {
         await api(`/api/rules/${encodeURIComponent(t.dataset.ruleDel)}`, { method: "DELETE" });
         await poll(true);
+      } else if (t.id === "btn-new-goal") {
+        chatCtrl.openPrompt("Ich möchte ein neues Goal anlegen:\n- Name & Bereich:\n- GRÜN-Kriterium & Beleg:\n- Takt / Zeitplan:\n");
+      } else if (t.dataset.goalRun) {
+        t.disabled = true;
+        await api(`/api/goals/${encodeURIComponent(t.dataset.goalRun)}/run`, { method: "POST", body: "{}" });
+        await poll(true);
+      } else if (t.dataset.goalToggle) {
+        t.disabled = true;
+        await api(`/api/goals/${encodeURIComponent(t.dataset.goalToggle)}/toggle`, {
+          method: "POST",
+          body: JSON.stringify({ paused: t.dataset.nextPaused === "true" }),
+        });
+        await poll(true);
+      } else if (t.dataset.goalDiscuss) {
+        const g = (state.data.goals || []).find((x) => x.id === t.dataset.goalDiscuss) || { id: t.dataset.goalDiscuss };
+        const note = g.heal_summary || g.last_summary || "Kein Fehlertext vorhanden.";
+        chatCtrl.openPrompt(`Goal '${g.name || g.id}' (${g.id}) — Status: ${g.last_status || "NEU"}\nDiagnose/Stand: ${note}\n\nBitte prüfe das Goal und schlage die Lösung vor.`);
+      } else if (t.dataset.sysDiscuss) {
+        const s = (state.data.systems || []).find((x) => x.id === t.dataset.sysDiscuss) || { id: t.dataset.sysDiscuss };
+        chatCtrl.openPrompt(`System '${s.name || s.id}' (${s.kind || "api"}, Ziel: ${s.target || "-"}) meldet RED. Bitte prüfe die Verbindung.`);
+      } else if (t.dataset.sysDel) {
+        t.disabled = true;
+        await api(`/api/systems/${encodeURIComponent(t.dataset.sysDel)}`, { method: "DELETE" });
+        await poll(true);
+      } else if (t.dataset.appToggle) {
+        t.disabled = true;
+        await api(`/api/apps/${encodeURIComponent(t.dataset.appToggle)}/toggle`, {
+          method: "POST",
+          body: JSON.stringify({ enabled: t.dataset.nextEnabled === "true" }),
+        });
+        await poll(true);
+      } else if (t.dataset.appDel) {
+        t.disabled = true;
+        await api(`/api/apps/${encodeURIComponent(t.dataset.appDel)}`, { method: "DELETE" });
+        await poll(true);
       }
     } catch (err) {
       alert(`Fehler: ${err.message}`);
       await poll(true);
+    }
+  });
+
+  $("form-add-system")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    const btn = f.querySelector("button[type='submit']");
+    if (btn) btn.disabled = true;
+    try {
+      const fd = new FormData(f);
+      await api("/api/systems", {
+        method: "POST",
+        body: JSON.stringify({
+          name: String(fd.get("name") || "").trim(),
+          kind: String(fd.get("kind") || "mcp").trim(),
+          target: String(fd.get("target") || "").trim(),
+          secret_env: String(fd.get("secret_env") || "").trim(),
+          note: String(fd.get("note") || "").trim(),
+        }),
+      });
+      f.reset();
+      const det = $("sec-add-system");
+      if (det) det.open = false;
+      await poll(true);
+    } catch (err) {
+      alert(`System-Fehler: ${err.message}`);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("form-add-app")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    const btn = f.querySelector("button[type='submit']");
+    if (btn) btn.disabled = true;
+    try {
+      const fd = new FormData(f);
+      await api("/api/apps", {
+        method: "POST",
+        body: JSON.stringify({
+          name: String(fd.get("name") || "").trim(),
+          description: String(fd.get("description") || "").trim(),
+          url: String(fd.get("url") || "").trim(),
+          enabled: true,
+        }),
+      });
+      f.reset();
+      const det = $("sec-add-app");
+      if (det) det.open = false;
+      await poll(true);
+    } catch (err) {
+      alert(`App-Fehler: ${err.message}`);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
 
