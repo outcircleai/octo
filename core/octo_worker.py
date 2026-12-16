@@ -600,7 +600,8 @@ def main() -> int:
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
     store = FirestoreStore()
-    worker = SlimWorker(store, store.cfg.get("worker") or {})
+    from octo_google import build_google_connectors
+    worker = SlimWorker(store, store.cfg.get("worker") or {}, connectors=build_google_connectors(store.cfg))
     if args.once:
         print(json.dumps(worker.run_once(), ensure_ascii=False))
         return 0

@@ -1,42 +1,35 @@
 {
-  "title": "Octo",
-  "header": "Octo",
   "project": "your-gcp-project-id",
-  "region": "europe-west1",
-  "service": "tafel",
-  "bucket": "your-gcp-bucket",
-  "url": "",
-  "allowed_emails": ["you@example.com"],
-  "google_client_id": "",
-  "deepgram_secret": "deepgram-api-key",
-  "deepgram_host": "",
+  "url": "https://board.example.com",
   "secret_dir": "~/.config/octo/secrets",
-  "sprache": "en",
-  "enabled_modules": [],
-  "core": {
-    "board_title": "Octo",
-    "org_name": "My Workspace",
-    "owner_name": "Owner",
-    "workspace_dir": "~/.local/share/octo/workspace",
-    "autofix_test_python": "",
-    "csp_img_hosts": [],
-    "chat_persona_file": "~/.local/share/octo/workspace/persona.md",
-    "private_hooks_module": "",
-    "default_area": "General",
-    "schedule_labels": {},
-    "daemon_labels": {
-      "octo-chat-daemon.service": "Brain-Chat Daemon"
-    },
-    "goal_area_map": {},
-    "goal_checks": {},
-    "goal_check_allowlist": [],
-    "job_policy": {},
-    "job_max_stage": {},
-    "drive_allow_upload": false,
-    "card_gate": {
-      "require_proof_for": [],
-      "critic_model": "",
-      "critic_fail_mode": "fail_open"
-    }
+  "google": {
+    "client_secret_path": "~/.config/octo/google-oauth-desktop.json",
+    "gmail_token_path": "~/.config/octo/secrets/gmail_token.json",
+    "drive_token_path": "~/.config/octo/secrets/drive_token.json",
+    "calendar_token_path": "~/.config/octo/secrets/calendar_token.json"
+  },
+  "worker": {
+    "allowed_cmd_prefixes": ["/usr/bin/python3"],
+    "allowed_drive_folders": ["REPLACE_WITH_DRIVE_FOLDER_ID"],
+    "schedules": [
+      {
+        "name": "mail-triage",
+        "scope": "mail",
+        "type": "goal",
+        "lane": "slow",
+        "retry_mode": "safe_auto",
+        "interval_s": 900,
+        "cmd": ["/usr/bin/python3", "core/octo_mail_triage.py"]
+      }
+    ]
+  },
+  "chat": {
+    "cmd": ["your-readonly-llm-cli"],
+    "timeout_s": 90
+  },
+  "mail_triage": {
+    "cmd": ["your-classifier-llm-cli"],
+    "max_messages": 10,
+    "timeout_s": 60
   }
 }
