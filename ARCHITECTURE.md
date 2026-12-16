@@ -1,89 +1,41 @@
-# Octo Architecture Constitution (Lean, Ultra-Robust Closed-Loop Goal OSS)
+# Octo Slim Architecture Constitution (v4-slim)
 
-> **Binding foundation for all core and goal code.** Any PR, refactor, or new goal that violates a principle below is an automatic **NO-GO** in Blind Review — regardless of local code quality.
+> **Binding foundation for all core and board code.** Any PR, refactor, or new feature that violates a principle below is an automatic **NO-GO** in Blind Review — regardless of local code quality.
 
 ---
 
-## 1. The 8 Non-Negotiable Principles
+## 1. The 7 Non-Negotiable Principles
 
-| # | Principle | Rule | Hard Ban (Anti-Patchwork) |
+| # | Principle | Rule | Hard Ban |
 |---|---|---|---|
-| **1** | **One Queue + Deterministic Job IDs** | Every unit of work (check, execution, follow-up, card action, deadline alert, Brain run, retry) is a visible document in the single Firestore `queue/*` collection with a deterministic `idempotency_key` (date/slot key for scheduled jobs, event ID for reactive jobs). Goal configs/SLOs live in `goals/*` (never mixed into `queue/*`). Domain DBs hold **only** business facts (e.g., contacted lead IDs); all operational retry/recovery/pacing state lives solely on queue docs. | **Banned:** Local `.last` stamp files, lockfiles, or cooldown JSONs as hidden state; ad-hoc `systemd-run` side channels spawned from goals; hiding retry state in a "domain DB". |
-| **2** | **Dumb Processor Daemon, 2 Lanes, Lease Heartbeat & Reaper** | `octo-queue-worker` runs as a single continuous `Type=simple` daemon with 2 worker threads (`fast` `< 90s`, `slow` `1 slot`), an atomic `resource` guard, a 60s `lease_until` heartbeat, and a lease reaper. It pulls the highest-priority due job (`run_at <= now`), executes it, and writes results + optional follow-up jobs back to `queue/*`. Zero business logic in the worker. | **Banned:** `Type=oneshot` timer blocking `fast` behind `slow`; monolithic goal state machines inside the worker; goal-specific branches; `rc=4` "running somewhere" signals. |
-| **3** | **Measure Outcome in SLO Window** | Every goal sub-stream runs as its own queue job/SLO record and reports exactly **3 states**: `GREEN` (real business outcome delivered for the current cycle, or *before* the active SLO window opens), `NEEDS_OWNER` (1-click card open), `RED` (outcome missing inside or past the SLO window + plain-text reason). A missed `deadline_at` stays `RED` until delivered or owner-acked. Supports *schedule SLOs* (`deadline_at`) and *event SLAs* (`max_age_min`). | **Banned:** Reporting `rc=0` / `idle_green` when 0 real outcome was produced; auto-clearing `RED` to `GREEN` once a deadline passes; hiding a `RED` supply sub-stream behind `NEEDS_OWNER`. |
-| **4** | **Self-Heal = Visible Queue Job, Never Magic** | Recovery is never hidden in a custom `heal.py` side-world. On `RED`, a simple 1:1 recovery rule declared in goal config / job `ctx` (never in the worker) enqueues a normal, visible recovery/refill job according to its retry class (`safe_auto` vs. `no_auto_retry`), then re-checks the outcome. Still `RED` → escalate loudly. | **Banned:** Custom `heal.py` controllers with hidden timeouts, silent cooldowns, or optimistic "repair in progress" masks. |
-| **5** | **Hybrid Brain Oversight (Read-Only) + Bounded Goal Autofix** | Brain (`octo-brain-oversight`) monitors **real business outcomes**, not process liveness: **(a)** 1× daily post-batch job enqueued on `queue/*` (zero-noise if all `GREEN` / `NEEDS_OWNER` and moving toward target; flags `GREEN` goals whose `kpi_current < kpi_target` has stagnated for `>= 7d`), and **(b)** event-triggered on hard `RED`, SLO miss, or `prio=0` incident. Rate limits (`1×/goal/6h`, `5/day`, `prio=0` exempt per unique incident key) query recent `queue/brain-*` docs directly. Brain itself is strictly **read-only** (diagnoses from queue trace + logs and creates **1 clear decision card**). Code-level goal repair is allowed **only** via explicit, visible `queue/autofix-*` jobs (`core/octo-goal-autofix`) bounded to goal code, gated by `octo-verify` + Blind Review + strict retry cap, and escalated on failure. | **Banned:** Hourly LLM polling; Brain silently patching code, configs, or queue state in the background; unbounded/unverified self-fix loops; separate Brain cooldown daemons. |
-| **6** | **Delete Beats Add (Hard System Boundaries)** | When something breaks, simplify or delete the root cause — never wrap it in another flag, lock, or fallback layer. Work that does not fit a VM queue (e.g., sub-minute SaaS uptime monitoring) belongs in native cloud monitoring, not hacked into the worker. | **Banned:** "Pragmatic" patches that increase moving parts, files, or states without removing older complexity. |
-| **7** | **Safety, Idempotency & Read-First Judgment** | `NOT-AUS` (`stopps/*`) halts all lanes immediately. The 4-step Policy Gate runs in the processor for every claimed job: **(1)** `NOT-AUS` → `DENY`; **(2)** `external`/`destructive` or `no_auto_retry` → **ALWAYS 1-Click Card**; **(3)** `safe_auto` AND (`self_heal` or owner-confirmed reversible rule in Firestore `rules/*`) → `AUTO`; **(4)** everything else → **1-Click Card**. Across all triage/routing workers, **Read First, Judge with Rules & Goals as Context** applies: read full content + attachment metadata first, consult goals & learned rules as context (never as blind pre-read sender filters), and apply the **3-Tier Judgment Model** — Tier 1 (handle autonomously: reversible, internal, audited routine only), Tier 2 (prepare & 1-click card when uncertain or goal-relevant), Tier 3 (escalate actively on contracts, cancellations, deadlines, legal/tax, or security). Every job survives crash + restart without double side effects. | **Banned:** Bypassing Policy Gate or `NOT-AUS`; blind pre-read sender-only auto-archive filters (`Absender: <email>`); local `learned_rules.json`; letting `self_heal` auto-execute any `no_auto_retry` action (credit spend, login-lockout risk, external send). |
-| **8** | **Strict Goal Onboarding ("Definition of Ready" + Goal Intelligence Gate)** | No goal is activated until 6 items are verified with the owner: **(1)** Objective `GREEN` + structured KPI (`kpi_current`, `kpi_target`, `kpi_unit`) + SLO/SLA window per sub-stream, **(2)** Live-tested credentials/sessions, **(3)** Concrete input source, **(4)** Auto vs. 1-click boundary, **(5)** **1 real end-to-end run** + negative proof test passing on standard queue primitives, and **(6)** **Fail-closed Blind Goal Intelligence Gate (`octo-setup activate-goal`)** rejecting activity-only / Green-Theater / static-list goals. | **Banned:** Activating half-configured or dumb activity-only goals, or adding core worker exceptions for a single goal. |
+| **1** | **Firestore Single Source of Truth (8 Collections, Zero Local State)** | All operational state lives in 8 Firestore collections: `queue/*`, `cards/*`, `chat/*`, `rules/*`, `memory/*`, `activity/*`, `system/*`, `stopps/*`. Every queue job has a deterministic `idempotency_key` (slot key `briefing-YYYY-MM-DD`, event key `mail-<msg_id>`, or card key `card-<cid>`). Mail dedup uses deterministic `cards/mail-<msg_id>` (never `threadId`). | Local `.last`, `state.lock`, `autonomy.json`, `pending-cards/`, or `systemd-run` side channels. |
+| **2** | **Dumb 2-Lane Worker + Read-Only Chat Daemon** | `core/octo_worker.py` is a single continuous `Type=simple` daemon with 2 lanes (`fast` `< 90s`, `slow` `1 slot`), atomic `resource` lock, 60s `lease_until` heartbeat, lease reaper, wall-clock daily slot scheduling, and terminal-doc GC. `core/octo_chat.py` is the only other daemon: low-latency interactive chat, strictly read-only on external systems, checks `NOT-AUS`, emits `<ACTION_PATCH>` proposals only. | Blocking `fast` behind `slow`; goal-specific business logic inside `octo_worker.py`; direct writes to external tools from `octo_chat.py`. |
+| **3** | **Closed 7-Action Envelope & Single Card Format** | Every executable action (both `Auto` and 1-click) uses one typed envelope `{op, params, action_class, retry_mode, idempotency_key}` validated against exactly **7 closed actions** (below). Every pending approval uses **1 single card format** (`Ausführen` · `Ablehnen` · `Chat`) with transactional `open -> executing -> done/failed` transitions and `action_version` hash verification. Briefings go to `chat/*`/`activity/*`; `RED` system failures go to the top error banner + push (never an `Ausführen` card). | Freeform LLM shell commands on `Ausführen`; legacy multi-layout card branches (`isTriage`/`isDraft`/`decision`); executing an unpatched/stale `action_version`. |
+| **4** | **Honest Status, Visible Queue Execution & Cost Guards** | Every job ends cleanly in `GREEN`, `NEEDS_OWNER`, or `RED` (never silent exit 0 on auth/API errors, never showing `0 open cards` as healthy when a connector is `RED`). Every `Auto` action triggered by a goal is enqueued onto `queue/*` and executed by `octo_worker.py` + `octo_actions.py` with an audit receipt in `activity/*`. Board and worker enforce server-side `where` filters, `ReadCache` + `ETag`/`304`, hidden-tab poll pause, and terminal-doc GC. | Direct execution of `octo_actions.py` bypassing `queue/*`; unbounded collection scans; silent swallowing of HTTP 401/403. |
+| **5** | **Safety, Fail-Closed `NOT-AUS`, Policy Gate & Post-LLM Airbag** | `NOT-AUS` (`stopps/*`, fail-closed when unreadable) halts all lanes and `octo_chat.py` immediately. The 4-step Policy Gate in `core/octo_policy.py` runs on every job: **(1)** `NOT-AUS` → `DENY`; **(2)** Class 3 (`external`/`destructive`) or `no_auto_retry` → **ALWAYS 1-Click Card**; **(3)** Class 2 (`safe_auto`) AND an active owner-confirmed rule in `rules/*` whose `auto == true`, `action_type == job.action.op`, and `allowed_target` matches → `AUTO`; **(4)** everything else → **1-Click Card**. Pre-commit `in_flight = true` before every `no_auto_retry` call; lease expiry with `in_flight == true` → immediate `NEEDS_OWNER` (0 retries). All mail-triggered `Auto` Class 2 actions pass through the deterministic post-LLM safety airbag (cancellations, dunning, legal/tax, manual transfers, <24h verification codes, unreadable/truncated PDFs → downgrade to 1-Click Card; never auto-executes). | Bypassing Policy Gate or `NOT-AUS`; blind pre-read sender-only auto-archive filters; free-text rules without `action_type`; `rule.upsert` defaulting `auto: true`; hidden 3x/stage autonomy counters. |
+| **6** | **Hard Mechanical Complexity Caps (Delete Beats Add)** | Enforced by `core/octo_guard.py` (pre-commit + CI, Exit 1 on breach): **<= 650 LOC per core/board file**, **<= 20 core/board code files**, **<= 7,500 total core/board LOC** (excluding `tests/`). To add beyond the budget, delete or simplify first. | Fake-splitting into helper dumps to dodge the 650 LOC cap; adding moving parts without deleting old ones. |
+| **7** | **Least-Privilege Local Connectors & Optional Extensions** | Default OSS auth is **Option A**: VM-local OAuth tokens via `octo-connect` CLI with separate read/write token scopes (`gmail.readonly` vs `gmail.modify`/`gmail.send`, `drive.readonly` + `drive.file` for Octo-created files only, never full `drive` scope). Tokens are never stored in Firestore. Multi-goal extensions (`Brain Oversight`, `Goal Autofix`, `Goal Intelligence Gate`, `Meeting`, `Chrome Bridge`) live outside the slim core as optional add-ons. | Storing OAuth refresh tokens in Firestore; broad `drive` full-access scope; pulling optional extensions into the core budget. |
 
 ---
 
-## 2. Architecture on a Napkin
+## 2. The Closed 7-Action Schema
 
-```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│             FIRESTORE QUEUE queue/* (Single Source of Truth)            │
-│  Fields: idempotency_key | lane(fast/slow) | priority(0/1/2) | run_at   │
-│          resource(opt)   | lease_until     | retry_mode      | attempt  │
-│          in_flight(bool) | ctx                                          │
-└────────────────────────────────────┬────────────────────────────────────┘
-                                     │ (continuous Type=simple daemon)
-                                     ▼
-            ┌────────────────────────────────────────────────┐
-            │     DUMB QUEUE PROCESSOR DAEMON (2 Threads)    │
-            │  fast (<90s) ‖ slow (1 slot, 10–15m chunks)    │
-            │  1. Check global NOT-AUS (stopps/*)            │
-            │  2. Reap expired leases (in_flight→NEEDS_OWNER)│
-            │  3. Claim due job (p=0→1→2, atomic resource)   │
-            │  4. Run Job 4-Step Policy Gate                 │
-            │  5. Execute + 60s lease heartbeat              │
-            │  6. Commit result / follow-up job / card / RED │
-            └────────────────────────────────────────────────┘
-                                     │
-                 ┌───────────────────┴───────────────────┐
-                 ▼                                       ▼
-     ┌───────────────────────┐               ┌───────────────────────┐
-     │  BRAIN (Read-Only)    │               │  EXTERNAL MONITORING    │
-     │  - queue/brain-* jobs │               │  (e.g. Cloud Uptime)  │
-     │  - 1x post-batch      │               │  - Direct owner push  │
-     │  - Event on hard RED  │               │  - Optional prio=0    │
-     │  - Cap via queue docs │               │    diagnose job       │
-     └───────────────────────┘               └───────────────────────┘
-```
+| `op` | Class | `retry_mode` | Idempotency & Safety Contract |
+|---|---|---|---|
+| `mail.archive` | **2** *(Auto via matching rule)* | `safe_auto` | Removes `INBOX`, adds `Agent/*` label only (blocks `TRASH`/`SPAM`). |
+| `mail.draft` | **2** *(Auto via matching rule)* | `safe_auto` | Creates/updates Gmail draft (never sends). |
+| `drive.file_attachment` | **2** *(Auto via matching rule)* | `safe_auto` | Idempotent upload to allowlisted folder ID via `appProperties.octo_key = idempotency_key` pre-check (never overwrites/deletes). |
+| `calendar.create_internal` | **2** *(Auto via matching rule)* | `safe_auto` | Creates private event/reminder with **zero** external attendees. |
+| `rule.upsert` | **2** *(Always 1-click)* | `safe_auto` | Merge-first upsert/delete in `rules/*`; policy gate always requires `owner_approved`. |
+| `mail.send` | **3** *(Always 1-click)* | `no_auto_retry` (`in_flight`) | External send with RFC 2822 threading (`In-Reply-To`/`References`/`threadId`) & CRLF header-injection guard. |
+| `calendar.invite` | **3** *(Always 1-click)* | `no_auto_retry` (`in_flight`) | Event with external attendees. |
 
 ---
 
-## 3. The 3 Core Primitives (Zero Special Cases Across All Goal Types)
+## 3. Mandatory Blind-Review Gate
 
-### Primitive 1: Standard Queue Job Contract, Query Order & Lease Reaper
-Every queued job in `queue/*` supports 5 core scheduling/safety fields:
-- **`run_at`** *(timestamp, default `now`)* & **Firestore-Safe Priority Claim**: Claim queries priority tiers sequentially (`for p in (0, 1, 2): where status==queued && priority==p && run_at<=now orderBy run_at limit N`) — valid Firestore index, zero priority inversion. Unifies exact publish times (e.g. 12:00), delayed follow-ups (`+2h`, `+72h`), recurring slots, and retry backoff.
-- **`priority`** *(`0=customer/incident`, `1=deadline`, `2=background`)* + **Chunking Rule**: Background work exceeding 15 min must self-continue in 10–15 min chunks (`prio=2`) so `prio=0/1` work is never starved on `slow`.
-- **`resource`** *(optional lock key, e.g. `"vm-chrome"`)*: Guarded atomically in-memory by the single daemon (or via `locks/<resource>` in the same Firestore claim transaction). `fast` and `slow` **never** run two jobs concurrently with the same `resource` key.
-- **`lease_until` + 60s Heartbeat + Safe Lease Reaper**: Worker claims a short lease (`now + 3m`) and renews it every 60s while the child process is alive. The reaper scans `status == running && lease_until < now`:
-  - if `in_flight == true` → **immediate `NEEDS_OWNER`** (0 auto-retries);
-  - else → re-queue with `run_at` backoff and increment `attempt` (up to retry cap, then `RED`).
-
-### Primitive 2: Context, Retry Safety, Card Outcomes & Deadline Escalation
-- **Explicit Handoff Context (`ctx`) & Event IDs**: Multi-step/multi-day chains and cross-goal triggers pass references (`msg_id`, `artifact_uri`, `post_id`) via job `ctx`. Reactive jobs must use event IDs (`onboarding-<msg_id>`), never date IDs.
-- **Two Retry Classes (No Sliding-Window Counters)**:
-  - `safe_auto` *(idempotent reads/drafts/prep)*: max. 2 retries **per job** (`attempt < 2` on the job doc + `run_at` backoff).
-  - `no_auto_retry` + **`in_flight` pre-commit marker** *(credit-spending generation, portal logins with lockout risk, external sends/posts)*: write `in_flight = true` before the call; on crash with open `in_flight` or auth/portal error → **0 auto-retries, immediate `NEEDS_OWNER`**.
-- **Three Explicit Card Outcomes**: `approve` (enqueues follow-up job with optional `run_at`), `reject` (closes cleanly as `GREEN`/done), `revise` (re-enqueues draft job with owner feedback in `ctx`).
-- **Deadline Escalation as Ordinary Queue Job**: When a card with `deadline_at` is created, an ordinary alert job is enqueued with `run_at = deadline_at - escalation_lead`. If the card is still `NEEDS_OWNER` when that job fires, it escalates to active warning/`RED` + push notification.
-
-### Primitive 3: Hard System Boundary & Escalation Push
-- **Realtime Infrastructure Uptime** lives outside the VM queue in native cloud monitoring (direct owner alert + optional `prio=0` diagnosis job). The VM queue only runs non-realtime synthetic end-to-end checks.
-- **Active Push on Urgent `RED`**: `prio=0` incidents and imminent deadline misses bypass the routine `1×/goal/6h` Brain cap (once per unique incident key) and trigger an active push notification, not only a silent board card.
-
----
-
-## 4. Mandatory Blind-Review Gate
-
-Every non-trivial change is reviewed by an independent fresh reviewer **against this document first**:
-1. Does it bypass `queue/*`, mix goal configs into `queue/*`, or introduce local stamp/lock/cooldown files or `systemd-run` side channels? → **NO-GO**
-2. Does it add a custom `heal.py` layer, `rc=4` mask, or goal-specific branch inside `octo-queue-worker`? → **NO-GO**
-3. Does it allow `GREEN` / `rc=0` when 0 real outcome was delivered inside or past an active SLO window? → **NO-GO**
-4. Does it add net moving parts/complexity instead of simplifying or deleting? → **NO-GO**
-5. Does it weaken `NOT-AUS`, the 4-step Policy Gate, `no_auto_retry` / `in_flight` protection, or atomic `resource` locking? → **NO-GO**
+Every non-trivial change is reviewed by an independent fresh subagent (zero prior chat context) **against this document first**:
+1. Does it violate any of the 7 Principles or weaken `NOT-AUS`, the 4-step Policy Gate, `rule.action_type` binding, `in_flight` protection, or the post-LLM safety airbag? → **NO-GO**
+2. Does it add a second card layout, an untyped action outside the 7-action schema, local operational state files, or fake-split files to bypass the 650 LOC cap? → **NO-GO**
+3. Does `python3 core/octo_guard.py` or `python3 core/octo_verify.py` fail? → **NO-GO**
+4. Are there genuine logic, race-condition, or security bugs? → **NO-GO** (minor style/polish belongs in non-blocking notes).

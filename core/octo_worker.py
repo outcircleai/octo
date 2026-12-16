@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""octo_worker.py: Dumb 2-lane (fast/slow) Firestore queue processor daemon for Octo Slim.
+
+Implements ARCHITECTURE.md Principles 1, 2, 4, 5:
+- Single continuous Type=simple daemon with fast (<90s) and slow (1 slot) lanes
+- Priority-tiered claim (0 -> 1 -> 2) with atomic in-memory resource lock
+- 60s lease_until heartbeat + lease reaper (in_flight == True -> immediate NEEDS_OWNER, 0 retries)
+- Fail-closed NOT-AUS (stopps/*) + 4-step Policy Gate + typed action execution via octo_actions
+- Wall-clock daily slot scheduling (e.g. 07:30 Europe/Berlin) + interval scheduling + terminal GC
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+CORE_DIR = pathlib.Path(__file__).resolve().parent
+if str(CORE_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR))
+
+from octo_actions import execute_action
+from octo_policy import action_version, active_stopps, evaluate_policy, is_stopped, validate_action
+from octo_store import FirestoreStore, StoreError, is_safe_doc_id
+
+LEASE_TTL_S = 180
+HEARTBEAT_S = 60
+MAX_SAFE_RETRIES = 2
+LANE_TIMEOUT_S = {"fast": 90, "slow": 900}
+POLL_INTERVAL_S = {"fast": 15.0, "slow": 45.0}
+REAPER_INTERVAL_S = 60.0
+GC_INTERVAL_S = 3600.0
+VALID_OUTCOMES = ("GREEN", "NEEDS_OWNER", "RED")
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso_utc(dt: datetime | None = None) -> str:
+    return (dt or now_utc()).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(val: str | None) -> datetime | None:
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def is_cmd_allowed(argv: list[str], allowed_prefixes: list[str]) -> bool:
+    if not argv or not isinstance(argv[0], str):
+        return False
+    try:
+        exe = str(pathlib.Path(argv[0]).expanduser().resolve())
+    except OSError:
+        return False
+    for pref in allowed_prefixes:
+        try:
+            rp = str(pathlib.Path(pref).expanduser().resolve())
+        except OSError:
+            continue
+        if exe == rp or exe.startswith(rp + os.sep):
+            return True
+    return False
+
+
+class SlimWorker:
+    """Single-daemon 2-lane queue processor with zero goal business logic."""
+
+    def __init__(
+        self,
+        store: Any,
+        cfg: dict[str, Any] | None = None,
+        *,
+        connectors: Any = None,
+        clock=now_utc,
+        lease_ttl_s: int = LEASE_TTL_S,
+        heartbeat_s: int = HEARTBEAT_S,
+    ):
+        self.store = store
+        self.cfg = dict(cfg or {})
+        self.connectors = connectors
+        self.clock = clock
+        self.lease_ttl_s = lease_ttl_s
+        self.heartbeat_s = heartbeat_s
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._active_jobs: set[str] = set()
+        self._active_resources: set[str] = set()
+        self._last_gc_mono = -1e9
+        self.allowed_prefixes = list(self.cfg.get("allowed_cmd_prefixes") or [str(CORE_DIR)])
+        folders = self.cfg.get("allowed_drive_folders")
+        self.allowed_drive_folders: set[str] = {str(f).strip() for f in folders if str(f).strip()} if isinstance(folders, list) else set()
+
+    def _now_iso(self) -> str:
+        return iso_utc(self.clock())
+
+    def _read_stops(self) -> set[str] | None:
+        try:
+            return active_stopps(self.store.list_col("stopps"))
+        except StoreError:
+            return None
+
+    def enqueue_job(self, job: dict[str, Any], *, overwrite: bool = False) -> str:
+        key = str(job.get("idempotency_key") or "").strip()
+        if not is_safe_doc_id(key):
+            raise ValueError(f"invalid idempotency_key: {key}")
+        if not overwrite and self.store.get_doc(f"queue/{key}") is not None:
+            return key
+        doc = {
+            "idempotency_key": key,
+            "type": str(job.get("type") or "action"),
+            "status": "queued",
+            "lane": str(job.get("lane") or "fast"),
+            "priority": int(job.get("priority", 2)),
+            "run_at": str(job.get("run_at") or self._now_iso()),
+            "resource": str(job.get("resource") or ""),
+            "scope": str(job.get("scope") or "all"),
+            "retry_mode": str(job.get("retry_mode") or "no_auto_retry"),
+            "attempt": int(job.get("attempt") or 0),
+            "in_flight": False,
+            "owner_approved": job.get("owner_approved") is True,
+            "updated_at": self._now_iso(),
+        }
+        for opt in ("action", "cmd", "card_id", "matched_rule_id", "mail_context", "reason", "timeout_s", "source", "title", "summary"):
+            if opt in job and job[opt] is not None:
+                doc[opt] = job[opt]
+        self.store.set_doc(f"queue/{key}", doc)
+        return key
+
+    def reap_expired_leases(self) -> int:
+        try:
+            running = self.store.list_col("queue", "status=running")
+        except StoreError:
+            return 0
+        now_dt, now_s, reaped = self.clock(), self._now_iso(), 0
+        for job in running:
+            jid = str(job.get("id") or "")
+            lease_dt = parse_iso(job.get("lease_until"))
+            if not jid or (lease_dt is not None and lease_dt >= now_dt):
+                continue
+            with self._lock:
+                if jid in self._active_jobs:
+                    continue
+            reaped += 1
+            if bool(job.get("in_flight")):
+                self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": "lease_expired_in_flight", "updated_at": now_s})
+                self._mark_card_terminal(job, "failed", "Abgebrochen während Ausführung (in_flight) — bitte prüfen.")
+                self.store.notify(f"Abbruch (in_flight): {jid}", "Ausführung wurde unterbrochen — 0 Auto-Retries.")
+                continue
+            rm = str(job.get("retry_mode") or "no_auto_retry")
+            att = int(job.get("attempt") or 0)
+            if rm == "safe_auto" and att < MAX_SAFE_RETRIES:
+                backoff = iso_utc(now_dt + timedelta(seconds=60 * (att + 1)))
+                self.store.update_doc(f"queue/{jid}", {"status": "queued", "attempt": att + 1, "lease_until": "", "run_at": backoff, "updated_at": now_s})
+            else:
+                self.store.update_doc(f"queue/{jid}", {"status": "RED", "reason": "lease_expired", "updated_at": now_s})
+                self._mark_card_terminal(job, "failed", "Timeout nach Retry-Limit.")
+                self.store.notify(f"Fehler (RED): {jid}", "Job-Lease nach Retry-Limit abgelaufen.")
+        return reaped
+
+    def claim_next(self, lane: str) -> dict[str, Any] | None:
+        if self._stop.is_set():
+            return None
+        stops = self._read_stops()
+        if is_stopped(stops, "all"):
+            return None
+        try:
+            queued = self.store.list_col("queue", "status=queued")
+        except StoreError:
+            return None
+        now_dt, now_s = self.clock(), self._now_iso()
+        epoch = datetime.fromtimestamp(0, timezone.utc)
+        for prio in (0, 1, 2):
+            due_list: list[tuple[datetime, dict[str, Any]]] = []
+            for j in queued:
+                try:
+                    j_prio = int(j.get("priority", 2))
+                except (TypeError, ValueError):
+                    continue
+                if str(j.get("lane") or "fast") == lane and j_prio == prio:
+                    run_dt = parse_iso(j.get("run_at")) or epoch
+                    if run_dt <= now_dt:
+                        due_list.append((run_dt, j))
+            due = sorted(due_list, key=lambda pair: pair[0])
+            for _, job in due:
+                jid = str(job.get("id") or "")
+                res = str(job.get("resource") or "").strip()
+                if not jid:
+                    continue
+                with self._lock:
+                    if jid in self._active_jobs or (res and res in self._active_resources):
+                        continue
+                    self._active_jobs.add(jid)
+                    if res:
+                        self._active_resources.add(res)
+                lease = iso_utc(now_dt + timedelta(seconds=self.lease_ttl_s))
+                try:
+                    self.store.update_doc(f"queue/{jid}", {"status": "running", "lease_until": lease, "started_at": now_s, "updated_at": now_s})
+                except Exception:
+                    self._release(jid, res)
+                    continue
+                job["lease_until"], job["started_at"] = lease, now_s
+                return job
+        return None
+
+    def _release(self, jid: str, res: str) -> None:
+        with self._lock:
+            self._active_jobs.discard(jid)
+            if res:
+                self._active_resources.discard(res)
+
+    def _mark_card_terminal(self, job: dict[str, Any], status: str, note: str, receipt_url: str = "") -> None:
+        cid = str(job.get("card_id") or "").strip()
+        if not cid or not is_safe_doc_id(cid):
+            return
+        patch = {"status": status, "result_note": note[:240], "updated_at": self._now_iso()}
+        if receipt_url:
+            patch["receipt_url"] = receipt_url
+        try:
+            self.store.update_doc(f"cards/{cid}", patch)
+        except StoreError:
+            pass
+
+    def _create_fallback_card(self, job: dict[str, Any], canonical_action: dict[str, Any], reason: str) -> str:
+        cid = str(job.get("card_id") or "").strip()
+        if not cid or not is_safe_doc_id(cid):
+            raw_id = str(canonical_action.get("idempotency_key") or job.get("id") or "card")
+            cid = raw_id if is_safe_doc_id(raw_id) else f"card-{action_version(canonical_action)}"
+        if self.store.get_doc(f"cards/{cid}") is None:
+            card = {
+                "title": str(job.get("title") or f"{canonical_action['op']}"),
+                "summary": str(job.get("summary") or reason)[:400],
+                "source": str(job.get("source") or job.get("scope") or "Octo"),
+                "source_context": job.get("mail_context") or {},
+                "action": canonical_action,
+                "action_class": canonical_action["action_class"],
+                "action_version": action_version(canonical_action),
+                "card_reason": reason[:240],
+                "status": "open",
+                "created_at": self._now_iso(),
+                "updated_at": self._now_iso(),
+            }
+            self.store.set_doc(f"cards/{cid}", card)
+        return cid
+
+    def execute_job(self, job: dict[str, Any], lane: str) -> str:
+        jid = str(job.get("id") or "")
+        res = str(job.get("resource") or "").strip()
+        try:
+            stops = self._read_stops()
+            scope = str(job.get("scope") or "all")
+            if stops is None:
+                try:
+                    self.store.update_doc(f"queue/{jid}", {"status": "queued", "reason": "stopps_unreadable_fail_closed", "updated_at": self._now_iso()})
+                except StoreError:
+                    pass
+                return "DENY"
+            if is_stopped(stops, scope):
+                self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"not_aus:{scope}", "updated_at": self._now_iso()})
+                self._mark_card_terminal(job, "failed", "NOT-AUS aktiv — nicht ausgeführt.")
+                return "DENY"
+            if str(job.get("type") or "action") == "goal":
+                return self._execute_goal_job(job, lane)
+            return self._execute_action_job(job, stops)
+        finally:
+            self._release(jid, res)
+
+    def _execute_action_job(self, job: dict[str, Any], stops: set[str]) -> str:
+        jid = str(job.get("id") or "")
+        scope = str(job.get("scope") or "all")
+        raw_action = job.get("action")
+        canonical, err = validate_action(raw_action, allowed_drive_folders=self.allowed_drive_folders)
+        if err or canonical is None:
+            self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"invalid_action:{err}", "updated_at": self._now_iso()})
+            self._mark_card_terminal(job, "failed", f"Ungültige Aktion: {err}")
+            return "DENY"
+
+        approved = job.get("owner_approved") is True
+        rules = [] if approved else self.store.list_col("rules")
+        dec = evaluate_policy(
+            canonical,
+            stops=stops,
+            scope=scope,
+            owner_approved=approved,
+            rules=rules,
+            matched_rule_id=str(job.get("matched_rule_id") or ""),
+            mail_context=job.get("mail_context") if isinstance(job.get("mail_context"), dict) else None,
+            reason=str(job.get("reason") or ""),
+            allowed_drive_folders=self.allowed_drive_folders,
+            now_ts=self.clock().timestamp(),
+        )
+        if dec.mode == "DENY":
+            self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": dec.reason, "updated_at": self._now_iso()})
+            self._mark_card_terminal(job, "failed", dec.reason)
+            return "DENY"
+        if dec.mode == "CARD":
+            cid = self._create_fallback_card(job, canonical, dec.reason)
+            self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "card_id": cid, "reason": dec.reason, "updated_at": self._now_iso()})
+            return "NEEDS_OWNER"
+
+        rm = canonical["retry_mode"]
+        if rm == "no_auto_retry":
+            try:
+                self.store.update_doc(f"queue/{jid}", {"in_flight": True, "updated_at": self._now_iso()})
+                job["in_flight"] = True
+            except StoreError:
+                try:
+                    self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": "in_flight_precommit_failed", "updated_at": self._now_iso()})
+                except StoreError:
+                    pass
+                self._mark_card_terminal(job, "failed", "in_flight Pre-Commit fehlgeschlagen.")
+                return "NEEDS_OWNER"
+
+        try:
+            ares = execute_action(
+                canonical,
+                store=self.store,
+                connectors=self.connectors,
+                mode=dec.mode,
+                now_iso=self._now_iso(),
+                allowed_drive_folders=self.allowed_drive_folders,
+            )
+        except Exception as exc:
+            return self._handle_exec_failure(job, rm, str(exc))
+
+        if not ares.ok:
+            return self._handle_exec_failure(job, rm, ares.summary)
+
+        now_s = self._now_iso()
+        if dec.mode == "AUTO" and dec.rule_id:
+            self._bump_rule_hit(dec.rule_id, now_s)
+        self.store.update_doc(f"queue/{jid}", {"status": "GREEN", "in_flight": False, "summary": ares.summary[:240], "updated_at": now_s})
+        self._mark_card_terminal(job, "done", ares.summary, ares.receipt_url)
+        return "GREEN"
+
+    def _bump_rule_hit(self, rule_id: str, now_s: str) -> None:
+        try:
+            doc = self.store.get_doc(f"rules/{rule_id}")
+            if isinstance(doc, dict):
+                self.store.update_doc(f"rules/{rule_id}", {"hits": int(doc.get("hits") or 0) + 1, "last_used": now_s})
+        except StoreError:
+            pass
+
+    def _handle_exec_failure(self, job: dict[str, Any], retry_mode: str, summary: str) -> str:
+        jid, now_s, att = str(job.get("id") or ""), self._now_iso(), int(job.get("attempt") or 0)
+        if bool(job.get("in_flight")):
+            self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": f"failed_in_flight:{summary[:180]}", "updated_at": now_s})
+            self._mark_card_terminal(job, "failed", f"Fehler während Ausführung (in_flight): {summary[:180]}")
+            self.store.notify(f"Abbruch (in_flight): {jid}", summary[:200])
+            return "NEEDS_OWNER"
+        if retry_mode == "safe_auto" and att < MAX_SAFE_RETRIES:
+            backoff = iso_utc(self.clock() + timedelta(seconds=60 * (att + 1)))
+            self.store.update_doc(f"queue/{jid}", {"status": "queued", "attempt": att + 1, "lease_until": "", "run_at": backoff, "reason": f"retry:{summary[:180]}", "updated_at": now_s})
+            return "RETRY"
+        self.store.update_doc(f"queue/{jid}", {"status": "RED", "in_flight": False, "reason": summary[:240], "updated_at": now_s})
+        self._mark_card_terminal(job, "failed", summary[:240])
+        self.store.notify(f"Fehler (RED): {jid}", summary[:200])
+        return "RED"
+
+    def _execute_goal_job(self, job: dict[str, Any], lane: str) -> str:
+        jid = str(job.get("id") or "")
+        argv = list(job.get("cmd") or [])
+        if not is_cmd_allowed(argv, self.allowed_prefixes):
+            self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": "disallowed_cmd", "updated_at": self._now_iso()})
+            return "DENY"
+        rm = str(job.get("retry_mode") or "no_auto_retry")
+        if rm == "no_auto_retry":
+            try:
+                self.store.update_doc(f"queue/{jid}", {"in_flight": True, "updated_at": self._now_iso()})
+                job["in_flight"] = True
+            except StoreError:
+                try:
+                    self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": "in_flight_precommit_failed", "updated_at": self._now_iso()})
+                except StoreError:
+                    pass
+                return "NEEDS_OWNER"
+        rc, out, err = self._run_subprocess(jid, argv, job, lane)
+        parsed = _parse_last_json(out)
+        outcome = str(parsed.get("outcome") or "").upper()
+        summary = str(parsed.get("summary") or err or f"rc={rc}")[:240]
+        if rc != 0 or outcome not in VALID_OUTCOMES:
+            return self._handle_exec_failure(job, rm, summary)
+        self.store.update_doc(f"queue/{jid}", {"status": outcome, "in_flight": False, "summary": summary, "updated_at": self._now_iso()})
+        if outcome == "RED":
+            self.store.notify(f"Goal RED: {jid}", summary)
+        return outcome
+
+    def _run_subprocess(self, jid: str, argv: list[str], job: dict[str, Any], lane: str) -> tuple[int, str, str]:
+        timeout_s = int(job.get("timeout_s") or LANE_TIMEOUT_S.get(lane, 90))
+        env = dict(os.environ, OCTO_JOB_JSON=json.dumps(job, ensure_ascii=False))
+        try:
+            proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        except OSError as exc:
+            return 127, "", str(exc)
+        hb_stop = threading.Event()
+
+        def _hb() -> None:
+            while not hb_stop.wait(self.heartbeat_s) and proc.poll() is None:
+                try:
+                    self.store.update_doc(f"queue/{jid}", {"lease_until": iso_utc(self.clock() + timedelta(seconds=self.lease_ttl_s)), "updated_at": self._now_iso()})
+                except StoreError:
+                    pass
+
+        t = threading.Thread(target=_hb, daemon=True)
+        t.start()
+        try:
+            out, err = proc.communicate(timeout=timeout_s)
+            return proc.returncode, out, err
+        except subprocess.TimeoutExpired:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                    proc.wait(timeout=5 if sig == signal.SIGTERM else 1)
+                    break
+                except Exception:
+                    pass
+            return 124, "", f"timeout_after_{timeout_s}s"
+        finally:
+            hb_stop.set()
+            t.join(timeout=1.0)
+
+    def ensure_scheduled_jobs(self) -> list[str]:
+        """Enqueue due interval jobs AND wall-clock daily slot jobs (e.g. 07:30 Europe/Berlin)."""
+        stops = self._read_stops()
+        if is_stopped(stops, "all"):
+            return []
+        enqueued: list[str] = []
+        now_dt = self.clock()
+        for sp in list(self.cfg.get("schedules") or []):
+            if not isinstance(sp, dict):
+                continue
+            scope = str(sp.get("scope") or "all")
+            if is_stopped(stops, scope):
+                continue
+            if sp.get("daily_at"):
+                tz = ZoneInfo(str(sp.get("tz") or "Europe/Berlin"))
+                local = now_dt.astimezone(tz)
+                hh, mm = (int(x) for x in str(sp["daily_at"]).split(":", 1))
+                if (local.hour, local.minute) < (hh, mm):
+                    continue
+                key = f"{sp['name']}-{local.strftime('%Y-%m-%d')}"
+                if self.store.get_doc(f"queue/{key}") is None:
+                    self.enqueue_job({**sp, "idempotency_key": key, "run_at": self._now_iso()}, overwrite=False)
+                    enqueued.append(key)
+            elif sp.get("interval_s"):
+                key = f"per-{sp['name']}"
+                prev = self.store.get_doc(f"queue/{key}")
+                if isinstance(prev, dict) and prev.get("status") in ("queued", "running"):
+                    continue
+                prev_ts = parse_iso((prev or {}).get("updated_at"))
+                if prev_ts is not None and (now_dt - prev_ts).total_seconds() < max(30, int(sp["interval_s"])):
+                    continue
+                self.enqueue_job({**sp, "idempotency_key": key, "run_at": self._now_iso()}, overwrite=True)
+                enqueued.append(key)
+        return enqueued
+
+    def publish_health(self) -> bool:
+        try:
+            running = self.store.list_col("queue", "status=running")
+            queued = self.store.list_col("queue", "status=queued")
+            red = self.store.list_col("queue", "status=RED")
+            self.store.update_doc(
+                "system/health",
+                {
+                    "updated_at": self._now_iso(),
+                    "running_count": len(running),
+                    "queued_count": len(queued),
+                    "red_count": len(red),
+                    "red_items": [{"id": str(d.get("id") or ""), "scope": str(d.get("scope") or ""), "reason": str(d.get("reason") or d.get("summary") or "")[:160]} for d in red[:10]],
+                },
+            )
+            return True
+        except StoreError:
+            return False
+
+    def _gc_col(self, col: str, ts_field: str, cutoff: str, can_delete, *, page_size: int = 50, max_delete: int = 50, max_pages: int = 10) -> int:
+        deleted, cursor = 0, ""
+        for _ in range(max_pages):
+            if deleted >= max_delete:
+                break
+            filters = (f"{ts_field}>{cursor}", f"{ts_field}<{cutoff}") if cursor else (f"{ts_field}<{cutoff}",)
+            rows = self.store.list_col(col, *filters, limit=page_size)
+            if not rows:
+                break
+            last_ts = ""
+            for d in rows:
+                ts = str(d.get(ts_field) or "")
+                if ts > last_ts:
+                    last_ts = ts
+                if deleted < max_delete and can_delete(d):
+                    self.store.delete_doc(f"{col}/{d['id']}")
+                    deleted += 1
+            if len(rows) < page_size or not last_ts or last_ts <= cursor:
+                break
+            cursor = last_ts
+        return deleted
+
+    def _queue_doc_deletable(self, d: dict[str, Any]) -> bool:
+        jid = str(d.get("id") or "")
+        if not jid or jid.startswith("per-"):
+            return False
+        st = str(d.get("status") or "")
+        if st in ("GREEN", "denied"):
+            return True
+        if st == "NEEDS_OWNER":
+            cid = str(d.get("card_id") or "").strip()
+            if cid and is_safe_doc_id(cid):
+                card = self.store.get_doc(f"cards/{cid}")
+                return card is None or str(card.get("status") or "") in ("done", "rejected", "failed")
+        return False
+
+    def gc_old_docs(self, *, force: bool = False, retention_days: int = 30) -> dict[str, int]:
+        now_m = time.monotonic()
+        if not force and (now_m - self._last_gc_mono) < GC_INTERVAL_S:
+            return {"queue": 0, "activity": 0, "cards": 0}
+        cutoff = iso_utc(self.clock() - timedelta(days=retention_days))
+        counts = {"queue": 0, "activity": 0, "cards": 0}
+        try:
+            counts["queue"] = self._gc_col("queue", "updated_at", cutoff, self._queue_doc_deletable)
+            counts["activity"] = self._gc_col("activity", "ts", cutoff, lambda d: bool(d.get("id")))
+            counts["cards"] = self._gc_col("cards", "updated_at", cutoff, lambda d: str(d.get("status") or "") in ("done", "rejected"))
+            self._last_gc_mono = now_m
+        except StoreError:
+            pass
+        return counts
+
+    def step_lane(self, lane: str) -> str | None:
+        job = self.claim_next(lane)
+        if not job:
+            return None
+        res = self.execute_job(job, lane)
+        self.publish_health()
+        return res
+
+    def run_once(self) -> dict[str, Any]:
+        reaped = self.reap_expired_leases()
+        scheduled = self.ensure_scheduled_jobs()
+        out = {"reaped": reaped, "scheduled": scheduled, "fast": self.step_lane("fast"), "slow": self.step_lane("slow")}
+        self.publish_health()
+        return out
+
+    def run_daemon(self) -> int:
+        signal.signal(signal.SIGTERM, lambda *_: self._stop.set())
+        signal.signal(signal.SIGINT, lambda *_: self._stop.set())
+
+        def _loop(lane: str) -> None:
+            while not self._stop.is_set():
+                try:
+                    if not self.step_lane(lane):
+                        self._stop.wait(POLL_INTERVAL_S[lane])
+                except Exception as exc:
+                    print(f"[octo_worker/{lane}] err: {exc}", file=sys.stderr)
+                    self._stop.wait(POLL_INTERVAL_S[lane])
+
+        threads = [threading.Thread(target=_loop, args=(ln,), daemon=True) for ln in ("fast", "slow")]
+        for t in threads:
+            t.start()
+        while not self._stop.is_set():
+            try:
+                self.reap_expired_leases()
+                self.ensure_scheduled_jobs()
+                self.publish_health()
+                self.gc_old_docs()
+            except Exception as exc:
+                print(f"[octo_worker/reaper] err: {exc}", file=sys.stderr)
+            self._stop.wait(REAPER_INTERVAL_S)
+        for t in threads:
+            t.join(timeout=5.0)
+        return 0
+
+
+def _parse_last_json(out: str) -> dict[str, Any]:
+    for line in reversed((out or "").splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                val = json.loads(s)
+                if isinstance(val, dict):
+                    return val
+            except Exception:
+                pass
+    return {}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Octo Slim 2-lane queue worker")
+    ap.add_argument("--once", action="store_true")
+    args = ap.parse_args()
+    store = FirestoreStore()
+    worker = SlimWorker(store, store.cfg.get("worker") or {})
+    if args.once:
+        print(json.dumps(worker.run_once(), ensure_ascii=False))
+        return 0
+    return worker.run_daemon()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

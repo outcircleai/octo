@@ -11,8 +11,11 @@ if [ -f "$T/SHA256SUMS" ]; then
   if [ -z "$want" ] || [ "$want" != "$have" ]; then echo "pre-push: the installed guard $T/bin/octo-guard is missing or not the pinned one: push refused" >&2; exit 1; fi
   exec python3 -I "$T/bin/octo-guard" --pre-push "$@"
 fi
-# Fresh OSS clone without a pinned target tree: run repo's core/octo-guard if present
+# Fresh OSS clone without a pinned target tree: run repo's core/octo_guard.py if present
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+if [ -f "$REPO_ROOT/core/octo_guard.py" ]; then
+  exec python3 -I "$REPO_ROOT/core/octo_guard.py" --pre-push "$@"
+fi
 if [ -f "$REPO_ROOT/core/octo-guard" ]; then
   exec python3 -I "$REPO_ROOT/core/octo-guard" --pre-push "$@"
 fi
