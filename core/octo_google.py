@@ -419,6 +419,7 @@ class GoogleConnectors:
     mail: GmailConnector
     drive: DriveConnector
     calendar: CalendarConnector
+    mcp: Any = None
 
 
 def build_google_connectors(cfg: dict[str, Any], *, http_fn: HttpFn = default_http) -> GoogleConnectors:

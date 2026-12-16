@@ -6,12 +6,15 @@ Layer 3 CLI entrypoint (depends only on Layer 0-2 — zero dependency on `octo_w
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import pathlib
+import re
 import secrets
 import shutil
 import sys
+import urllib.parse
 from datetime import datetime, timezone
 from typing import Any
 
@@ -22,11 +25,17 @@ if str(CORE_DIR) not in sys.path:
 
 from octo_goals import clear_goal_queue_state, sanitize_goal_doc
 from octo_guard import MAX_CORE_BOARD_FILES, MAX_TOTAL_LINES, check_working_tree
+from octo_mcp import (
+    AUTH_TYPES, SAFE_SERVER_RE, SAFE_TOOL_RE, McpAuthSource, McpError,
+    build_mcp_registry, build_pkce_auth_url, exchange_oauth_code, parse_mcp_servers,
+    validate_mcp_url, write_secret_json,
+)
 from octo_policy import active_stopps
-from octo_preflight import cmd_check_goal, collect_live_inventory, publish_inventory
+from octo_preflight import cmd_check_goal, collect_live_inventory, publish_inventory, safe_target_url
 from octo_store import OctoStore, StoreError, hash_password, resolve_db_path
 
-VALID_STOP_SCOPES = ("all", "mail", "drive", "calendar")
+VALID_STOP_SCOPES = ("all", "mail", "drive", "calendar", "mcp")
+_TOKEN_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 
 
 def _now_iso() -> str:
@@ -96,6 +105,14 @@ def cmd_init(
     return 0, out
 
 
+def _write_cfg_atomic(cfg_path: pathlib.Path, cfg: dict[str, Any]) -> None:
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg_path.with_suffix(".json.tmp")
+    with os.fdopen(os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    os.replace(tmp, cfg_path)
+
+
 def cmd_set_password(cfg_path: pathlib.Path, password: str) -> tuple[int, dict[str, Any]]:
     pw = str(password or "").strip()
     if len(pw) < 6:
@@ -105,10 +122,7 @@ def cmd_set_password(cfg_path: pathlib.Path, password: str) -> tuple[int, dict[s
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     cfg.setdefault("auth", {})["password_hash"] = hash_password(pw)
     cfg["auth"]["session_secret"] = cfg["auth"].get("session_secret") or secrets.token_hex(32)
-    tmp = cfg_path.with_suffix(".json.tmp")
-    with os.fdopen(os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
-    os.replace(tmp, cfg_path)
+    _write_cfg_atomic(cfg_path, cfg)
     return 0, {"ok": True, "path": str(cfg_path)}
 
 
@@ -163,11 +177,13 @@ def cmd_doctor(
 
 def cmd_stop_toggle(store: Any, scope: str, active: bool) -> tuple[int, dict[str, Any]]:
     sc = str(scope or "all").strip().lower()
-    if sc not in VALID_STOP_SCOPES:
+    is_mcp_srv = sc.startswith("mcp:") and SAFE_SERVER_RE.fullmatch(sc[4:]) is not None
+    if sc not in VALID_STOP_SCOPES and not is_mcp_srv:
         return 1, {"ok": False, "error": f"invalid_scope:{sc}"}
+    doc_id = f"mcp-{sc[4:]}" if is_mcp_srv else sc
     doc = {"scope": sc, "active": bool(active), "updated_at": _now_iso(), "updated_by": "cli"}
     try:
-        store.set_doc(f"stopps/{sc}", doc)
+        store.set_doc(f"stopps/{doc_id}", doc)
     except StoreError as exc:
         return 1, {"ok": False, "error": str(exc)}
     return 0, {"ok": True, **doc}
@@ -214,6 +230,165 @@ def _safe_load_cfg(cfg_path: pathlib.Path) -> dict[str, Any]:
         return {}
 
 
+def cmd_mcp_add(
+    cfg_path: pathlib.Path,
+    *,
+    name: str,
+    url: str,
+    auth_type: str = "none",
+    client_secret: str = "",
+    scopes: list[str] | None = None,
+    token_env: str = "",
+    safe_auto_tools: list[str] | None = None,
+    oauth_auth_url: str = "",
+    oauth_token_url: str = "",
+) -> tuple[int, dict[str, Any]]:
+    slug = str(name or "").strip().lower()
+    if not SAFE_SERVER_RE.fullmatch(slug):
+        return 1, {"ok": False, "error": "invalid_mcp_server_name"}
+    clean_url, uerr = validate_mcp_url(url)
+    if uerr:
+        return 1, {"ok": False, "error": uerr}
+    auth_t = str(auth_type or "none").strip().lower()
+    if auth_t not in AUTH_TYPES:
+        return 1, {"ok": False, "error": f"invalid_auth_type:{auth_t}"}
+    clean_auto = [t.strip() for t in (safe_auto_tools or []) if t.strip()]
+    if any(not SAFE_TOOL_RE.fullmatch(t) for t in clean_auto):
+        return 1, {"ok": False, "error": "invalid_safe_auto_tool"}
+    cfg = _safe_load_cfg(cfg_path)
+    entry: dict[str, Any] = {
+        "url": clean_url,
+        "auth_type": auth_t,
+        "token_path": str(cfg_path.parent / "secrets" / f"mcp_{slug}.json"),
+        "safe_auto_tools": clean_auto,
+        "disabled": False,
+    }
+    if token_env.strip():
+        if not _TOKEN_ENV_RE.fullmatch(token_env.strip()):
+            return 1, {"ok": False, "error": "invalid_token_env_name"}
+        entry["token_env"] = token_env.strip()
+    if client_secret.strip():
+        entry["client_secret_path"] = str(pathlib.Path(client_secret.strip()).expanduser())
+    if scopes:
+        entry["scopes"] = [s.strip() for s in scopes if s.strip()]
+    if oauth_auth_url.strip():
+        if validate_mcp_url(oauth_auth_url)[1]:
+            return 1, {"ok": False, "error": "invalid_oauth_auth_url"}
+        entry["oauth_auth_url"] = oauth_auth_url.strip()
+    if oauth_token_url.strip():
+        if validate_mcp_url(oauth_token_url)[1]:
+            return 1, {"ok": False, "error": "invalid_oauth_token_url"}
+        entry["oauth_token_url"] = oauth_token_url.strip()
+    cfg.setdefault("mcp", {}).setdefault("servers", {})[slug] = entry
+    _write_cfg_atomic(cfg_path, cfg)
+    return 0, {"ok": True, "server": slug, "url": safe_target_url(clean_url), "auth_type": auth_t, "safe_auto_tools": clean_auto}
+
+
+def cmd_mcp_list(cfg_path: pathlib.Path) -> tuple[int, dict[str, Any]]:
+    cfg = _safe_load_cfg(cfg_path)
+    out = []
+    for slug, spec in sorted(parse_mcp_servers(cfg).items()):
+        st = McpAuthSource(spec).status_meta()
+        out.append({
+            "name": slug, "url": safe_target_url(spec.url), "auth_type": spec.auth_type,
+            "ready": st["ready"], "detail": st["detail"],
+            "safe_auto_tools": list(spec.safe_auto_tools), "disabled": spec.disabled,
+        })
+    return 0, {"ok": True, "servers": out}
+
+
+def cmd_mcp_remove(cfg_path: pathlib.Path, name: str) -> tuple[int, dict[str, Any]]:
+    slug = str(name or "").strip().lower()
+    cfg = _safe_load_cfg(cfg_path)
+    srvs = (cfg.get("mcp") or {}).get("servers")
+    if not isinstance(srvs, dict) or slug not in srvs:
+        return 1, {"ok": False, "error": f"mcp_server_not_found:{slug}"}
+    del srvs[slug]
+    _write_cfg_atomic(cfg_path, cfg)
+    return 0, {"ok": True, "removed": slug}
+
+
+def cmd_mcp_test(cfg_path: pathlib.Path, name: str, *, http_fn: Any = None) -> tuple[int, dict[str, Any]]:
+    slug = str(name or "").strip().lower()
+    cfg = _safe_load_cfg(cfg_path)
+    reg = build_mcp_registry(cfg, http_fn=http_fn) if http_fn else build_mcp_registry(cfg)
+    spec = reg.get(slug)
+    if spec is None:
+        return 1, {"ok": False, "error": f"mcp_server_not_found:{slug}"}
+    try:
+        tools = reg.list_tools(slug)
+    except McpError as exc:
+        return 1, {"ok": False, "server": slug, "error": str(exc)}
+    names = [str(t.get("name") or "") for t in tools if t.get("name")]
+    return 0, {"ok": True, "server": slug, "url": safe_target_url(spec.url), "tool_count": len(names), "tools": names[:40]}
+
+
+def _extract_oauth_callback(raw: str, explicit_state: str = "") -> tuple[str, str]:
+    s = str(raw or "").strip()
+    if "://" in s and "code=" in s:
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(s).query)
+        code = str(q["code"][0]).strip() if q.get("code") else s
+        st = str(q["state"][0]).strip() if q.get("state") else str(explicit_state or "").strip()
+        return code, st
+    return s, str(explicit_state or "").strip()
+
+
+def cmd_mcp_login(
+    cfg_path: pathlib.Path,
+    name: str,
+    *,
+    token: str = "",
+    redirect_uri: str = "http://127.0.0.1:8765/callback",
+    code: str = "",
+    state: str = "",
+    http_fn: Any = None,
+) -> tuple[int, dict[str, Any]]:
+    slug = str(name or "").strip().lower()
+    spec = parse_mcp_servers(_safe_load_cfg(cfg_path)).get(slug)
+    if spec is None:
+        return 1, {"ok": False, "error": f"mcp_server_not_found:{slug}"}
+    tp = McpAuthSource(spec).token_file()
+    if spec.auth_type == "bearer":
+        if not str(token or "").strip():
+            return 1, {"ok": False, "error": "bearer_token_required"}
+        write_secret_json(tp, {"access_token": str(token).strip(), "token_type": "Bearer"})
+        return 0, {"ok": True, "server": slug, "saved": tp.name}
+    if spec.auth_type != "oauth":
+        return 0, {"ok": True, "server": slug, "note": "no_login_required"}
+    pending_path = tp.parent / f".mcp_oauth_pending_{slug}.json"
+    if not code.strip():
+        try:
+            pkce = build_pkce_auth_url(spec, redirect_uri=redirect_uri)
+        except McpError as exc:
+            return 1, {"ok": False, "error": str(exc)}
+        write_secret_json(pending_path, {"code_verifier": pkce["code_verifier"], "redirect_uri": pkce["redirect_uri"], "state": pkce["state"]})
+        return 0, {
+            "ok": True, "server": slug, "step": "open_browser_and_finish", "auth_url": pkce["auth_url"],
+            "next_cmd": f"octo_setup.py mcp-login --name {slug} --code '<redirect-url-oder-code>'",
+        }
+    verifier, eff_redirect, expected_state = "", redirect_uri, ""
+    if pending_path.is_file():
+        try:
+            pend = json.loads(pending_path.read_text(encoding="utf-8"))
+            verifier = str(pend.get("code_verifier") or "")
+            eff_redirect = str(pend.get("redirect_uri") or redirect_uri)
+            expected_state = str(pend.get("state") or "")
+        except Exception:
+            return 1, {"ok": False, "error": "oauth_pending_state_unreadable"}
+    eff_code, got_state = _extract_oauth_callback(code, state)
+    if expected_state and (not got_state or not hmac.compare_digest(got_state, expected_state)):
+        return 1, {"ok": False, "error": "oauth_state_mismatch"}
+    try:
+        saved = exchange_oauth_code(
+            spec, code=eff_code, redirect_uri=eff_redirect, code_verifier=verifier,
+            **({"http_fn": http_fn} if http_fn else {}),
+        )
+    except McpError as exc:
+        return 1, {"ok": False, "error": str(exc)}
+    pending_path.unlink(missing_ok=True)
+    return 0, {"ok": True, "server": slug, "saved": saved.name, "scopes": list(spec.scopes)}
+
+
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Octo Slim setup & ops CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -251,6 +426,23 @@ def _build_parser() -> argparse.ArgumentParser:
         p_cg.add_argument(fl, **kw)
     sub.add_parser("delete-goal").add_argument("--id", required=True)
     sub.add_parser("list-goals")
+    p_ma = sub.add_parser("mcp-add")
+    for fl, kw in (
+        ("--name", {"required": True}), ("--url", {"required": True}), ("--auth-type", {"default": "none"}),
+        ("--client-secret", {"default": ""}), ("--scopes", {"default": ""}), ("--token-env", {"default": ""}),
+        ("--safe-auto-tools", {"default": ""}), ("--oauth-auth-url", {"default": ""}), ("--oauth-token-url", {"default": ""}),
+    ):
+        p_ma.add_argument(fl, **kw)
+    sub.add_parser("mcp-list")
+    sub.add_parser("mcp-remove").add_argument("--name", required=True)
+    sub.add_parser("mcp-test").add_argument("--name", required=True)
+    p_ml = sub.add_parser("mcp-login")
+    for fl, kw in (
+        ("--name", {"required": True}), ("--token", {"default": ""}), ("--token-stdin", {"action": "store_true"}),
+        ("--redirect-uri", {"default": "http://127.0.0.1:8765/callback"}), ("--code", {"default": ""}),
+        ("--state", {"default": ""}),
+    ):
+        p_ml.add_argument(fl, **kw)
     return ap
 
 
@@ -311,6 +503,27 @@ def _dispatch_goal_cli(args: argparse.Namespace, cfg_path: pathlib.Path) -> tupl
         return cmd_delete_goal(OctoStore(), args.id)
     if args.cmd == "list-goals":
         return cmd_list_goals(OctoStore())
+    return _dispatch_mcp_cli(args, cfg_path)
+
+
+def _dispatch_mcp_cli(args: argparse.Namespace, cfg_path: pathlib.Path) -> tuple[int, dict[str, Any]]:
+    if args.cmd == "mcp-add":
+        return cmd_mcp_add(
+            cfg_path, name=args.name, url=args.url, auth_type=args.auth_type, client_secret=args.client_secret,
+            scopes=[s.strip() for s in str(args.scopes or "").split(",") if s.strip()],
+            token_env=args.token_env,
+            safe_auto_tools=[t.strip() for t in str(args.safe_auto_tools or "").split(",") if t.strip()],
+            oauth_auth_url=args.oauth_auth_url, oauth_token_url=args.oauth_token_url,
+        )
+    if args.cmd == "mcp-list":
+        return cmd_mcp_list(cfg_path)
+    if args.cmd == "mcp-remove":
+        return cmd_mcp_remove(cfg_path, args.name)
+    if args.cmd == "mcp-test":
+        return cmd_mcp_test(cfg_path, args.name)
+    if args.cmd == "mcp-login":
+        tok = sys.stdin.read().strip() if args.token_stdin else args.token
+        return cmd_mcp_login(cfg_path, args.name, token=tok, redirect_uri=args.redirect_uri, code=args.code, state=args.state)
     return 1, {"ok": False, "error": "unknown_cmd"}
 
 

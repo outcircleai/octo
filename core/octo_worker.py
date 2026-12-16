@@ -82,6 +82,8 @@ class SlimWorker:
         self.allowed_prefixes = list(self.cfg.get("allowed_cmd_prefixes") or [str(CORE_DIR)])
         folders = self.cfg.get("allowed_drive_folders")
         self.allowed_drive_folders: set[str] = {str(f).strip() for f in folders if str(f).strip()} if isinstance(folders, list) else set()
+        mcp_reg = getattr(connectors, "mcp", None)
+        self.mcp_safe_auto_tools: set[str] = mcp_reg.safe_auto_tools() if mcp_reg is not None and hasattr(mcp_reg, "safe_auto_tools") else set()
 
     def _now_iso(self) -> str:
         return iso_utc(self.clock())
@@ -256,7 +258,11 @@ class SlimWorker:
         jid = str(job.get("id") or "")
         scope = str(job.get("scope") or "all")
         raw_action = job.get("action")
-        canonical, err = validate_action(raw_action, allowed_drive_folders=self.allowed_drive_folders)
+        canonical, err = validate_action(
+            raw_action,
+            allowed_drive_folders=self.allowed_drive_folders,
+            mcp_safe_auto_tools=self.mcp_safe_auto_tools,
+        )
         if err or canonical is None:
             self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"invalid_action:{err}", "updated_at": self._now_iso()})
             self._mark_card_terminal(job, "failed", f"Ungültige Aktion: {err}")
@@ -269,7 +275,7 @@ class SlimWorker:
             matched_rule_id=str(job.get("matched_rule_id") or ""),
             mail_context=job.get("mail_context") if isinstance(job.get("mail_context"), dict) else None,
             reason=str(job.get("reason") or ""), allowed_drive_folders=self.allowed_drive_folders,
-            now_ts=self.clock().timestamp(),
+            mcp_safe_auto_tools=self.mcp_safe_auto_tools, now_ts=self.clock().timestamp(),
         )
         if dec.mode == "DENY":
             self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": dec.reason, "updated_at": self._now_iso()})
@@ -294,7 +300,10 @@ class SlimWorker:
                 return "NEEDS_OWNER"
 
         try:
-            ares = execute_action(canonical, store=self.store, connectors=self.connectors, mode=dec.mode, now_iso=self._now_iso(), allowed_drive_folders=self.allowed_drive_folders)
+            ares = execute_action(
+                canonical, store=self.store, connectors=self.connectors, mode=dec.mode, now_iso=self._now_iso(),
+                allowed_drive_folders=self.allowed_drive_folders, mcp_safe_auto_tools=self.mcp_safe_auto_tools,
+            )
         except Exception as exc:
             return self._handle_exec_failure(job, rm, str(exc))
 
@@ -596,9 +605,12 @@ def main() -> int:
     args = ap.parse_args()
     store = OctoStore()
     from octo_google import build_google_connectors
+    from octo_mcp import build_mcp_registry
     from octo_preflight import collect_live_inventory
+    conns = build_google_connectors(store.cfg)
+    conns.mcp = build_mcp_registry(store.cfg)
     worker = SlimWorker(
-        store, store.cfg.get("worker") or {}, connectors=build_google_connectors(store.cfg),
+        store, store.cfg.get("worker") or {}, connectors=conns,
         inventory_collector=lambda: collect_live_inventory(store.cfg, resolve_live_accounts=True),
     )
     if args.once:

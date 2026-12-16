@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from octo_google import OAuthTokenSource, default_http
+from octo_mcp import McpAuthSource, parse_mcp_servers
 from octo_policy import active_stopps, is_cmd_allowed, is_stopped
 from octo_store import StoreError, is_safe_doc_id
 
@@ -142,10 +143,22 @@ def _extract_oauth_account(data: dict[str, Any], mode: str) -> Any:
     return (items[0].get("snippet") or {}).get("title") if items and isinstance(items[0], dict) else ""
 
 
-def _discover_mcp_items(inv_cfg: dict[str, Any]) -> list[dict[str, Any]]:
+def _discover_mcp_items(inv_cfg: dict[str, Any], cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     mcp_paths = inv_cfg.get("mcp_config_paths") or ["~/.gemini/config/mcp_config.json", "~/.mcp.json"]
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    for slug, spec in sorted(parse_mcp_servers(cfg).items()):
+        seen.add(slug)
+        st = McpAuthSource(spec).status_meta()
+        status = "disabled" if spec.disabled else ("connected" if st["ready"] else "red")
+        scopes = ["MCP Remote", f"Auth: {spec.auth_type}"]
+        if spec.safe_auto_tools:
+            scopes.append(f"Auto-Tools: {len(spec.safe_auto_tools)}")
+        items.append({
+            "id": f"mcp-{slug}"[:48], "kind": "mcp", "name": scrub_secret(slug, 80), "account": "",
+            "target": safe_target_url(spec.url), "scopes": scopes,
+            "status": status, "detail": "Deaktiviert" if spec.disabled else scrub_secret(st["detail"], 120),
+        })
     for raw_p in mcp_paths:
         p = pathlib.Path(str(raw_p)).expanduser()
         if not p.is_file():
@@ -280,7 +293,7 @@ def collect_live_inventory(
     """Discover real VM connections (MCP, OAuth tokens, gcloud CLI, Browser allowlist) without leaking secrets."""
     cfg = dict(cfg or {})
     inv_cfg = dict(cfg.get("inventory") or {})
-    items = _discover_mcp_items(inv_cfg)
+    items = _discover_mcp_items(inv_cfg, cfg=cfg)
     items.extend(_discover_oauth_items(cfg, inv_cfg, resolve_live_accounts=resolve_live_accounts, http_fn=http_fn))
     if gcloud_item := _discover_gcloud_item(cmd_runner):
         items.append(gcloud_item)
@@ -330,6 +343,14 @@ def _check_goal_stopps(store: Any | None, scope: str, need_list: list[str], avai
         stops = active_stopps(store.list_col("stopps"))
         low_needs = {n.lower() for n in need_list}
         extra = [s for s, k in (("mail", "mail"), ("mail", "gmail"), ("drive", "drive"), ("calendar", "calendar")) if k in low_needs and s != scope]
+        for n in low_needs:
+            if n.startswith("mcp:") and n[4:].strip():
+                srv = n[4:].strip()
+                extra.extend(["mcp", n])
+                if srv in ("gmail", "mail"):
+                    extra.append("mail")
+                elif srv in ("drive", "calendar"):
+                    extra.append(srv)
         blocked_sc = next((s for s in [scope, *extra] if is_stopped(stops, s)), "")
         if blocked_sc:
             reqs.append({"category": "Stop", "item": f"Pause/NOT-AUS aktiv ({blocked_sc}) — vorher aufheben"})
@@ -373,26 +394,61 @@ def _check_goal_cmd_and_heal(
         avail.append("Self-Heal global aktiviert (max. 2 Versuche)")
 
 
+def _check_mcp_need(
+    srv: str,
+    cfg: dict[str, Any],
+    inv_cfg: dict[str, Any],
+    avail: list[str],
+    reqs: list[dict[str, str]],
+) -> None:
+    slug = re.sub(r"[^a-z0-9_-]+", "-", srv.strip().lower()).strip("-")
+    if not slug:
+        reqs.append({"category": "Zugang", "item": "Ungültiger MCP-Servername — prüfen"})
+        return
+    reg = parse_mcp_servers(cfg)
+    if slug in reg:
+        spec = reg[slug]
+        if spec.disabled:
+            reqs.append({"category": "Zugang", "item": f"MCP-Server '{slug}' ist deaktiviert — in config.json aktivieren"})
+            return
+        st = McpAuthSource(spec).status_meta()
+        if st["ready"]:
+            avail.append(f"MCP-Server '{slug}' bereit ({safe_target_url(spec.url)})")
+        else:
+            reqs.append({"category": "Zugang", "item": f"MCP-Server '{slug}' braucht Login/Token ({scrub_secret(st['detail'], 80)}) — via octo_setup.py mcp-login --name {slug}"})
+        return
+    cli_items = {str(it.get("id") or ""): it for it in _discover_mcp_items(inv_cfg)}
+    hit = cli_items.get(f"mcp-{slug}")
+    if hit and hit.get("status") == "connected":
+        avail.append(f"MCP-Server 'mcp:{slug}' über Agent-CLI konfiguriert ({hit.get('target')})")
+    else:
+        reqs.append({"category": "Zugang", "item": f"MCP-Server 'mcp:{slug}' einrichten — via octo_setup.py mcp-add --name {slug} --url https://..."})
+
+
 def _check_single_need(
     raw_n: str,
     nk: str,
     *,
+    cfg: dict[str, Any],
+    inv_cfg: dict[str, Any],
     gcfg: dict[str, Any],
     drive_folders: list[str],
     al_doms: list[str],
     avail: list[str],
     reqs: list[dict[str, str]],
 ) -> None:
-    if nk == "gmail":
-        _check_oauth_need("gmail", gcfg, avail, reqs)
-    elif nk == "drive":
-        _check_oauth_need("drive", gcfg, avail, reqs)
-        if drive_folders:
-            avail.append(f"Drive-Zielordner freigegeben ({len(drive_folders)})")
+    if nk in ("gmail", "drive", "calendar"):
+        if nk in parse_mcp_servers(cfg):
+            _check_mcp_need(nk, cfg, inv_cfg, avail, reqs)
         else:
-            reqs.append({"category": "Config", "item": "Drive-Zielordner-ID in worker.allowed_drive_folders (config.json) freigeben"})
-    elif nk == "calendar":
-        _check_oauth_need("calendar", gcfg, avail, reqs)
+            _check_oauth_need(nk, gcfg, avail, reqs)
+        if nk == "drive":
+            if drive_folders:
+                avail.append(f"Drive-Zielordner freigegeben ({len(drive_folders)})")
+            else:
+                reqs.append({"category": "Config", "item": "Drive-Zielordner-ID in worker.allowed_drive_folders (config.json) freigeben"})
+    elif nk.startswith("mcp:") and raw_n[4:].strip():
+        _check_mcp_need(raw_n[4:].strip(), cfg, inv_cfg, avail, reqs)
     elif nk.startswith("env:") and _ENV_NAME_RE.fullmatch(raw_n[4:].strip()):
         var = raw_n[4:].strip()
         if os.environ.get(var):
@@ -473,6 +529,6 @@ def cmd_check_goal(
         if nk in seen_needs:
             continue
         seen_needs.add(nk)
-        _check_single_need(raw_n, nk, gcfg=gcfg, drive_folders=drive_folders, al_doms=al_doms, avail=avail, reqs=reqs)
+        _check_single_need(raw_n, nk, cfg=cfg, inv_cfg=inv_cfg, gcfg=gcfg, drive_folders=drive_folders, al_doms=al_doms, avail=avail, reqs=reqs)
     labeled = [{"label": chr(65 + i) if i < 26 else f"A{i - 25}", **r} for i, r in enumerate(reqs)]
     return 0, {"ok": True, "ready": not labeled, "scope": sc, "retry_mode": rm, "available": avail, "required_approvals": labeled}

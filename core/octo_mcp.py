@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""octo_mcp.py: Stdlib-only Streamable HTTP MCP client, OAuth/Bearer auth & server registry.
+
+Layer L1 (depends only on Python stdlib + L0). Zero third-party pip dependencies,
+zero secrets in octo.db (0600 token files under ~/.config/octo/secrets/mcp_<slug>.json).
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import re
+import secrets
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Callable
+
+MCP_PROTOCOL_VERSION = "2025-03-26"
+MAX_MCP_BODY_BYTES = 4 * 1024 * 1024
+SAFE_SERVER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+SAFE_TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+AUTH_TYPES = frozenset({"none", "bearer", "oauth"})
+GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+HttpCallFn = Callable[[str, str, dict[str, str], bytes | None, int], tuple[int, dict[str, str], bytes]]
+
+
+class McpError(RuntimeError):
+    """Raised on MCP transport, auth, protocol, or tool-execution failures."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow HTTP redirects (prevents SSRF & Authorization header exfiltration)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def validate_mcp_url(raw: str) -> tuple[str, str]:
+    """Validate an MCP endpoint URL (https required; http only for loopback)."""
+    url = str(raw or "").strip()
+    if not url or len(url) > 512 or any(c in url for c in ("\r", "\n", " ")):
+        return "", "invalid_mcp_url"
+    p = urllib.parse.urlsplit(url)
+    host = (p.hostname or "").lower()
+    if p.username or p.password or not host:
+        return "", "invalid_mcp_url_host"
+    if p.scheme == "https" or (p.scheme == "http" and host in LOOPBACK_HOSTS):
+        return url, ""
+    return "", "mcp_url_requires_https"
+
+
+def default_mcp_http(
+    method: str, url: str, headers: dict[str, str], body: bytes | None = None, timeout: int = 25,
+) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
+            return int(resp.status), {k.lower(): v for k, v in resp.headers.items()}, resp.read(MAX_MCP_BODY_BYTES)
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+        return int(exc.code), hdrs, exc.read(MAX_MCP_BODY_BYTES)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise McpError(f"mcp_network_error:{exc}") from exc
+
+
+def write_secret_json(path: pathlib.Path, data: dict[str, Any]) -> None:
+    """Atomically persist a token JSON file with strict 0700 dir / 0600 file permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _load_client_secret(path_raw: str | None) -> tuple[str, str, str]:
+    p = pathlib.Path(str(path_raw)).expanduser() if path_raw else None
+    if p is None or not p.is_file():
+        return "", "", ""
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        node = raw.get("installed") or raw.get("web") or raw if isinstance(raw, dict) else {}
+        if not isinstance(node, dict):
+            return "", "", ""
+        return str(node.get("client_id") or "").strip(), str(node.get("client_secret") or "").strip(), str(node.get("token_uri") or "").strip()
+    except Exception:
+        return "", "", ""
+
+
+def _post_oauth_form(tok_url: str, form: dict[str, str], http_fn: HttpCallFn, err_prefix: str) -> dict[str, Any]:
+    clean_url, uerr = validate_mcp_url(tok_url)
+    if uerr:
+        raise McpError(f"{err_prefix}:{uerr}")
+    st, _, raw = http_fn("POST", clean_url, {"Content-Type": "application/x-www-form-urlencoded"}, urllib.parse.urlencode(form).encode("utf-8"), 20)
+    if st >= 300:
+        raise McpError(f"{err_prefix}:{st}")
+    try:
+        out = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception as exc:
+        raise McpError(f"{err_prefix}:invalid_json") from exc
+    if not isinstance(out, dict) or not str(out.get("access_token") or "").strip():
+        raise McpError(f"{err_prefix}:empty_token")
+    return out
+
+
+def _parse_jsonrpc_body(body: bytes, content_type: str) -> dict[str, Any]:
+    text = body.decode("utf-8", errors="replace").strip()
+    if not text:
+        return {}
+    if "text/event-stream" in (content_type or "").lower() or text.startswith(("event:", "data:")):
+        last_obj: dict[str, Any] = {}
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("data:") and s[5:].strip() not in ("", "[DONE]"):
+                try:
+                    obj = json.loads(s[5:].strip())
+                    if isinstance(obj, dict):
+                        last_obj = obj
+                except Exception:
+                    continue
+        if last_obj:
+            return last_obj
+        raise McpError("mcp_sse_no_jsonrpc_payload")
+    try:
+        obj = json.loads(text)
+    except Exception as exc:
+        raise McpError(f"mcp_invalid_json:{text[:120]}") from exc
+    if not isinstance(obj, dict):
+        raise McpError("mcp_response_not_object")
+    return obj
+
+
+@dataclass(frozen=True)
+class McpServerSpec:
+    name: str
+    url: str
+    auth_type: str = "none"
+    token_path: str = ""
+    token_env: str = ""
+    client_secret_path: str = ""
+    oauth_auth_url: str = GOOGLE_OAUTH_AUTH_URL
+    oauth_token_url: str = GOOGLE_OAUTH_TOKEN_URL
+    scopes: tuple[str, ...] = ()
+    safe_auto_tools: tuple[str, ...] = ()
+    disabled: bool = False
+
+
+class McpAuthSource:
+    """Loads & refreshes Bearer or OAuth2 tokens for an MCP server from 0600 files or env."""
+
+    def __init__(self, spec: McpServerSpec, *, http_fn: HttpCallFn = default_mcp_http):
+        self.spec, self.http_fn, self._lock = spec, http_fn, threading.Lock()
+
+    def token_file(self) -> pathlib.Path:
+        if self.spec.token_path:
+            return pathlib.Path(self.spec.token_path).expanduser()
+        return pathlib.Path(os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo")).expanduser() / "secrets" / f"mcp_{self.spec.name}.json"
+
+    def _read_token_doc(self, margin_s: int = 30) -> tuple[dict[str, Any] | None, str, bool, bool, str]:
+        tp = self.token_file()
+        if not tp.is_file():
+            return None, "", False, False, f"Token fehlt ({tp.name})"
+        try:
+            data = json.loads(tp.read_text(encoding="utf-8"))
+        except Exception:
+            return None, "", False, False, f"Token unlesbar ({tp.name})"
+        if not isinstance(data, dict):
+            return None, "", False, False, f"Token ungültig ({tp.name})"
+        tok = str(data.get("access_token") or data.get("token") or data.get("bearer_token") or "").strip()
+        has_ref = bool(str(data.get("refresh_token") or "").strip())
+        try:
+            exp = float(data.get("expires_at") or 0)
+        except (TypeError, ValueError):
+            exp = 0.0
+        expired = bool(exp and time.time() >= exp - margin_s)
+        return data, tok, has_ref, expired, ""
+
+    def status_meta(self) -> dict[str, Any]:
+        if self.spec.auth_type == "none":
+            return {"ready": True, "detail": "Kein Auth nötig"}
+        if self.spec.token_env and os.environ.get(self.spec.token_env, "").strip():
+            return {"ready": True, "detail": f"Env {self.spec.token_env} gesetzt"}
+        data, tok, has_ref, expired, err = self._read_token_doc(margin_s=30)
+        if err or data is None:
+            return {"ready": False, "detail": err}
+        if (not tok and not has_ref) or (expired and not has_ref):
+            return {"ready": False, "detail": f"Token abgelaufen/leer ({self.token_file().name})"}
+        return {"ready": True, "detail": "OAuth aktiv" if self.spec.auth_type == "oauth" else "Bearer aktiv"}
+
+    def get_bearer_token(self, *, force_refresh: bool = False) -> str:
+        if self.spec.auth_type == "none":
+            return ""
+        if self.spec.token_env and os.environ.get(self.spec.token_env, "").strip():
+            return os.environ[self.spec.token_env].strip()
+        with self._lock:
+            data, tok, _, expired, err = self._read_token_doc(margin_s=60)
+            if err or data is None:
+                raise McpError(f"mcp_token_unavailable:{self.spec.name}")
+            if tok and not expired and not force_refresh:
+                return tok
+            if self.spec.auth_type != "oauth":
+                raise McpError(f"mcp_bearer_unauthorized:{self.spec.name}")
+            return self._refresh_oauth(self.token_file(), data)
+
+    def _refresh_oauth(self, tp: pathlib.Path, data: dict[str, Any]) -> str:
+        refresh_tok = str(data.get("refresh_token") or "").strip()
+        if not refresh_tok:
+            raise McpError(f"mcp_oauth_no_refresh_token:{self.spec.name}")
+        cid, csec, tok_uri = _load_client_secret(self.spec.client_secret_path)
+        cid, csec = cid or str(data.get("client_id") or "").strip(), csec or str(data.get("client_secret") or "").strip()
+        if not cid:
+            raise McpError(f"mcp_oauth_client_missing:{self.spec.name}")
+        form = {"grant_type": "refresh_token", "refresh_token": refresh_tok, "client_id": cid}
+        if csec:
+            form["client_secret"] = csec
+        out = _post_oauth_form(tok_uri or self.spec.oauth_token_url, form, self.http_fn, "mcp_oauth_refresh_failed")
+        updated = {
+            **data, "access_token": str(out["access_token"]),
+            "expires_at": int(time.time()) + int(out.get("expires_in") or 3600),
+            "token_type": str(out.get("token_type") or "Bearer"),
+        }
+        if out.get("refresh_token"):
+            updated["refresh_token"] = str(out["refresh_token"])
+        write_secret_json(tp, updated)
+        return str(out["access_token"])
+
+
+class McpHttpClient:
+    """Stdlib Streamable HTTP MCP client (JSON-RPC 2.0 + SSE + Mcp-Session-Id)."""
+
+    def __init__(self, spec: McpServerSpec, *, http_fn: HttpCallFn = default_mcp_http):
+        self.spec, self.http_fn = spec, http_fn
+        self.auth = McpAuthSource(spec, http_fn=http_fn)
+        self._lock = threading.Lock()
+        self._session_id, self._initialized, self._req_id = "", False, 0
+
+    def _rpc(self, method: str, params: dict[str, Any] | None = None, *, is_notification: bool = False) -> dict[str, Any]:
+        url, uerr = validate_mcp_url(self.spec.url)
+        if uerr:
+            raise McpError(uerr)
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if not is_notification:
+            with self._lock:
+                self._req_id += 1
+                payload["id"] = self._req_id
+        if params is not None:
+            payload["params"] = params
+        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        for attempt in range(2):
+            token = self.auth.get_bearer_token(force_refresh=(attempt == 1))
+            headers = {
+                "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+            }
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            with self._lock:
+                sid = self._session_id
+            if sid:
+                headers["Mcp-Session-Id"] = sid
+            st, resp_hdrs, resp_body = self.http_fn("POST", url, headers, raw_body, 30)
+            if resp_hdrs.get("mcp-session-id"):
+                with self._lock:
+                    self._session_id = resp_hdrs["mcp-session-id"].strip()
+            if st == 401 and attempt == 0 and self.spec.auth_type == "oauth":
+                continue
+            if st == 404 and sid:
+                with self._lock:
+                    self._session_id, self._initialized = "", False
+            if st >= 300:
+                raise McpError(f"mcp_http_{st}:{self.spec.name}")
+            if is_notification or st == 202:
+                return {}
+            parsed = _parse_jsonrpc_body(resp_body, resp_hdrs.get("content-type", ""))
+            if isinstance(parsed.get("error"), dict):
+                e = parsed["error"]
+                raise McpError(f"mcp_rpc_error:{e.get('code')}:{str(e.get('message') or '')[:140]}")
+            res = parsed.get("result")
+            return res if isinstance(res, dict) else {"value": res}
+        raise McpError(f"mcp_auth_failed:{self.spec.name}")
+
+    def initialize(self) -> dict[str, Any]:
+        with self._lock:
+            if self._initialized:
+                return {"ok": True}
+        out = self._rpc("initialize", {
+            "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
+            "clientInfo": {"name": "octo-slim", "version": "4.0"},
+        })
+        with self._lock:
+            self._initialized = True
+        try:
+            self._rpc("notifications/initialized", {}, is_notification=True)
+        except McpError:
+            pass
+        return out
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        self.initialize()
+        tools = self._rpc("tools/list", {}).get("tools")
+        return [t for t in tools if isinstance(t, dict)] if isinstance(tools, list) else []
+
+    def call_tool(self, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        if not SAFE_TOOL_RE.fullmatch(str(tool or "")):
+            raise McpError("invalid_mcp_tool")
+        self.initialize()
+        out = self._rpc("tools/call", {"name": tool, "arguments": dict(arguments or {})})
+        if out.get("isError") is True:
+            raise McpError(f"mcp_tool_error:{extract_mcp_text(out)[:180]}")
+        return out
+
+
+def extract_mcp_text(result: dict[str, Any]) -> str:
+    blocks = result.get("content")
+    if isinstance(blocks, list):
+        parts = [str(b.get("text") or "").strip() for b in blocks if isinstance(b, dict) and b.get("text")]
+        if parts:
+            return " | ".join(parts)
+    if result.get("structuredContent") is not None:
+        return json.dumps(result["structuredContent"], ensure_ascii=False)
+    return json.dumps(result, ensure_ascii=False)
+
+
+def build_pkce_auth_url(spec: McpServerSpec, *, redirect_uri: str, state: str = "") -> dict[str, str]:
+    auth_url, aerr = validate_mcp_url(spec.oauth_auth_url)
+    cid, _, _ = _load_client_secret(spec.client_secret_path)
+    if aerr or not cid:
+        raise McpError(f"mcp_oauth_client_missing:{spec.name}")
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    st = state or secrets.token_urlsafe(16)
+    params = {
+        "response_type": "code", "client_id": cid, "redirect_uri": redirect_uri, "scope": " ".join(spec.scopes),
+        "state": st, "code_challenge": challenge, "code_challenge_method": "S256", "access_type": "offline", "prompt": "consent",
+    }
+    return {"auth_url": f"{auth_url}?{urllib.parse.urlencode(params)}", "code_verifier": verifier, "state": st, "redirect_uri": redirect_uri}
+
+
+def exchange_oauth_code(
+    spec: McpServerSpec, *, code: str, redirect_uri: str, code_verifier: str = "", http_fn: HttpCallFn = default_mcp_http,
+) -> pathlib.Path:
+    cid, csec, tok_uri = _load_client_secret(spec.client_secret_path)
+    if not cid:
+        raise McpError(f"mcp_oauth_client_missing:{spec.name}")
+    form = {"grant_type": "authorization_code", "code": str(code).strip(), "client_id": cid, "redirect_uri": redirect_uri}
+    if csec:
+        form["client_secret"] = csec
+    if code_verifier:
+        form["code_verifier"] = code_verifier
+    out = _post_oauth_form(tok_uri or spec.oauth_token_url, form, http_fn, "mcp_oauth_exchange_failed")
+    tp = McpAuthSource(spec, http_fn=http_fn).token_file()
+    write_secret_json(tp, {
+        "access_token": str(out["access_token"]), "refresh_token": str(out.get("refresh_token") or ""),
+        "expires_at": int(time.time()) + int(out.get("expires_in") or 3600),
+        "token_type": str(out.get("token_type") or "Bearer"), "scopes": list(spec.scopes), "client_id": cid,
+    })
+    return tp
+
+
+class McpConnectorRegistry:
+    """Registry of configured MCP servers for worker action execution & preflight checks."""
+
+    def __init__(self, servers: dict[str, McpServerSpec], *, http_fn: HttpCallFn = default_mcp_http):
+        self._servers, self._http_fn, self._clients, self._lock = dict(servers), http_fn, {}, threading.Lock()
+
+    def names(self) -> list[str]:
+        return sorted(self._servers.keys())
+
+    def get(self, name: str) -> McpServerSpec | None:
+        return self._servers.get(str(name or "").strip().lower())
+
+    def safe_auto_tools(self) -> set[str]:
+        return {
+            f"{slug}:{tool}"
+            for slug, spec in self._servers.items() if not spec.disabled
+            for tool in spec.safe_auto_tools if SAFE_TOOL_RE.fullmatch(tool)
+        }
+
+    def _client(self, name: str) -> McpHttpClient:
+        slug = str(name or "").strip().lower()
+        spec = self._servers.get(slug)
+        if spec is None or spec.disabled:
+            raise McpError(f"mcp_server_{'disabled' if spec else 'unknown'}:{slug}")
+        with self._lock:
+            if slug not in self._clients:
+                self._clients[slug] = McpHttpClient(spec, http_fn=self._http_fn)
+            return self._clients[slug]
+
+    def list_tools(self, server: str) -> list[dict[str, Any]]:
+        return self._client(server).list_tools()
+
+    def call_tool(self, server: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._client(server).call_tool(tool, arguments)
+
+
+def parse_mcp_servers(cfg: dict[str, Any] | None) -> dict[str, McpServerSpec]:
+    raw_srv = ((cfg or {}).get("mcp") or {}).get("servers")
+    if not isinstance(raw_srv, dict):
+        return {}
+    out: dict[str, McpServerSpec] = {}
+    for raw_name, raw_spec in raw_srv.items():
+        slug = str(raw_name or "").strip().lower()
+        if not SAFE_SERVER_RE.fullmatch(slug) or not isinstance(raw_spec, dict):
+            continue
+        url, err = validate_mcp_url(str(raw_spec.get("url") or raw_spec.get("serverUrl") or ""))
+        if err:
+            continue
+        auth_t = str(raw_spec.get("auth_type") or "none").strip().lower()
+        out[slug] = McpServerSpec(
+            name=slug, url=url, auth_type=auth_t if auth_t in AUTH_TYPES else "none",
+            token_path=str(raw_spec.get("token_path") or "").strip(),
+            token_env=str(raw_spec.get("token_env") or "").strip(),
+            client_secret_path=str(raw_spec.get("client_secret_path") or "").strip(),
+            oauth_auth_url=str(raw_spec.get("oauth_auth_url") or GOOGLE_OAUTH_AUTH_URL).strip(),
+            oauth_token_url=str(raw_spec.get("oauth_token_url") or GOOGLE_OAUTH_TOKEN_URL).strip(),
+            scopes=tuple(str(x).strip() for x in (raw_spec.get("scopes") or []) if str(x).strip()),
+            safe_auto_tools=tuple(str(x).strip() for x in (raw_spec.get("safe_auto_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip())),
+            disabled=raw_spec.get("disabled") is True,
+        )
+    return out
+
+
+def build_mcp_registry(cfg: dict[str, Any] | None, *, http_fn: HttpCallFn = default_mcp_http) -> McpConnectorRegistry:
+    return McpConnectorRegistry(parse_mcp_servers(cfg), http_fn=http_fn)

@@ -60,7 +60,7 @@ from http_utils import (
     security_headers,
 )
 from octo_policy import (
-    AUTO_ELIGIBLE_OPS, VALID_RULE_SCOPES, active_stopps, is_blind_sender_rule, is_stopped,
+    AUTO_ELIGIBLE_OPS, MCP_TARGET_RE, VALID_RULE_SCOPES, active_stopps, is_blind_sender_rule, is_stopped,
 )
 from octo_store import StoreError, is_safe_doc_id, load_config, verify_password
 from store import (
@@ -71,7 +71,7 @@ from store import (
 )
 
 BOOTSTRAP_TTL_S = 15.0
-STOP_SCOPES = frozenset({"all", "mail", "drive", "calendar"})
+STOP_SCOPES = frozenset({"all", "mail", "drive", "calendar", "mcp"})
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 LOGIN_FAIL_LIMIT = 10
 LOGIN_FAIL_WINDOW_S = 60.0
@@ -391,7 +391,9 @@ class BoardApp:
             if not isinstance(body["auto"], bool):
                 return self._json(400, {"error": "invalid_auto_bool"})
             if body["auto"] is True:
-                if str(rule.get("action_type") or "") not in AUTO_ELIGIBLE_OPS:
+                at = str(rule.get("action_type") or "")
+                mcp_ok = at == "mcp.call" and MCP_TARGET_RE.fullmatch(str(rule.get("allowed_target") or "").strip()) is not None
+                if at not in AUTO_ELIGIBLE_OPS and not mcp_ok:
                     return self._json(400, {"error": "rule_action_type_not_auto_eligible"})
                 if str(rule.get("scope") or "").strip().lower() not in VALID_RULE_SCOPES:
                     return self._json(400, {"error": "invalid_rule_scope"})

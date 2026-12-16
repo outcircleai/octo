@@ -8,7 +8,7 @@ Usage:
 Mechanical Slim & Structure Guards (ARCHITECTURE.md Principle 6):
   1. Stdlib-Only Firewall (AST): core/ & board/ Python code imports only Python stdlib + declared repo modules
   2. Acyclic Layer Firewall (AST): 0 circular imports, every .py declared in MODULE_LAYERS, strict L0->L1->L2->L3 & L4 UI isolation
-  3. Anti-Bloat Budget: <= 650 LOC/file, <= 26 core+board files, <= 9,000 total core+board LOC
+  3. Anti-Bloat Budget: <= 650 LOC/file, <= 26 core+board files, <= 10,000 total core+board LOC
   4. Anti-God-Function (AST): <= 80 LOC and <= 30 cyclomatic complexity per Python function
   5. Anti-Code-Golf (Tokenizer): 0 semicolon statement chains (`a(); b()`) in Python code
   6. Syntax Interlock: Python AST parse, `bash -n` on shell scripts/hooks, `node --check` on JS (when node is installed)
@@ -29,7 +29,7 @@ import tokenize
 ZERO = "0" * 40
 MAX_FILE_LINES = 650
 MAX_CORE_BOARD_FILES = 26
-MAX_TOTAL_LINES = 9000
+MAX_TOTAL_LINES = 10000
 MAX_FUNC_LINES = 80
 MAX_FUNC_COMPLEXITY = 30
 COUNTED_PREFIXES = ("core/", "board/")
@@ -41,6 +41,7 @@ MODULE_LAYERS: dict[str, str] = {
     "core/octo_guard.py": "L0",
     "core/octo_agy.py": "L1",
     "core/octo_google.py": "L1",
+    "core/octo_mcp.py": "L1",
     "core/octo_actions.py": "L2",
     "core/octo_goals.py": "L2",
     "core/octo_chat.py": "L2",

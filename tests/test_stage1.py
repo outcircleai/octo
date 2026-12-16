@@ -197,7 +197,7 @@ class TestGuardLocCaps(unittest.TestCase):
         self.assertTrue(any("File count cap exceeded" in f for f in findings))
 
     def test_total_lines_over_cap_blocked(self) -> None:
-        files = [(f"core/f{i}.py", 600) for i in range(16)]  # 9,600 LOC > 9,000
+        files = [(f"core/f{i}.py", 600) for i in range(octo_guard.MAX_TOTAL_LINES // 600 + 2)]
         findings, _ = octo_guard.check_loc_caps(files)
         self.assertTrue(any("Total LOC cap exceeded" in f for f in findings))
 

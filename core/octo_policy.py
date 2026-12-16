@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""octo_policy.py: Closed 7-action schema, fail-closed NOT-AUS, 4-step Policy Gate & post-LLM airbag.
+"""octo_policy.py: Closed 8-action schema, fail-closed NOT-AUS, 4-step Policy Gate & post-LLM airbag.
 
 Single source of truth for action validation, action_version hashing, rule binding
 (action_type + allowed_target), and deterministic mail safety airbags (ARCHITECTURE.md P3 & P5).
@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-# Closed 7-Action Schema (ARCHITECTURE.md Section 2)
+# Closed 8-Action Schema (ARCHITECTURE.md Section 2)
 ACTION_SPECS: dict[str, dict[str, Any]] = {
     "mail.archive": {
         "action_class": 2,
@@ -68,17 +68,27 @@ ACTION_SPECS: dict[str, dict[str, Any]] = {
         "required": ("title", "start_iso", "end_iso", "attendees"),
         "optional": ("description", "calendar_id"),
     },
+    "mcp.call": {
+        "action_class": 3,
+        "retry_mode": "no_auto_retry",
+        "always_card": True,
+        "required": ("server", "tool"),
+        "optional": ("arguments",),
+    },
 }
 
 AUTO_ELIGIBLE_OPS = frozenset(
     op for op, sp in ACTION_SPECS.items() if sp["action_class"] == 2 and not sp["always_card"]
 )
-VALID_RULE_SCOPES = frozenset({"mail", "calendar", "drive", "all"})
+VALID_RULE_SCOPES = frozenset({"mail", "calendar", "drive", "mcp", "all"})
 FORBIDDEN_LABELS = frozenset({"TRASH", "SPAM"})
 CRLF_RE = re.compile(r"[\r\n]")
 EMAIL_SIMPLE_RE = re.compile(r"^[^@\s<>,;\"']+@[^@\s<>,;\"']+\.[^@\s<>,;\"']+$")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,180}$")
 SAFE_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,128}$")
+MCP_SERVER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+MCP_TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
+MCP_TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}:[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
 BLIND_SENDER_RULE_RE = re.compile(r"^\s*(?:absender|sender|from)\s*[:=]\s*\S+\s*$", re.I)
 
 # Deterministic Post-LLM Safety Airbag (asymmetric: can ONLY downgrade AUTO -> CARD)
@@ -143,8 +153,9 @@ def validate_action(
     action: dict[str, Any],
     *,
     allowed_drive_folders: set[str] | None = None,
+    mcp_safe_auto_tools: set[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Validate & canonicalize a typed action envelope against the closed 7-action schema."""
+    """Validate & canonicalize a typed action envelope against the closed 8-action schema."""
     if not isinstance(action, dict):
         return None, "action_not_dict"
     op = str(action.get("op") or "").strip()
@@ -171,11 +182,17 @@ def validate_action(
     if not idem or len(idem) > 128 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", idem):
         return None, "invalid_idempotency_key"
 
+    action_class = int(spec["action_class"])
+    retry_mode = str(spec["retry_mode"])
+    if op == "mcp.call" and mcp_safe_auto_tools:
+        target = f"{str(params['server']).strip().lower()}:{str(params['tool']).strip()}"
+        if target in mcp_safe_auto_tools:
+            action_class, retry_mode = 2, "safe_auto"
     canonical = {
         "op": op,
         "params": copy.deepcopy(params),
-        "action_class": int(spec["action_class"]),
-        "retry_mode": str(spec["retry_mode"]),
+        "action_class": action_class,
+        "retry_mode": retry_mode,
         "idempotency_key": idem,
     }
     return canonical, None
@@ -232,10 +249,31 @@ def _validate_rule_upsert_params(params: dict[str, Any]) -> str | None:
     if str(params.get("scope") or "") not in VALID_RULE_SCOPES:
         return "invalid_rule_scope"
     at = str(params.get("action_type") or "")
-    if at not in AUTO_ELIGIBLE_OPS:
+    if at == "mcp.call":
+        tgt = str(params.get("allowed_target") or "").strip()
+        if not MCP_TARGET_RE.fullmatch(tgt):
+            return "mcp_rule_requires_server_tool_target"
+    elif at not in AUTO_ELIGIBLE_OPS:
         return f"rule_action_type_not_auto_eligible:{at}"
     if is_blind_sender_rule(str(params.get("text") or "")):
         return "blind_sender_rule_forbidden"
+    return None
+
+
+def _validate_mcp_call_params(params: dict[str, Any]) -> str | None:
+    srv = params.get("server")
+    tool = params.get("tool")
+    if not isinstance(srv, str) or not MCP_SERVER_RE.fullmatch(srv.strip()):
+        return "invalid_mcp_server"
+    if not isinstance(tool, str) or not MCP_TOOL_RE.fullmatch(tool.strip()):
+        return "invalid_mcp_tool"
+    if "arguments" in params and params["arguments"] is not None:
+        if not isinstance(params["arguments"], dict):
+            return "invalid_mcp_arguments"
+        try:
+            json.dumps(params["arguments"], ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            return "invalid_mcp_arguments_json"
     return None
 
 
@@ -256,6 +294,8 @@ def _validate_op_params(op: str, params: dict[str, Any], *, allowed_drive_folder
         return None if valid else "invalid_attendees"
     if op == "rule.upsert":
         return _validate_rule_upsert_params(params)
+    if op == "mcp.call":
+        return _validate_mcp_call_params(params)
     return None
 
 
@@ -275,8 +315,9 @@ def validate_action_patch(
     patch: dict[str, Any],
     *,
     allowed_drive_folders: set[str] | None = None,
+    mcp_safe_auto_tools: set[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Validate a Chat <ACTION_PATCH> against the existing card action (never switches op)."""
+    """Validate a Chat <ACTION_PATCH> against the existing card action (never switches op or MCP target)."""
     if not isinstance(patch, dict):
         return None, "patch_not_dict"
     if "op" in patch and str(patch["op"]) != str(current_action.get("op")):
@@ -284,9 +325,19 @@ def validate_action_patch(
     param_updates = patch.get("params")
     if not isinstance(param_updates, dict) or not param_updates:
         return None, "patch_params_empty"
+    if str(current_action.get("op") or "") == "mcp.call":
+        cur_p = current_action.get("params") or {}
+        if ("server" in param_updates and str(param_updates["server"]) != str(cur_p.get("server"))) or (
+            "tool" in param_updates and str(param_updates["tool"]) != str(cur_p.get("tool"))
+        ):
+            return None, "patch_cannot_change_mcp_target"
     merged = copy.deepcopy(current_action)
     merged["params"] = {**(merged.get("params") or {}), **param_updates}
-    return validate_action(merged, allowed_drive_folders=allowed_drive_folders)
+    return validate_action(
+        merged,
+        allowed_drive_folders=allowed_drive_folders,
+        mcp_safe_auto_tools=mcp_safe_auto_tools,
+    )
 
 
 def is_blind_sender_rule(text: str) -> bool:
@@ -326,6 +377,14 @@ def required_scopes_for_action(canonical: dict[str, Any]) -> tuple[str, ...]:
     if op == "rule.upsert":
         sc = str((canonical.get("params") or {}).get("scope") or "all").strip().lower()
         return (sc,) if sc else ("all",)
+    if op == "mcp.call":
+        srv = str((canonical.get("params") or {}).get("server") or "").strip().lower()
+        scopes = ["mcp"] + ([f"mcp:{srv}"] if srv else [])
+        if srv in ("gmail", "mail"):
+            scopes.append("mail")
+        elif srv in ("drive", "calendar"):
+            scopes.append(srv)
+        return tuple(scopes)
     return ("all",)
 
 
@@ -339,10 +398,19 @@ def _target_matches(op: str, target: str, params: dict[str, Any]) -> bool:
         return to_addr.endswith(tgt) if tgt.startswith("@") else (to_addr == tgt)
     if op == "calendar.create_internal":
         return str(params.get("calendar_id") or "primary") == target
+    if op == "mcp.call":
+        srv = str(params.get("server") or "").strip().lower()
+        return f"{srv}:{str(params.get('tool') or '').strip()}" == target
     return True
 
 
-def rule_matches_action(rule: dict[str, Any], action: dict[str, Any], scope: str) -> bool:
+def rule_matches_action(
+    rule: dict[str, Any],
+    action: dict[str, Any],
+    scope: str,
+    *,
+    mcp_safe_auto_tools: set[str] | None = None,
+) -> bool:
     """Strictly bind an Auto rule to action_type, scope, and optional allowed_target."""
     if not isinstance(rule, dict) or rule.get("auto") is not True or rule.get("active", True) is False:
         return False
@@ -350,11 +418,19 @@ def rule_matches_action(rule: dict[str, Any], action: dict[str, Any], scope: str
     if r_scope not in VALID_RULE_SCOPES or r_scope not in ("all", scope.strip().lower()):
         return False
     op = str(action.get("op") or "")
-    if op not in AUTO_ELIGIBLE_OPS or str(rule.get("action_type") or "") != op:
+    if str(rule.get("action_type") or "") != op:
         return False
     if is_blind_sender_rule(str(rule.get("text") or "")):
         return False
     target = str(rule.get("allowed_target") or "").strip()
+    if op == "mcp.call":
+        params = action.get("params") or {}
+        srv_tool = f"{str(params.get('server') or '').strip().lower()}:{str(params.get('tool') or '').strip()}"
+        if not mcp_safe_auto_tools or srv_tool not in mcp_safe_auto_tools:
+            return False
+        return bool(target) and MCP_TARGET_RE.fullmatch(target) is not None and _target_matches(op, target, params)
+    if op not in AUTO_ELIGIBLE_OPS:
+        return False
     return _target_matches(op, target, action.get("params") or {}) if target else True
 
 
@@ -462,6 +538,17 @@ def check_mail_airbag(
     return _check_airbag_attachments(atts, att_texts, op)
 
 
+def _needs_mail_airbag(canonical: dict[str, Any], scope: str, mail_context: dict[str, Any] | None) -> bool:
+    op = str(canonical.get("op") or "")
+    mcp_srv = str((canonical.get("params") or {}).get("server") or "").strip().lower() if op == "mcp.call" else ""
+    return (
+        scope.strip().lower() == "mail"
+        or op in ("mail.archive", "mail.draft", "drive.file_attachment")
+        or mcp_srv in ("gmail", "mail")
+        or mail_context is not None
+    )
+
+
 def evaluate_policy(
     action: dict[str, Any],
     *,
@@ -473,12 +560,17 @@ def evaluate_policy(
     mail_context: dict[str, Any] | None = None,
     reason: str = "",
     allowed_drive_folders: set[str] | None = None,
+    mcp_safe_auto_tools: set[str] | None = None,
     now_ts: float | None = None,
 ) -> PolicyDecision:
     """4-step Policy Gate (ARCHITECTURE.md Principle 5)."""
     if is_stopped(stops, scope):
         return PolicyDecision("DENY", "not_aus_active" if stops is not None else "stopps_unreadable_fail_closed")
-    canonical, err = validate_action(action, allowed_drive_folders=allowed_drive_folders)
+    canonical, err = validate_action(
+        action,
+        allowed_drive_folders=allowed_drive_folders,
+        mcp_safe_auto_tools=mcp_safe_auto_tools,
+    )
     if err or canonical is None:
         return PolicyDecision("DENY", f"invalid_action:{err}")
     for req_sc in required_scopes_for_action(canonical):
@@ -487,21 +579,17 @@ def evaluate_policy(
     if owner_approved is True:
         return PolicyDecision("ALLOW", "owner_approved")
     spec = ACTION_SPECS[canonical["op"]]
-    if canonical["action_class"] == 3 or canonical["retry_mode"] == "no_auto_retry" or spec["always_card"]:
+    always_card = bool(spec["always_card"]) and not (canonical["op"] == "mcp.call" and canonical["action_class"] == 2)
+    if canonical["action_class"] == 3 or canonical["retry_mode"] == "no_auto_retry" or always_card:
         return PolicyDecision("CARD", f"requires_1click:{canonical['op']}")
     candidates = [
         r for r in (rules or [])
         if isinstance(r, dict) and (not matched_rule_id or str(r.get("id") or "") == matched_rule_id)
-        and rule_matches_action(r, canonical, scope)
+        and rule_matches_action(r, canonical, scope, mcp_safe_auto_tools=mcp_safe_auto_tools)
     ]
     if not candidates:
         return PolicyDecision("CARD", "no_matching_auto_rule")
-    needs_mail_airbag = (
-        scope.strip().lower() == "mail"
-        or canonical["op"] in ("mail.archive", "mail.draft", "drive.file_attachment")
-        or mail_context is not None
-    )
-    if needs_mail_airbag:
+    if _needs_mail_airbag(canonical, scope, mail_context):
         if not isinstance(mail_context, dict) or not mail_context:
             return PolicyDecision("CARD", "airbag:missing_mail_context")
         if block := check_mail_airbag(mail_context, reason, op=canonical["op"], now_ts=now_ts):

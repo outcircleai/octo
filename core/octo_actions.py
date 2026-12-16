@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""octo_actions.py: Single deterministic executor for the closed 7-action schema.
+"""octo_actions.py: Single deterministic executor for the closed 8-action schema.
 
 Never bypassed by goals; invoked only by octo_worker.py after Policy Gate approval.
 Writes an audit receipt to `activity/*` for every executed action.
@@ -13,6 +13,7 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
+from octo_mcp import extract_mcp_text
 from octo_policy import validate_action
 from octo_store import is_safe_doc_id
 
@@ -55,9 +56,14 @@ def execute_action(
     mode: str,
     now_iso: str,
     allowed_drive_folders: set[str] | None = None,
+    mcp_safe_auto_tools: set[str] | None = None,
 ) -> ActionResult:
-    """Validate and execute exactly one of the 7 closed actions, then log to `activity/*`."""
-    canonical, err = validate_action(action, allowed_drive_folders=allowed_drive_folders)
+    """Validate and execute exactly one of the 8 closed actions, then log to `activity/*`."""
+    canonical, err = validate_action(
+        action,
+        allowed_drive_folders=allowed_drive_folders,
+        mcp_safe_auto_tools=mcp_safe_auto_tools,
+    )
     if err or canonical is None:
         return ActionResult(ok=False, summary=f"invalid_action:{err}")
 
@@ -79,6 +85,8 @@ def execute_action(
         res = _exec_mail_send(params, connectors)
     elif op == "calendar.invite":
         res = _exec_calendar_invite(params, connectors)
+    elif op == "mcp.call":
+        res = _exec_mcp_call(params, connectors)
     else:
         return ActionResult(ok=False, summary=f"unsupported_op:{op}")
 
@@ -255,4 +263,23 @@ def _exec_calendar_invite(params: dict[str, Any], connectors: Any) -> ActionResu
         receipt_url=str((out or {}).get("url") or ""),
         undo_hint="Termin im Kalender absagen.",
         details=dict(out or {}),
+    )
+
+
+def _exec_mcp_call(params: dict[str, Any], connectors: Any) -> ActionResult:
+    mcp = getattr(connectors, "mcp", None)
+    if mcp is None:
+        return ActionResult(ok=False, summary="mcp_connector_unconfigured")
+    server = str(params["server"]).strip().lower()
+    tool = str(params["tool"]).strip()
+    arguments = dict(params.get("arguments") or {})
+    out = mcp.call_tool(server, tool, arguments)
+    snippet = extract_mcp_text(out if isinstance(out, dict) else {"value": out}).strip()
+    summary = f"MCP {server}:{tool} OK" + (f" — {snippet[:160]}" if snippet else "")
+    return ActionResult(
+        ok=True,
+        summary=summary[:240],
+        receipt_url=str((out or {}).get("url") or "") if isinstance(out, dict) else "",
+        undo_hint=f"MCP-Aktion auf '{server}' ({tool}) prüfen.",
+        details={"server": server, "tool": tool},
     )

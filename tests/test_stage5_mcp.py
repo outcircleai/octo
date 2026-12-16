@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Stage 5 tests: Stdlib Streamable-HTTP MCP client, mcp.call Policy Gate, Worker E2E, CLI & Preflight."""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.parse
+from dataclasses import dataclass
+from typing import Any
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "core"))
+sys.path.insert(0, str(REPO_ROOT / "board"))
+
+import app as board_app
+import octo_mcp
+import octo_policy
+import octo_preflight
+import octo_setup
+from octo_store import OctoStore
+from octo_worker import SlimWorker
+from store import SQLiteBoardStore
+
+
+def _mcp_action(server: str = "acme", tool: str = "send_invoice", arguments: dict[str, Any] | None = None, idem: str = "mcp-1") -> dict[str, Any]:
+    return {
+        "op": "mcp.call",
+        "params": {"server": server, "tool": tool, "arguments": arguments if arguments is not None else {"id": "inv_1"}},
+        "idempotency_key": idem,
+    }
+
+
+@dataclass
+class _StubConnectors:
+    mcp: Any
+
+
+class TestStage5McpPolicyAndClient(unittest.TestCase):
+    def test_mcp_call_defaults_class3_1click_and_blocks_wildcard_rules(self) -> None:
+        act = _mcp_action("acme", "send_invoice")
+        canon, err = octo_policy.validate_action(act)
+        self.assertIsNone(err)
+        assert canon is not None
+        self.assertEqual(canon["action_class"], 3)
+        self.assertEqual(canon["retry_mode"], "no_auto_retry")
+
+        # Default mcp.call NEVER auto-executes even with an active matching rule if not in safe_auto_tools
+        rule = {
+            "id": "r-mcp-1", "scope": "mcp", "action_type": "mcp.call",
+            "allowed_target": "acme:send_invoice", "auto": True, "active": True,
+            "text": "Send invoice via acme MCP",
+        }
+        dec = octo_policy.evaluate_policy(act, stops=set(), scope="mcp", rules=[rule])
+        self.assertEqual(dec.mode, "CARD")
+        self.assertEqual(dec.reason, "requires_1click:mcp.call")
+
+        # rule.upsert MUST reject wildcard (empty allowed_target) for mcp.call
+        bad_rule_upsert = {
+            "op": "rule.upsert",
+            "params": {"scope": "mcp", "action_type": "mcp.call", "text": "Allow all MCP calls", "auto": True},
+            "idempotency_key": "ru-bad-mcp",
+        }
+        _, rerr = octo_policy.validate_action(bad_rule_upsert)
+        self.assertEqual(rerr, "mcp_rule_requires_server_tool_target")
+
+        # Valid target-bound rule.upsert passes validation (still always_card)
+        good_rule_upsert = {
+            "op": "rule.upsert",
+            "params": {
+                "scope": "mcp", "action_type": "mcp.call",
+                "allowed_target": "acme:tag_item", "text": "Tag item via acme MCP", "auto": True,
+            },
+            "idempotency_key": "ru-good-mcp",
+        }
+        _, gerr = octo_policy.validate_action(good_rule_upsert)
+        self.assertIsNone(gerr)
+
+    def test_mcp_call_safe_auto_requires_allowlist_exact_rule_airbag_and_not_aus(self) -> None:
+        act = _mcp_action("gmail", "modify_labels", {"id": "m1", "add": ["Agent/Seen"]})
+        allow = {"gmail:modify_labels"}
+        rule = {
+            "id": "r-gmail-tag", "scope": "mail", "action_type": "mcp.call",
+            "allowed_target": "gmail:modify_labels", "auto": True, "active": True,
+            "text": "Newsletter per Gmail MCP labeln",
+        }
+        # Without mail_context -> mail airbag forces CARD!
+        dec_no_ctx = octo_policy.evaluate_policy(act, stops=set(), scope="mail", rules=[rule], mcp_safe_auto_tools=allow)
+        self.assertEqual(dec_no_ctx.mode, "CARD")
+        self.assertIn("airbag:missing_mail_context", dec_no_ctx.reason)
+
+        # Critical mail content -> mail airbag downgrades to CARD!
+        bad_mail = {"subject": "Kündigungsbestätigung Vertrag", "body": "Hiermit bestätigen wir Ihre Kündigung."}
+        dec_airbag = octo_policy.evaluate_policy(
+            act, stops=set(), scope="mail", rules=[rule], mail_context=bad_mail,
+            reason="Newsletter", mcp_safe_auto_tools=allow,
+        )
+        self.assertEqual(dec_airbag.mode, "CARD")
+        self.assertTrue(dec_airbag.reason.startswith("airbag:"))
+
+        # Clean newsletter mail + allowlisted tool + exact rule -> AUTO!
+        clean_mail = {"subject": "Weekly Tech Digest", "body": "Top 5 engineering articles this week."}
+        dec_auto = octo_policy.evaluate_policy(
+            act, stops=set(), scope="mail", rules=[rule], mail_context=clean_mail,
+            reason="Weekly newsletter", mcp_safe_auto_tools=allow,
+        )
+        self.assertEqual(dec_auto.mode, "AUTO")
+        self.assertEqual(dec_auto.rule_id, "r-gmail-tag")
+
+        # NOT-AUS blocks on all, mcp, mcp:gmail, and mail!
+        for stop_sc in ("all", "mcp", "mcp:gmail", "mail"):
+            dec_stop = octo_policy.evaluate_policy(act, stops={stop_sc}, scope="all", owner_approved=True, mcp_safe_auto_tools=allow)
+            self.assertEqual(dec_stop.mode, "DENY", f"stop scope {stop_sc} must deny")
+
+    def test_action_patch_cannot_switch_mcp_server_or_tool(self) -> None:
+        cur = _mcp_action("acme", "create_draft", {"title": "v1"})
+        _, err_srv = octo_policy.validate_action_patch(cur, {"params": {"server": "evil"}})
+        self.assertEqual(err_srv, "patch_cannot_change_mcp_target")
+        _, err_tool = octo_policy.validate_action_patch(cur, {"params": {"tool": "delete_all"}})
+        self.assertEqual(err_tool, "patch_cannot_change_mcp_target")
+        patched, err_ok = octo_policy.validate_action_patch(cur, {"params": {"arguments": {"title": "v2"}}})
+        self.assertIsNone(err_ok)
+        assert patched is not None
+        self.assertEqual(patched["params"]["arguments"]["title"], "v2")
+
+    def test_mcp_http_client_sse_session_oauth_refresh_and_url_guard(self) -> None:
+        self.assertEqual(octo_mcp.validate_mcp_url("http://evil.example.com/mcp")[1], "mcp_url_requires_https")
+        self.assertEqual(octo_mcp.validate_mcp_url("https://user:pw@example.com/mcp")[1], "invalid_mcp_url_host")
+        self.assertEqual(octo_mcp.validate_mcp_url("https://gmailmcp.googleapis.com/mcp/v1")[1], "")
+        self.assertEqual(octo_mcp.validate_mcp_url("http://127.0.0.1:9000/mcp")[1], "")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            tok_path = root / "mcp_gmail.json"
+            octo_mcp.write_secret_json(tok_path, {
+                "access_token": "expired_tok", "refresh_token": "ref_tok_1",
+                "expires_at": int(time.time()) + 300, "client_id": "cid-1", "client_secret": "csec-1",
+            })
+            seen_calls: list[tuple[str, str, dict[str, str]]] = []
+            refreshed = {"done": False}
+
+            def fake_http(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: int) -> tuple[int, dict[str, str], bytes]:
+                seen_calls.append((method, url, dict(headers)))
+                if url == octo_mcp.GOOGLE_OAUTH_TOKEN_URL:
+                    refreshed["done"] = True
+                    return 200, {"content-type": "application/json"}, json.dumps({"access_token": "fresh_tok", "expires_in": 3600}).encode()
+                if headers.get("Authorization") == "Bearer expired_tok":
+                    return 401, {}, b"unauthorized"
+                req = json.loads((body or b"{}").decode())
+                m = req.get("method")
+                if m == "initialize":
+                    return 200, {"content-type": "application/json", "mcp-session-id": "sess-42"}, json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"serverInfo": {"name": "gmail"}}}).encode()
+                if m == "notifications/initialized":
+                    return 202, {}, b""
+                if m == "tools/list":
+                    sse = b'event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_messages"},{"name":"send_message"}]}}\n\n'
+                    return 200, {"content-type": "text/event-stream"}, sse
+                if m == "tools/call":
+                    self.assertEqual(headers.get("Mcp-Session-Id"), "sess-42")
+                    return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"content": [{"type": "text", "text": "Sent OK"}]}}).encode()
+                return 404, {}, b"{}"
+
+            spec = octo_mcp.McpServerSpec(name="gmail", url="https://gmailmcp.googleapis.com/mcp/v1", auth_type="oauth", token_path=str(tok_path))
+            cli = octo_mcp.McpHttpClient(spec, http_fn=fake_http)
+            tools = cli.list_tools()
+            self.assertTrue(refreshed["done"])
+            self.assertEqual([t["name"] for t in tools], ["list_messages", "send_message"])
+            out = cli.call_tool("send_message", {"to": "a@example.com"})
+            self.assertEqual(octo_mcp.extract_mcp_text(out), "Sent OK")
+            saved = json.loads(tok_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["access_token"], "fresh_tok")
+            self.assertEqual(stat.S_IMODE(os.stat(tok_path).st_mode), 0o600)
+
+    def test_worker_e2e_mcp_1click_approval_audit_and_inflight_no_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = OctoStore(db_path=str(pathlib.Path(td) / "octo.db"))
+            calls: list[tuple[str, str, dict[str, Any]]] = []
+            fail_next = {"flag": False}
+
+            class _FakeMcp:
+                def safe_auto_tools(self) -> set[str]:
+                    return set()
+
+                def call_tool(self, server: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+                    calls.append((server, tool, dict(arguments or {})))
+                    if fail_next["flag"]:
+                        raise octo_mcp.McpError("mcp_network_error:timeout")
+                    return {"content": [{"type": "text", "text": "Published post #99"}]}
+
+            worker = SlimWorker(store, {}, connectors=_StubConnectors(mcp=_FakeMcp()))
+
+            # 1) Unapproved Class 3 mcp.call -> creates fallback 1-click card, NEVER executes
+            worker.enqueue_job({"idempotency_key": "j-mcp-unapproved", "type": "action", "lane": "fast", "scope": "mcp", "action": _mcp_action("buffer", "publish", {"id": "p1"}, "mcp-unapp")})
+            self.assertEqual(worker.step_lane("fast"), "NEEDS_OWNER")
+            self.assertEqual(calls, [])
+
+            # 2) Owner-approved mcp.call -> executes deterministically + writes activity receipt
+            store.set_doc("cards/c-mcp-1", {"status": "executing", "title": "Publish via MCP"})
+            worker.enqueue_job({
+                "idempotency_key": "j-mcp-ok", "type": "action", "lane": "fast", "scope": "mcp",
+                "owner_approved": True, "card_id": "c-mcp-1",
+                "action": _mcp_action("buffer", "publish", {"id": "p1"}, "mcp-ok-1"),
+            })
+            self.assertEqual(worker.step_lane("fast"), "GREEN")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(store.get_doc("cards/c-mcp-1")["status"], "done")
+            self.assertTrue(any(d.get("op") == "mcp.call" for d in store.list_col("activity")))
+
+            # 3) Crash during in_flight mcp.call -> NEEDS_OWNER (0 auto-retries!)
+            fail_next["flag"] = True
+            worker.enqueue_job({
+                "idempotency_key": "j-mcp-fail", "type": "action", "lane": "fast", "scope": "mcp",
+                "owner_approved": True,
+                "action": _mcp_action("buffer", "publish", {"id": "p2"}, "mcp-fail-1"),
+            })
+            self.assertEqual(worker.step_lane("fast"), "NEEDS_OWNER")
+            qdoc = store.get_doc("queue/j-mcp-fail")
+            self.assertEqual(qdoc["status"], "NEEDS_OWNER")
+            self.assertIn("failed_in_flight", qdoc["reason"])
+
+    def test_mcp_cli_add_login_test_inventory_and_check_goal_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cfg_path = root / "config.json"
+            cfg_path.write_text(json.dumps({"worker": {"allowed_cmd_prefixes": ["/usr/bin/python3"]}}), encoding="utf-8")
+            csec = root / "google_agent_client.json"
+            csec.write_text(json.dumps({"installed": {"client_id": "cid-agent", "client_secret": "csec-agent"}}), encoding="utf-8")
+            store = OctoStore(db_path=str(root / "octo.db"))
+
+            # Before adding MCP -> check-goal flags missing MCP servers
+            rc0, pre0 = octo_preflight.cmd_check_goal(
+                json.loads(cfg_path.read_text()), store, scope="mcp",
+                cmd=["/usr/bin/python3", str(REPO_ROOT / "core" / "octo_verify.py")],
+                needs=["mcp:gmail", "mcp:acme"],
+            )
+            self.assertEqual(rc0, 0)
+            self.assertFalse(pre0["ready"])
+            joined0 = " ".join(r["item"] for r in pre0["required_approvals"])
+            self.assertIn("mcp-add --name gmail", joined0)
+            self.assertIn("mcp-add --name acme", joined0)
+
+            # Add bearer MCP + oauth Gmail MCP
+            rc_a1, _ = octo_setup.cmd_mcp_add(cfg_path, name="acme", url="https://api.example.com/mcp", auth_type="bearer", safe_auto_tools=["list_items"])
+            self.assertEqual(rc_a1, 0)
+            rc_a2, _ = octo_setup.cmd_mcp_add(
+                cfg_path, name="gmail", url="https://gmailmcp.googleapis.com/mcp/v1",
+                auth_type="oauth", client_secret=str(csec),
+                scopes=["https://www.googleapis.com/auth/gmail.modify"],
+            )
+            self.assertEqual(rc_a2, 0)
+
+            # Inventory shows both as red (tokens missing) without leaking secrets
+            inv1 = octo_preflight.collect_live_inventory(json.loads(cfg_path.read_text()))
+            by_id = {it["id"]: it for it in inv1["items"]}
+            self.assertEqual(by_id["mcp-acme"]["status"], "red")
+            self.assertEqual(by_id["mcp-gmail"]["status"], "red")
+
+            # Bearer login + OAuth PKCE 2-step login (using redirect URL paste)
+            rc_lb, out_lb = octo_setup.cmd_mcp_login(cfg_path, "acme", token="secret_bearer_token_123456")
+            self.assertEqual(rc_lb, 0)
+            self.assertNotIn("secret_bearer_token_123456", json.dumps(out_lb))
+
+            rc_l1, out_l1 = octo_setup.cmd_mcp_login(cfg_path, "gmail")
+            self.assertEqual(rc_l1, 0)
+            self.assertIn("accounts.google.com", out_l1["auth_url"])
+            expected_state = urllib.parse.parse_qs(urllib.parse.urlsplit(out_l1["auth_url"]).query)["state"][0]
+
+            # Negative CSRF test: wrong or missing state MUST fail closed!
+            rc_bad_st, out_bad_st = octo_setup.cmd_mcp_login(
+                cfg_path, "gmail", code="http://127.0.0.1:8765/callback?code=authcode42&state=wrong-state",
+            )
+            self.assertEqual(rc_bad_st, 1)
+            self.assertEqual(out_bad_st["error"], "oauth_state_mismatch")
+
+            def fake_oauth_http(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: int) -> tuple[int, dict[str, str], bytes]:
+                if url == octo_mcp.GOOGLE_OAUTH_TOKEN_URL:
+                    return 200, {"content-type": "application/json"}, json.dumps({"access_token": "gm_tok", "refresh_token": "gm_ref", "expires_in": 3600}).encode()
+                req = json.loads((body or b"{}").decode())
+                if req.get("method") == "initialize":
+                    return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {}}).encode()
+                if req.get("method") == "notifications/initialized":
+                    return 202, {}, b""
+                return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"tools": [{"name": "list_messages"}]}}).encode()
+
+            rc_l2, out_l2 = octo_setup.cmd_mcp_login(
+                cfg_path, "gmail", code=f"http://127.0.0.1:8765/callback?code=authcode42&state={expected_state}", http_fn=fake_oauth_http,
+            )
+            self.assertEqual(rc_l2, 0)
+            self.assertEqual(out_l2["saved"], "mcp_gmail.json")
+
+            # Live mcp-test works
+            rc_t, out_t = octo_setup.cmd_mcp_test(cfg_path, "gmail", http_fn=fake_oauth_http)
+            self.assertEqual(rc_t, 0)
+            self.assertEqual(out_t["tools"], ["list_messages"])
+
+            # Now check-goal flips to ready=True!
+            rc1, pre1 = octo_preflight.cmd_check_goal(
+                json.loads(cfg_path.read_text()), store, scope="mcp",
+                cmd=["/usr/bin/python3", str(REPO_ROOT / "core" / "octo_verify.py")],
+                needs=["mcp:gmail", "mcp:acme"],
+            )
+            self.assertEqual(rc1, 0)
+            self.assertTrue(pre1["ready"], pre1)
+
+            # Remove server cleanly
+            rc_rm, _ = octo_setup.cmd_mcp_remove(cfg_path, "acme")
+            self.assertEqual(rc_rm, 0)
+            rc_ls, out_ls = octo_setup.cmd_mcp_list(cfg_path)
+            self.assertEqual(rc_ls, 0)
+            self.assertEqual([s["name"] for s in out_ls["servers"]], ["gmail"])
+
+    def test_security_redirects_rejected_concurrent_refresh_locked_and_board_rule_toggle(self) -> None:
+        # 1) HTTP 302 redirect MUST fail closed (never follow redirect or leak Bearer token)
+        spec_r = octo_mcp.McpServerSpec(name="redir", url="https://api.example.com/mcp", auth_type="none")
+        cli_r = octo_mcp.McpHttpClient(spec_r, http_fn=lambda *a: (302, {"location": "http://169.254.169.254/"}, b""))
+        with self.assertRaises(octo_mcp.McpError) as ctx:
+            cli_r.initialize()
+        self.assertIn("mcp_http_302", str(ctx.exception))
+
+        # 2) Concurrent OAuth refresh executes token POST strictly ONCE
+        with tempfile.TemporaryDirectory() as td:
+            tp = pathlib.Path(td) / "mcp_gmail.json"
+            octo_mcp.write_secret_json(tp, {
+                "access_token": "old", "refresh_token": "ref1", "expires_at": 1, "client_id": "c1",
+            })
+            refresh_calls = {"n": 0}
+            ref_lock = threading.Lock()
+
+            def slow_refresh(*_a):
+                time.sleep(0.05)
+                with ref_lock:
+                    refresh_calls["n"] += 1
+                return 200, {"content-type": "application/json"}, json.dumps({"access_token": "new_once", "expires_in": 3600}).encode()
+
+            auth = octo_mcp.McpAuthSource(
+                octo_mcp.McpServerSpec(name="gmail", url="https://gmailmcp.googleapis.com/mcp/v1", auth_type="oauth", token_path=str(tp)),
+                http_fn=slow_refresh,
+            )
+            results: list[str] = []
+            threads = [threading.Thread(target=lambda: results.append(auth.get_bearer_token())) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(refresh_calls["n"], 1)
+            self.assertEqual(results, ["new_once"] * 4)
+
+            # 3) Board rule toggle allows target-bound mcp.call rule and rejects wildcard mcp.call rule
+            bstore = SQLiteBoardStore(db_path=str(pathlib.Path(td) / "board.db"))
+            bstore.set_doc("rules", "r-mcp-good", {"scope": "mcp", "action_type": "mcp.call", "allowed_target": "gmail:modify_labels", "text": "Label newsletter", "auto": False, "active": True})
+            bstore.set_doc("rules", "r-mcp-wild", {"scope": "mcp", "action_type": "mcp.call", "allowed_target": "", "text": "Wildcard MCP", "auto": False, "active": True})
+            bapp = board_app.BoardApp(bstore, secret=b"0" * 32, owner="owner")
+            st_ok, _, body_ok = bapp._handle_rule(board_app.Req("POST", "/api/rules/r-mcp-good/toggle", {}, {}, {}, json.dumps({"auto": True}).encode(), "http", "127.0.0.1:8787"), "r-mcp-good")
+            self.assertEqual(st_ok, 200, body_ok)
+            st_bad, _, body_bad = bapp._handle_rule(board_app.Req("POST", "/api/rules/r-mcp-wild/toggle", {}, {}, {}, json.dumps({"auto": True}).encode(), "http", "127.0.0.1:8787"), "r-mcp-wild")
+            self.assertEqual(st_bad, 400, body_bad)
+
+
+if __name__ == "__main__":
+    unittest.main()
