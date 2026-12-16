@@ -1,12 +1,12 @@
 # Octo Slim — Zero-Cloud Personal AI Control Board (v4-slim)
 
-**Octo Slim** is a minimal, zero-cloud, zero-dependency control board for solo founders and small teams running autonomous AI agents on a Linux VM.
+**Octo Slim** is a zero-cloud, zero-dependency personal AI control board for running autonomous agents cleanly on a Linux VM.
 
 - **Zero Cloud / Zero `pip` / Zero Docker:** Runs 100 % locally on your Linux machine using Python 3 stdlib only (`sqlite3` WAL database + built-in WSGI server). No GCP project, no credit card, no OAuth web-client setup required.
 - **Single Local SQLite WAL Store (`~/.local/share/octo/octo.db`):** Atomic `BEGIN IMMEDIATE` transactions across 9 logical collections (`queue`, `cards`, `goals`, `chat`, `rules`, `memory`, `activity`, `system`, `stopps`).
 - **1-Click Action Board (`board/app.py`):** Mobile-friendly web UI with **1. Actions**, **2. Brain Chat**, **3. Goals**, **4. Rules & Systems**, and a global fail-closed **Pause / `NOT-AUS`** switch.
 - **4-Step Policy Gate & Post-LLM Safety Airbag (`core/octo_policy.py`):** External/destructive actions and `no_auto_retry` jobs always require 1-click approval; safe actions run `AUTO` only via an explicit owner-confirmed rule with matching `action_type`.
-- **Hard Complexity Caps (`core/octo_guard.py`):** `<= 650 LOC/file`, `<= 20 core/board code files`, `<= 7,500 total LOC`.
+- **Mechanical Architecture & Quality Guards (`core/octo_guard.py`):** Stdlib-only AST firewall, acyclic layers (`L0`→`L3` + isolated `L4` UI), `<= 650 LOC/file`, `<= 26 core/board code files`, `<= 9,000 total LOC`, `<= 80 LOC` & `CC <= 30` per function, `0` code-golf semicolons.
 
 ## 60-Second Greenfield Quickstart (Fresh Linux VM)
 
