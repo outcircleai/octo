@@ -693,36 +693,33 @@ class TestWorkerAndActions(unittest.TestCase):
         self.assertEqual(self.worker.step_lane("fast"), "DENY")
         self.assertEqual(self.conn.drive.uploads, 0)
 
-    def test_firestore_store_transaction_rejects_empty_version_and_bad_qid(self) -> None:
-        from octo_store import FirestoreStore
+    def test_sqlite_store_transaction_rejects_empty_version_and_bad_qid(self) -> None:
+        import tempfile
+        from octo_store import OctoStore
 
-        fs = FirestoreStore.__new__(FirestoreStore)
-        fs.db_root = "projects/test/databases/(default)/documents"
-        fs.base = f"https://firestore.googleapis.com/v1/{fs.db_root}"
-        calls: list[tuple[str, str]] = []
+        with tempfile.TemporaryDirectory() as td:
+            st = OctoStore(db_path=f"{td}/octo.db")
+            st.set_doc("cards/c1", {"status": "open", "action_version": ""})
+            st.set_doc("cards/c2", {"status": "open", "action_version": "v123"})
 
-        def fake_call(method: str, url: str, body: Any = None, *, _retried: bool = False) -> Any:
-            calls.append((method, url))
-            if url.endswith(":beginTransaction"):
-                return {"transaction": "tx-1"}
-            if "/cards/c1?transaction=" in url:
-                return {"name": f"{fs.db_root}/cards/c1", "fields": {"status": {"stringValue": "open"}, "action_version": {"stringValue": ""}}}
-            if "/cards/c2?transaction=" in url:
-                return {"name": f"{fs.db_root}/cards/c2", "fields": {"status": {"stringValue": "open"}, "action_version": {"stringValue": "v123"}}}
-            return {}
+            ok1, r1 = st.approve_card_transaction("c1", expected_action_version="", queue_doc={"idempotency_key": "card-c1"}, now_iso=iso_utc(self.now))
+            self.assertFalse(ok1)
+            self.assertEqual(r1, "action_version_mismatch")
 
-        fs._call = fake_call  # type: ignore[method-assign]
-        ok1, r1 = fs.approve_card_transaction("c1", expected_action_version="", queue_doc={"idempotency_key": "card-c1"}, now_iso=iso_utc(self.now))
-        self.assertFalse(ok1)
-        self.assertEqual(r1, "action_version_mismatch")
+            ok2, r2 = st.approve_card_transaction("c2", expected_action_version="v123", queue_doc={"idempotency_key": "../evil"}, now_iso=iso_utc(self.now))
+            self.assertFalse(ok2)
+            self.assertEqual(r2, "invalid_queue_id")
 
-        ok2, r2 = fs.approve_card_transaction("c2", expected_action_version="v123", queue_doc={"idempotency_key": "../evil"}, now_iso=iso_utc(self.now))
-        self.assertFalse(ok2)
-        self.assertEqual(r2, "invalid_queue_id")
+            ok3, r3 = st.approve_card_transaction("c2", expected_action_version="v123", queue_doc={"idempotency_key": "card-c2"}, now_iso=iso_utc(self.now))
+            self.assertTrue(ok3)
+            self.assertEqual(r3, "card-c2")
+            self.assertEqual(st.get_doc("cards/c2")["status"], "executing")
+            self.assertIsNotNone(st.get_doc("queue/card-c2"))
 
-        ok3, r3 = fs.approve_card_transaction("c2", expected_action_version="v123", queue_doc={"idempotency_key": "card-c2"}, now_iso=iso_utc(self.now))
-        self.assertTrue(ok3)
-        self.assertEqual(r3, "card-c2")
+            # Second attempt rejected (double-click / duplicate guard)
+            ok4, r4 = st.approve_card_transaction("c2", expected_action_version="v123", queue_doc={"idempotency_key": "card-c2"}, now_iso=iso_utc(self.now))
+            self.assertFalse(ok4)
+            self.assertIn("card_not_open", r4)
 
 
 if __name__ == "__main__":

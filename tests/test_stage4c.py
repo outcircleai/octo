@@ -245,7 +245,7 @@ class TestStage4CBoardInventoryAndPromptGoalsAPI(unittest.TestCase):
         self.now_s = "2026-12-16T14:00:00Z"
         self.app = BoardApp(
             self.store, secret=b"test-secret-stage4c-key", allowed_emails={"owner@example.com"},
-            google_client_id="cid-test", clock=lambda: self.now_s,
+            clock=lambda: self.now_s,
         )
         self.cookie = f"octo_sess={self.app.sign_session('owner@example.com')}"
 

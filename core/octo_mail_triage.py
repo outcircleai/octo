@@ -32,7 +32,7 @@ if str(CORE_DIR) not in sys.path:
 from octo_chat import default_cli_runner
 from octo_google import build_google_connectors
 from octo_policy import action_version, active_stopps, evaluate_policy, is_stopped, validate_action
-from octo_store import FirestoreStore, StoreError, is_safe_doc_id
+from octo_store import OctoStore, StoreError, is_safe_doc_id
 
 MAX_PDF_CHARS = 8000
 MAX_PDF_BYTES = 10 * 1024 * 1024
@@ -335,7 +335,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Octo Slim stateless Mail-Triage Goal")
     ap.add_argument("--max-messages", type=int, default=10)
     args = ap.parse_args()
-    store = FirestoreStore()
+    store = OctoStore()
     worker_cfg = dict(store.cfg.get("worker") or {})
     triage_cfg = dict(store.cfg.get("mail_triage") or {})
     raw_cmd = os.environ.get("OCTO_TRIAGE_CMD", "").strip()

@@ -38,7 +38,7 @@ from octo_policy import (
     required_scopes_for_action,
     validate_action_patch,
 )
-from octo_store import FirestoreStore, StoreError, is_safe_doc_id
+from octo_store import OctoStore, StoreError, is_safe_doc_id
 
 POLL_INTERVAL_S = 2.0
 WATCHDOG_INTERVAL_S = 2.0
@@ -609,7 +609,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Octo Slim Brain-Chat daemon")
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
-    store = FirestoreStore()
+    store = OctoStore()
     chat_cfg = dict(store.cfg.get("chat") or {})
     worker_cfg = dict(store.cfg.get("worker") or {})
     if "allowed_drive_folders" not in chat_cfg and "allowed_drive_folders" in worker_cfg:

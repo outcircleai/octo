@@ -1,6 +1,15 @@
 {
-  "project": "your-gcp-project-id",
-  "url": "https://board.example.com",
+  "db_path": "~/.local/share/octo/octo.db",
+  "board": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "url": "http://127.0.0.1:8787"
+  },
+  "auth": {
+    "owner": "owner",
+    "session_secret": "",
+    "password_hash": ""
+  },
   "secret_dir": "~/.config/octo/secrets",
   "google": {
     "client_secret_path": "~/.config/octo/google-oauth-desktop.json",
@@ -10,25 +19,16 @@
   },
   "worker": {
     "allowed_cmd_prefixes": ["/usr/bin/python3"],
-    "allowed_drive_folders": ["REPLACE_WITH_DRIVE_FOLDER_ID"],
-    "schedules": [
-      {
-        "name": "mail-triage",
-        "scope": "mail",
-        "type": "goal",
-        "lane": "slow",
-        "retry_mode": "safe_auto",
-        "interval_s": 900,
-        "cmd": ["/usr/bin/python3", "core/octo_mail_triage.py"]
-      }
-    ]
+    "allowed_drive_folders": [],
+    "schedules": []
   },
   "chat": {
-    "cmd": ["your-readonly-llm-cli"],
-    "timeout_s": 90
+    "mode": "agent",
+    "cmd": ["agy"],
+    "timeout_s": 180
   },
   "mail_triage": {
-    "cmd": ["your-classifier-llm-cli"],
+    "cmd": [],
     "max_messages": 10,
     "timeout_s": 60
   }

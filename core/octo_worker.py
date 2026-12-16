@@ -33,7 +33,7 @@ from octo_goals import (
     iter_goal_schedules, maybe_enqueue_heal, sync_goal_outcome,
 )
 from octo_policy import action_version, active_stopps, evaluate_policy, is_stopped, validate_action
-from octo_store import FirestoreStore, StoreError, is_safe_doc_id
+from octo_store import OctoStore, StoreError, is_safe_doc_id
 
 LEASE_TTL_S = 180
 HEARTBEAT_S = 60
@@ -607,7 +607,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Octo Slim 2-lane queue worker")
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
-    store = FirestoreStore()
+    store = OctoStore()
     from octo_google import build_google_connectors
     from octo_setup import collect_live_inventory
     worker = SlimWorker(

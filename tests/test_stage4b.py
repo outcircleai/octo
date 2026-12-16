@@ -278,7 +278,6 @@ class TestStage4BBoardGoalsSystemsApps(unittest.TestCase):
             self.store,
             secret=b"test-secret-stage4b-key",
             allowed_emails={"owner@example.com"},
-            google_client_id="cid-test",
             clock=lambda: self.now_s,
         )
         self.cookie = f"octo_sess={self.app.sign_session('owner@example.com')}"

@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""board/app.py: Minimal, zero-Flask WSGI Board server for Octo Slim (v4-slim).
+"""board/app.py: Minimal, zero-Flask, zero-Cloud WSGI Board server for Octo Slim (v4-slim).
 
-Implements ARCHITECTURE.md Principles 1, 3, 4, 5:
-- Single 9-collection slim API (cards, goals, chat + threads/attachments/cancel, rules, activity, stopps, system)
+Implements ARCHITECTURE.md Principles 1, 2, 3, 4, 5, 7:
+- Single 9-collection local SQLite WAL API (cards, goals, chat + threads/attachments/cancel, rules, activity, stopps, system)
 - Transactional 1-click approval (`open -> executing` + `queue/card-<cid>`) with `action_version` & fail-closed Pause
 - Transactional `<ACTION_PATCH>` apply verifying `base_action_version` & `octo_policy.validate_action_patch`
-- Google Sign-In + signed HttpOnly cookie, uniform Same-Origin CSRF, ReadCache + strong ETag/304, Deepgram STT token
+- Local PBKDF2 owner passcode login + signed HttpOnly cookie, uniform Same-Origin CSRF, ETag/304, optional Deepgram STT
 """
 from __future__ import annotations
 
-import base64, hashlib, hmac, html, http.cookies, json, mimetypes, os, pathlib, re, sys, threading, time, urllib.parse, uuid
+import base64, hashlib, hmac, html, http.cookies, json, mimetypes, os, pathlib, re, socketserver, sys, threading, time, urllib.parse, uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
 
 HERE = pathlib.Path(__file__).resolve().parent
 STATIC_DIR = HERE / "static"
@@ -23,9 +24,9 @@ for _cand in (HERE, HERE.parent / "core", HERE / "core"):
 from octo_policy import (
     AUTO_ELIGIBLE_OPS, VALID_RULE_SCOPES, active_stopps, is_blind_sender_rule, is_stopped,
 )
-from octo_store import is_safe_doc_id
+from octo_store import is_safe_doc_id, load_config, verify_password
 from store import (
-    ALLOWED_DG_HOSTS, FirestoreBoardStore, _approved_queue_doc, _default_google_verifier,
+    ALLOWED_DG_HOSTS, SQLiteBoardStore, _approved_queue_doc,
     default_deepgram_granter, delete_app_entry, delete_goal_entry, delete_system_entry,
     enqueue_goal_run, list_systems_from_doc, make_webpush_sender, merge_apps_catalog,
     normalize_inventory_doc, toggle_app_entry, toggle_goal_paused, upsert_app_entry,
@@ -41,6 +42,8 @@ VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 DATA_IMG_RE = re.compile(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$")
 MAX_ATTACHMENTS = 3
 MAX_ATTACHMENT_TOTAL_CHARS = 600_000
+LOGIN_FAIL_LIMIT = 10
+LOGIN_FAIL_WINDOW_S = 60.0
 STATIC_ASSETS = frozenset({
     "/manifest.webmanifest", "/sw.js", "/board.css", "/board.js", "/board-chat.js", "/stt.js",
     "/icon-192.png", "/icon-512.png",
@@ -49,28 +52,27 @@ STATUS_TEXT = {
     200: "200 OK", 302: "302 Found", 304: "304 Not Modified", 308: "308 Permanent Redirect",
     400: "400 Bad Request", 401: "401 Unauthorized", 403: "403 Forbidden", 404: "404 Not Found",
     405: "405 Method Not Allowed", 409: "409 Conflict", 413: "413 Payload Too Large",
-    423: "423 Locked", 500: "500 Internal Server Error", 502: "502 Bad Gateway", 503: "503 Service Unavailable",
+    423: "423 Locked", 429: "429 Too Many Requests", 500: "500 Internal Server Error",
+    502: "502 Bad Gateway", 503: "503 Service Unavailable",
 }
 LOGIN_HTML = (
     '<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     "<title>Octo. BOARD — Login</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f5f4f0;color:#111;"
     "font:15px/1.5 system-ui,-apple-system,sans-serif}.box{background:#fff;border:2px solid #111;box-shadow:6px 6px 0 #111;padding:28px 32px;"
-    "text-align:center;max-width:360px}h1{font-size:22px;font-weight:900;letter-spacing:-.03em;margin:0 0 6px}h1 span{color:#e30613}p{color:#52525b;font-size:13px;margin:0 0 18px}</style>"
-    '<div class="box"><h1>Octo<span>.</span> BOARD</h1><p>Bitte mit Google anmelden.</p>%s</div></html>'
+    "text-align:center;max-width:360px;width:90%%}h1{font-size:22px;font-weight:900;letter-spacing:-.03em;margin:0 0 6px}h1 span{color:#e30613}"
+    "p{color:#52525b;font-size:13px;margin:0 0 18px}form{display:grid;gap:10px}input{padding:10px 12px;border:2px solid #111;font:inherit}"
+    "button{padding:10px 14px;border:2px solid #111;background:#111;color:#fff;font:700 14px/1 system-ui;cursor:pointer}.err{color:#b91c1c;font-weight:700}</style>"
+    '<div class="box"><h1>Octo<span>.</span> BOARD</h1><p>Lokaler Owner-Login.</p>%s</div></html>'
 )
-GOOGLE_BTN = (
-    '<script src="https://accounts.google.com/gsi/client" async></script>'
-    '<div id="g_id_onload" data-client_id="%s" data-callback="octoGsi" data-auto_prompt="false"></div>'
-    '<div class="g_id_signin" data-type="standard" data-text="signin_with" data-shape="pill"></div>'
-    '<script>function octoGsi(r){var f=document.createElement("form");f.method="POST";f.action="/auth/google";'
-    'var i=document.createElement("input");i.type="hidden";i.name="credential";i.value=r.credential;f.appendChild(i);'
-    "document.body.appendChild(f);f.submit();}</script>"
+LOGIN_FORM = (
+    '%s<form method="POST" action="/auth/login">'
+    '<input type="password" name="password" placeholder="Owner-Passwort" autocomplete="current-password" autofocus required>'
+    '<button type="submit">Anmelden</button></form>'
 )
 CSP_HEADER = (
-    "default-src 'self'; script-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/client; "
-    "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; font-src 'none'; "
-    "frame-src https://accounts.google.com/gsi/; "
-    "connect-src 'self' https://accounts.google.com/gsi/ wss://api.deepgram.com wss://api.eu.deepgram.com; "
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; font-src 'none'; frame-src 'none'; "
+    "connect-src 'self' wss://api.deepgram.com wss://api.eu.deepgram.com; "
     "media-src 'self' blob: data:; img-src 'self' data: blob:; frame-ancestors 'none'"
 )
 
@@ -118,31 +120,24 @@ def etag_matches(header: str, etag: str) -> bool:
 def same_origin(origin: str, proto: str, host: str) -> bool:
     if not origin or not host:
         return False
-    p = (proto or "https").split(",")[0].strip().lower()
+    p = (proto or "http").split(",")[0].strip().lower()
     return origin.rstrip("/").lower() == f"{p}://{host.strip().lower()}"
 
 
 @dataclass(frozen=True)
 class Req:
-    method: str
-    path: str
-    query: dict[str, list[str]]
-    headers: dict[str, str]
-    cookies: dict[str, str]
-    body: bytes
-    scheme: str
-    host: str
+    method: str; path: str; query: dict[str, list[str]]; headers: dict[str, str]
+    cookies: dict[str, str]; body: bytes; scheme: str; host: str
 
 
 class BoardApp:
-    """Zero-Flask WSGI application for Octo Slim Board."""
+    """Zero-Flask, zero-Cloud WSGI application for Octo Slim Board."""
 
     def __init__(
-        self, store: Any, *, secret: bytes, allowed_emails: set[str], google_client_id: str = "",
-        canonical_url: str = "", allowed_drive_folders: set[str] | None = None, vapid_public_key: str = "",
-        deepgram_api_key: str = "", deepgram_host: str = "api.deepgram.com",
+        self, store: Any, *, secret: bytes, owner: str = "owner", password_hash: str = "",
+        allowed_emails: set[str] | None = None, allowed_drive_folders: set[str] | None = None,
+        vapid_public_key: str = "", deepgram_api_key: str = "", deepgram_host: str = "api.deepgram.com",
         deepgram_granter: Callable[[str, str], dict[str, Any]] = default_deepgram_granter,
-        google_verifier: Callable[[str, str], dict[str, Any]] = _default_google_verifier,
         push_sender: Callable[[dict[str, Any], str, str], Any] | None = None,
         clock: Callable[[], str] = now_iso, mono_clock: Callable[[], float] = time.monotonic,
         static_dir: pathlib.Path = STATIC_DIR,
@@ -150,23 +145,22 @@ class BoardApp:
         if not secret:
             raise RuntimeError("SESSION_SECRET must not be empty")
         self.store, self.secret = store, secret
-        self.allowed_emails = {e.strip().lower() for e in allowed_emails if e.strip()}
-        self.google_client_id, self.canonical_url = google_client_id.strip(), canonical_url.rstrip("/")
+        self.owner = str(owner or "owner").strip().lower() or "owner"
+        self.password_hash = str(password_hash or "").strip()
+        self.allowed_users = {e.strip().lower() for e in (allowed_emails or set()) if e.strip()} | {self.owner}
         self.allowed_drive_folders, self.vapid_public_key = set(allowed_drive_folders or set()), vapid_public_key.strip()
         self.deepgram_api_key = deepgram_api_key.strip()
         self.deepgram_host = deepgram_host.strip() if deepgram_host.strip() in ALLOWED_DG_HOSTS else "api.deepgram.com"
-        self.deepgram_granter = deepgram_granter
-        self.google_verifier, self.push_sender = google_verifier, push_sender
+        self.deepgram_granter, self.push_sender = deepgram_granter, push_sender
         self.clock, self.mono_clock, self.static_dir = clock, mono_clock, static_dir
-        self._cache_lock = threading.Lock()
-        self._bootstrap_cache: tuple[float, bytes, str] | None = None
+        self._cache_lock, self._bootstrap_cache, self._login_fails = threading.Lock(), None, []
 
     def _clear_cache(self) -> None:
         with self._cache_lock:
             self._bootstrap_cache = None
 
-    def sign_session(self, email: str) -> str:
-        body = f"{email.lower()}|{int(time.time()) + SESSION_TTL_S}".encode("utf-8")
+    def sign_session(self, who: str) -> str:
+        body = f"{who.lower()}|{int(time.time()) + SESSION_TTL_S}".encode("utf-8")
         mac = hmac.new(self.secret, body, hashlib.sha256).digest()
         return base64.urlsafe_b64encode(body).decode() + "." + base64.urlsafe_b64encode(mac).decode()
 
@@ -177,7 +171,7 @@ class BoardApp:
             if not hmac.compare_digest(base64.urlsafe_b64decode(b64mac), hmac.new(self.secret, body, hashlib.sha256).digest()):
                 return None
             who, exp = body.decode("utf-8").rsplit("|", 1)
-            return who if int(exp) > time.time() and who.lower() in self.allowed_emails else None
+            return who if int(exp) > time.time() and who.lower() in self.allowed_users else None
         except Exception:
             return None
 
@@ -205,7 +199,7 @@ class BoardApp:
         body = stream.read(min(clen, MAX_BODY_BYTES + 1)) if (stream and clen > 0) else b""
         if len(body) > MAX_BODY_BYTES:
             return None, self._json(413, {"error": "payload_too_large"})
-        scheme = headers.get("x-forwarded-proto") or str(environ.get("wsgi.url_scheme") or "https")
+        scheme = headers.get("x-forwarded-proto") or str(environ.get("wsgi.url_scheme") or "http")
         host = headers.get("host") or str(environ.get("SERVER_NAME") or "")
         return Req(method, path, query, headers, cookies, body, scheme, host), None
 
@@ -230,44 +224,39 @@ class BoardApp:
         ref_origin = "/".join(ref.split("/", 3)[:3]) if ref.startswith(("http://", "https://")) else ""
         return bool(ref_origin and same_origin(ref_origin, req.scheme, req.host))
 
-    def _canonical_redirect(self, req: Req) -> str | None:
-        if not self.canonical_url or req.method not in ("GET", "HEAD"):
-            return None
-        parsed = urllib.parse.urlparse(self.canonical_url)
-        if parsed.netloc and req.host.lower() != parsed.netloc.lower():
-            qs = urllib.parse.urlencode(req.query, doseq=True)
-            return f"{self.canonical_url}{req.path}{('?' + qs) if qs else ''}"
-        return None
+    def _cookie_attrs(self, req: Req, *, max_age: int) -> str:
+        sec = "; Secure" if req.scheme.split(",")[0].strip().lower() == "https" else ""
+        return f"Max-Age={max_age}; Path=/; HttpOnly{sec}; SameSite=Lax"
+
+    def _render_login(self, err_msg: str = "") -> bytes:
+        if not self.password_hash:
+            return (LOGIN_HTML % "<p class='err'>Kein Owner-Passwort gesetzt. Bitte <code>python3 core/octo_setup.py init</code> ausführen.</p>").encode("utf-8")
+        err_html = f"<p class='err'>{html.escape(err_msg)}</p>" if err_msg else ""
+        return (LOGIN_HTML % (LOGIN_FORM % err_html)).encode("utf-8")
 
     def _handle(self, req: Req) -> tuple[int, dict[str, str], bytes]:
         if req.path in ("/healthz", "/readyz", "/api/health") and req.method == "GET":
             return 200, {"Content-Type": "text/plain"}, b"ok"
-        if target := self._canonical_redirect(req):
-            return 308, {"Location": target}, b""
-        if req.path == "/auth/google" and req.method == "POST":
-            return self._handle_google_login(req)
+        if req.path == "/auth/login" and req.method == "POST":
+            return self._handle_login(req)
         if req.path == "/api/push/notify" and req.method == "POST":
             return self._handle_push_notify(req)
         if req.method == "GET" and req.path in STATIC_ASSETS:
             return self._serve_static(req.path.lstrip("/"))
-
         user = self.verify_session(req.cookies.get(COOKIE_NAME, ""))
         if req.path == "/" and req.method == "GET":
             if not user:
-                btn = GOOGLE_BTN % html.escape(self.google_client_id, quote=True) if self.google_client_id else "<p>Google Login nicht konfiguriert.</p>"
-                return 200, {"Content-Type": "text/html; charset=utf-8"}, (LOGIN_HTML % btn).encode("utf-8")
+                return 200, {"Content-Type": "text/html; charset=utf-8"}, self._render_login()
             code, hdrs, data = self._serve_static("board.html")
             hdrs["X-Octo-Page"] = "1"
             return code, hdrs, data
-
         if req.method in ("POST", "PUT", "PATCH", "DELETE") and (req.path.startswith("/api/") or req.path == "/logout"):
             if not self._check_csrf(req):
                 return self._json(403, {"error": "csrf_origin_mismatch"})
         if not user:
             return self._json(401, {"error": "unauthenticated"})
         if req.path == "/logout" and req.method == "POST":
-            return 200, {"Content-Type": "application/json", "Set-Cookie": f"{COOKIE_NAME}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax"}, b'{"ok":true}'
-
+            return 200, {"Content-Type": "application/json", "Set-Cookie": f"{COOKIE_NAME}=; {self._cookie_attrs(req, max_age=0)}"}, b'{"ok":true}'
         res = self._route_api(req, user)
         if req.method not in ("GET", "HEAD", "OPTIONS") and req.path not in ("/api/push/subscribe", "/api/dg-token") and res[0] < 400:
             self._clear_cache()
@@ -318,20 +307,29 @@ class BoardApp:
             return self._json(*delete_app_entry(self.store, m.group(1), now_s=self.clock())) if req.method == "DELETE" else self._json(405, {"error": "method_not_allowed"})
         return self._json(404, {"error": "not_found"})
 
-    def _handle_google_login(self, req: Req) -> tuple[int, dict[str, str], bytes]:
-        if not self.google_client_id:
-            return self._json(503, {"error": "google_login_not_configured"})
-        cred = (urllib.parse.parse_qs(req.body.decode("utf-8", "replace")).get("credential") or [""])[0]
-        if not cred:
-            return self._json(400, {"error": "missing_credential"})
-        try:
-            info = self.google_verifier(cred, self.google_client_id)
-        except Exception:
-            return self._json(403, {"error": "invalid_id_token"})
-        email = str(info.get("email") or "").strip().lower()
-        if info.get("email_verified") is not True or email not in self.allowed_emails:
-            return self._json(403, {"error": "email_not_allowed"})
-        cookie = f"{COOKIE_NAME}={self.sign_session(email)}; Max-Age={SESSION_TTL_S}; Path=/; HttpOnly; Secure; SameSite=Lax"
+    def _handle_login(self, req: Req) -> tuple[int, dict[str, str], bytes]:
+        if not self.password_hash:
+            return self._json(503, {"error": "login_not_configured"})
+        if not self._check_csrf(req):
+            return self._json(403, {"error": "csrf_origin_mismatch"})
+        now_m = self.mono_clock()
+        with self._cache_lock:
+            self._login_fails = [t for t in self._login_fails if now_m - t < LOGIN_FAIL_WINDOW_S]
+            if len(self._login_fails) >= LOGIN_FAIL_LIMIT:
+                return self._json(429, {"error": "too_many_login_attempts"})
+        ctype = req.headers.get("content-type", "").lower()
+        if "application/json" in ctype:
+            body = self._json_body(req)
+            pw = str((body or {}).get("password") or "")
+        else:
+            pw = (urllib.parse.parse_qs(req.body.decode("utf-8", "replace")).get("password") or [""])[0]
+        if not pw or not verify_password(pw, self.password_hash):
+            with self._cache_lock:
+                self._login_fails.append(now_m)
+            if "text/html" in req.headers.get("accept", "").lower():
+                return 403, {"Content-Type": "text/html; charset=utf-8"}, self._render_login("Passwort ungültig.")
+            return self._json(403, {"error": "invalid_password"})
+        cookie = f"{COOKIE_NAME}={self.sign_session(self.owner)}; {self._cookie_attrs(req, max_age=SESSION_TTL_S)}"
         return 302, {"Location": "/", "Set-Cookie": cookie}, b""
 
     def _handle_bootstrap(self, req: Req) -> tuple[int, dict[str, str], bytes]:
@@ -344,13 +342,9 @@ class BoardApp:
             except Exception as exc:
                 return self._json(503, {"error": f"store_unavailable:{str(exc)[:120]}"})
             payload = {
-                "goals": [],
-                "systems": list_systems_from_doc(None),
-                "apps": merge_apps_catalog(None),
-                "inventory": normalize_inventory_doc(None),
-                **data,
-                "vapid_public_key": self.vapid_public_key,
-                "stt_enabled": bool(self.deepgram_api_key),
+                "goals": [], "systems": list_systems_from_doc(None), "apps": merge_apps_catalog(None),
+                "inventory": normalize_inventory_doc(None), **data,
+                "vapid_public_key": self.vapid_public_key, "stt_enabled": bool(self.deepgram_api_key),
             }
             raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             etag = etag_of(raw)
@@ -460,16 +454,15 @@ class BoardApp:
             return self._json(400, {"error": "invalid_thread_id"})
         now_s = self.clock()
         if hasattr(self.store, "archive_chat_thread"):
-            count = int(self.store.archive_chat_thread(tid, now_s=now_s))
-        else:
-            count = 0
-            for m in self.store.list_col("chat"):
-                if m.get("archived") is not True and not str(m.get("card_id") or "").strip() and (str(m.get("thread_id") or "default") == tid):
-                    patch: dict[str, Any] = {"archived": True, "updated_at": now_s}
-                    if str(m.get("status") or "") in ("open", "streaming"):
-                        patch["cancel_requested"] = True
-                    self.store.update_doc("chat", m["id"], patch)
-                    count += 1
+            return self._json(200, {"ok": True, "thread_id": tid, "archived": int(self.store.archive_chat_thread(tid, now_s=now_s))})
+        count = 0
+        for m in self.store.list_col("chat"):
+            if m.get("archived") is not True and not str(m.get("card_id") or "").strip() and (str(m.get("thread_id") or "default") == tid):
+                patch: dict[str, Any] = {"archived": True, "updated_at": now_s}
+                if str(m.get("status") or "") in ("open", "streaming"):
+                    patch["cancel_requested"] = True
+                self.store.update_doc("chat", m["id"], patch)
+                count += 1
         return self._json(200, {"ok": True, "thread_id": tid, "archived": count})
 
     def _handle_apply_patch(self, mid: str) -> tuple[int, dict[str, str], bytes]:
@@ -550,8 +543,7 @@ class BoardApp:
 
     def _handle_push_notify(self, req: Req) -> tuple[int, dict[str, str], bytes]:
         got = req.headers.get("x-octo-key", "")
-        expected = hmac.new(self.secret, b"notify", hashlib.sha256).hexdigest()
-        if not got or not hmac.compare_digest(got, expected):
+        if not got or not hmac.compare_digest(got, hmac.new(self.secret, b"notify", hashlib.sha256).hexdigest()):
             return self._json(403, {"error": "invalid_notify_key"})
         body = self._json_body(req)
         if body is None:
@@ -566,8 +558,7 @@ class BoardApp:
                     continue
                 try:
                     if self.push_sender(sub, title, msg) is False:
-                        pruned.append(k)
-                        subs.pop(k, None)
+                        pruned.append(k); subs.pop(k, None)
                     else:
                         sent += 1
                 except Exception:
@@ -586,39 +577,65 @@ class BoardApp:
             hdrs["Cache-Control"] = "public, max-age=300"
         return 200, hdrs, target.read_bytes()
 
-    def _security_headers(self, hdrs: dict[str, str]) -> list[tuple[str, str]]:
+    def _security_headers(self, hdrs: dict[str, str], *, is_https: bool) -> list[tuple[str, str]]:
         out = {
             "Cache-Control": "no-store", **hdrs,
-            "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
             "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer", "Content-Security-Policy": CSP_HEADER,
         }
+        if is_https:
+            out["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         return list(out.items())
 
     def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
         req, err_resp = self._parse_request(environ)
         code, hdrs, body = err_resp if err_resp is not None else self._handle(req)  # type: ignore[arg-type]
-        start_response(STATUS_TEXT.get(code, f"{code} Error"), self._security_headers(hdrs))
+        is_https = bool(req and req.scheme.split(",")[0].strip().lower() == "https")
+        start_response(STATUS_TEXT.get(code, f"{code} Error"), self._security_headers(hdrs, is_https=is_https))
         return [body]
 
 
-def create_app(store: Any | None = None) -> BoardApp:
-    secret = os.environ.get("SESSION_SECRET", "").encode("utf-8")
+def create_app(store: Any | None = None, *, config_path: str | None = None) -> BoardApp:
+    cfg = load_config(config_path)
+    auth_cfg, worker_cfg = dict(cfg.get("auth") or {}), dict(cfg.get("worker") or {})
+    secret = (os.environ.get("SESSION_SECRET") or str(auth_cfg.get("session_secret") or "")).strip().encode("utf-8")
+    pw_hash = (os.environ.get("OCTO_PASSWORD_HASH") or str(auth_cfg.get("password_hash") or "")).strip()
+    owner = (os.environ.get("OCTO_OWNER") or str(auth_cfg.get("owner") or "owner")).strip().lower() or "owner"
     allowed = {e.strip().lower() for e in re.split(r"[\s,]+", os.environ.get("ALLOWED_EMAILS", "")) if e.strip()}
-    folders = {f.strip() for f in re.split(r"[\s,]+", os.environ.get("ALLOWED_DRIVE_FOLDERS", "")) if f.strip()}
-    vapid_pub = os.environ.get("VAPID_PUBLIC_KEY", "").strip()
-    vapid_priv = os.environ.get("VAPID_PRIVATE_KEY", "").strip()
-    vapid_sub = os.environ.get("VAPID_SUBJECT", "").strip() or (f"mailto:{next(iter(sorted(allowed)))}" if allowed else "mailto:admin@example.invalid")
-    sender = make_webpush_sender(vapid_priv, vapid_sub) if (vapid_priv and vapid_pub) else None
+    folders = {f.strip() for f in re.split(r"[\s,]+", os.environ.get("ALLOWED_DRIVE_FOLDERS", "")) if f.strip()} or {str(f).strip() for f in (worker_cfg.get("allowed_drive_folders") or []) if str(f).strip()}
+    vapid_pub, vapid_priv = os.environ.get("VAPID_PUBLIC_KEY", "").strip(), os.environ.get("VAPID_PRIVATE_KEY", "").strip()
+    vapid_sub = os.environ.get("VAPID_SUBJECT", "").strip() or "mailto:admin@example.invalid"
     return BoardApp(
-        store or FirestoreBoardStore(), secret=secret, allowed_emails=allowed,
-        google_client_id=os.environ.get("GOOGLE_CLIENT_ID", ""),
-        canonical_url=os.environ.get("CANONICAL_URL", ""),
-        allowed_drive_folders=folders, vapid_public_key=vapid_pub, push_sender=sender,
-        deepgram_api_key=os.environ.get("DEEPGRAM_API_KEY", ""),
-        deepgram_host=os.environ.get("DEEPGRAM_HOST", "api.deepgram.com"),
+        store or SQLiteBoardStore(config_path=config_path), secret=secret, owner=owner, password_hash=pw_hash,
+        allowed_emails=allowed, allowed_drive_folders=folders, vapid_public_key=vapid_pub,
+        push_sender=make_webpush_sender(vapid_priv, vapid_sub) if (vapid_priv and vapid_pub) else None,
+        deepgram_api_key=os.environ.get("DEEPGRAM_API_KEY", ""), deepgram_host=os.environ.get("DEEPGRAM_HOST", "api.deepgram.com"),
     )
 
 
-if os.environ.get("SESSION_SECRET"):
-    app = create_app()
+class _ThreadingWSGIServer(socketserver.ThreadingMixIn, WSGIServer):
+    daemon_threads, allow_reuse_address = True, True
+
+
+class _QuietHandler(WSGIRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+
+def serve(config_path: str | None = None) -> int:
+    bcfg = dict(load_config(config_path).get("board") or {})
+    host, port = (os.environ.get("OCTO_HOST") or str(bcfg.get("host") or "127.0.0.1")).strip() or "127.0.0.1", int(os.environ.get("OCTO_PORT") or bcfg.get("port") or 8787)
+    srv = _ThreadingWSGIServer((host, port), _QuietHandler)
+    srv.set_app(create_app(config_path=config_path))
+    print(f"[octo-board] listening on http://{host}:{port}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(serve())

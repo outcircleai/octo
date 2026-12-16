@@ -4,7 +4,7 @@
 Runs:
   1. core/octo_guard.py (OSS neutrality, secrets, <=650 LOC/file, <=20 files, <=7,500 LOC)
   2. Unit/security/airbag/worker test suite under tests/
-  3. Optional live Firestore health check when --live is passed
+  3. Optional live SQLite health check when --live is passed
 """
 from __future__ import annotations
 
@@ -29,10 +29,10 @@ def run_step(label: str, cmd: list[str]) -> bool:
 def check_live_health() -> bool:
     if str(CORE_DIR) not in sys.path:
         sys.path.insert(0, str(CORE_DIR))
-    from octo_store import FirestoreStore, StoreError
+    from octo_store import OctoStore, StoreError
 
     try:
-        store = FirestoreStore()
+        store = OctoStore()
         health = store.get_doc("system/health")
     except (OSError, StoreError, KeyError) as exc:
         print(f"[octo-verify] FAIL: live health unreadable ({exc})", file=sys.stderr)
@@ -51,7 +51,7 @@ def check_live_health() -> bool:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Octo Slim mechanical verification")
     ap.add_argument("--unit-only", action="store_true", help="Run guard + unit tests only (default)")
-    ap.add_argument("--live", action="store_true", help="Also verify live Firestore system/health")
+    ap.add_argument("--live", action="store_true", help="Also verify live SQLite system/health")
     args = ap.parse_args(argv)
 
     ok = run_step("octo_guard (secrets + 650 LOC/file + total budget)", [sys.executable, str(CORE_DIR / "octo_guard.py")])

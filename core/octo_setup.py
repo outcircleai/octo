@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""octo_setup.py: Minimal onboarding, doctor, live inventory, NOT-AUS & systemd CLI for Octo Slim.
+"""octo_setup.py: Zero-Cloud onboarding, doctor, live inventory, NOT-AUS & systemd CLI for Octo Slim.
 
 Subcommands:
-- `init`: create `~/.config/octo/config.json` from `config/octo.example.json` (0600) if missing
-- `doctor`: verify config, Firestore health/stopps, Google OAuth tokens, Drive allowlist & octo_guard
-- `inventory [--publish] [--offline]`: discover live VM MCPs, OAuth accounts/scopes, gcloud & Chrome allowlist
+- `init [--password PW] [--host H] [--port P]`: create `~/.config/octo/config.json` (0600) + SQLite DB
+- `set-password --password PW`: update local owner login password hash in config.json
+- `doctor`: verify config, local SQLite health/stopps, agent CLI & octo_guard (optional Google info)
+- `inventory [--publish] [--offline]`: discover live VM MCPs, OAuth accounts/scopes, CLIs & Chrome allowlist
 - `systemd [--install]`: render (or install to ~/.config/systemd/user) Type=simple units
-  (`octo-worker.service`, `octo-chat.service` — zero standalone Goal timers!)
-- `stop <scope>` / `resume <scope>`: toggle `stopps/<scope>` in Firestore
+  (`octo-board.service`, `octo-worker.service`, `octo-chat.service` — zero standalone Goal timers!)
+- `stop <scope>` / `resume <scope>`: toggle `stopps/<scope>` in local SQLite store
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -33,7 +35,7 @@ from octo_goals import sanitize_goal_doc
 from octo_google import OAuthTokenSource, default_http
 from octo_guard import check_working_tree
 from octo_policy import active_stopps
-from octo_store import FirestoreStore, StoreError
+from octo_store import OctoStore, StoreError, hash_password, resolve_db_path
 
 VALID_STOP_SCOPES = ("all", "mail", "drive", "calendar")
 _SECRET_REDACT_RE = re.compile(
@@ -277,26 +279,95 @@ def publish_inventory(
     return inv
 
 
+def detect_agent_cli() -> str:
+    local_agy = pathlib.Path("~/.local/bin/agy").expanduser()
+    if local_agy.is_file() and os.access(local_agy, os.X_OK):
+        return str(local_agy)
+    for name in ("agy", "claude", "codex"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
 def render_systemd_units(repo_root: pathlib.Path, python_bin: str = "/usr/bin/python3") -> dict[str, str]:
     """Render minimal Type=simple user systemd units (zero standalone Goal timers)."""
     root = str(repo_root.resolve())
-    tmpl = "[Unit]\nDescription={desc}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory={root}\nExecStart={py} {root}/core/{script}\nRestart=always\nRestartSec=5\nEnvironment=PYTHONUNBUFFERED=1\n\n[Install]\nWantedBy=default.target\n"
+    tmpl = (
+        "[Unit]\nDescription={desc}\nAfter=network-online.target\nWants=network-online.target\n\n"
+        "[Service]\nType=simple\nWorkingDirectory={root}\nExecStart={py} {root}/{script}\n"
+        "Restart=always\nRestartSec=5\nEnvironment=PYTHONUNBUFFERED=1\n"
+        "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n\n"
+        "[Install]\nWantedBy=default.target\n"
+    )
     return {
-        "octo-worker.service": tmpl.format(desc="Octo Slim 2-Lane Queue Worker", root=root, py=python_bin, script="octo_worker.py"),
-        "octo-chat.service": tmpl.format(desc="Octo Slim Read-Only Chat Daemon", root=root, py=python_bin, script="octo_chat.py"),
+        "octo-board.service": tmpl.format(desc="Octo Slim Local Board Server", root=root, py=python_bin, script="board/app.py"),
+        "octo-worker.service": tmpl.format(desc="Octo Slim 2-Lane Queue Worker", root=root, py=python_bin, script="core/octo_worker.py"),
+        "octo-chat.service": tmpl.format(desc="Octo Slim Interactive Brain-Chat Daemon", root=root, py=python_bin, script="core/octo_chat.py"),
     }
 
 
-def cmd_init(cfg_path: pathlib.Path, example_path: pathlib.Path) -> tuple[int, dict[str, Any]]:
+def cmd_init(
+    cfg_path: pathlib.Path,
+    example_path: pathlib.Path,
+    *,
+    password: str | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    db_path: str | None = None,
+) -> tuple[int, dict[str, Any]]:
     if cfg_path.is_file():
         return 0, {"ok": True, "created": False, "path": str(cfg_path), "note": "already_exists"}
     if not example_path.is_file():
         return 1, {"ok": False, "error": f"example_missing:{example_path}"}
+    cfg = json.loads(example_path.read_text(encoding="utf-8"))
+    if db_path:
+        cfg["db_path"] = db_path
+    cfg.setdefault("board", {})
+    cfg["board"]["host"] = str(host or "127.0.0.1").strip()
+    cfg["board"]["port"] = int(port)
+    cfg["board"]["url"] = f"http://{cfg['board']['host']}:{cfg['board']['port']}"
+    raw_pw = str(password or "").strip() or secrets.token_urlsafe(12)
+    cfg.setdefault("auth", {})
+    cfg["auth"]["owner"] = str(cfg["auth"].get("owner") or "owner")
+    cfg["auth"]["session_secret"] = secrets.token_hex(32)
+    cfg["auth"]["password_hash"] = hash_password(raw_pw)
+    cli_bin = detect_agent_cli()
+    if cli_bin:
+        cfg.setdefault("chat", {})
+        cfg["chat"]["mode"] = "agent"
+        cfg["chat"]["cmd"] = [cli_bin]
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(cfg_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(example_path.read_text(encoding="utf-8"))
-    return 0, {"ok": True, "created": True, "path": str(cfg_path)}
+        fh.write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    st = OctoStore(config_path=str(cfg_path))
+    out: dict[str, Any] = {
+        "ok": True, "created": True, "path": str(cfg_path), "db_path": st.db_path,
+        "board_url": cfg["board"]["url"], "agent_cli": cli_bin or "not_found",
+    }
+    if not password:
+        out["initial_password"] = raw_pw
+    return 0, out
+
+
+def cmd_set_password(cfg_path: pathlib.Path, password: str) -> tuple[int, dict[str, Any]]:
+    pw = str(password or "").strip()
+    if len(pw) < 6:
+        return 1, {"ok": False, "error": "password_too_short_min_6"}
+    if not cfg_path.is_file():
+        return 1, {"ok": False, "error": f"config_missing:{cfg_path}"}
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg.setdefault("auth", {})
+    cfg["auth"]["password_hash"] = hash_password(pw)
+    if not cfg["auth"].get("session_secret"):
+        cfg["auth"]["session_secret"] = secrets.token_hex(32)
+    tmp = cfg_path.with_suffix(".json.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    os.replace(tmp, cfg_path)
+    return 0, {"ok": True, "path": str(cfg_path)}
 
 
 def cmd_doctor(
@@ -313,29 +384,33 @@ def cmd_doctor(
         cfg = json.loads(resolved.read_text(encoding="utf-8"))
         if not isinstance(cfg, dict):
             raise ValueError("config_not_json_object")
-        proj = str(cfg.get("project") or "").strip()
-        checks.append({"name": "config", "ok": bool(proj), "detail": f"project={proj}" if proj else "project missing"})
+        auth = dict(cfg.get("auth") or {})
+        dbp = resolve_db_path(cfg)
+        cfg_ok = bool(dbp and auth.get("session_secret") and auth.get("password_hash"))
+        checks.append({"name": "config", "ok": cfg_ok, "detail": f"db={dbp}" if cfg_ok else "missing db_path or auth secrets"})
     except Exception as exc:
         checks.append({"name": "config", "ok": False, "detail": str(exc)})
 
-    folders = [f for f in ((cfg.get("worker") or {}).get("allowed_drive_folders") or []) if str(f).strip()]
-    checks.append({"name": "drive_allowlist", "ok": bool(folders), "detail": f"{len(folders)} folder(s)" if folders else "empty (drive uploads fail-closed)"})
+    chat_cmd = (cfg.get("chat") or {}).get("cmd") or []
+    cli_head = str(chat_cmd[0]).strip() if isinstance(chat_cmd, list) and chat_cmd else ""
+    cli_ok = bool(cli_head and (pathlib.Path(cli_head).expanduser().is_file() or shutil.which(cli_head)))
+    checks.append({"name": "agent_cli", "ok": cli_ok or not cli_head, "detail": cli_head if cli_ok else (f"not_found:{cli_head}" if cli_head else "not configured (optional)")})
 
     gcfg = dict(cfg.get("google") or {})
     tok_path = pathlib.Path(str(gcfg.get("gmail_token_path") or gcfg.get("token_path") or "~/.config/octo/secrets/gmail_token.json")).expanduser()
-    checks.append({"name": "google_token", "ok": tok_path.is_file(), "detail": str(tok_path)})
+    checks.append({"name": "google_optional", "ok": True, "detail": f"connected ({tok_path.name})" if tok_path.is_file() else "not configured (optional)"})
 
     findings, stats = check_working_tree(repo_root)
     checks.append({"name": "octo_guard", "ok": not findings, "detail": f"{stats['files']}/20 files, {stats['total_lines']}/7500 LOC" if not findings else findings[0]})
 
     if check_live_store:
         try:
-            st = store or FirestoreStore(config_path=str(cfg_path) if cfg_path else None)
+            st = store or OctoStore(config_path=str(cfg_path) if cfg_path else None)
             stops = sorted(active_stopps(st.list_col("stopps")))
             health = st.get_doc("system/health") or {}
-            checks.append({"name": "firestore", "ok": True, "detail": f"stopps={stops}, red={int(health.get('red_count') or 0)}"})
+            checks.append({"name": "sqlite", "ok": True, "detail": f"stopps={stops}, red={int(health.get('red_count') or 0)}"})
         except Exception as exc:
-            checks.append({"name": "firestore", "ok": False, "detail": str(exc)[:160]})
+            checks.append({"name": "sqlite", "ok": False, "detail": str(exc)[:160]})
 
     all_ok = all(c["ok"] for c in checks)
     return (0 if all_ok else 1), {"ok": all_ok, "checks": checks}
@@ -375,7 +450,13 @@ def cmd_list_goals(store: Any) -> tuple[int, dict[str, Any]]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Octo Slim setup & ops CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("init")
+    p_init = sub.add_parser("init")
+    p_init.add_argument("--password", default="")
+    p_init.add_argument("--host", default="127.0.0.1")
+    p_init.add_argument("--port", type=int, default=8787)
+    p_init.add_argument("--db-path", default="")
+    p_pw = sub.add_parser("set-password")
+    p_pw.add_argument("--password", required=True)
     p_doc = sub.add_parser("doctor")
     p_doc.add_argument("--offline", action="store_true")
     p_inv = sub.add_parser("inventory")
@@ -408,13 +489,18 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg_path = pathlib.Path(os.environ.get("OCTO_CONFIG", "~/.config/octo/config.json")).expanduser()
     if args.cmd == "init":
-        rc, out = cmd_init(cfg_path, REPO_ROOT / "config" / "octo.example.json")
+        rc, out = cmd_init(
+            cfg_path, REPO_ROOT / "config" / "octo.example.json",
+            password=args.password or None, host=args.host, port=args.port, db_path=args.db_path or None,
+        )
+    elif args.cmd == "set-password":
+        rc, out = cmd_set_password(cfg_path, args.password)
     elif args.cmd == "doctor":
         rc, out = cmd_doctor(cfg_path=cfg_path, repo_root=REPO_ROOT, check_live_store=not args.offline)
     elif args.cmd == "inventory":
         cfg_data = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
         if args.publish:
-            inv = publish_inventory(FirestoreStore(), cfg_data, resolve_live_accounts=not args.offline)
+            inv = publish_inventory(OctoStore(), cfg_data, resolve_live_accounts=not args.offline)
         else:
             inv = collect_live_inventory(cfg_data, resolve_live_accounts=not args.offline)
         rc, out = 0, {"ok": True, **inv}
@@ -429,21 +515,21 @@ def main(argv: list[str] | None = None) -> int:
         else:
             rc, out = 0, {"ok": True, "units": units}
     elif args.cmd in ("stop", "resume"):
-        rc, out = cmd_stop_toggle(FirestoreStore(), args.scope, active=(args.cmd == "stop"))
+        rc, out = cmd_stop_toggle(OctoStore(), args.scope, active=(args.cmd == "stop"))
     elif args.cmd == "add-goal":
         try:
             cmd_list = json.loads(args.cmd_json) if args.cmd_json else None
         except Exception:
             cmd_list = "invalid"
         mcps_list = [x.strip() for x in args.mcps.split(",") if x.strip()] if args.mcps else []
-        rc, out = cmd_add_goal(FirestoreStore(), args.id, {
+        rc, out = cmd_add_goal(OctoStore(), args.id, {
             "name": args.name, "scope": args.scope, "green_criterion": args.green, "proof": args.proof,
             "prompt": args.prompt, "mcps": mcps_list, "cmd": cmd_list, "daily_at": args.daily_at,
             "interval_s": args.interval_s, "lane": args.lane, "retry_mode": args.retry_mode,
             "heal_enabled": args.heal_enabled, "repo_dir": args.repo_dir,
         })
     elif args.cmd == "list-goals":
-        rc, out = cmd_list_goals(FirestoreStore())
+        rc, out = cmd_list_goals(OctoStore())
     else:
         rc, out = 1, {"ok": False, "error": "unknown_cmd"}
 

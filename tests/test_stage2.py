@@ -222,17 +222,20 @@ def wsgi_call(
 
 class TestStage2BoardAndChat(unittest.TestCase):
     def setUp(self) -> None:
+        from octo_store import hash_password
+
         self.store = MemoryBoardStore()
         self.now_mono = 1000.0
         self.pushes: list[tuple[dict[str, Any], str, str]] = []
         self.secret = b"unit-test-session-secret-0123456789"
+        self.pw_hash = hash_password("correct-horse-99")
         self.app = board_app_mod.BoardApp(
             self.store,
             secret=self.secret,
+            owner="owner@example.com",
+            password_hash=self.pw_hash,
             allowed_emails={"owner@example.com"},
-            google_client_id="client-123.apps.googleusercontent.com",
             allowed_drive_folders={"folder_finance_01"},
-            google_verifier=self._fake_google_verify,
             push_sender=lambda sub, t, b: self.pushes.append((sub, t, b)),
             clock=lambda: "2026-12-16T10:00:00Z",
             mono_clock=lambda: self.now_mono,
@@ -240,20 +243,12 @@ class TestStage2BoardAndChat(unittest.TestCase):
         self.cookie = self.app.sign_session("owner@example.com")
         self.csrf = {"Origin": "https://octo.example.com"}
 
-    def _fake_google_verify(self, cred: str, client_id: str) -> dict[str, Any]:
-        if cred == "good-owner":
-            return {"email": "owner@example.com", "email_verified": True}
-        if cred == "unverified":
-            return {"email": "owner@example.com", "email_verified": False}
-        if cred == "stranger":
-            return {"email": "stranger@example.com", "email_verified": True}
-        raise ValueError("bad token")
-
     def test_auth_csrf_security_headers_and_hmac_push(self) -> None:
-        # Unauthenticated API rejected, root serves login page with security headers
+        # Unauthenticated API rejected, root serves local login form with security headers
         code, hdrs, body = wsgi_call(self.app, "GET", "/")
         self.assertEqual(code, 200)
-        self.assertIn(b"accounts.google.com/gsi/client", body)
+        self.assertIn(b"/auth/login", body)
+        self.assertNotIn(b"accounts.google.com", body)
         self.assertEqual(hdrs["x-frame-options"], "DENY")
         self.assertEqual(hdrs["x-content-type-options"], "nosniff")
         self.assertIn("max-age=31536000", hdrs["strict-transport-security"])
@@ -261,11 +256,13 @@ class TestStage2BoardAndChat(unittest.TestCase):
         code_api, _, _ = wsgi_call(self.app, "GET", "/api/bootstrap")
         self.assertEqual(code_api, 401)
 
-        # Google login rejects bad/unverified/stranger tokens and accepts allowlisted owner
-        for bad in ("bad", "unverified", "stranger"):
-            c, _, _ = wsgi_call(self.app, "POST", "/auth/google", body=f"credential={bad}".encode(), headers={"Content-Type": "application/x-www-form-urlencoded"})
+        # Local passcode login requires Same-Origin CSRF, rejects wrong password, accepts valid password
+        c_csrf, _, _ = wsgi_call(self.app, "POST", "/auth/login", body=b"password=correct-horse-99", headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(c_csrf, 403)
+        for bad in ("", "wrong-pass", "correct-horse-98"):
+            c, _, _ = wsgi_call(self.app, "POST", "/auth/login", body=f"password={bad}".encode(), headers={**self.csrf, "Content-Type": "application/x-www-form-urlencoded"})
             self.assertEqual(c, 403)
-        c_ok, h_ok, _ = wsgi_call(self.app, "POST", "/auth/google", body=b"credential=good-owner", headers={"Content-Type": "application/x-www-form-urlencoded"})
+        c_ok, h_ok, _ = wsgi_call(self.app, "POST", "/auth/login", body=b"password=correct-horse-99", headers={**self.csrf, "Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(c_ok, 302)
         self.assertIn("HttpOnly", h_ok["set-cookie"])
         self.assertIn("Secure", h_ok["set-cookie"])
@@ -576,6 +573,65 @@ class TestStage2BoardAndChat(unittest.TestCase):
         self.assertEqual(res["pruned"], 1)
         remaining = self.store.get_doc("system", "push_subs")["subs"]
         self.assertEqual(list(remaining.keys()), ["live1"])
+
+    def test_sqlite_board_store_e2e_transactions_and_login_rate_limit(self) -> None:
+        import tempfile
+        import octo_policy
+        from octo_store import hash_password
+        from store import SQLiteBoardStore
+
+        with tempfile.TemporaryDirectory() as td:
+            bstore = SQLiteBoardStore(db_path=f"{td}/octo.db")
+            pw_hash = hash_password("local-pass-2026")
+            app = board_app_mod.BoardApp(
+                bstore, secret=b"sqlite-e2e-secret-key", owner="owner", password_hash=pw_hash,
+                allowed_drive_folders={"folder_fin_1"}, clock=lambda: "2026-12-16T12:00:00Z",
+                mono_clock=lambda: self.now_mono,
+            )
+            # Local HTTP login omits Secure/HSTS so http://127.0.0.1:8787 works out of the box
+            env_http = {
+                "REQUEST_METHOD": "POST", "PATH_INFO": "/auth/login", "QUERY_STRING": "",
+                "wsgi.url_scheme": "http", "HTTP_HOST": "127.0.0.1:8787", "SERVER_NAME": "127.0.0.1",
+                "HTTP_ORIGIN": "http://127.0.0.1:8787", "CONTENT_TYPE": "application/x-www-form-urlencoded",
+                "CONTENT_LENGTH": str(len(b"password=local-pass-2026")), "wsgi.input": io.BytesIO(b"password=local-pass-2026"),
+            }
+            cap: dict[str, Any] = {}
+            app(env_http, lambda st, h: cap.update({"code": int(st.split(" ", 1)[0]), "hdrs": {k.lower(): v for k, v in h}}))
+            self.assertEqual(cap["code"], 302)
+            self.assertIn("HttpOnly", cap["hdrs"]["set-cookie"])
+            self.assertNotIn("Secure", cap["hdrs"]["set-cookie"])
+            self.assertNotIn("strict-transport-security", cap["hdrs"])
+
+            # Real SQLite transactional approve -> double-click conflict 409 -> patch apply -> archive thread
+            act = {"op": "mail.send", "params": {"to": "alice@example.com", "subject": "Hi", "body": "Old"}, "idempotency_key": "card-c10"}
+            canon, err = octo_policy.validate_action(act)
+            self.assertIsNone(err)
+            ver = octo_policy.action_version(canon)
+            bstore.set_doc("cards", "c10", {"status": "open", "scope": "mail", "action": canon, "action_version": ver, "updated_at": "2026-12-16T11:59:00Z"})
+            bstore.set_doc("chat", "m10", {"card_id": "c10", "proposed_patch": {"params": {"body": "New"}}, "base_action_version": ver, "created_at": "2026-12-16T11:59:30Z"})
+            c_p, p_out = bstore.apply_patch_tx("m10", now_s="2026-12-16T12:00:00Z", allowed_drive_folders={"folder_fin_1"})
+            self.assertEqual(c_p, 200)
+            new_ver = p_out["action_version"]
+            self.assertNotEqual(new_ver, ver)
+            # Stale version rejected, fresh version approved atomically, second click 409
+            self.assertEqual(bstore.approve_card_tx("c10", expected_version=ver, user="owner", now_s="2026-12-16T12:00:01Z", allowed_drive_folders=set(), stops=set())[0], 409)
+            self.assertEqual(bstore.approve_card_tx("c10", expected_version=new_ver, user="owner", now_s="2026-12-16T12:00:02Z", allowed_drive_folders=set(), stops=set())[0], 200)
+            self.assertEqual(bstore.approve_card_tx("c10", expected_version=new_ver, user="owner", now_s="2026-12-16T12:00:03Z", allowed_drive_folders=set(), stops=set())[0], 409)
+            self.assertEqual(bstore.get_doc("cards", "c10")["status"], "executing")
+            self.assertIsNotNone(bstore.get_doc("queue", "card-c10"))
+
+            # Thread archive works in SQLite
+            bstore.set_doc("chat", "t1", {"thread_id": "alpha", "status": "open", "archived": False, "created_at": "2026-12-16T12:00:00Z"})
+            self.assertEqual(bstore.archive_chat_thread("alpha", now_s="2026-12-16T12:01:00Z"), 1)
+            self.assertTrue(bstore.get_doc("chat", "t1")["archived"])
+            self.assertTrue(bstore.get_doc("chat", "t1")["cancel_requested"])
+
+            # Brute-force login rate limit triggers 429 after LOGIN_FAIL_LIMIT
+            for _ in range(board_app_mod.LOGIN_FAIL_LIMIT):
+                c_bad, _, _ = wsgi_call(app, "POST", "/auth/login", body=b"password=nope", headers={**self.csrf, "Content-Type": "application/x-www-form-urlencoded"})
+                self.assertEqual(c_bad, 403)
+            c_lim, _, _ = wsgi_call(app, "POST", "/auth/login", body=b"password=local-pass-2026", headers={**self.csrf, "Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(c_lim, 429)
 
 
 if __name__ == "__main__":

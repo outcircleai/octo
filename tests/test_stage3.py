@@ -442,36 +442,40 @@ class TestStage3MailTriageAndSetup(unittest.TestCase):
     def test_octo_setup_init_systemd_doctor_and_stop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg_p = pathlib.Path(td) / "config.json"
-            rc1, out1 = octo_setup.cmd_init(cfg_p, REPO_ROOT / "config" / "octo.example.json")
+            db_p = pathlib.Path(td) / "octo.db"
+            rc1, out1 = octo_setup.cmd_init(cfg_p, REPO_ROOT / "config" / "octo.example.json", db_path=str(db_p))
             self.assertEqual(rc1, 0)
             self.assertTrue(out1["created"])
+            self.assertTrue(out1.get("initial_password"))
             self.assertEqual(stat.S_IMODE(cfg_p.stat().st_mode), 0o600)
-            # Generated config MUST load cleanly in FirestoreStore without KeyError
-            fs_check = octo_store.FirestoreStore(config_path=str(cfg_p))
-            self.assertEqual(fs_check.project, "your-gcp-project-id")
-            self.assertEqual(fs_check.url, "https://board.example.com")
-            rc2, out2 = octo_setup.cmd_init(cfg_p, REPO_ROOT / "config" / "octo.example.json")
+            self.assertTrue(db_p.is_file())
+            self.assertEqual(stat.S_IMODE(db_p.stat().st_mode), 0o600)
+            # Generated config MUST load cleanly in OctoStore with zero cloud/GCP settings
+            st_check = octo_store.OctoStore(config_path=str(cfg_p))
+            self.assertEqual(st_check.db_path, str(db_p))
+            self.assertEqual(st_check.url, "http://127.0.0.1:8787")
+            rc2, out2 = octo_setup.cmd_init(cfg_p, REPO_ROOT / "config" / "octo.example.json", db_path=str(db_p))
             self.assertEqual(rc2, 0)
             self.assertFalse(out2["created"])
 
+            # Password rotation via set-password works and persists 0600
+            rc_pw, _ = octo_setup.cmd_set_password(cfg_p, "new-owner-pass-2026")
+            self.assertEqual(rc_pw, 0)
+            cfg_after = json.loads(cfg_p.read_text(encoding="utf-8"))
+            self.assertTrue(octo_store.verify_password("new-owner-pass-2026", cfg_after["auth"]["password_hash"]))
+
             # Systemd units: Type=simple, Restart=always, zero standalone timers
             units = octo_setup.render_systemd_units(REPO_ROOT)
-            self.assertEqual(sorted(units.keys()), ["octo-chat.service", "octo-worker.service"])
+            self.assertEqual(sorted(units.keys()), ["octo-board.service", "octo-chat.service", "octo-worker.service"])
             for content in units.values():
                 self.assertIn("Type=simple", content)
                 self.assertIn("Restart=always", content)
                 self.assertNotIn("[Timer]", content)
 
-            # Doctor with valid config + token + in-memory store
-            tok_p = pathlib.Path(td) / "gmail_token.json"
-            tok_p.write_text("{}", encoding="utf-8")
-            cfg_p.write_text(json.dumps({
-                "project": "demo-proj",
-                "url": "https://board.example.com",
-                "google": {"gmail_token_path": str(tok_p)},
-                "worker": {"allowed_drive_folders": ["folder_finance_01"]},
-            }), encoding="utf-8")
-            rc_doc, doc_out = octo_setup.cmd_doctor(cfg_path=cfg_p, repo_root=REPO_ROOT, store=self.store)
+            # Doctor passes green on a fresh greenfield config without any Google/GCP setup
+            cfg_after["chat"] = {"mode": "agent", "cmd": []}
+            cfg_p.write_text(json.dumps(cfg_after), encoding="utf-8")
+            rc_doc, doc_out = octo_setup.cmd_doctor(cfg_path=cfg_p, repo_root=REPO_ROOT)
             self.assertEqual(rc_doc, 0, doc_out)
             self.assertTrue(doc_out["ok"])
 
