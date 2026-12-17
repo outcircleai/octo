@@ -466,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, ensure_ascii=False))
         return rc
 
-    store = OctoStore(cfg.get("db_path")) if args.publish else None
+    store = OctoStore(config_path=str(cfg_path), db_path=cfg.get("db_path")) if args.publish else None
     rc, out = run_probe(
         cfg, store, site_id=str(args.site or "").strip().lower(),
         passive=bool(args.passive), publish=bool(args.publish),

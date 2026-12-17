@@ -1096,6 +1096,17 @@ ctrl.handleClick({ dataset: { cliLogin: "colab" }, disabled: false, textContent:
                 self.assertEqual(out_o["url"], "https://portal.example.org/login")
                 self.assertTrue(out_o["remote_desktop_url"].startswith("https://"))
                 self.assertTrue(activated)
+
+                # 3b) CLI main() with real SQLite db_path & config_path (regression for OctoStore kwarg order)
+                real_db = tmp_dir / "probe_cli.db"
+                real_cfg = tmp_dir / "probe_cfg.json"
+                real_cfg.write_text(json.dumps({**cfg, "db_path": str(real_db)}), encoding="utf-8")
+                cli_res = subprocess.run(
+                    [sys.executable, str(REPO / "apps" / "browser" / "probe.py"), "probe", "--site", "portal", "--publish"],
+                    env={**os.environ, "OCTO_CONFIG": str(real_cfg)}, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(cli_res.returncode, 0, cli_res.stderr or cli_res.stdout)
+                self.assertEqual(json.loads(cli_res.stdout)["result"]["status"], "on_demand")
             finally:
                 srv.shutdown()
                 srv.server_close()
