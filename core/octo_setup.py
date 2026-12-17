@@ -28,8 +28,9 @@ from octo_goals import clear_goal_queue_state, sanitize_goal_doc
 from octo_guard import MAX_CORE_BOARD_FILES, MAX_TOTAL_LINES, check_working_tree
 from octo_mcp import (
     AUTH_TYPES, SAFE_SERVER_RE, SAFE_TOOL_RE, McpAuthSource, McpError,
-    atomic_write_json, build_mcp_registry, build_pkce_auth_url, dir_lock,
-    exchange_oauth_code, parse_mcp_servers, validate_mcp_url, write_secret_json,
+    apply_mcp_access_mode, apply_mcp_tool_perm, atomic_write_json, build_mcp_registry,
+    build_pkce_auth_url, dir_lock, exchange_oauth_code, parse_mcp_servers,
+    resolve_access_mode, validate_mcp_url, write_secret_json,
 )
 from octo_policy import active_stopps
 from octo_preflight import cmd_check_goal, collect_live_inventory, publish_inventory, safe_target_url
@@ -287,7 +288,8 @@ def cmd_mcp_list(cfg_path: pathlib.Path) -> tuple[int, dict[str, Any]]:
         csec_ok = bool(spec.client_secret_path and pathlib.Path(spec.client_secret_path).expanduser().is_file())
         out.append({
             "name": slug, "url": safe_target_url(spec.url), "auth_type": spec.auth_type,
-            "ready": st["ready"], "detail": st["detail"], "oauth_client_ready": csec_ok,
+            "ready": st["ready"], "needs_reauth": bool(st.get("needs_reauth")), "detail": st["detail"],
+            "access_mode": resolve_access_mode(spec), "oauth_client_ready": csec_ok,
             "scopes": list(spec.scopes), "safe_auto_tools": list(spec.safe_auto_tools),
             "blocked_tools": list(spec.blocked_tools), "disabled": spec.disabled,
         })
@@ -296,31 +298,27 @@ def cmd_mcp_list(cfg_path: pathlib.Path) -> tuple[int, dict[str, Any]]:
 
 
 def cmd_mcp_perms(cfg_path: pathlib.Path, name: str, *, action: str, tool: str) -> tuple[int, dict[str, Any]]:
-    """Safely restrict/block/unblock a single MCP tool (least-privilege: never elevates tools to Auto)."""
-    slug, act, clean_tool = str(name or "").strip().lower(), str(action or "").strip().lower(), str(tool or "").strip()
-    if not SAFE_SERVER_RE.fullmatch(slug):
-        return 1, {"ok": False, "error": "invalid_mcp_server_name"}
-    if not SAFE_TOOL_RE.fullmatch(clean_tool):
-        return 1, {"ok": False, "error": "invalid_mcp_tool_name"}
-    if act not in ("remove_auto", "block", "unblock"):
-        return 1, {"ok": False, "error": f"invalid_mcp_perm_action:{act}"}
     with dir_lock(cfg_path):
         cfg = _safe_load_cfg(cfg_path)
-        srvs = (cfg.get("mcp") or {}).get("servers")
-        if not isinstance(srvs, dict) or not isinstance(srvs.get(slug), dict):
-            return 1, {"ok": False, "error": f"mcp_server_unknown:{slug}"}
-        entry = srvs[slug]
-        auto = [str(x).strip() for x in (entry.get("safe_auto_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip())]
-        blocked = [str(x).strip() for x in (entry.get("blocked_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip())]
-        if act in ("remove_auto", "block"):
-            auto = [t for t in auto if t != clean_tool]
-        if act == "block" and clean_tool not in blocked:
-            blocked.append(clean_tool)
-        if act == "unblock":
-            blocked = [t for t in blocked if t != clean_tool]
-        entry["safe_auto_tools"], entry["blocked_tools"] = auto, blocked
+        ok, res = apply_mcp_tool_perm(cfg, name, action=action, tool=tool)
+        if not ok:
+            return 1, res
         _write_cfg_atomic(cfg_path, cfg)
-    return 0, {"ok": True, "server": slug, "action": act, "tool": clean_tool, "safe_auto_tools": auto, "blocked_tools": blocked}
+    return 0, res
+
+
+def cmd_mcp_access(cfg_path: pathlib.Path, name: str, *, mode: str) -> tuple[int, dict[str, Any]]:
+    with dir_lock(cfg_path):
+        cfg = _safe_load_cfg(cfg_path)
+        ok, res = apply_mcp_access_mode(cfg, name, mode)
+        if not ok:
+            return 1, res
+        _write_cfg_atomic(cfg_path, cfg)
+    spec = parse_mcp_servers(cfg).get(res["server"])
+    if spec is not None:
+        (McpAuthSource(spec).token_file().parent / f".mcp_oauth_pending_{spec.name}.json").unlink(missing_ok=True)
+    st = McpAuthSource(spec).status_meta() if spec is not None else {"ready": False, "needs_reauth": False}
+    return 0, {**res, "ready": bool(st["ready"]), "needs_reauth": bool(st.get("needs_reauth"))}
 
 
 def cmd_mcp_client_save(cfg_path: pathlib.Path, raw_json: str, *, slot: str = "google") -> tuple[int, dict[str, Any]]:
@@ -439,7 +437,7 @@ def cmd_mcp_login(
             return 1, {"ok": False, "error": str(exc)}
         write_secret_json(pending_path, {
             "code_verifier": pkce["code_verifier"], "redirect_uri": pkce["redirect_uri"],
-            "state": pkce["state"], "created_at": int(time.time()),
+            "state": pkce["state"], "scopes": list(spec.scopes), "created_at": int(time.time()),
         })
         return 0, {
             "ok": True, "server": slug, "step": "open_browser_and_finish", "auth_url": pkce["auth_url"],
@@ -456,15 +454,17 @@ def _finish_mcp_oauth(
         return 1, {"ok": False, "error": "oauth_pending_state_missing"}
     try:
         pend = json.loads(pending_path.read_text(encoding="utf-8"))
-        verifier = str(pend.get("code_verifier") or "")
-        eff_redirect = str(pend.get("redirect_uri") or redirect_uri)
-        expected_state = str(pend.get("state") or "")
-        created_at = int(pend.get("created_at") or 0)
+        verifier, eff_redirect = str(pend.get("code_verifier") or ""), str(pend.get("redirect_uri") or redirect_uri)
+        expected_state, created_at = str(pend.get("state") or ""), int(pend.get("created_at") or 0)
+        pend_scopes = pend.get("scopes")
     except Exception:
         return 1, {"ok": False, "error": "oauth_pending_state_unreadable"}
     if created_at and (time.time() - created_at) > 900:
         pending_path.unlink(missing_ok=True)
         return 1, {"ok": False, "error": "oauth_state_expired"}
+    if isinstance(pend_scopes, list) and {str(s).strip() for s in pend_scopes if str(s).strip()} != {str(s).strip() for s in spec.scopes if str(s).strip()}:
+        pending_path.unlink(missing_ok=True)
+        return 1, {"ok": False, "error": "oauth_scope_changed"}
     eff_code, got_state = _extract_oauth_callback(code, state)
     if not expected_state or not got_state or not hmac.compare_digest(got_state, expected_state):
         return 1, {"ok": False, "error": "oauth_state_mismatch"}
@@ -479,66 +479,54 @@ def _finish_mcp_oauth(
     return 0, {"ok": True, "server": spec.name, "saved": saved.name, "scopes": list(spec.scopes)}
 
 
+def _add_args(p: argparse.ArgumentParser, specs: tuple[tuple[str, dict[str, Any]], ...]) -> None:
+    for fl, kw in specs:
+        p.add_argument(fl, **kw)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Octo Slim setup & ops CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p_init = sub.add_parser("init")
-    for fl, kw in (
+    _add_args(sub.add_parser("init"), (
         ("--password", {"default": ""}), ("--host", {"default": "127.0.0.1"}),
         ("--port", {"type": int, "default": 8787}), ("--db-path", {"default": ""}),
-    ):
-        p_init.add_argument(fl, **kw)
+    ))
     sub.add_parser("set-password").add_argument("--password", required=True)
     sub.add_parser("doctor").add_argument("--offline", action="store_true")
-    p_inv = sub.add_parser("inventory")
-    p_inv.add_argument("--publish", action="store_true")
-    p_inv.add_argument("--offline", action="store_true")
-    p_sys = sub.add_parser("systemd")
-    p_sys.add_argument("--install", action="store_true")
-    p_sys.add_argument("--unit-dir", default="~/.config/systemd/user")
+    _add_args(sub.add_parser("inventory"), (("--publish", {"action": "store_true"}), ("--offline", {"action": "store_true"})))
+    _add_args(sub.add_parser("systemd"), (("--install", {"action": "store_true"}), ("--unit-dir", {"default": "~/.config/systemd/user"})))
     sub.add_parser("stop").add_argument("scope", nargs="?", default="all")
     sub.add_parser("resume").add_argument("scope", nargs="?", default="all")
-    p_ag = sub.add_parser("add-goal")
-    for fl, kw in (
+    _add_args(sub.add_parser("add-goal"), (
         ("--id", {"required": True}), ("--name", {"required": True}), ("--scope", {"default": "all"}),
         ("--green", {"default": ""}), ("--proof", {"default": ""}), ("--cmd-json", {"required": True}),
         ("--daily-at", {"default": ""}), ("--interval-s", {"type": int, "default": None}),
         ("--lane", {"default": "fast"}), ("--retry-mode", {"default": "no_auto_retry"}),
         ("--heal-enabled", {"action": "store_true"}), ("--repo-dir", {"default": ""}),
-    ):
-        p_ag.add_argument(fl, **kw)
-    p_cg = sub.add_parser("check-goal")
-    for fl, kw in (
+    ))
+    _add_args(sub.add_parser("check-goal"), (
         ("--goal-id", {"default": ""}), ("--scope", {"default": "all"}), ("--cmd-json", {"default": ""}),
         ("--retry-mode", {"default": "no_auto_retry"}), ("--heal-enabled", {"action": "store_true"}),
         ("--needs", {"default": ""}),
-    ):
-        p_cg.add_argument(fl, **kw)
+    ))
     sub.add_parser("delete-goal").add_argument("--id", required=True)
     sub.add_parser("list-goals")
-    p_ma = sub.add_parser("mcp-add")
-    for fl, kw in (
+    _add_args(sub.add_parser("mcp-add"), (
         ("--name", {"required": True}), ("--url", {"required": True}), ("--auth-type", {"default": "none"}),
         ("--client-secret", {"default": ""}), ("--scopes", {"default": ""}), ("--token-env", {"default": ""}),
         ("--safe-auto-tools", {"default": ""}), ("--oauth-auth-url", {"default": ""}), ("--oauth-token-url", {"default": ""}),
-    ):
-        p_ma.add_argument(fl, **kw)
+    ))
     sub.add_parser("mcp-list")
     sub.add_parser("mcp-remove").add_argument("--name", required=True)
     sub.add_parser("mcp-test").add_argument("--name", required=True)
-    p_mp = sub.add_parser("mcp-perms")
-    for fl in ("--name", "--action", "--tool"):
-        p_mp.add_argument(fl, required=True)
-    p_ml = sub.add_parser("mcp-login")
-    for fl, kw in (
+    _add_args(sub.add_parser("mcp-perms"), (("--name", {"required": True}), ("--action", {"required": True}), ("--tool", {"required": True})))
+    _add_args(sub.add_parser("mcp-access"), (("--name", {"required": True}), ("--mode", {"required": True})))
+    _add_args(sub.add_parser("mcp-login"), (
         ("--name", {"required": True}), ("--token", {"default": ""}), ("--token-stdin", {"action": "store_true"}),
         ("--redirect-uri", {"default": "http://127.0.0.1:8765/callback"}), ("--code", {"default": ""}),
         ("--code-stdin", {"action": "store_true"}), ("--state", {"default": ""}),
-    ):
-        p_ml.add_argument(fl, **kw)
-    p_mc = sub.add_parser("mcp-client-save")
-    p_mc.add_argument("--slot", default="google")
-    p_mc.add_argument("--stdin", action="store_true")
+    ))
+    _add_args(sub.add_parser("mcp-client-save"), (("--slot", {"default": "google"}), ("--stdin", {"action": "store_true"})))
     return ap
 
 
@@ -616,6 +604,8 @@ def _dispatch_mcp_cli(args: argparse.Namespace, cfg_path: pathlib.Path) -> tuple
         return cmd_mcp_test(cfg_path, args.name)
     if args.cmd == "mcp-perms":
         return cmd_mcp_perms(cfg_path, args.name, action=args.action, tool=args.tool)
+    if args.cmd == "mcp-access":
+        return cmd_mcp_access(cfg_path, args.name, mode=args.mode)
     if args.cmd == "mcp-login":
         tok = sys.stdin.read().strip() if args.token_stdin else args.token
         code, state = args.code, args.state

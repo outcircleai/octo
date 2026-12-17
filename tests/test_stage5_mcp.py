@@ -736,6 +736,190 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
             ))
             self.assertEqual(st_bad, 400)
 
+    def test_mcp_access_mode_read_write_toggle_fail_closed_and_auto_oauth(self) -> None:
+        import mcp_connect
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cfg_path = root / "config.json"
+            sec_dir = root / "secrets"
+            sec_dir.mkdir(mode=0o700)
+            csec = sec_dir / "google_client_secret.json"
+            csec.write_text(json.dumps({
+                "web": {"client_id": "cid-test", "client_secret": "csec-test", "token_uri": "https://oauth2.googleapis.com/token"},
+            }), encoding="utf-8")
+
+            octo_setup.cmd_mcp_add(
+                cfg_path, name="calendar", url="https://calendarmcp.googleapis.com/mcp/v1",
+                auth_type="oauth", client_secret=str(csec),
+                scopes=["https://www.googleapis.com/auth/calendar.readonly"],
+            )
+            octo_setup.cmd_mcp_add(
+                cfg_path, name="gmail", url="https://gmailmcp.googleapis.com/mcp/v1",
+                auth_type="oauth", client_secret=str(csec),
+                scopes=["https://www.googleapis.com/auth/gmail.modify"],
+            )
+            octo_setup.cmd_mcp_add(
+                cfg_path, name="custom", url="https://mcp.example.com/v1",
+                auth_type="bearer",
+            )
+            # Write tokens matching initial scopes
+            (sec_dir / "mcp_calendar.json").write_text(json.dumps({
+                "access_token": "cal-ro", "refresh_token": "r-cal", "expires_at": int(time.time()) + 3600,
+                "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+            }), encoding="utf-8")
+            (sec_dir / "mcp_gmail.json").write_text(json.dumps({
+                "access_token": "gml-rw", "refresh_token": "r-gml", "expires_at": int(time.time()) + 3600,
+                "scopes": ["https://www.googleapis.com/auth/gmail.modify"],
+            }), encoding="utf-8")
+
+            # 1) Initial mcp-list reports clean access_mode
+            rc_l, out_l = octo_setup.cmd_mcp_list(cfg_path)
+            self.assertEqual(rc_l, 0)
+            by_name = {s["name"]: s for s in out_l["servers"]}
+            self.assertEqual(by_name["calendar"]["access_mode"], "read")
+            self.assertTrue(by_name["calendar"]["ready"])
+            self.assertFalse(by_name["calendar"]["needs_reauth"])
+            self.assertEqual(by_name["gmail"]["access_mode"], "write")
+            self.assertEqual(by_name["custom"]["access_mode"], "")
+
+            # 2) Downgrading gmail write -> read FAILS CLOSED on old write token (never sends gmail.modify token!)
+            http_calls = {"n": 0}
+
+            def fail_http(*_a: Any, **_kw: Any) -> tuple[int, dict[str, str], bytes]:
+                http_calls["n"] += 1
+                raise AssertionError("mismatched write token must never hit HTTP")
+
+            reg = octo_mcp.build_mcp_registry(json.loads(cfg_path.read_text(encoding="utf-8")), http_fn=fail_http, config_path=cfg_path)
+            rc_ro, out_ro = octo_setup.cmd_mcp_access(cfg_path, "gmail", mode="read")
+            self.assertEqual(rc_ro, 0, out_ro)
+            self.assertEqual(out_ro["scopes"], ["https://www.googleapis.com/auth/gmail.readonly"])
+            self.assertFalse(out_ro["ready"])
+            self.assertTrue(out_ro["needs_reauth"])
+            with self.assertRaises(octo_mcp.McpError) as ctx_mm:
+                reg.call_tool("gmail", "send_message", {})
+            self.assertIn("mcp_oauth_scope_mismatch:gmail", str(ctx_mm.exception))
+            self.assertEqual(http_calls["n"], 0)
+
+            # Switching gmail back to write clears any blocked_tools & matches existing token immediately
+            octo_setup.cmd_mcp_perms(cfg_path, "gmail", action="block", tool="send_message")
+            rc_rw, out_rw = octo_setup.cmd_mcp_access(cfg_path, "gmail", mode="write")
+            self.assertEqual(rc_rw, 0, out_rw)
+            self.assertTrue(out_rw["ready"])
+            self.assertFalse(out_rw["needs_reauth"])
+            self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["mcp"]["servers"]["gmail"]["blocked_tools"], [])
+
+            # Non-Google bearer server rejects access mode switch
+            rc_ns, _ = octo_setup.cmd_mcp_access(cfg_path, "custom", mode="write")
+            self.assertEqual(rc_ns, 1)
+
+            # 3) Board POST /api/mcp/calendar/access via full _handle: 401, 403, 400, 200 (with auto auth_url) & revert
+            def real_runner(args: list[str], _s: str = "") -> tuple[int, dict[str, Any]]:
+                if args and args[0] == "mcp-access":
+                    return octo_setup.cmd_mcp_access(cfg_path, args[2], mode=args[4])
+                if args and args[0] == "mcp-login":
+                    return octo_setup.cmd_mcp_login(cfg_path, args[2], redirect_uri=args[4])
+                return 0, {"ok": True}
+
+            bstore = SQLiteBoardStore(db_path=str(root / "board.db"))
+            bridge = mcp_connect.McpConnectBridge(config_path=str(cfg_path), runner=real_runner)
+            bapp = board_app.BoardApp(bstore, secret=b"0" * 32, owner="owner", mcp_bridge=bridge)
+            cookie = bapp.sign_session("owner")
+            payload_w = json.dumps({"mode": "write"}).encode()
+
+            st_401, _, _ = bapp._handle(board_app.Req(
+                "POST", "/api/mcp/calendar/access", {}, {"origin": "https://octo.example"}, {}, payload_w, "https", "octo.example",
+            ))
+            self.assertEqual(st_401, 401)
+            st_403, _, _ = bapp._handle(board_app.Req(
+                "POST", "/api/mcp/calendar/access", {}, {"origin": "https://evil.example"}, {board_app.COOKIE_NAME: cookie}, payload_w, "https", "octo.example",
+            ))
+            self.assertEqual(st_403, 403)
+            st_400, _, _ = bapp._handle(board_app.Req(
+                "POST", "/api/mcp/calendar/access", {}, {"origin": "https://octo.example"}, {board_app.COOKIE_NAME: cookie},
+                json.dumps({"mode": "admin"}).encode(), "https", "octo.example",
+            ))
+            self.assertEqual(st_400, 400)
+
+            st_w, _, body_w = bapp._handle(board_app.Req(
+                "POST", "/api/mcp/calendar/access", {}, {"origin": "https://octo.example"}, {board_app.COOKIE_NAME: cookie}, payload_w, "https", "octo.example",
+            ))
+            self.assertEqual(st_w, 200, body_w)
+            res_w = json.loads(body_w)
+            self.assertEqual(res_w["scopes"], ["https://www.googleapis.com/auth/calendar"])
+            self.assertFalse(res_w["ready"])
+            self.assertTrue(res_w.get("auth_url", "").startswith("https://accounts.google.com/o/oauth2/v2/auth"))
+            self.assertIn("www.googleapis.com%2Fauth%2Fcalendar", res_w["auth_url"])
+
+            # Switching calendar back to read matches existing readonly token immediately (ready=True, no auth_url)
+            st_r, _, body_r = bapp._handle(board_app.Req(
+                "POST", "/api/mcp/calendar/access", {}, {"origin": "https://octo.example"}, {board_app.COOKIE_NAME: cookie},
+                json.dumps({"mode": "read"}).encode(), "https", "octo.example",
+            ))
+            self.assertEqual(st_r, 200, body_r)
+            res_r = json.loads(body_r)
+            self.assertTrue(res_r["ready"])
+            self.assertNotIn("auth_url", res_r)
+
+            # 4) Blocker regressions: missing/empty token scopes fail closed, stale pending state invalidated & rejected,
+            #    exchange_oauth_code honors token-endpoint `scope`, and custom OAuth server named `gmail` is NOT Google
+            (sec_dir / "mcp_gmail.json").write_text(json.dumps({
+                "access_token": "untagged-tok", "refresh_token": "r-gml", "expires_at": int(time.time()) + 3600,
+            }), encoding="utf-8")
+            rc_un, out_un = octo_setup.cmd_mcp_access(cfg_path, "gmail", mode="read")
+            self.assertEqual(rc_un, 0)
+            self.assertFalse(out_un["ready"])
+            self.assertTrue(out_un["needs_reauth"])
+            with self.assertRaises(octo_mcp.McpError) as ctx_un:
+                reg.call_tool("gmail", "list_labels", {})
+            self.assertIn("mcp_oauth_scope_mismatch:gmail", str(ctx_un.exception))
+
+            # Stale pending OAuth state: switching mode unlinks pending file; mismatched pending scopes rejected
+            pend_cal = sec_dir / ".mcp_oauth_pending_calendar.json"
+            octo_setup.cmd_mcp_access(cfg_path, "calendar", mode="write")
+            rc_st, out_st = octo_setup.cmd_mcp_login(cfg_path, "calendar", redirect_uri="https://octo.example/api/mcp/oauth/callback")
+            self.assertEqual(rc_st, 0)
+            self.assertTrue(pend_cal.is_file())
+            pend_backup = pend_cal.read_text(encoding="utf-8")
+            pend_state = json.loads(pend_backup)["state"]
+            octo_setup.cmd_mcp_access(cfg_path, "calendar", mode="read")
+            self.assertFalse(pend_cal.exists())  # unlinked on mode switch
+            # Even if restored (race), _finish_mcp_oauth rejects mismatched pending scopes!
+            pend_cal.write_text(pend_backup, encoding="utf-8")
+            rc_fin, out_fin = octo_setup.cmd_mcp_login(cfg_path, "calendar", code="c123", state=pend_state, http_fn=fail_http)
+            self.assertEqual(rc_fin, 1)
+            self.assertEqual(out_fin["error"], "oauth_scope_changed")
+            self.assertFalse(pend_cal.exists())
+
+            # exchange_oauth_code records actual `scope` returned by Google's token endpoint (catches granular consent mismatch)
+            def mock_token_http(_m: str, _u: str, _h: dict[str, str], _b: bytes | None, _t: int) -> tuple[int, dict[str, str], bytes]:
+                return 200, {}, json.dumps({
+                    "access_token": "tok-actual", "refresh_token": "ref-actual", "expires_in": 3600,
+                    "scope": "https://www.googleapis.com/auth/calendar",
+                }).encode()
+
+            cal_spec_ro = octo_mcp.parse_mcp_servers(json.loads(cfg_path.read_text(encoding="utf-8")))["calendar"]
+            octo_mcp.exchange_oauth_code(cal_spec_ro, code="c1", redirect_uri="https://octo.example/cb", http_fn=mock_token_http)
+            saved_cal = json.loads((sec_dir / "mcp_calendar.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_cal["scopes"], ["https://www.googleapis.com/auth/calendar"])
+            self.assertFalse(octo_mcp.McpAuthSource(cal_spec_ro).status_meta()["ready"])
+            self.assertTrue(octo_mcp.McpAuthSource(cal_spec_ro).status_meta()["needs_reauth"])
+
+            # Custom non-Google OAuth server named `gmail` does NOT match Google access modes
+            custom_oauth_spec = octo_mcp.McpServerSpec(
+                name="gmail", url="https://mail.corp.example/mcp", auth_type="oauth",
+                oauth_auth_url="https://auth.corp.example/authorize",
+            )
+            self.assertEqual(octo_mcp.google_mcp_kind(custom_oauth_spec), "")
+            self.assertEqual(octo_mcp.resolve_access_mode(custom_oauth_spec), "")
+
+            # 5) UI board-mcp.js renders clean Read/Write toggle with zero per-tool permission chips
+            mcp_js = (pathlib.Path(__file__).resolve().parent.parent / "board" / "static" / "board-mcp.js").read_text(encoding="utf-8")
+            self.assertIn('data-mcp-access="read"', mcp_js)
+            self.assertIn('data-mcp-access="write"', mcp_js)
+            self.assertNotIn("data-mcp-perm", mcp_js)
+            self.assertNotIn("renderMcpPermissions", mcp_js)
+
 
 if __name__ == "__main__":
     unittest.main()

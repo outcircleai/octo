@@ -22,6 +22,9 @@
     if (c.includes("mcp_oauth_client_missing")) {
       return "Noch keine Google Agent-OAuth-JSON hinterlegt — füge sie einfach direkt in den Chat ein.";
     }
+    if (c.includes("mcp_oauth_scope_mismatch")) {
+      return `Rechte für ${slug} wurden geändert — klicke kurz auf „Mit Google verbinden“, um sie bei Google zu bestätigen.`;
+    }
     if (c.includes("oauth_state_expired")) return "OAuth-Sitzung abgelaufen (>15 Min). Bitte erneut auf „Verbinden“ klicken.";
     if (c.includes("oauth_state_mismatch")) return "OAuth-Sicherheitsprüfung fehlgeschlagen. Bitte erneut auf „Verbinden“ klicken.";
     return `${slug}: ${c}`;
@@ -65,8 +68,7 @@
       const keys = [`mcp:${slug}`, `id:mcp-${slug}`, `id:${slug}`, urlKey ? `url:${urlKey}` : ""];
       if (findByKeys(byKey, keys)) continue;
       const ready = s.ready === true;
-      const tools = Array.isArray(s.safe_auto_tools) ? s.safe_auto_tools : [];
-      const blocked = Array.isArray(s.blocked_tools) ? s.blocked_tools : [];
+      const mode = s.access_mode === "read" || s.access_mode === "write" ? s.access_mode : "";
       const scopes = Array.isArray(s.scopes) ? s.scopes : [];
       const item = {
         source: "mcp",
@@ -79,11 +81,14 @@
         target: String(s.url || ""),
         detail: String(s.detail || ""),
         account: "",
-        chips: tools,
+        chips: [],
         raw: s,
       };
       item.searchText = makeSearchText([
-        "mcp", s.auth_type, s.name, s.url, s.detail, ready ? "bereit aktiv" : "login nötig", ...tools, ...blocked, ...scopes,
+        "mcp", s.auth_type, s.name, s.url, s.detail,
+        ready ? "bereit aktiv" : "login nötig",
+        mode === "read" ? "nur lesen read only" : mode === "write" ? "lesen schreiben write" : "",
+        ...scopes,
       ]);
       out.push(item);
       addKeys(byKey, keys, item);
@@ -230,48 +235,20 @@
     });
   }
 
-  function describeMcpScope(scopes, authType) {
-    const clean = (Array.isArray(scopes) ? scopes : []).map((x) => String(x || "").trim()).filter(Boolean);
-    if (!clean.length) {
-      if (authType === "bearer") return "🔑 Zugang: Bearer-Token (Rechte beim Anbieter)";
-      if (authType === "none") return "🌐 Zugang: Ohne Login";
-      return "🔑 Zugang: OAuth aktiv";
-    }
-    const shorts = clean.map((s) => s.split("/").pop() || s);
-    const allRead = shorts.every((s) => /\.readonly$/i.test(s));
-    return allRead
-      ? `🔒 Zugang: Nur Lesen (${shorts.join(", ")})`
-      : `🔓 Zugang: Lesen & Ändern (${shorts.join(", ")})`;
-  }
-
-  function renderMcpPermissions(s, liveTools, esc) {
-    const auto = Array.isArray(s.safe_auto_tools) ? s.safe_auto_tools : [];
-    const blocked = Array.isArray(s.blocked_tools) ? s.blocked_tools : [];
-    const autoSet = new Set(auto);
-    const blockedSet = new Set(blocked);
-    const scopeLine = `<div class="mcp-perm-row">${esc(describeMcpScope(s.scopes, s.auth_type))}</div>`;
-    const autoBlock = auto.length
-      ? `<div class="mcp-perm-lbl">⚡ Auto-fähig (nur mit Auto-Regel · Klick = abwählen → 1-Klick):</div>` +
-        `<div class="inv-scopes">${auto.map((t) => `<button type="button" class="chip chip-btn chip-auto" data-mcp-perm="remove_auto" data-mcp-server="${esc(s.name)}" data-mcp-tool="${esc(t)}" title="Abwählen (danach immer 1-Klick)">✓ ${esc(t)} ×</button>`).join("")}</div>` +
-        `<div class="muted">🛡️ Alles andere (Senden, Ändern, Löschen): immer 1-Klick-Freigabe</div>`
-      : `<div class="muted">🛡️ Policy: Alle Aktionen brauchen 1-Klick-Freigabe (0 Auto-Tools)</div>`;
-    const blockedBlock = blocked.length
-      ? `<div class="mcp-perm-lbl">🚫 Gesperrt (serverseitig blockiert · Klick = wieder 1-Klick):</div>` +
-        `<div class="inv-scopes">${blocked.map((t) => `<button type="button" class="chip chip-btn chip-blocked" data-mcp-perm="unblock" data-mcp-server="${esc(s.name)}" data-mcp-tool="${esc(t)}" title="Sperre aufheben (wird wieder 1-Klick)">🚫 ${esc(t)} ↺</button>`).join("")}</div>`
+  function renderMcpAccess(s, esc) {
+    const mode = s.access_mode === "read" || s.access_mode === "write" ? s.access_mode : "";
+    if (!mode) return "";
+    const note = s.needs_reauth === true
+      ? `<div class="mcp-reauth-note">🟡 Rechte geändert — kurz über „Mit Google verbinden“ bestätigen.</div>`
       : "";
-    let liveBlock = "";
-    if (Array.isArray(liveTools) && liveTools.length) {
-      const clickTools = liveTools.filter((t) => !autoSet.has(t) && !blockedSet.has(t));
-      liveBlock = `<details class="mcp-tools-box" open><summary>Alle ${liveTools.length} Server-Tools (${clickTools.length} × 1-Klick · Klick = sperren)</summary>` +
-        (clickTools.length
-          ? `<div class="inv-scopes" style="margin-top:6px">${clickTools.map((t) => `<button type="button" class="chip chip-btn" data-mcp-perm="block" data-mcp-server="${esc(s.name)}" data-mcp-tool="${esc(t)}" title="Tool komplett sperren">🛡️ ${esc(t)} 🚫</button>`).join("")}</div>`
-          : `<div class="muted" style="margin-top:4px">Alle Server-Tools sind oben zugeordnet.</div>`) +
-        `</details>`;
-    }
-    return `<div class="mcp-perms">${scopeLine}${autoBlock}${blockedBlock}${liveBlock}</div>`;
+    return `<div class="mcp-access-wrap">` +
+      `<div class="mcp-access-bar" role="group" aria-label="Zugriffsrechte ${esc(s.name)}">` +
+        `<button type="button" class="mcp-mode-btn${mode === "read" ? " active" : ""}" data-mcp-access="read" data-mcp-server="${esc(s.name)}" aria-pressed="${mode === "read"}">🔒 Nur Lesen</button>` +
+        `<button type="button" class="mcp-mode-btn${mode === "write" ? " active is-write" : ""}" data-mcp-access="write" data-mcp-server="${esc(s.name)}" aria-pressed="${mode === "write"}">🔓 Lesen &amp; Schreiben</button>` +
+      `</div>${note}</div>`;
   }
 
-  function renderUnifiedCard(it, { esc, safeHref, liveTools }) {
+  function renderUnifiedCard(it, { esc, safeHref }) {
     if (it.source === "mcp") {
       const s = it.raw;
       const ready = s.ready === true;
@@ -280,22 +257,22 @@
         ? `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(s.name)}">Mit Google verbinden</button>`
         : "";
       const accLine = it.account ? `<div><strong>Account:</strong> <code>${esc(it.account)}</code></div>` : "";
-      const srvTools = liveTools && liveTools[s.name];
+      const statusLbl = ready ? "🟢 Bereit" : (s.needs_reauth ? "🟡 Bestätigung nötig" : "🟡 Login nötig");
       return `<article class="card">
         <div class="card-head">
           <div>
             <span class="pill pill-muted">MCP · ${esc(String(s.auth_type || "none").toUpperCase())}</span>
-            <span class="pill ${ready ? "pill-ok" : "pill-warn"}">${ready ? "🟢 Bereit" : "🟡 Login nötig"}</span>
+            <span class="pill ${ready ? "pill-ok" : "pill-warn"}">${statusLbl}</span>
           </div>
           <span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(s.url || "")}</span>
         </div>
         <div class="card-title">${esc(s.name)}</div>
         ${accLine}
-        ${s.detail ? `<div class="muted">${esc(s.detail)}</div>` : ""}
-        ${renderMcpPermissions(s, srvTools, esc)}
+        ${s.detail && !s.needs_reauth ? `<div class="muted">${esc(s.detail)}</div>` : ""}
+        ${renderMcpAccess(s, esc)}
         <div class="card-btns">
           ${loginBtn}
-          <button type="button" class="btn btn-sm" data-mcp-test="${esc(s.name)}">${srvTools ? "Tools aktualisieren" : "Tools & Test"}</button>
+          <button type="button" class="btn btn-sm" data-mcp-test="${esc(s.name)}">Live testen</button>
           <button type="button" class="btn btn-ghost btn-sm" data-mcp-offboard="${esc(s.name)}">Offboarding / Chat</button>
         </div>
       </article>`;
@@ -377,7 +354,7 @@
 
   function createMcpController({ api, poll, setTab, esc, safeHref, getData, openConnectChat, openOffboardChat }) {
     const $ = (id) => document.getElementById(id);
-    const st = { servers: [], googleReady: false, filter: "all", query: "", liveTools: Object.create(null) };
+    const st = { servers: [], googleReady: false, filter: "all", query: "" };
 
     function flash(kind, text) {
       const box = $("mcp-flash");
@@ -437,7 +414,7 @@
           `<button type="button" class="btn btn-sm" data-sys-filter-reset="1">Filter zurücksetzen</button></div>`;
         return;
       }
-      listEl.innerHTML = visible.map((it) => renderUnifiedCard(it, { esc, safeHref, liveTools: st.liveTools })).join("");
+      listEl.innerHTML = visible.map((it) => renderUnifiedCard(it, { esc, safeHref })).join("");
     }
 
     async function refresh() {
@@ -511,28 +488,38 @@
         }
         return true;
       }
-      if (t.dataset.mcpPerm) {
+      if (t.dataset.mcpAccess) {
         const srv = t.dataset.mcpServer;
-        const tool = t.dataset.mcpTool;
-        const action = t.dataset.mcpPerm;
-        if (!srv || !tool) return true;
-        t.disabled = true;
+        const mode = t.dataset.mcpAccess;
+        if (!srv || (mode !== "read" && mode !== "write")) return true;
+        const cur = st.servers.find((x) => x && x.name === srv);
+        if (cur && cur.access_mode === mode && cur.ready === true) return true;
+        const bar = t.closest(".mcp-access-bar");
+        const btns = bar ? Array.from(bar.querySelectorAll("button")) : [t];
+        btns.forEach((b) => { b.disabled = true; });
+        let redirecting = false;
         try {
-          await api(`/api/mcp/${encodeURIComponent(srv)}/permissions`, {
+          const res = await api(`/api/mcp/${encodeURIComponent(srv)}/access`, {
             method: "POST",
-            body: JSON.stringify({ action, tool }),
+            body: JSON.stringify({ mode }),
           });
-          const msg = action === "remove_auto"
-            ? `🛡️ ${srv}:${tool} abgewählt — ab sofort immer 1-Klick-Freigabe.`
-            : action === "block"
-              ? `🚫 ${srv}:${tool} dauerhaft gesperrt (serverseitig blockiert).`
-              : `🛡️ ${srv}:${tool} entsperrt — wieder als 1-Klick-Freigabe nutzbar.`;
-          flash(action === "block" ? "warn" : "ok", msg);
+          const authUrl = String((res.body && res.body.auth_url) || "");
+          if (authUrl.startsWith("https://")) {
+            redirecting = true;
+            window.location.assign(authUrl);
+            return true;
+          }
+          const lbl = mode === "write" ? "Lesen & Schreiben" : "Nur Lesen";
+          const isReady = Boolean(res.body && res.body.ready);
+          flash(isReady ? "ok" : "warn", isReady
+            ? `🟢 ${srv}: ${lbl} aktiv.`
+            : `🟡 ${srv}: ${lbl} gewählt — bitte noch kurz über „Mit Google verbinden“ bestätigen.`);
           await refresh();
           await poll(true);
         } catch (err) {
-          t.disabled = false;
           reportErr(explainErr(srv, err.message));
+        } finally {
+          if (!redirecting) btns.forEach((b) => { b.disabled = false; });
         }
         return true;
       }
@@ -540,12 +527,11 @@
         const slug = t.dataset.mcpTest;
         t.disabled = true;
         const prev = t.textContent;
-        t.textContent = "Lade Tools …";
+        t.textContent = "Teste …";
         try {
           const res = await api(`/api/mcp/${encodeURIComponent(slug)}/test`, { method: "POST", body: "{}" });
           const tools = Array.isArray(res.body && res.body.tools) ? res.body.tools : [];
-          st.liveTools[slug] = tools;
-          flash("ok", `🟢 ${slug} live erreichbar (${(res.body && res.body.tool_count) || tools.length} Tools geladen).`);
+          flash("ok", `🟢 ${slug} live erreichbar (${(res.body && res.body.tool_count) || tools.length} Tools).`);
           await refresh();
           await poll(true);
         } catch (err) {
@@ -605,5 +591,5 @@
     return { refresh, renderSystem, handleClick, isGoogleReady: () => st.googleReady };
   }
 
-  window.OctoMcp = { createMcpController, buildUnifiedSystemItems, filterSystemItems, computeFilterCounts };
+  window.OctoMcp = { createMcpController, buildUnifiedSystemItems, filterSystemItems, computeFilterCounts, renderUnifiedCard };
 })();

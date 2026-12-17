@@ -31,6 +31,25 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 AUTH_TYPES = frozenset({"none", "bearer", "oauth"})
 GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_ACCESS_MODES: dict[str, dict[str, tuple[str, ...]]] = {
+    "gmail": {
+        "read": ("https://www.googleapis.com/auth/gmail.readonly",),
+        "write": ("https://www.googleapis.com/auth/gmail.modify",),
+    },
+    "drive": {
+        "read": ("https://www.googleapis.com/auth/drive.readonly",),
+        "write": ("https://www.googleapis.com/auth/drive",),
+    },
+    "calendar": {
+        "read": ("https://www.googleapis.com/auth/calendar.readonly",),
+        "write": ("https://www.googleapis.com/auth/calendar",),
+    },
+}
+_GOOGLE_MCP_HOSTS: dict[str, str] = {
+    "gmailmcp.googleapis.com": "gmail",
+    "drivemcp.googleapis.com": "drive",
+    "calendarmcp.googleapis.com": "calendar",
+}
 HttpCallFn = Callable[[str, str, dict[str, str], bytes | None, int], tuple[int, dict[str, str], bytes]]
 
 
@@ -221,17 +240,29 @@ class McpAuthSource:
         expired = bool(exp and time.time() >= exp - margin_s)
         return data, tok, has_ref, expired, ""
 
+    def _token_scopes_mismatch(self, data: dict[str, Any]) -> bool:
+        wanted = {str(s).strip() for s in self.spec.scopes if str(s).strip()}
+        if self.spec.auth_type != "oauth" or not wanted:
+            return False
+        raw = data.get("scopes")
+        if not isinstance(raw, list):
+            return True
+        granted = {str(s).strip() for s in raw if str(s).strip()}
+        return not granted or granted != wanted
+
     def status_meta(self) -> dict[str, Any]:
         if self.spec.auth_type == "none":
-            return {"ready": True, "detail": "Kein Auth nötig"}
+            return {"ready": True, "needs_reauth": False, "detail": "Kein Auth nötig"}
         if self.spec.token_env and os.environ.get(self.spec.token_env, "").strip():
-            return {"ready": True, "detail": f"Env {self.spec.token_env} gesetzt"}
+            return {"ready": True, "needs_reauth": False, "detail": f"Env {self.spec.token_env} gesetzt"}
         data, tok, has_ref, expired, err = self._read_token_doc(margin_s=30)
         if err or data is None:
-            return {"ready": False, "detail": err}
+            return {"ready": False, "needs_reauth": False, "detail": err}
         if (not tok and not has_ref) or (expired and not has_ref):
-            return {"ready": False, "detail": f"Token abgelaufen/leer ({self.token_file().name})"}
-        return {"ready": True, "detail": "OAuth aktiv" if self.spec.auth_type == "oauth" else "Bearer aktiv"}
+            return {"ready": False, "needs_reauth": False, "detail": f"Token abgelaufen/leer ({self.token_file().name})"}
+        if self._token_scopes_mismatch(data):
+            return {"ready": False, "needs_reauth": True, "detail": "Google-Freigabe nötig (Rechte geändert)"}
+        return {"ready": True, "needs_reauth": False, "detail": "OAuth aktiv" if self.spec.auth_type == "oauth" else "Bearer aktiv"}
 
     def get_bearer_token(self, *, force_refresh: bool = False) -> str:
         if self.spec.auth_type == "none":
@@ -242,6 +273,8 @@ class McpAuthSource:
             data, tok, _, expired, err = self._read_token_doc(margin_s=60)
             if err or data is None:
                 raise McpError(f"mcp_token_unavailable:{self.spec.name}")
+            if self._token_scopes_mismatch(data):
+                raise McpError(f"mcp_oauth_scope_mismatch:{self.spec.name}")
             if tok and not expired and not force_refresh:
                 return tok
             if self.spec.auth_type != "oauth":
@@ -267,6 +300,8 @@ class McpAuthSource:
         }
         if out.get("refresh_token"):
             updated["refresh_token"] = str(out["refresh_token"])
+        if ref_scopes := [s for s in str(out.get("scope") or "").split() if s]:
+            updated["scopes"] = ref_scopes
         write_secret_json(tp, updated)
         return str(out["access_token"])
 
@@ -397,11 +432,12 @@ def exchange_oauth_code(
     if code_verifier:
         form["code_verifier"] = code_verifier
     out = _post_oauth_form(tok_uri or spec.oauth_token_url, form, http_fn, "mcp_oauth_exchange_failed")
+    granted = [s for s in str(out.get("scope") or "").split() if s] or list(spec.scopes)
     tp = McpAuthSource(spec, http_fn=http_fn).token_file()
     write_secret_json(tp, {
         "access_token": str(out["access_token"]), "refresh_token": str(out.get("refresh_token") or ""),
         "expires_at": int(time.time()) + int(out.get("expires_in") or 3600),
-        "token_type": str(out.get("token_type") or "Bearer"), "scopes": list(spec.scopes), "client_id": cid,
+        "token_type": str(out.get("token_type") or "Bearer"), "scopes": granted, "client_id": cid,
     })
     return tp
 
@@ -510,6 +546,71 @@ def parse_mcp_servers(cfg: dict[str, Any] | None) -> dict[str, McpServerSpec]:
             disabled=raw_spec.get("disabled") is True,
         )
     return out
+
+
+def google_mcp_kind(spec: McpServerSpec) -> str:
+    if spec.auth_type != "oauth":
+        return ""
+    host = (urllib.parse.urlsplit(spec.url).hostname or "").lower()
+    if host in _GOOGLE_MCP_HOSTS:
+        return _GOOGLE_MCP_HOSTS[host]
+    if spec.oauth_auth_url == GOOGLE_OAUTH_AUTH_URL and spec.name in GOOGLE_ACCESS_MODES:
+        return spec.name
+    return ""
+
+
+def resolve_access_mode(spec: McpServerSpec) -> str:
+    if not google_mcp_kind(spec):
+        return ""
+    if spec.scopes and all(s.lower().endswith(".readonly") for s in spec.scopes):
+        return "read"
+    return "write"
+
+
+def apply_mcp_access_mode(cfg: dict[str, Any], name: str, mode: str) -> tuple[bool, dict[str, Any]]:
+    """Switch a Google OAuth MCP server between dead-simple `read` and `write` scopes."""
+    slug, m = str(name or "").strip().lower(), str(mode or "").strip().lower()
+    if not SAFE_SERVER_RE.fullmatch(slug):
+        return False, {"ok": False, "error": "invalid_mcp_server_name"}
+    if m not in ("read", "write"):
+        return False, {"ok": False, "error": f"invalid_mcp_access_mode:{m}"}
+    srvs = (cfg.get("mcp") or {}).get("servers")
+    if not isinstance(srvs, dict) or not isinstance(srvs.get(slug), dict):
+        return False, {"ok": False, "error": f"mcp_server_unknown:{slug}"}
+    spec = parse_mcp_servers(cfg).get(slug)
+    kind = google_mcp_kind(spec) if spec is not None else ""
+    if not kind:
+        return False, {"ok": False, "error": f"mcp_access_mode_unsupported:{slug}"}
+    scopes = list(GOOGLE_ACCESS_MODES[kind][m])
+    srvs[slug]["scopes"] = scopes
+    if m == "write":
+        srvs[slug]["blocked_tools"] = []
+    return True, {"ok": True, "server": slug, "mode": m, "scopes": scopes}
+
+
+def apply_mcp_tool_perm(cfg: dict[str, Any], name: str, *, action: str, tool: str) -> tuple[bool, dict[str, Any]]:
+    """Safely restrict/block/unblock a single MCP tool (least-privilege: never elevates to Auto)."""
+    slug, act, clean_tool = str(name or "").strip().lower(), str(action or "").strip().lower(), str(tool or "").strip()
+    if not SAFE_SERVER_RE.fullmatch(slug):
+        return False, {"ok": False, "error": "invalid_mcp_server_name"}
+    if not SAFE_TOOL_RE.fullmatch(clean_tool):
+        return False, {"ok": False, "error": "invalid_mcp_tool_name"}
+    if act not in ("remove_auto", "block", "unblock"):
+        return False, {"ok": False, "error": f"invalid_mcp_perm_action:{act}"}
+    srvs = (cfg.get("mcp") or {}).get("servers")
+    if not isinstance(srvs, dict) or not isinstance(srvs.get(slug), dict):
+        return False, {"ok": False, "error": f"mcp_server_unknown:{slug}"}
+    entry = srvs[slug]
+    auto = [str(x).strip() for x in (entry.get("safe_auto_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip())]
+    blocked = [str(x).strip() for x in (entry.get("blocked_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip())]
+    if act in ("remove_auto", "block"):
+        auto = [t for t in auto if t != clean_tool]
+    if act == "block" and clean_tool not in blocked:
+        blocked.append(clean_tool)
+    if act == "unblock":
+        blocked = [t for t in blocked if t != clean_tool]
+    entry["safe_auto_tools"], entry["blocked_tools"] = auto, blocked
+    return True, {"ok": True, "server": slug, "action": act, "tool": clean_tool, "safe_auto_tools": auto, "blocked_tools": blocked}
 
 
 def build_mcp_registry(

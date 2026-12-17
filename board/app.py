@@ -228,6 +228,11 @@ class BoardApp:
                 return err
             body = self._json_body(req)
             return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*self.mcp.update_permissions(m.group(1), body))
+        if m := re.fullmatch(r"/api/mcp/([^/]+)/access", req.path):
+            if err := self._require_method(req, "POST"):
+                return err
+            body = self._json_body(req)
+            return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*self.mcp.set_access_mode(m.group(1), body, scheme=req.scheme, host=req.host))
         return self._json(404, {"error": "not_found"})
 
     def _handle_login(self, req: Req) -> tuple[int, dict[str, str], bytes]:

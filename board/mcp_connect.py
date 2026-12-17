@@ -23,6 +23,7 @@ SETUP_SCRIPT = HERE.parent / "core" / "octo_setup.py"
 SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 SAFE_TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
 VALID_PERM_ACTIONS = frozenset({"remove_auto", "block", "unblock"})
+VALID_ACCESS_MODES = frozenset({"read", "write"})
 SAFE_ERR_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 OAUTH_SECRET_JSON_RE = re.compile(r"""['"]client_secret['"]\s*:\s*['"][^\s'"]+|\bGOCSPX-[0-9A-Za-z_-]{16,}""")
 FENCE_WRAP_RE = re.compile(r"```(?:json)?\s*\Z", re.IGNORECASE)
@@ -274,3 +275,24 @@ class McpConnectBridge:
                 self._refresh_inventory()
                 return 200, out
             return 400, out
+
+    def set_access_mode(
+        self, slug: str, body: dict[str, Any], *, scheme: str = "", host: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        clean = str(slug or "").strip().lower()
+        mode = str(body.get("mode") or "").strip().lower()
+        if not SAFE_SLUG_RE.fullmatch(clean):
+            return 400, {"error": "invalid_mcp_server_name"}
+        if mode not in VALID_ACCESS_MODES:
+            return 400, {"error": f"invalid_mcp_access_mode:{_safe_err_code(mode)}"}
+        with self._mut_lock:
+            rc, out = self.runner(["mcp-access", "--name", clean, "--mode", mode], "")
+            if rc != 0:
+                return 400, out
+            self._refresh_inventory()
+            res = dict(out)
+            if not res.get("ready") and scheme and host:
+                o_code, o_res = self.start_oauth(clean, scheme=scheme, host=host)
+                if o_code == 200 and o_res.get("auth_url"):
+                    res["auth_url"] = str(o_res["auth_url"])
+            return 200, res
