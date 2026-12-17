@@ -476,3 +476,16 @@ def build_agy_heal_runner(cfg: dict[str, Any], *, max_out: int = 240) -> Callabl
         return ok, diag
 
     return _run
+
+
+def read_agy_account(token_path: str | pathlib.Path = "~/.gemini/antigravity-cli/antigravity-oauth-token-unified") -> str:
+    """Read ONLY the non-secret id_token_email metadata field from the local agy OAuth file."""
+    try:
+        p = pathlib.Path(str(token_path or "")).expanduser()
+        if p.is_symlink() or not p.is_file():
+            return ""
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        em = str(raw.get("id_token_email") or "").strip() if isinstance(raw, dict) else ""
+        return em[:120] if ("@" in em and not any(c.isspace() for c in em)) else ""
+    except Exception:
+        return ""

@@ -1136,6 +1136,167 @@ ctrl.handleClick({ dataset: { cliLogin: "colab" }, disabled: false, textContent:
             finally:
                 self.app.mcp = old_mcp
 
+    def test_account_resolution_for_agy_colab_and_browser_probe(self) -> None:
+        import base64
+        import http.server
+        import importlib.util
+        import threading
+        import octo_agy
+        import octo_preflight
+
+        spec = importlib.util.spec_from_file_location("octo_browser_probe_acc", str(REPO / "apps" / "browser" / "probe.py"))
+        assert spec and spec.loader
+        probe_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+
+            # 1) agy id_token_email + symlink rejection
+            agy_tok = tmp / "agy_tok.json"
+            agy_tok.write_text(json.dumps({"id_token_email": "owner@example.com", "token": {"access_token": "secret"}}), encoding="utf-8")
+            self.assertEqual(octo_agy.read_agy_account(agy_tok), "owner@example.com")
+            agy_link = tmp / "agy_link.json"
+            agy_link.symlink_to(agy_tok)
+            self.assertEqual(octo_agy.read_agy_account(agy_link), "")
+
+            # 2) colab: (a) local id_token JWT -> zero userinfo calls, (b) access_token -> cached userinfo_fn
+            payload_b64 = base64.urlsafe_b64encode(json.dumps({"email": "jwt-user@example.com"}).encode()).decode().rstrip("=")
+            kr_path = tmp / "cli_keyring.json"
+            kr_path.write_text(json.dumps({'["google-colab-cli", "oauth_token"]': json.dumps({"id_token": f"h.{payload_b64}.s"})}), encoding="utf-8")
+            ui_calls: list[str] = []
+
+            def fake_userinfo(tok: str) -> str:
+                ui_calls.append(tok)
+                return f"{tok}@example.com"
+
+            def fake_cmd(argv: list[str]) -> tuple[int, str]:
+                if argv[:2] == ["agy", "--version"]:
+                    return 0, "1.0.0"
+                if argv[:2] == ["colab", "version"]:
+                    return 0, "0.8.1"
+                if argv[:2] == ["colab", "usage"]:
+                    return 0, "Compute units: 100"
+                return 127, ""
+
+            cfg = {
+                "inventory": {
+                    "include_self_repo": False, "suggestions_enabled": False,
+                    "mcp_config_paths": [], "chrome_allowlist_path": str(tmp / "no-al.json"),
+                    "agy_token_path": str(agy_tok), "colab_keyring_path": str(kr_path),
+                    "cli_accounts": {"colab": "fallback@example.com"},
+                },
+            }
+            inv1 = octo_preflight.collect_live_inventory(cfg, cmd_runner=fake_cmd, userinfo_fn=fake_userinfo)
+            by_id1 = {i["id"]: i for i in inv1["items"]}
+            self.assertEqual(by_id1["cli-agy"]["account"], "owner@example.com")
+            self.assertEqual(by_id1["cli-colab"]["account"], "jwt-user@example.com")
+            self.assertEqual(ui_calls, [])
+
+            # Now access_token only (no id_token) -> calls userinfo once, then hits SHA-256 cache
+            octo_preflight._COLAB_EMAIL_CACHE.clear()
+            kr_path.write_text(json.dumps({'["google-colab-cli", "oauth_token"]': json.dumps({"token": "tokA", "account": ""})}), encoding="utf-8")
+            inv2 = octo_preflight.collect_live_inventory(cfg, cmd_runner=fake_cmd, userinfo_fn=fake_userinfo)
+            inv3 = octo_preflight.collect_live_inventory(cfg, cmd_runner=fake_cmd, userinfo_fn=fake_userinfo)
+            self.assertEqual({i["id"]: i for i in inv2["items"]}["cli-colab"]["account"], "tokA@example.com")
+            self.assertEqual({i["id"]: i for i in inv3["items"]}["cli-colab"]["account"], "tokA@example.com")
+            self.assertEqual(ui_calls, ["tokA"])
+
+            # Token rotation invalidates cache automatically
+            kr_path.write_text(json.dumps({'["google-colab-cli", "oauth_token"]': json.dumps({"token": "tokB"})}), encoding="utf-8")
+            inv4 = octo_preflight.collect_live_inventory(cfg, cmd_runner=fake_cmd, userinfo_fn=fake_userinfo)
+            self.assertEqual({i["id"]: i for i in inv4["items"]}["cli-colab"]["account"], "tokB@example.com")
+            self.assertEqual(ui_calls, ["tokA", "tokB"])
+
+            # 3) Browser probe account extraction + sanitization + passive preservation + non-loopback rejection
+            self.assertEqual(probe_mod.cdp_extract_account("ws://evil.example.com:9222/devtools/page/1"), "")
+            self.assertEqual(probe_mod._sanitize_account("ya29." + "a" * 32), "")
+            self.assertEqual(probe_mod._sanitize_account("user@example.com\n"), "user@example.com")
+
+            class _MemStore:
+                def __init__(self) -> None:
+                    self.docs: dict[str, dict[str, Any]] = {}
+                def get_doc(self, p: str) -> dict[str, Any] | None:
+                    return self.docs.get(p)
+                def set_doc(self, p: str, d: dict[str, Any]) -> None:
+                    self.docs[p] = dict(d)
+                def list_col(self, c: str, limit: int = 50) -> list[dict[str, Any]]:
+                    return []
+
+            b_store = _MemStore()
+            tabs: list[dict[str, Any]] = [
+                {"id": "od-1", "type": "page", "url": "https://portal.example.org/home", "webSocketDebuggerUrl": "ws://127.0.0.1:9999/devtools/page/od-1"},
+            ]
+
+            class _AccCdpHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    pass
+                def _send(self, code: int, payload: Any) -> None:
+                    body = json.dumps(payload).encode("utf-8") if not isinstance(payload, str) else payload.encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                def do_GET(self) -> None:
+                    if self.path == "/json/version":
+                        self._send(200, {"Browser": "Chrome/159.0"})
+                    elif self.path == "/json/list":
+                        self._send(200, list(tabs))
+                    elif self.path.startswith("/json/close/"):
+                        tid = self.path.rsplit("/", 1)[-1]
+                        tabs[:] = [t for t in tabs if t["id"] != tid]
+                        self._send(200, "closed")
+                    else:
+                        self._send(404, {})
+                def do_PUT(self) -> None:
+                    if self.path.startswith("/json/new?"):
+                        raw_u = self.path.split("?", 1)[1]
+                        tid = f"tab-{len(tabs) + 1}"
+                        final_u = "https://notes.example.com/signin" if "notes.example.com" in raw_u else raw_u
+                        tab = {"id": tid, "type": "page", "url": final_u, "webSocketDebuggerUrl": f"ws://127.0.0.1:9999/devtools/page/{tid}"}
+                        tabs.append(tab)
+                        self._send(200, tab)
+                    else:
+                        self._send(404, {})
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AccCdpHandler)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                b_cfg = {
+                    "inventory": {
+                        "include_self_repo": False, "suggestions_enabled": False,
+                        "mcp_config_paths": [], "chrome_allowlist_path": str(tmp / "no-al.json"),
+                        "cdp_url": f"http://127.0.0.1:{port}",
+                        "browser_sites": [
+                            {"id": "studio", "name": "Studio", "url": "https://studio.example.com/", "mode": "persistent"},
+                            {"id": "notes", "name": "Notes", "url": "https://notes.example.com/", "mode": "persistent"},
+                            {"id": "portal", "name": "Portal", "url": "https://portal.example.org/home", "mode": "on_demand"},
+                        ],
+                    },
+                }
+
+                def fake_extract(ws: str) -> str:
+                    if ws.endswith("/od-1"):
+                        return "portal-handle"
+                    return "studio@example.com"
+
+                rc, out = probe_mod.run_probe(b_cfg, b_store, publish=True, account_extractor=fake_extract)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(out["sites"]["studio"]["account"], "studio@example.com")
+                self.assertEqual(out["sites"]["notes"]["account"], "")
+                self.assertEqual(out["sites"]["portal"]["account"], "portal-handle")
+
+                inv_b = b_store.get_doc("system/inventory") or {}
+                by_id_b = {i["id"]: i for i in inv_b.get("items") or []}
+                self.assertEqual(by_id_b["browser-studio"]["account"], "studio@example.com")
+                self.assertEqual(by_id_b["browser-notes"]["account"], "")
+                self.assertEqual(by_id_b["browser-portal"]["account"], "portal-handle")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

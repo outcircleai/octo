@@ -22,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "core") not in sys.path:
@@ -131,8 +131,69 @@ def _ws_send_text(sock: socket.socket, text: str) -> None:
     sock.sendall(bytes(header) + masked)
 
 
-def cdp_get_cookie_meta(ws_url: str, *, timeout: float = 3.0) -> list[dict[str, Any]] | None:
-    """Fetch ONLY cookie metadata (domain, name, expires) via loopback CDP WebSocket — never values."""
+_ACCOUNT_EXTRACT_JS = r"""(() => {
+  const emailRe = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+  const skipRe = /^(?:no-?reply|support|help|info|privacy|legal|abuse|security|postmaster|admin|hello|contact)@|@(?:example\.|sentry\.|w3\.org|schema\.org)|\.(?:png|jpe?g|svg|webp|gif|ico)$/i;
+  const cleanEmails = (s) => [...new Set((String(s || "").match(emailRe) || []).map((e) => e.trim()))].filter((e) => e.length <= 120 && !skipRe.test(e));
+  const accKw = /google[\s-]?account|google[\s-]?konto|account|konto|profil|profile|signed in|angemeldet/i;
+  let fallbackAttrEmail = "";
+  let accountHandle = "";
+  const nodes = document.querySelectorAll("[aria-label],[title],a,button,img,[role='button']");
+  const limit = Math.min(nodes.length, 400);
+  for (let i = 0; i < limit; i++) {
+    const el = nodes[i];
+    for (const attr of ["aria-label", "title", "alt"]) {
+      const v = (el.getAttribute(attr) || "").replace(/\s+/g, " ").trim();
+      if (!v || v.length > 260) continue;
+      if (v.includes("@")) {
+        const ems = cleanEmails(v);
+        if (ems.length) {
+          if (accKw.test(v)) return ems[0];
+          if (!fallbackAttrEmail) fallbackAttrEmail = ems[0];
+        }
+      }
+      if (!accountHandle) {
+        const mh = v.match(/^([A-Za-z0-9._-]{3,48})\s+Mein Benutzerkonto$/i);
+        if (mh) accountHandle = mh[1];
+      }
+    }
+  }
+  if (fallbackAttrEmail) return fallbackAttrEmail;
+  if (accountHandle) return accountHandle;
+  try {
+    const lsSet = new Set();
+    const n = Math.min(localStorage.length || 0, 40);
+    for (let i = 0; i < n; i++) {
+      const k = localStorage.key(i);
+      const raw = String(localStorage.getItem(k) || "");
+      if (!raw || raw.length > 32768 || !raw.includes("@")) continue;
+      for (const em of cleanEmails(raw)) lsSet.add(em.toLowerCase());
+      if (lsSet.size > 1) break;
+    }
+    if (lsSet.size === 1) return [...lsSet][0];
+  } catch (e) {}
+  return "";
+})()"""
+
+
+def _sanitize_account(raw: Any) -> str:
+    s = re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip()
+    if not s:
+        return ""
+    cleaned = scrub_secret(s, 120)
+    if not cleaned or cleaned == "[REDACTED]":
+        return ""
+    return cleaned if ("@" in cleaned or len(cleaned) <= 60) else ""
+
+
+def _ws_cdp_call(
+    ws_url: str,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    """Execute one CDP JSON-RPC call over a loopback WebSocket."""
     try:
         p = urllib.parse.urlsplit(str(ws_url or ""))
         host = (p.hostname or "").lower()
@@ -167,26 +228,54 @@ def cdp_get_cookie_meta(ws_url: str, *, timeout: float = 3.0) -> list[dict[str, 
                 resp += chunk
             if expected.encode("ascii") not in resp:
                 return None
-            _ws_send_text(sock, json.dumps({"id": 1, "method": "Storage.getCookies"}))
-            for _ in range(12):
+            payload: dict[str, Any] = {"id": 1, "method": method}
+            if params:
+                payload["params"] = params
+            _ws_send_text(sock, json.dumps(payload))
+            for _ in range(15):
                 op, raw = _ws_read_frame(sock)
                 if op != 1:
                     continue
                 msg = json.loads(raw.decode("utf-8", "replace"))
                 if msg.get("id") == 1:
-                    cookies = (msg.get("result") or {}).get("cookies") or []
-                    return [
-                        {
-                            "domain": str(c.get("domain") or "").lower(),
-                            "name": str(c.get("name") or ""),
-                            "expires": float(c.get("expires") or -1),
-                        }
-                        for c in cookies
-                        if isinstance(c, dict) and c.get("name")
-                    ]
+                    res = msg.get("result")
+                    return res if isinstance(res, dict) else {}
     except Exception:
         return None
     return None
+
+
+def cdp_get_cookie_meta(ws_url: str, *, timeout: float = 3.0) -> list[dict[str, Any]] | None:
+    """Fetch ONLY cookie metadata (domain, name, expires) via loopback CDP WebSocket — never values."""
+    res = _ws_cdp_call(ws_url, "Storage.getCookies", timeout=timeout)
+    if res is None:
+        return None
+    cookies = res.get("cookies") or []
+    return [
+        {
+            "domain": str(c.get("domain") or "").lower(),
+            "name": str(c.get("name") or ""),
+            "expires": float(c.get("expires") or -1),
+        }
+        for c in cookies
+        if isinstance(c, dict) and c.get("name")
+    ]
+
+
+def cdp_extract_account(ws_url: str, *, timeout: float = 2.5) -> str:
+    """Read-only DOM account label/email extraction from a loopback CDP page tab — zero secrets."""
+    if not ws_url:
+        return ""
+    res = _ws_cdp_call(
+        ws_url,
+        "Runtime.evaluate",
+        {"expression": _ACCOUNT_EXTRACT_JS, "returnByValue": True},
+        timeout=timeout,
+    )
+    if not isinstance(res, dict):
+        return ""
+    val = (res.get("result") or {}).get("value") if isinstance(res.get("result"), dict) else ""
+    return _sanitize_account(val)
 
 
 def normalize_sites(cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -277,42 +366,48 @@ def _probe_single_site(
     passive: bool,
     now_ts: float,
     checked_at: str,
+    prev_account: str = "",
+    account_extractor: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
+    extract_acc = account_extractor or cdp_extract_account
     page_tabs = [t for t in open_tabs if isinstance(t, dict) and t.get("type") == "page"]
     matching = [t for t in page_tabs if _host_matches(str(t.get("url") or ""), site["host"])]
     if site["mode"] == "on_demand":
         for t in matching:
             st, det = _evaluate_tab_url(site, str(t.get("url") or ""))
             if st == "connected":
+                acc = _sanitize_account(extract_acc(str(t.get("webSocketDebuggerUrl") or "")))
                 return {
                     "status": "connected", "detail": "Aktive Kurzzeit-Session im VM-Chrome",
-                    "target": safe_target_url(str(t.get("url") or site["url"])), "checked_at": checked_at,
+                    "account": acc, "target": safe_target_url(str(t.get("url") or site["url"])), "checked_at": checked_at,
                 }
         return {
             "status": "on_demand", "detail": "Kurzzeit-Session — bei Bedarf im VM-Chrome anmelden",
-            "target": safe_target_url(site["url"]), "checked_at": checked_at,
+            "account": "", "target": safe_target_url(site["url"]), "checked_at": checked_at,
         }
 
     cookie_ok = _has_required_cookie(site, cookies, now_ts)
     if cookie_ok is False:
         return {
             "status": "needs_auth", "detail": "Nicht eingeloggt (keine aktive Browser-Session)",
-            "target": safe_target_url(site["url"]), "checked_at": checked_at,
+            "account": "", "target": safe_target_url(site["url"]), "checked_at": checked_at,
         }
 
     if passive:
         if matching:
             st, det = _evaluate_tab_url(site, str(matching[0].get("url") or ""))
-            return {"status": st, "detail": det, "target": safe_target_url(site["url"]), "checked_at": checked_at}
+            acc = _sanitize_account(extract_acc(str(matching[0].get("webSocketDebuggerUrl") or "")) or prev_account) if st == "connected" else ""
+            return {"status": st, "detail": det, "account": acc, "target": safe_target_url(site["url"]), "checked_at": checked_at}
         if cookie_ok is True:
-            return {"status": "connected", "detail": "Browser-Session vorhanden", "target": safe_target_url(site["url"]), "checked_at": checked_at}
-        return {"status": "needs_auth", "detail": "Noch nicht geprüft — „Prüfen“ klicken", "target": safe_target_url(site["url"]), "checked_at": checked_at}
+            return {"status": "connected", "detail": "Browser-Session vorhanden", "account": _sanitize_account(prev_account), "target": safe_target_url(site["url"]), "checked_at": checked_at}
+        return {"status": "needs_auth", "detail": "Noch nicht geprüft — „Prüfen“ klicken", "account": "", "target": safe_target_url(site["url"]), "checked_at": checked_at}
 
     tid = ""
     try:
         enc = urllib.parse.quote(site["url"], safe=":/?#[]@!$&()*+,;=")
         tab = _cdp_http(cdp_url, f"/json/new?{enc}", method="PUT", timeout=5.0)
         tid = str((tab or {}).get("id") or "")
+        tab_ws = str((tab or {}).get("webSocketDebuggerUrl") or "")
         final_url = ""
         last_url = ""
         stable_ticks = 0
@@ -323,6 +418,8 @@ def _probe_single_site(
             cur = next((t for t in (tabs if isinstance(tabs, list) else []) if t.get("id") == tid), None)
             if not cur:
                 break
+            if cur.get("webSocketDebuggerUrl"):
+                tab_ws = str(cur.get("webSocketDebuggerUrl") or "")
             u = str(cur.get("url") or "")
             if u and u != "about:blank":
                 final_url = u
@@ -334,9 +431,15 @@ def _probe_single_site(
                     last_url = u
                     stable_ticks = 0
         st, det = _evaluate_tab_url(site, final_url)
-        return {"status": st, "detail": det, "target": safe_target_url(site["url"]), "checked_at": checked_at}
+        acc = ""
+        if st == "connected" and tab_ws:
+            acc = _sanitize_account(extract_acc(tab_ws))
+            if not acc:
+                time.sleep(0.6)
+                acc = _sanitize_account(extract_acc(tab_ws))
+        return {"status": st, "detail": det, "account": acc, "target": safe_target_url(site["url"]), "checked_at": checked_at}
     except Exception as exc:
-        return {"status": "red", "detail": f"Probe-Fehler: {scrub_secret(exc, 80)}", "target": safe_target_url(site["url"]), "checked_at": checked_at}
+        return {"status": "red", "detail": f"Probe-Fehler: {scrub_secret(exc, 80)}", "account": "", "target": safe_target_url(site["url"]), "checked_at": checked_at}
     finally:
         if tid:
             try:
@@ -352,6 +455,7 @@ def run_probe(
     site_id: str = "",
     passive: bool = False,
     publish: bool = True,
+    account_extractor: Callable[[str], str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     inv = cfg.get("inventory") if isinstance(cfg.get("inventory"), dict) else {}
     cdp_url = _safe_cdp_url(str(inv.get("cdp_url") or DEFAULT_CDP_URL))
@@ -373,7 +477,7 @@ def run_probe(
         open_tabs = tabs_raw if isinstance(tabs_raw, list) else []
     except Exception:
         for s in target_sites:
-            merged_sites[s["id"]] = {"status": "red", "detail": "Chrome/CDP offline", "target": safe_target_url(s["url"]), "checked_at": checked_at}
+            merged_sites[s["id"]] = {"status": "red", "detail": "Chrome/CDP offline", "account": "", "target": safe_target_url(s["url"]), "checked_at": checked_at}
         doc = {"cdp_ready": False, "cdp_url": cdp_url, "browser": "", "updated_at": checked_at, "sites": merged_sites}
         if store is not None and publish:
             store.set_doc("system/browser_status", doc)
@@ -383,8 +487,11 @@ def run_probe(
     cookies = cdp_get_cookie_meta(ws_url) if ws_url else None
     now_ts = time.time()
     for s in target_sites:
+        prev_s = merged_sites.get(s["id"]) if isinstance(merged_sites.get(s["id"]), dict) else {}
+        prev_acc = str(prev_s.get("account") or "") if prev_s.get("status") == "connected" else ""
         merged_sites[s["id"]] = _probe_single_site(
-            s, cdp_url=cdp_url, open_tabs=open_tabs, cookies=cookies, passive=passive, now_ts=now_ts, checked_at=checked_at,
+            s, cdp_url=cdp_url, open_tabs=open_tabs, cookies=cookies, passive=passive, now_ts=now_ts,
+            checked_at=checked_at, prev_account=prev_acc, account_extractor=account_extractor,
         )
     doc = {"cdp_ready": True, "cdp_url": cdp_url, "browser": browser_ver, "updated_at": checked_at, "sites": merged_sites}
     if store is not None and publish:
