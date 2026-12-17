@@ -14,12 +14,15 @@ import pathlib
 import re
 import subprocess
 import sys
+import threading
 import urllib.parse
 from typing import Any, Callable
 
 HERE = pathlib.Path(__file__).resolve().parent
 SETUP_SCRIPT = HERE.parent / "core" / "octo_setup.py"
 SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+SAFE_TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
+VALID_PERM_ACTIONS = frozenset({"remove_auto", "block", "unblock"})
 SAFE_ERR_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 OAUTH_SECRET_JSON_RE = re.compile(r"""['"]client_secret['"]\s*:\s*['"][^\s'"]+|\bGOCSPX-[0-9A-Za-z_-]{16,}""")
 FENCE_WRAP_RE = re.compile(r"```(?:json)?\s*\Z", re.IGNORECASE)
@@ -147,6 +150,7 @@ class McpConnectBridge:
         cfg = pathlib.Path(config_path or os.environ.get("OCTO_CONFIG", "~/.config/octo/config.json")).expanduser()
         self.config_dir = cfg.parent
         self.runner: RunnerFn = runner or default_setup_runner(str(cfg))
+        self._mut_lock = threading.Lock()
 
     def _refresh_inventory(self) -> None:
         try:
@@ -253,3 +257,20 @@ class McpConnectBridge:
         rc, out = self.runner(["mcp-test", "--name", clean], "")
         self._refresh_inventory()
         return (200 if rc == 0 else 502), out
+
+    def update_permissions(self, slug: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        clean = str(slug or "").strip().lower()
+        act = str(body.get("action") or "").strip().lower()
+        tool = str(body.get("tool") or "").strip()
+        if not SAFE_SLUG_RE.fullmatch(clean):
+            return 400, {"error": "invalid_mcp_server_name"}
+        if act not in VALID_PERM_ACTIONS:
+            return 400, {"error": f"invalid_mcp_perm_action:{_safe_err_code(act)}"}
+        if not SAFE_TOOL_RE.fullmatch(tool):
+            return 400, {"error": "invalid_mcp_tool_name"}
+        with self._mut_lock:
+            rc, out = self.runner(["mcp-perms", "--name", clean, "--action", act, "--tool", tool], "")
+            if rc == 0:
+                self._refresh_inventory()
+                return 200, out
+            return 400, out

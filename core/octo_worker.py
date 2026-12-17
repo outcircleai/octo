@@ -80,8 +80,11 @@ class SlimWorker:
         self._active_resources: set[str] = set()
         self._last_gc_mono, self._last_inv_mono = -1e9, -1e9
         self.allowed_prefixes = list(self.cfg.get("allowed_cmd_prefixes") or [str(CORE_DIR)])
-        mcp_reg = getattr(connectors, "mcp", None)
-        self.mcp_safe_auto_tools: set[str] = mcp_reg.safe_auto_tools() if mcp_reg is not None and hasattr(mcp_reg, "safe_auto_tools") else set()
+
+    @property
+    def mcp_safe_auto_tools(self) -> set[str]:
+        mcp_reg = getattr(self.connectors, "mcp", None)
+        return mcp_reg.safe_auto_tools() if mcp_reg is not None and hasattr(mcp_reg, "safe_auto_tools") else set()
 
     def _now_iso(self) -> str:
         return iso_utc(self.clock())
@@ -603,10 +606,12 @@ def main() -> int:
     store = OctoStore()
     from octo_mcp import build_mcp_registry
     from octo_preflight import collect_live_inventory
-    conns = ActionConnectors(mcp=build_mcp_registry(store.cfg))
+    from octo_store import load_config
+    cfg_path = os.environ.get("OCTO_CONFIG", "~/.config/octo/config.json")
+    conns = ActionConnectors(mcp=build_mcp_registry(store.cfg, config_path=cfg_path))
     worker = SlimWorker(
         store, store.cfg.get("worker") or {}, connectors=conns,
-        inventory_collector=lambda: collect_live_inventory(store.cfg),
+        inventory_collector=lambda: collect_live_inventory(load_config(cfg_path)),
     )
     if args.once:
         print(json.dumps(worker.run_once(), ensure_ascii=False))

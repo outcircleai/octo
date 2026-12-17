@@ -615,6 +615,127 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
             self.assertTrue(sym.is_symlink())
             self.assertEqual(out4["cleaned_secrets"], [])
 
+    def test_mcp_permissions_deselect_block_hot_reload_and_board_api(self) -> None:
+        import mcp_connect
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = pathlib.Path(td) / "config.json"
+            octo_setup.cmd_mcp_add(
+                cfg_path, name="gmail", url="https://gmailmcp.googleapis.com/mcp/v1",
+                auth_type="oauth", scopes=["https://www.googleapis.com/auth/gmail.modify"],
+                safe_auto_tools=["search_threads", "list_labels"],
+            )
+
+            # 1) Hot-reloading registry enforces blocked_tools and live safe_auto_tools changes
+            http_calls = {"n": 0}
+
+            def fail_if_called(*_a: Any, **_kw: Any) -> tuple[int, dict[str, str], bytes]:
+                http_calls["n"] += 1
+                raise AssertionError("blocked tool must not reach HTTP transport")
+
+            reg = octo_mcp.build_mcp_registry(json.loads(cfg_path.read_text(encoding="utf-8")), http_fn=fail_if_called, config_path=cfg_path)
+            self.assertEqual(reg.safe_auto_tools(), {"gmail:search_threads", "gmail:list_labels"})
+
+            # Least-privilege: remove_auto downgrades to 1-click; invalid action (e.g. add_auto) rejected
+            rc_bad, _ = octo_setup.cmd_mcp_perms(cfg_path, "gmail", action="add_auto", tool="send_message")
+            self.assertEqual(rc_bad, 1)
+            rc_rm, out_rm = octo_setup.cmd_mcp_perms(cfg_path, "gmail", action="remove_auto", tool="list_labels")
+            self.assertEqual(rc_rm, 0, out_rm)
+            self.assertEqual(out_rm["safe_auto_tools"], ["search_threads"])
+            self.assertEqual(reg.safe_auto_tools(), {"gmail:search_threads"})
+
+            # Block removes from safe_auto_tools AND blocks server-side execution
+            rc_blk, out_blk = octo_setup.cmd_mcp_perms(cfg_path, "gmail", action="block", tool="search_threads")
+            self.assertEqual(rc_blk, 0, out_blk)
+            self.assertEqual(out_blk["safe_auto_tools"], [])
+            self.assertEqual(out_blk["blocked_tools"], ["search_threads"])
+            self.assertEqual(reg.safe_auto_tools(), set())
+            with self.assertRaises(octo_mcp.McpError) as ctx:
+                reg.call_tool("gmail", "search_threads", {})
+            self.assertIn("mcp_tool_blocked:gmail:search_threads", str(ctx.exception))
+            self.assertEqual(http_calls["n"], 0)
+
+            # Unblock restores ONLY to safe default (1-click), NEVER back to safe_auto_tools
+            rc_un, out_un = octo_setup.cmd_mcp_perms(cfg_path, "gmail", action="unblock", tool="search_threads")
+            self.assertEqual(rc_un, 0, out_un)
+            self.assertEqual(out_un["blocked_tools"], [])
+            self.assertEqual(out_un["safe_auto_tools"], [])
+            self.assertEqual(reg.safe_auto_tools(), set())
+
+            # 2) Direct McpHttpClient transport-boundary block & same-jiffy os.replace inode hot-reload
+            direct_client = octo_mcp.McpHttpClient(
+                octo_mcp.McpServerSpec(
+                    name="gmail", url="https://gmailmcp.googleapis.com/mcp/v1",
+                    blocked_tools=("send_message",),
+                ),
+                http_fn=fail_if_called,
+            )
+            with self.assertRaises(octo_mcp.McpError) as ctx_direct:
+                direct_client.call_tool("send_message", {})
+            self.assertIn("mcp_tool_blocked:gmail:send_message", str(ctx_direct.exception))
+            self.assertEqual(http_calls["n"], 0)
+
+            # Force identical mtime_ns across an atomic os.replace (different inode!) to verify same-jiffy reload
+            old_stat = cfg_path.stat()
+            octo_setup.cmd_mcp_perms(cfg_path, "gmail", action="block", tool="trash_message")
+            os.utime(cfg_path, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+            with self.assertRaises(octo_mcp.McpError) as ctx_jiffy:
+                reg.call_tool("gmail", "trash_message", {})
+            self.assertIn("mcp_tool_blocked:gmail:trash_message", str(ctx_jiffy.exception))
+
+            # 3) Concurrent cmd_mcp_perms calls serialize cleanly (zero lost blocks, zero corrupt JSON)
+            tools_to_block = [f"tool_{i}" for i in range(8)]
+            errs: list[str] = []
+
+            def block_worker(tname: str) -> None:
+                rc, out = octo_setup.cmd_mcp_perms(cfg_path, "gmail", action="block", tool=tname)
+                if rc != 0:
+                    errs.append(str(out))
+
+            threads = [threading.Thread(target=block_worker, args=(tn,)) for tn in tools_to_block]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            self.assertEqual(errs, [])
+            saved_blocked = set(json.loads(cfg_path.read_text(encoding="utf-8"))["mcp"]["servers"]["gmail"]["blocked_tools"])
+            for tn in tools_to_block:
+                self.assertIn(tn, saved_blocked)
+
+            # 4) Board POST /api/mcp/<slug>/permissions via full _handle: 401 auth, 403 CSRF, 200 OK, 400 invalid
+            bstore = SQLiteBoardStore(db_path=str(pathlib.Path(td) / "board.db"))
+            bridge = mcp_connect.McpConnectBridge(
+                config_path=str(cfg_path),
+                runner=lambda args, _s="": (
+                    octo_setup.cmd_mcp_perms(cfg_path, args[2], action=args[4], tool=args[6])
+                    if args and args[0] == "mcp-perms" else (0, {"ok": True})
+                ),
+            )
+            secret = b"0" * 32
+            bapp = board_app.BoardApp(bstore, secret=secret, owner="owner", mcp_bridge=bridge)
+            cookie = bapp.sign_session("owner")
+            payload_ok = json.dumps({"action": "block", "tool": "ns/send_message"}).encode()
+
+            st_401, _, _ = bapp._handle(board_app.Req(
+                "POST", "/api/mcp/gmail/permissions", {}, {"origin": "http://127.0.0.1:8787"}, {}, payload_ok, "http", "127.0.0.1:8787",
+            ))
+            self.assertEqual(st_401, 401)
+            st_403, _, _ = bapp._handle(board_app.Req(
+                "POST", "/api/mcp/gmail/permissions", {}, {"origin": "https://evil.example"}, {board_app.COOKIE_NAME: cookie}, payload_ok, "http", "127.0.0.1:8787",
+            ))
+            self.assertEqual(st_403, 403)
+            st_ok, _, body_ok = bapp._handle(board_app.Req(
+                "POST", "/api/mcp/gmail/permissions", {}, {"origin": "http://127.0.0.1:8787"}, {board_app.COOKIE_NAME: cookie}, payload_ok, "http", "127.0.0.1:8787",
+            ))
+            self.assertEqual(st_ok, 200, body_ok)
+            self.assertIn("ns/send_message", json.loads(body_ok)["blocked_tools"])
+
+            st_bad, _, _ = bapp._handle(board_app.Req(
+                "POST", "/api/mcp/gmail/permissions", {}, {"origin": "http://127.0.0.1:8787"}, {board_app.COOKIE_NAME: cookie},
+                json.dumps({"action": "add_auto", "tool": "send_message"}).encode(), "http", "127.0.0.1:8787",
+            ))
+            self.assertEqual(st_bad, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

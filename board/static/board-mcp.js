@@ -66,6 +66,8 @@
       if (findByKeys(byKey, keys)) continue;
       const ready = s.ready === true;
       const tools = Array.isArray(s.safe_auto_tools) ? s.safe_auto_tools : [];
+      const blocked = Array.isArray(s.blocked_tools) ? s.blocked_tools : [];
+      const scopes = Array.isArray(s.scopes) ? s.scopes : [];
       const item = {
         source: "mcp",
         category: "mcp",
@@ -81,7 +83,7 @@
         raw: s,
       };
       item.searchText = makeSearchText([
-        "mcp", s.auth_type, s.name, s.url, s.detail, ready ? "bereit aktiv" : "login nötig", ...tools,
+        "mcp", s.auth_type, s.name, s.url, s.detail, ready ? "bereit aktiv" : "login nötig", ...tools, ...blocked, ...scopes,
       ]);
       out.push(item);
       addKeys(byKey, keys, item);
@@ -228,16 +230,57 @@
     });
   }
 
-  function renderUnifiedCard(it, { esc, safeHref }) {
+  function describeMcpScope(scopes, authType) {
+    const clean = (Array.isArray(scopes) ? scopes : []).map((x) => String(x || "").trim()).filter(Boolean);
+    if (!clean.length) {
+      if (authType === "bearer") return "🔑 Zugang: Bearer-Token (Rechte beim Anbieter)";
+      if (authType === "none") return "🌐 Zugang: Ohne Login";
+      return "🔑 Zugang: OAuth aktiv";
+    }
+    const shorts = clean.map((s) => s.split("/").pop() || s);
+    const allRead = shorts.every((s) => /\.readonly$/i.test(s));
+    return allRead
+      ? `🔒 Zugang: Nur Lesen (${shorts.join(", ")})`
+      : `🔓 Zugang: Lesen & Ändern (${shorts.join(", ")})`;
+  }
+
+  function renderMcpPermissions(s, liveTools, esc) {
+    const auto = Array.isArray(s.safe_auto_tools) ? s.safe_auto_tools : [];
+    const blocked = Array.isArray(s.blocked_tools) ? s.blocked_tools : [];
+    const autoSet = new Set(auto);
+    const blockedSet = new Set(blocked);
+    const scopeLine = `<div class="mcp-perm-row">${esc(describeMcpScope(s.scopes, s.auth_type))}</div>`;
+    const autoBlock = auto.length
+      ? `<div class="mcp-perm-lbl">⚡ Auto-fähig (nur mit Auto-Regel · Klick = abwählen → 1-Klick):</div>` +
+        `<div class="inv-scopes">${auto.map((t) => `<button type="button" class="chip chip-btn chip-auto" data-mcp-perm="remove_auto" data-mcp-server="${esc(s.name)}" data-mcp-tool="${esc(t)}" title="Abwählen (danach immer 1-Klick)">✓ ${esc(t)} ×</button>`).join("")}</div>` +
+        `<div class="muted">🛡️ Alles andere (Senden, Ändern, Löschen): immer 1-Klick-Freigabe</div>`
+      : `<div class="muted">🛡️ Policy: Alle Aktionen brauchen 1-Klick-Freigabe (0 Auto-Tools)</div>`;
+    const blockedBlock = blocked.length
+      ? `<div class="mcp-perm-lbl">🚫 Gesperrt (serverseitig blockiert · Klick = wieder 1-Klick):</div>` +
+        `<div class="inv-scopes">${blocked.map((t) => `<button type="button" class="chip chip-btn chip-blocked" data-mcp-perm="unblock" data-mcp-server="${esc(s.name)}" data-mcp-tool="${esc(t)}" title="Sperre aufheben (wird wieder 1-Klick)">🚫 ${esc(t)} ↺</button>`).join("")}</div>`
+      : "";
+    let liveBlock = "";
+    if (Array.isArray(liveTools) && liveTools.length) {
+      const clickTools = liveTools.filter((t) => !autoSet.has(t) && !blockedSet.has(t));
+      liveBlock = `<details class="mcp-tools-box" open><summary>Alle ${liveTools.length} Server-Tools (${clickTools.length} × 1-Klick · Klick = sperren)</summary>` +
+        (clickTools.length
+          ? `<div class="inv-scopes" style="margin-top:6px">${clickTools.map((t) => `<button type="button" class="chip chip-btn" data-mcp-perm="block" data-mcp-server="${esc(s.name)}" data-mcp-tool="${esc(t)}" title="Tool komplett sperren">🛡️ ${esc(t)} 🚫</button>`).join("")}</div>`
+          : `<div class="muted" style="margin-top:4px">Alle Server-Tools sind oben zugeordnet.</div>`) +
+        `</details>`;
+    }
+    return `<div class="mcp-perms">${scopeLine}${autoBlock}${blockedBlock}${liveBlock}</div>`;
+  }
+
+  function renderUnifiedCard(it, { esc, safeHref, liveTools }) {
     if (it.source === "mcp") {
       const s = it.raw;
       const ready = s.ready === true;
       const href = safeHref(s.url);
-      const tools = it.chips || [];
       const loginBtn = !ready && s.auth_type === "oauth"
         ? `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(s.name)}">Mit Google verbinden</button>`
         : "";
       const accLine = it.account ? `<div><strong>Account:</strong> <code>${esc(it.account)}</code></div>` : "";
+      const srvTools = liveTools && liveTools[s.name];
       return `<article class="card">
         <div class="card-head">
           <div>
@@ -249,10 +292,10 @@
         <div class="card-title">${esc(s.name)}</div>
         ${accLine}
         ${s.detail ? `<div class="muted">${esc(s.detail)}</div>` : ""}
-        ${tools.length ? `<div class="inv-scopes">${tools.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}
+        ${renderMcpPermissions(s, srvTools, esc)}
         <div class="card-btns">
           ${loginBtn}
-          <button type="button" class="btn btn-sm" data-mcp-test="${esc(s.name)}">Live testen</button>
+          <button type="button" class="btn btn-sm" data-mcp-test="${esc(s.name)}">${srvTools ? "Tools aktualisieren" : "Tools & Test"}</button>
           <button type="button" class="btn btn-ghost btn-sm" data-mcp-offboard="${esc(s.name)}">Offboarding / Chat</button>
         </div>
       </article>`;
@@ -334,7 +377,7 @@
 
   function createMcpController({ api, poll, setTab, esc, safeHref, getData, openConnectChat, openOffboardChat }) {
     const $ = (id) => document.getElementById(id);
-    const st = { servers: [], googleReady: false, filter: "all", query: "" };
+    const st = { servers: [], googleReady: false, filter: "all", query: "", liveTools: Object.create(null) };
 
     function flash(kind, text) {
       const box = $("mcp-flash");
@@ -394,7 +437,7 @@
           `<button type="button" class="btn btn-sm" data-sys-filter-reset="1">Filter zurücksetzen</button></div>`;
         return;
       }
-      listEl.innerHTML = visible.map((it) => renderUnifiedCard(it, { esc, safeHref })).join("");
+      listEl.innerHTML = visible.map((it) => renderUnifiedCard(it, { esc, safeHref, liveTools: st.liveTools })).join("");
     }
 
     async function refresh() {
@@ -468,14 +511,41 @@
         }
         return true;
       }
+      if (t.dataset.mcpPerm) {
+        const srv = t.dataset.mcpServer;
+        const tool = t.dataset.mcpTool;
+        const action = t.dataset.mcpPerm;
+        if (!srv || !tool) return true;
+        t.disabled = true;
+        try {
+          await api(`/api/mcp/${encodeURIComponent(srv)}/permissions`, {
+            method: "POST",
+            body: JSON.stringify({ action, tool }),
+          });
+          const msg = action === "remove_auto"
+            ? `🛡️ ${srv}:${tool} abgewählt — ab sofort immer 1-Klick-Freigabe.`
+            : action === "block"
+              ? `🚫 ${srv}:${tool} dauerhaft gesperrt (serverseitig blockiert).`
+              : `🛡️ ${srv}:${tool} entsperrt — wieder als 1-Klick-Freigabe nutzbar.`;
+          flash(action === "block" ? "warn" : "ok", msg);
+          await refresh();
+          await poll(true);
+        } catch (err) {
+          t.disabled = false;
+          reportErr(explainErr(srv, err.message));
+        }
+        return true;
+      }
       if (t.dataset.mcpTest) {
         const slug = t.dataset.mcpTest;
         t.disabled = true;
         const prev = t.textContent;
-        t.textContent = "Teste …";
+        t.textContent = "Lade Tools …";
         try {
           const res = await api(`/api/mcp/${encodeURIComponent(slug)}/test`, { method: "POST", body: "{}" });
-          flash("ok", `🟢 ${slug} live erreichbar (${(res.body && res.body.tool_count) || 0} Tools).`);
+          const tools = Array.isArray(res.body && res.body.tools) ? res.body.tools : [];
+          st.liveTools[slug] = tools;
+          flash("ok", `🟢 ${slug} live erreichbar (${(res.body && res.body.tool_count) || tools.length} Tools geladen).`);
           await refresh();
           await poll(true);
         } catch (err) {

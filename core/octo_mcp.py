@@ -7,6 +7,8 @@ zero secrets in octo.db (0600 token files under ~/.config/octo/secrets/mcp_<slug
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -74,25 +76,46 @@ def default_mcp_http(
         raise McpError(f"mcp_network_error:{exc}") from exc
 
 
-def write_secret_json(path: pathlib.Path, data: dict[str, Any]) -> None:
-    """Atomically persist a token JSON file with strict 0700 dir / 0600 file permissions."""
+@contextlib.contextmanager
+def dir_lock(path: pathlib.Path):
+    """Cross-process + cross-thread exclusive lock on parent directory fd (zero lock files on disk)."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path.parent), os.O_RDONLY)
     try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def atomic_write_json(path: pathlib.Path, data: dict[str, Any], *, mode: int = 0o600, dir_mode: int | None = None) -> None:
+    """Atomically persist a JSON file with unique per-write tmp, O_EXCL, fsync & cleanup on error."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if dir_mode is not None:
+        try:
+            os.chmod(path.parent, dir_mode)
+        except OSError:
+            pass
     tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
     try:
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            os.fchmod(fh.fileno(), 0o600)
-            json.dump(data, fh, indent=2, ensure_ascii=False)
+            os.fchmod(fh.fileno(), mode)
+            fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def write_secret_json(path: pathlib.Path, data: dict[str, Any]) -> None:
+    """Atomically persist a token JSON file with strict 0700 dir / 0600 file permissions."""
+    atomic_write_json(path, data, mode=0o600, dir_mode=0o700)
 
 
 def _load_client_secret(path_raw: str | None) -> tuple[str, str, str]:
@@ -164,6 +187,7 @@ class McpServerSpec:
     oauth_token_url: str = GOOGLE_OAUTH_TOKEN_URL
     scopes: tuple[str, ...] = ()
     safe_auto_tools: tuple[str, ...] = ()
+    blocked_tools: tuple[str, ...] = ()
     disabled: bool = False
 
 
@@ -323,10 +347,13 @@ class McpHttpClient:
         return [t for t in tools if isinstance(t, dict)] if isinstance(tools, list) else []
 
     def call_tool(self, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        if not SAFE_TOOL_RE.fullmatch(str(tool or "")):
+        clean_tool = str(tool or "").strip()
+        if not SAFE_TOOL_RE.fullmatch(clean_tool):
             raise McpError("invalid_mcp_tool")
+        if clean_tool in self.spec.blocked_tools:
+            raise McpError(f"mcp_tool_blocked:{self.spec.name}:{clean_tool}")
         self.initialize()
-        out = self._rpc("tools/call", {"name": tool, "arguments": dict(arguments or {})})
+        out = self._rpc("tools/call", {"name": clean_tool, "arguments": dict(arguments or {})})
         if out.get("isError") is True:
             raise McpError(f"mcp_tool_error:{extract_mcp_text(out)[:180]}")
         return out
@@ -382,28 +409,69 @@ def exchange_oauth_code(
 class McpConnectorRegistry:
     """Registry of configured MCP servers for worker action execution & preflight checks."""
 
-    def __init__(self, servers: dict[str, McpServerSpec], *, http_fn: HttpCallFn = default_mcp_http):
+    def __init__(
+        self,
+        servers: dict[str, McpServerSpec],
+        *,
+        http_fn: HttpCallFn = default_mcp_http,
+        config_path: str | pathlib.Path | None = None,
+    ):
         self._servers, self._http_fn, self._clients, self._lock = dict(servers), http_fn, {}, threading.Lock()
+        self._config_path = pathlib.Path(config_path).expanduser() if config_path else None
+        self._cfg_sig = self._stat_sig()
+
+    def _stat_sig(self) -> tuple[int, int, int] | None:
+        if self._config_path is None:
+            return None
+        try:
+            st = self._config_path.stat()
+            return (st.st_mtime_ns, st.st_ino, st.st_size)
+        except OSError:
+            return None
+
+    def _sync_config_locked(self) -> None:
+        if self._config_path is None:
+            return
+        sig = self._stat_sig()
+        if sig is None or sig == self._cfg_sig:
+            return
+        try:
+            raw = json.loads(self._config_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if isinstance(raw, dict):
+            self._servers = parse_mcp_servers(raw)
+            self._clients.clear()
+            self._cfg_sig = sig
 
     def names(self) -> list[str]:
-        return sorted(self._servers.keys())
+        with self._lock:
+            self._sync_config_locked()
+            return sorted(self._servers.keys())
 
     def get(self, name: str) -> McpServerSpec | None:
-        return self._servers.get(str(name or "").strip().lower())
+        slug = str(name or "").strip().lower()
+        with self._lock:
+            self._sync_config_locked()
+            return self._servers.get(slug)
 
     def safe_auto_tools(self) -> set[str]:
-        return {
-            f"{slug}:{tool}"
-            for slug, spec in self._servers.items() if not spec.disabled
-            for tool in spec.safe_auto_tools if SAFE_TOOL_RE.fullmatch(tool)
-        }
+        with self._lock:
+            self._sync_config_locked()
+            return {
+                f"{slug}:{tool}"
+                for slug, spec in self._servers.items() if not spec.disabled
+                for tool in spec.safe_auto_tools
+                if SAFE_TOOL_RE.fullmatch(tool) and tool not in spec.blocked_tools
+            }
 
     def _client(self, name: str) -> McpHttpClient:
         slug = str(name or "").strip().lower()
-        spec = self._servers.get(slug)
-        if spec is None or spec.disabled:
-            raise McpError(f"mcp_server_{'disabled' if spec else 'unknown'}:{slug}")
         with self._lock:
+            self._sync_config_locked()
+            spec = self._servers.get(slug)
+            if spec is None or spec.disabled:
+                raise McpError(f"mcp_server_{'disabled' if spec else 'unknown'}:{slug}")
             if slug not in self._clients:
                 self._clients[slug] = McpHttpClient(spec, http_fn=self._http_fn)
             return self._clients[slug]
@@ -428,6 +496,7 @@ def parse_mcp_servers(cfg: dict[str, Any] | None) -> dict[str, McpServerSpec]:
         if err:
             continue
         auth_t = str(raw_spec.get("auth_type") or "none").strip().lower()
+        blocked = tuple(str(x).strip() for x in (raw_spec.get("blocked_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip()))
         out[slug] = McpServerSpec(
             name=slug, url=url, auth_type=auth_t if auth_t in AUTH_TYPES else "none",
             token_path=str(raw_spec.get("token_path") or "").strip(),
@@ -437,10 +506,16 @@ def parse_mcp_servers(cfg: dict[str, Any] | None) -> dict[str, McpServerSpec]:
             oauth_token_url=str(raw_spec.get("oauth_token_url") or GOOGLE_OAUTH_TOKEN_URL).strip(),
             scopes=tuple(str(x).strip() for x in (raw_spec.get("scopes") or []) if str(x).strip()),
             safe_auto_tools=tuple(str(x).strip() for x in (raw_spec.get("safe_auto_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip())),
+            blocked_tools=blocked,
             disabled=raw_spec.get("disabled") is True,
         )
     return out
 
 
-def build_mcp_registry(cfg: dict[str, Any] | None, *, http_fn: HttpCallFn = default_mcp_http) -> McpConnectorRegistry:
-    return McpConnectorRegistry(parse_mcp_servers(cfg), http_fn=http_fn)
+def build_mcp_registry(
+    cfg: dict[str, Any] | None,
+    *,
+    http_fn: HttpCallFn = default_mcp_http,
+    config_path: str | pathlib.Path | None = None,
+) -> McpConnectorRegistry:
+    return McpConnectorRegistry(parse_mcp_servers(cfg), http_fn=http_fn, config_path=config_path)

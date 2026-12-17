@@ -28,8 +28,8 @@ from octo_goals import clear_goal_queue_state, sanitize_goal_doc
 from octo_guard import MAX_CORE_BOARD_FILES, MAX_TOTAL_LINES, check_working_tree
 from octo_mcp import (
     AUTH_TYPES, SAFE_SERVER_RE, SAFE_TOOL_RE, McpAuthSource, McpError,
-    build_mcp_registry, build_pkce_auth_url, exchange_oauth_code, parse_mcp_servers,
-    validate_mcp_url, write_secret_json,
+    atomic_write_json, build_mcp_registry, build_pkce_auth_url, dir_lock,
+    exchange_oauth_code, parse_mcp_servers, validate_mcp_url, write_secret_json,
 )
 from octo_policy import active_stopps
 from octo_preflight import cmd_check_goal, collect_live_inventory, publish_inventory, safe_target_url
@@ -106,23 +106,20 @@ def cmd_init(
 
 
 def _write_cfg_atomic(cfg_path: pathlib.Path, cfg: dict[str, Any]) -> None:
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfg_path.with_suffix(".json.tmp")
-    with os.fdopen(os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
-    os.replace(tmp, cfg_path)
+    atomic_write_json(cfg_path, cfg, mode=0o600)
 
 
 def cmd_set_password(cfg_path: pathlib.Path, password: str) -> tuple[int, dict[str, Any]]:
     pw = str(password or "").strip()
     if len(pw) < 6:
         return 1, {"ok": False, "error": "password_too_short_min_6"}
-    if not cfg_path.is_file():
-        return 1, {"ok": False, "error": f"config_missing:{cfg_path}"}
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    cfg.setdefault("auth", {})["password_hash"] = hash_password(pw)
-    cfg["auth"]["session_secret"] = cfg["auth"].get("session_secret") or secrets.token_hex(32)
-    _write_cfg_atomic(cfg_path, cfg)
+    with dir_lock(cfg_path):
+        if not cfg_path.is_file():
+            return 1, {"ok": False, "error": f"config_missing:{cfg_path}"}
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg.setdefault("auth", {})["password_hash"] = hash_password(pw)
+        cfg["auth"]["session_secret"] = cfg["auth"].get("session_secret") or secrets.token_hex(32)
+        _write_cfg_atomic(cfg_path, cfg)
     return 0, {"ok": True, "path": str(cfg_path)}
 
 
@@ -253,33 +250,33 @@ def cmd_mcp_add(
     clean_auto = [t.strip() for t in (safe_auto_tools or []) if t.strip()]
     if any(not SAFE_TOOL_RE.fullmatch(t) for t in clean_auto):
         return 1, {"ok": False, "error": "invalid_safe_auto_tool"}
-    cfg = _safe_load_cfg(cfg_path)
-    entry: dict[str, Any] = {
-        "url": clean_url,
-        "auth_type": auth_t,
-        "token_path": str(cfg_path.parent / "secrets" / f"mcp_{slug}.json"),
-        "safe_auto_tools": clean_auto,
-        "disabled": False,
-    }
-    if token_env.strip():
-        if not _TOKEN_ENV_RE.fullmatch(token_env.strip()):
-            return 1, {"ok": False, "error": "invalid_token_env_name"}
-        entry["token_env"] = token_env.strip()
-    if client_secret.strip():
-        entry["client_secret_path"] = str(pathlib.Path(client_secret.strip()).expanduser())
-    if scopes:
-        entry["scopes"] = [s.strip() for s in scopes if s.strip()]
-    if oauth_auth_url.strip():
-        if validate_mcp_url(oauth_auth_url)[1]:
-            return 1, {"ok": False, "error": "invalid_oauth_auth_url"}
-        entry["oauth_auth_url"] = oauth_auth_url.strip()
-    if oauth_token_url.strip():
-        if validate_mcp_url(oauth_token_url)[1]:
-            return 1, {"ok": False, "error": "invalid_oauth_token_url"}
-        entry["oauth_token_url"] = oauth_token_url.strip()
-    cfg.setdefault("mcp", {}).setdefault("servers", {})[slug] = entry
-    _write_cfg_atomic(cfg_path, cfg)
-    return 0, {"ok": True, "server": slug, "url": safe_target_url(clean_url), "auth_type": auth_t, "safe_auto_tools": clean_auto}
+    if token_env.strip() and not _TOKEN_ENV_RE.fullmatch(token_env.strip()):
+        return 1, {"ok": False, "error": "invalid_token_env_name"}
+    if oauth_auth_url.strip() and validate_mcp_url(oauth_auth_url)[1]:
+        return 1, {"ok": False, "error": "invalid_oauth_auth_url"}
+    if oauth_token_url.strip() and validate_mcp_url(oauth_token_url)[1]:
+        return 1, {"ok": False, "error": "invalid_oauth_token_url"}
+    with dir_lock(cfg_path):
+        cfg = _safe_load_cfg(cfg_path)
+        prev = ((cfg.get("mcp") or {}).get("servers") or {}).get(slug)
+        prev_blocked = [str(t).strip() for t in (prev.get("blocked_tools") or []) if SAFE_TOOL_RE.fullmatch(str(t).strip())] if isinstance(prev, dict) else []
+        entry: dict[str, Any] = {
+            "url": clean_url, "auth_type": auth_t, "token_path": str(cfg_path.parent / "secrets" / f"mcp_{slug}.json"),
+            "safe_auto_tools": [t for t in clean_auto if t not in prev_blocked], "blocked_tools": prev_blocked, "disabled": False,
+        }
+        if token_env.strip():
+            entry["token_env"] = token_env.strip()
+        if client_secret.strip():
+            entry["client_secret_path"] = str(pathlib.Path(client_secret.strip()).expanduser())
+        if scopes:
+            entry["scopes"] = [s.strip() for s in scopes if s.strip()]
+        if oauth_auth_url.strip():
+            entry["oauth_auth_url"] = oauth_auth_url.strip()
+        if oauth_token_url.strip():
+            entry["oauth_token_url"] = oauth_token_url.strip()
+        cfg.setdefault("mcp", {}).setdefault("servers", {})[slug] = entry
+        _write_cfg_atomic(cfg_path, cfg)
+    return 0, {"ok": True, "server": slug, "url": safe_target_url(clean_url), "auth_type": auth_t, "safe_auto_tools": entry["safe_auto_tools"]}
 
 
 def cmd_mcp_list(cfg_path: pathlib.Path) -> tuple[int, dict[str, Any]]:
@@ -291,10 +288,39 @@ def cmd_mcp_list(cfg_path: pathlib.Path) -> tuple[int, dict[str, Any]]:
         out.append({
             "name": slug, "url": safe_target_url(spec.url), "auth_type": spec.auth_type,
             "ready": st["ready"], "detail": st["detail"], "oauth_client_ready": csec_ok,
-            "scopes": list(spec.scopes), "safe_auto_tools": list(spec.safe_auto_tools), "disabled": spec.disabled,
+            "scopes": list(spec.scopes), "safe_auto_tools": list(spec.safe_auto_tools),
+            "blocked_tools": list(spec.blocked_tools), "disabled": spec.disabled,
         })
     g_ok = (cfg_path.parent / "secrets" / "google_client_secret.json").is_file()
     return 0, {"ok": True, "servers": out, "google_client_ready": g_ok}
+
+
+def cmd_mcp_perms(cfg_path: pathlib.Path, name: str, *, action: str, tool: str) -> tuple[int, dict[str, Any]]:
+    """Safely restrict/block/unblock a single MCP tool (least-privilege: never elevates tools to Auto)."""
+    slug, act, clean_tool = str(name or "").strip().lower(), str(action or "").strip().lower(), str(tool or "").strip()
+    if not SAFE_SERVER_RE.fullmatch(slug):
+        return 1, {"ok": False, "error": "invalid_mcp_server_name"}
+    if not SAFE_TOOL_RE.fullmatch(clean_tool):
+        return 1, {"ok": False, "error": "invalid_mcp_tool_name"}
+    if act not in ("remove_auto", "block", "unblock"):
+        return 1, {"ok": False, "error": f"invalid_mcp_perm_action:{act}"}
+    with dir_lock(cfg_path):
+        cfg = _safe_load_cfg(cfg_path)
+        srvs = (cfg.get("mcp") or {}).get("servers")
+        if not isinstance(srvs, dict) or not isinstance(srvs.get(slug), dict):
+            return 1, {"ok": False, "error": f"mcp_server_unknown:{slug}"}
+        entry = srvs[slug]
+        auto = [str(x).strip() for x in (entry.get("safe_auto_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip())]
+        blocked = [str(x).strip() for x in (entry.get("blocked_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip())]
+        if act in ("remove_auto", "block"):
+            auto = [t for t in auto if t != clean_tool]
+        if act == "block" and clean_tool not in blocked:
+            blocked.append(clean_tool)
+        if act == "unblock":
+            blocked = [t for t in blocked if t != clean_tool]
+        entry["safe_auto_tools"], entry["blocked_tools"] = auto, blocked
+        _write_cfg_atomic(cfg_path, cfg)
+    return 0, {"ok": True, "server": slug, "action": act, "tool": clean_tool, "safe_auto_tools": auto, "blocked_tools": blocked}
 
 
 def cmd_mcp_client_save(cfg_path: pathlib.Path, raw_json: str, *, slot: str = "google") -> tuple[int, dict[str, Any]]:
@@ -321,12 +347,13 @@ def cmd_mcp_client_save(cfg_path: pathlib.Path, raw_json: str, *, slot: str = "g
 
 def cmd_mcp_remove(cfg_path: pathlib.Path, name: str) -> tuple[int, dict[str, Any]]:
     slug = str(name or "").strip().lower()
-    cfg = _safe_load_cfg(cfg_path)
-    srvs = (cfg.get("mcp") or {}).get("servers")
-    if not isinstance(srvs, dict) or slug not in srvs:
-        return 1, {"ok": False, "error": f"mcp_server_not_found:{slug}"}
-    entry = srvs.pop(slug)
-    _write_cfg_atomic(cfg_path, cfg)
+    with dir_lock(cfg_path):
+        cfg = _safe_load_cfg(cfg_path)
+        srvs = (cfg.get("mcp") or {}).get("servers")
+        if not isinstance(srvs, dict) or slug not in srvs:
+            return 1, {"ok": False, "error": f"mcp_server_not_found:{slug}"}
+        entry = srvs.pop(slug)
+        _write_cfg_atomic(cfg_path, cfg)
     sec_dir = (cfg_path.parent / "secrets").resolve()
     still_used = {
         pathlib.Path(str(v["token_path"])).expanduser().resolve()
@@ -499,6 +526,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("mcp-list")
     sub.add_parser("mcp-remove").add_argument("--name", required=True)
     sub.add_parser("mcp-test").add_argument("--name", required=True)
+    p_mp = sub.add_parser("mcp-perms")
+    for fl in ("--name", "--action", "--tool"):
+        p_mp.add_argument(fl, required=True)
     p_ml = sub.add_parser("mcp-login")
     for fl, kw in (
         ("--name", {"required": True}), ("--token", {"default": ""}), ("--token-stdin", {"action": "store_true"}),
@@ -584,6 +614,8 @@ def _dispatch_mcp_cli(args: argparse.Namespace, cfg_path: pathlib.Path) -> tuple
         return cmd_mcp_remove(cfg_path, args.name)
     if args.cmd == "mcp-test":
         return cmd_mcp_test(cfg_path, args.name)
+    if args.cmd == "mcp-perms":
+        return cmd_mcp_perms(cfg_path, args.name, action=args.action, tool=args.tool)
     if args.cmd == "mcp-login":
         tok = sys.stdin.read().strip() if args.token_stdin else args.token
         code, state = args.code, args.state
