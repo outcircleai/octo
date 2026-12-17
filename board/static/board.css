@@ -233,14 +233,12 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); fon
 .goal-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .goal-diag { padding: 8px 10px; border-left: 3px solid var(--red); background: var(--red-bg); color: var(--red); font-family: var(--mono); font-size: 12px; word-break: break-word; }
 .goal-healed { padding: 6px 10px; border-left: 3px solid var(--green); background: var(--green-bg); color: var(--green); font-family: var(--mono); font-size: 12px; }
-.mini-form { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
-.mini-row { display: grid; grid-template-columns: minmax(110px, 0.55fr) minmax(0, 1fr); gap: 8px; }
-.mini-form input, .mini-form select, .mini-form textarea { background: var(--card); color: var(--fg); border: 1.5px solid var(--ink); padding: 6px 8px; font: inherit; font-size: 13px; }
 .inv-scopes { display: flex; flex-wrap: wrap; gap: 5px; }
 .chip { font-family: var(--mono); font-size: 10.5px; background: var(--surface); border: 1px solid var(--line); padding: 1px 6px; color: var(--fg); }
-.mini-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .mcp-empty { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.mcp-chat-btns { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 6px; border-top: 1px dashed var(--line); }
+.mcp-chat-btns { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 6px; border-top: 1px dashed var(--line); align-items: center; }
+.mcp-tok-form { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.mcp-tok-form input { background: var(--card); color: var(--fg); border: 1.5px solid var(--ink); padding: 4px 8px; font-family: var(--mono); font-size: 12px; min-width: 190px; }
 .chat-welcome { background: var(--card); border: 1.5px solid var(--ink); border-left: 4px solid var(--red); padding: 12px 14px; }
 .chat-drop-active { outline: 2px dashed var(--red); outline-offset: -3px; background: var(--surface); }
 .mcp-warn { padding: 8px 10px; border-left: 3px solid var(--amber, #b45309); background: #fef3c7; color: #78350f; font-family: var(--mono); font-size: 12px; word-break: break-word; }

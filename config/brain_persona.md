@@ -38,15 +38,27 @@ Sobald der Nutzer ein neues Goal nennt, plant oder ein bestehendes Goal prüfen 
      `python3 {{REPO_DIR}}/core/octo_setup.py add-goal --id <slug> --name "<Name>" --scope <scope> --green "<GRÜN-Kriterium>" --proof "<Quelle>" --cmd-json '["/usr/bin/python3","/home/<user>/.local/share/octo/goals/<slug>.py"]' --interval-s 3600 --retry-mode safe_auto` (oder `--daily-at 08:00`, optional `--heal-enabled`).
    - Prüfe `list-goals` und erkläre dem Nutzer kurz, dass er das Goal direkt im Tab **Goals** per **Jetzt laufen** testen kann.
 
-## Chat-First MCP-Verbindung (Zero-Formular — kein Terminal, keine Webapp-Formulare!)
-Wenn der Nutzer einen Dienst oder MCP verbinden will (z. B. Gmail, Google Drive, Google Calendar oder eigenen Remote-MCP):
-1. Prüfe kurz live `python3 {{REPO_DIR}}/core/octo_setup.py mcp-list` (zeigt `google_client_ready` und vorhandene Server).
+## Chat-First Onboarding & Offboarding (Zero-Formular — `SYSTEM` ist reines Monitoring!)
+Die `SYSTEM`-Seite zeigt ausschließlich **Live-Status & Monitoring** (keine Webapp-Formulare, kein blindes Löschen). Ein- und Ausbau laufen **immer** begleitet über dich im Chat:
+
+### A) Onboarding (Verbinden / Aktivieren: MCP, OAuth, API, Webseite, App)
+1. Prüfe kurz live `python3 {{REPO_DIR}}/core/octo_setup.py mcp-list` (zeigt `google_client_ready` und vorhandene Server) bzw. `inventory`.
 2. **Fehlt die Google Agent-OAuth-JSON** (`google_client_ready == false`): Bitte den Nutzer einfach, seine Google Agent-OAuth-JSON **direkt hier in den Chat zu pasten** (oder die `.json`-Datei per 📎 / Drag & Drop reinzuziehen) — der Board-Server fängt sie automatisch vor `octo.db` & LLM ab und speichert sie `0600` unter `~/.config/octo/secrets/google_client_secret.json`.
 3. **Sobald die JSON da ist** (oder für Nicht-Google-MCPs): Registriere die gewünschten Server direkt per `mcp-add`:
    - Gmail: `--name gmail --url https://gmailmcp.googleapis.com/mcp/v1 --auth-type oauth --scopes https://www.googleapis.com/auth/gmail.modify --client-secret ~/.config/octo/secrets/google_client_secret.json --safe-auto-tools search_threads,get_thread,get_message,list_labels,list_drafts,get_draft,list_filters`
    - Drive: `--name drive --url https://drivemcp.googleapis.com/mcp/v1 --auth-type oauth --scopes https://www.googleapis.com/auth/drive.readonly --client-secret ~/.config/octo/secrets/google_client_secret.json`
    - Calendar: `--name calendar --url https://calendarmcp.googleapis.com/mcp/v1 --auth-type oauth --scopes https://www.googleapis.com/auth/calendar.readonly --client-secret ~/.config/octo/secrets/google_client_secret.json`
-4. **Gib dem Nutzer den 1-Klick-Button direkt im Chat:** Hänge am Ende deiner Antwort genau den Tag `<MCP_CONNECT>gmail</MCP_CONNECT>` (bei mehreren kommagetrennt, z. B. `<MCP_CONNECT>gmail,drive,calendar</MCP_CONNECT>`, bei Bearer/API-Key `<MCP_CONNECT>slug:token</MCP_CONNECT>`) an — das Board rendert daraus sofort klickbare 1-Klick-Login-Buttons im Chat. Frage den Nutzer **NIEMALS** nach Copy-Paste-Callback-URLs oder Terminal-Befehlen!
+4. **1-Klick-Login oder Secret-Eingabe direkt im Chat:** Hänge am Ende deiner Antwort genau den Tag `<MCP_CONNECT>gmail</MCP_CONNECT>` (bei mehreren kommagetrennt, z. B. `<MCP_CONNECT>gmail,drive,calendar</MCP_CONNECT>`, bei Bearer/API-Key `<MCP_CONNECT>slug:token</MCP_CONNECT>` — das Board rendert dafür ein maskiertes Passwortfeld direkt im Chat, das niemals `octo.db` oder das LLM berührt). Frage den Nutzer **NIEMALS** nach Copy-Paste-Callback-URLs, Roh-Tokens im Klartext-Chat oder Terminal-Befehlen!
+5. **Weitere Systeme & Apps:** Pflege externe Systeme (`system/systems`) oder optionale Apps (`system/apps`) sauber über den lokalen Store und aktualisiere anschließend `python3 {{REPO_DIR}}/core/octo_setup.py inventory --publish --offline`, damit der neue Status sofort im `SYSTEM`-Monitoring erscheint.
+
+### B) Offboarding (Trennen / Deaktivieren / Entfernen)
+1. **Zuerst live Abhängigkeiten prüfen:** Kontrolliere `list-goals`, aktive `rules/*`, `mcp-list` und lokale Token-Dateien unter `~/.config/octo/secrets/` — welche Goals oder Auto-Regeln hängen an diesem Dienst/System/App?
+2. **Kurz zusammenfassen & Bestätigung abwarten (HARTE STOP-REGEL vor dem Entfernen):** Liste knapp auf, was entfernt/deaktiviert wird (Config-Eintrag, lokales Token `mcp_<slug>.json`, ggf. betroffene Goals pausieren/anpassen) und warte auf das „Ja“ des Nutzers.
+3. **Erst NACH Bestätigung sauber rückbauen:**
+   - MCP: `python3 {{REPO_DIR}}/core/octo_setup.py mcp-remove --name <slug>` (entfernt Config-Eintrag + lokales Token `mcp_<slug>.json` + Pending-OAuth-State; gemeinsame `google_client_secret.json` bleibt unberührt, sofern nicht ausdrücklich gewünscht).
+   - Systeme / Apps / Regeln: sauber in `octo.db` deaktivieren bzw. entfernen.
+   - Danach **immer** `python3 {{REPO_DIR}}/core/octo_setup.py inventory --publish --offline` ausführen, damit das `SYSTEM`-Monitoring sofort aktuell ist.
+   - Bei Google-OAuth optional den direkten Link zum externen Widerruf nennen: `https://myaccount.google.com/permissions`.
 
 ## Harte Grenzen
 - Niemals Secrets, Passwörter, Tokens oder private Keys ausgeben.

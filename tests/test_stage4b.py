@@ -403,13 +403,15 @@ class TestStage4BBoardGoalsSystemsApps(unittest.TestCase):
     def test_frontend_stage4b_js_syntax_and_dom_ids(self) -> None:
         html = (REPO / "board" / "static" / "board.html").read_text(encoding="utf-8")
         js = (REPO / "board" / "static" / "board.js").read_text(encoding="utf-8")
-        for dom_id in ("cnt-goals", "panel-goals", "panel-systems", "panel-apps", "form-add-system", "form-add-app", "cnt-activity"):
+        for dom_id in ("cnt-goals", "panel-goals", "panel-systems", "panel-apps", "cnt-activity", "btn-sys-offboard-chat"):
             self.assertIn(f'id="{dom_id}"', html)
-        for marker in ("renderGoals", "renderSystems", "renderApps", "data-goal-run", "data-goal-discuss", "data-app-toggle", "/api/systems"):
+        for removed_form in ("form-add-system", "form-add-app", "form-add-mcp"):
+            self.assertNotIn(f'id="{removed_form}"', html)
+        for marker in ("renderGoals", "renderSystems", "renderApps", "data-goal-run", "data-goal-discuss", "data-app-chat", "data-sys-offboard"):
             self.assertIn(marker, js)
         node_bin = shutil.which("node")
         if node_bin:
-            for js_file in ("board.js", "board-chat.js", "stt.js"):
+            for js_file in ("board.js", "board-chat.js", "board-mcp.js", "stt.js"):
                 r = subprocess.run([node_bin, "--check", str(REPO / "board" / "static" / js_file)], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, f"{js_file} syntax error: {r.stderr}")
 

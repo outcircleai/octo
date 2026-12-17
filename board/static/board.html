@@ -42,15 +42,23 @@
               <div id="panel-goals-list" class="panel"></div>
             </div>
             <div id="panel-system" class="panel hidden">
+              <div class="goal-bar">
+                <div class="card-btns">
+                  <span id="mcp-client-pill" class="pill pill-muted">Prüfe …</span>
+                  <span class="muted">Status &amp; Monitoring · Ein- &amp; Ausbau läuft über den Chat</span>
+                </div>
+                <div class="card-btns">
+                  <button type="button" id="btn-mcp-connect-chat" class="btn btn-primary btn-sm" data-mcp-connect-chat="1">+ Onboarding</button>
+                  <button type="button" id="btn-sys-offboard-chat" class="btn btn-sm" data-sys-offboard-chat="1">Offboarding</button>
+                </div>
+              </div>
+              <div id="mcp-flash" class="hidden" role="status"></div>
+
               <section class="sys-section" id="sec-mcp-connect">
                 <div class="sec-head">
                   <strong>Verbindungen (MCP)</strong>
-                  <div class="card-btns">
-                    <span id="mcp-client-pill" class="pill pill-muted">Prüfe …</span>
-                    <button type="button" id="btn-mcp-connect-chat" class="btn btn-primary btn-sm" data-mcp-connect-chat="1">+ Verbinden</button>
-                  </div>
+                  <span class="muted">Live-Status · Test · Offboarding im Chat</span>
                 </div>
-                <div id="mcp-flash" class="hidden" role="status"></div>
                 <div id="panel-mcp-servers" class="panel"></div>
               </section>
 
@@ -62,55 +70,20 @@
                 <div id="panel-inventory" class="panel"></div>
               </section>
 
-              <section class="sys-section">
+              <section class="sys-section hidden" id="sec-systems">
                 <div class="sec-head">
-                  <strong>Eigene Systeme &amp; Notizen</strong>
-                  <span class="muted">Webseiten · APIs · MCPs · OAuth</span>
+                  <strong>Weitere Systeme</strong>
+                  <span class="muted">Webseiten · APIs · OAuth</span>
                 </div>
                 <div id="panel-systems" class="panel"></div>
-                <details class="sys-box" id="sec-add-system">
-                  <summary>+ System hinzufügen (API, MCP, Webseite)</summary>
-                  <form id="form-add-system" class="mini-form">
-                    <input name="name" type="text" placeholder="Name (z. B. GitHub MCP, Stripe API)" required maxlength="80">
-                    <div class="mini-row">
-                      <select name="kind" aria-label="Typ">
-                        <option value="mcp">MCP</option>
-                        <option value="api">API</option>
-                        <option value="website">Webseite</option>
-                        <option value="oauth">OAuth</option>
-                      </select>
-                      <input name="target" type="text" placeholder="https://... oder MCP-Slug" required maxlength="400">
-                    </div>
-                    <div class="mini-row">
-                      <input name="secret_env" type="text" placeholder="Secret-Env-Name optional (z. B. STRIPE_KEY)" maxlength="64">
-                      <input name="note" type="text" placeholder="Zweck optional" maxlength="200">
-                    </div>
-                    <div class="mini-foot">
-                      <span class="muted">Nur Env-Name — niemals echte Keys hier einfügen.</span>
-                      <button type="submit" class="btn btn-primary btn-sm">Speichern</button>
-                    </div>
-                  </form>
-                </details>
               </section>
 
               <section class="sys-section">
                 <div class="sec-head">
                   <strong>Apps</strong>
-                  <span class="muted">Optional · 1-Klick an/aus</span>
+                  <span class="muted">Status · Aktivierung &amp; Offboarding im Chat</span>
                 </div>
                 <div id="panel-apps" class="panel"></div>
-                <details class="sys-box" id="sec-add-app">
-                  <summary>+ Eigene App hinzufügen</summary>
-                  <form id="form-add-app" class="mini-form">
-                    <input name="name" type="text" placeholder="App-Name (z. B. Kunden-Portal)" required maxlength="80">
-                    <input name="description" type="text" placeholder="Kurzbeschreibung" maxlength="200">
-                    <input name="url" type="url" placeholder="https://... (optional)" maxlength="400">
-                    <div class="mini-foot">
-                      <span class="muted">Optionales Modul außerhalb des Slim-Cores.</span>
-                      <button type="submit" class="btn btn-primary btn-sm">Hinzufügen</button>
-                    </div>
-                  </form>
-                </details>
               </section>
 
               <details class="sys-box" id="sec-activity" open>

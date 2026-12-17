@@ -549,11 +549,71 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
             self.assertFalse(json.loads(body5).get("oauth_client_saved", False))
             self.assertEqual(len(calls), calls_before)
 
-            # 6) Board HTML has chat-first connect button & zero legacy MCP form
+            # 6) Board HTML has chat-first onboarding & offboarding, zero legacy forms inside SYSTEM, zero window.prompt
             repo_root = pathlib.Path(__file__).resolve().parent.parent
             html = (repo_root / "board" / "static" / "board.html").read_text(encoding="utf-8")
+            mcp_js = (repo_root / "board" / "static" / "board-mcp.js").read_text(encoding="utf-8")
             self.assertIn('data-mcp-connect-chat="1"', html)
-            self.assertNotIn("form-add-mcp", html)
+            self.assertIn('data-sys-offboard-chat="1"', html)
+            sys_start = html.index('id="panel-system"')
+            sys_end = html.index('</section>', html.index('id="sec-rules"'))
+            self.assertNotIn("<form", html[sys_start:sys_end].lower())
+            self.assertNotIn("window.prompt", mcp_js)
+            self.assertNotIn("data-mcp-del", mcp_js)
+
+    def test_mcp_remove_cleans_server_secrets_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cfg_path = root / "config.json"
+            sec_dir = root / "secrets"
+            sec_dir.mkdir(mode=0o700)
+            shared_client = sec_dir / "google_client_secret.json"
+            shared_client.write_text('{"installed":{}}', encoding="utf-8")
+            outside = root / "outside_keep.json"
+            outside.write_text('{"keep":true}', encoding="utf-8")
+
+            # Normal server with token + pending state -> both deleted on remove, shared client preserved
+            tok = sec_dir / "mcp_gmail.json"
+            pend = sec_dir / ".mcp_oauth_pending_gmail.json"
+            tok.write_text('{"access_token":"x"}', encoding="utf-8")
+            pend.write_text('{"state":"gmail.12345678"}', encoding="utf-8")
+            cfg_path.write_text(json.dumps({
+                "mcp": {"servers": {
+                    "gmail": {"url": "https://gmailmcp.googleapis.com/mcp/v1", "auth_type": "oauth", "token_path": str(tok)},
+                    "escape": {"url": "https://mcp.example.com/v1", "auth_type": "bearer", "token_path": str(outside)},
+                    "shared": {"url": "https://mcp.example.com/v1", "auth_type": "oauth", "token_path": str(shared_client)},
+                }}
+            }), encoding="utf-8")
+
+            rc1, out1 = octo_setup.cmd_mcp_remove(cfg_path, "gmail")
+            self.assertEqual(rc1, 0, out1)
+            self.assertFalse(tok.exists())
+            self.assertFalse(pend.exists())
+            self.assertTrue(shared_client.exists())
+            self.assertIn("mcp_gmail.json", out1["cleaned_secrets"])
+
+            # Path outside secrets/ and shared *_client_secret.json are NEVER deleted
+            rc2, out2 = octo_setup.cmd_mcp_remove(cfg_path, "escape")
+            self.assertEqual(rc2, 0, out2)
+            self.assertTrue(outside.exists())
+            self.assertEqual(out2["cleaned_secrets"], [])
+
+            rc3, out3 = octo_setup.cmd_mcp_remove(cfg_path, "shared")
+            self.assertEqual(rc3, 0, out3)
+            self.assertTrue(shared_client.exists())
+            self.assertEqual(out3["cleaned_secrets"], [])
+
+            # Symlink inside secrets/ pointing outside is NEVER unlinked
+            sym = sec_dir / "mcp_sym.json"
+            sym.symlink_to(outside)
+            cfg_cur = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_cur["mcp"]["servers"]["sym"] = {"url": "https://mcp.example.com/v1", "auth_type": "bearer", "token_path": str(sym)}
+            cfg_path.write_text(json.dumps(cfg_cur), encoding="utf-8")
+            rc4, out4 = octo_setup.cmd_mcp_remove(cfg_path, "sym")
+            self.assertEqual(rc4, 0, out4)
+            self.assertTrue(outside.exists())
+            self.assertTrue(sym.is_symlink())
+            self.assertEqual(out4["cleaned_secrets"], [])
 
 
 if __name__ == "__main__":

@@ -266,17 +266,23 @@
         ${accLine}
         ${scopes.length ? `<div class="inv-scopes">${scopes.map((s) => `<span class="chip">${esc(s)}</span>`).join("")}</div>` : ""}
         ${it.detail ? `<div class="${st === "red" ? "goal-diag" : "muted"}">${esc(it.detail)}</div>` : ""}
-        ${st === "red" ? `<div class="card-btns"><button type="button" class="btn btn-primary btn-sm" data-inv-discuss="${esc(it.id)}">Im Chat besprechen</button></div>` : ""}
+        <div class="card-btns">
+          ${st === "red"
+            ? `<button type="button" class="btn btn-primary btn-sm" data-inv-discuss="${esc(it.id)}">Im Chat klären</button>`
+            : `<button type="button" class="btn btn-ghost btn-sm" data-inv-offboard="${esc(it.id)}">Offboarding / Chat</button>`}
+        </div>
       </article>`;
     }).join("");
   }
 
   function renderSystems() {
+    const sec = $("sec-systems");
     const el = $("panel-systems");
     if (!el) return;
     const rows = state.data.systems || [];
+    if (sec) sec.classList.toggle("hidden", rows.length === 0);
     if (!rows.length) {
-      el.innerHTML = `<div class="card"><div class="muted">Noch keine externen Systeme hinterlegt (Webseiten, APIs, MCPs, OAuth).</div></div>`;
+      el.innerHTML = "";
       return;
     }
     el.innerHTML = rows.map((s) => {
@@ -297,8 +303,8 @@
         <div>${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : `<code>${esc(s.target || "")}</code>`}</div>
         ${s.note ? `<div class="muted">${esc(s.note)}</div>` : ""}
         <div class="card-btns">
-          ${st === "red" ? `<button type="button" class="btn btn-primary btn-sm" data-sys-discuss="${esc(s.id)}">Im Chat besprechen</button>` : ""}
-          <button type="button" class="btn btn-sm btn-danger" data-sys-del="${esc(s.id)}">Entfernen</button>
+          ${st === "red" ? `<button type="button" class="btn btn-primary btn-sm" data-sys-discuss="${esc(s.id)}">Im Chat klären</button>` : ""}
+          <button type="button" class="btn btn-ghost btn-sm" data-sys-offboard="${esc(s.id)}">Offboarding / Chat</button>
         </div>
       </article>`;
     }).join("");
@@ -318,7 +324,7 @@
       return `<article class="card">
         <div class="card-head">
           <div>
-            <span class="pill ${on ? "pill-ok" : "pill-muted"}">${on ? "Aktiv" : "Inaktiv"}</span>
+            <span class="pill ${on ? "pill-ok" : "pill-muted"}">${on ? "🟢 Aktiv" : "⏸ Inaktiv"}</span>
             <span class="pill pill-muted">${a.builtin ? "Octo App" : "Eigene App"}</span>
           </div>
           ${on && href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">Öffnen ↗</a>` : ""}
@@ -326,8 +332,7 @@
         <div class="card-title">${esc(a.name || a.id)}</div>
         ${a.description ? `<div class="muted">${esc(a.description)}</div>` : ""}
         <div class="card-btns">
-          <button type="button" class="btn btn-sm ${on ? "" : "btn-primary"}" data-app-toggle="${esc(a.id)}" data-next-enabled="${!on}">${on ? "Deaktivieren" : "Aktivieren"}</button>
-          ${a.builtin ? "" : `<button type="button" class="btn btn-sm btn-danger" data-app-del="${esc(a.id)}">Entfernen</button>`}
+          <button type="button" class="btn btn-ghost btn-sm" data-app-chat="${esc(a.id)}" data-app-mode="${on ? "offboard" : "onboard"}">${on ? "Offboarding / Chat" : "Onboarding / Chat"}</button>
         </div>
       </article>`;
     }).join("");
@@ -350,7 +355,7 @@
             <div class="card-head">
               <div>
                 <span class="pill pill-muted">${esc(r.scope || "all")}</span>
-                <span class="pill ${auto ? "pill-ok" : "pill-muted"}">${auto ? "Auto" : "1-Klick"}</span>
+                <span class="pill ${active && auto ? "pill-ok" : "pill-muted"}">${!active ? "⏸ Aus" : auto ? "Auto" : "1-Klick"}</span>
                 <span class="pill pill-muted">${esc(r.action_type || "-")}</span>
               </div>
               <span class="muted">Hits: ${Number(r.hits || 0)}</span>
@@ -358,9 +363,8 @@
             <div>${esc(r.text || "")}</div>
             ${r.allowed_target ? `<div class="muted">Ziel: ${esc(r.allowed_target)}</div>` : ""}
             <div class="card-btns">
-              <button type="button" class="btn btn-sm" data-rule-toggle="${esc(r.id)}" data-field="active" data-next="${!active}">${active ? "Deaktivieren" : "Aktivieren"}</button>
-              <button type="button" class="btn btn-sm" data-rule-toggle="${esc(r.id)}" data-field="auto" data-next="${!auto}">${auto ? "Auf 1-Klick" : "Auf Auto"}</button>
-              <button type="button" class="btn btn-sm btn-danger" data-rule-del="${esc(r.id)}">Löschen</button>
+              ${active ? `<button type="button" class="btn btn-sm" data-rule-toggle="${esc(r.id)}" data-field="active" data-next="false">Deaktivieren</button>` : ""}
+              <button type="button" class="btn btn-ghost btn-sm" data-rule-offboard="${esc(r.id)}">Offboarding / Chat</button>
             </div>
           </article>`;
       })
@@ -469,6 +473,7 @@
     ? window.OctoMcp.createMcpController({
         api, poll, setTab, esc, safeHref,
         openConnectChat: (ready) => chatCtrl.openConnectChat(ready),
+        openOffboardChat: (item) => chatCtrl.openOffboardChat(item),
       })
     : null;
 
@@ -510,15 +515,17 @@
         t.disabled = true;
         await api(`/api/chat/${encodeURIComponent(t.dataset.applyPatch)}/apply-patch`, { method: "POST", body: "{}" });
         await poll(true);
+      } else if (t.dataset.sysOffboardChat) {
+        chatCtrl.openOffboardChat(null);
       } else if (t.dataset.ruleToggle) {
         await api(`/api/rules/${encodeURIComponent(t.dataset.ruleToggle)}/toggle`, {
           method: "POST",
           body: JSON.stringify({ [t.dataset.field]: t.dataset.next === "true" }),
         });
         await poll(true);
-      } else if (t.dataset.ruleDel) {
-        await api(`/api/rules/${encodeURIComponent(t.dataset.ruleDel)}`, { method: "DELETE" });
-        await poll(true);
+      } else if (t.dataset.ruleOffboard) {
+        const r = (state.data.rules || []).find((x) => x.id === t.dataset.ruleOffboard) || { id: t.dataset.ruleOffboard };
+        chatCtrl.openOffboardChat({ kind: "Auto-Regel", id: r.id, name: r.text || r.id, detail: r.action_type || "" });
       } else if (t.id === "btn-new-goal") {
         chatCtrl.openPrompt("Ich möchte ein neues Goal anlegen. Bitte prüfe es sofort live auf der VM (check-goal) und sag mir direkt, welche Freigaben (A, B, C …) du dafür von mir brauchst:\n- Ziel:\n");
       } else if (t.dataset.goalRun) {
@@ -545,24 +552,18 @@
       } else if (t.dataset.invDiscuss) {
         const it = ((state.data.inventory && state.data.inventory.items) || []).find((x) => x.id === t.dataset.invDiscuss) || { id: t.dataset.invDiscuss };
         chatCtrl.openPrompt(`VM-Verbindung '${it.name || it.id}' (${it.kind || "sys"}, Account: ${it.account || "unbekannt"}) meldet Fehler: ${it.detail || "RED"}. Bitte prüfe das.`);
+      } else if (t.dataset.invOffboard) {
+        const it = ((state.data.inventory && state.data.inventory.items) || []).find((x) => x.id === t.dataset.invOffboard) || { id: t.dataset.invOffboard };
+        chatCtrl.openOffboardChat({ kind: `VM-Verbindung (${it.kind || "sys"})`, id: it.id, name: it.name || it.id, detail: it.account || it.target || "" });
       } else if (t.dataset.sysDiscuss) {
         const s = (state.data.systems || []).find((x) => x.id === t.dataset.sysDiscuss) || { id: t.dataset.sysDiscuss };
         chatCtrl.openPrompt(`System '${s.name || s.id}' (${s.kind || "api"}, Ziel: ${s.target || "-"}) meldet RED. Bitte prüfe die Verbindung.`);
-      } else if (t.dataset.sysDel) {
-        t.disabled = true;
-        await api(`/api/systems/${encodeURIComponent(t.dataset.sysDel)}`, { method: "DELETE" });
-        await poll(true);
-      } else if (t.dataset.appToggle) {
-        t.disabled = true;
-        await api(`/api/apps/${encodeURIComponent(t.dataset.appToggle)}/toggle`, {
-          method: "POST",
-          body: JSON.stringify({ enabled: t.dataset.nextEnabled === "true" }),
-        });
-        await poll(true);
-      } else if (t.dataset.appDel) {
-        t.disabled = true;
-        await api(`/api/apps/${encodeURIComponent(t.dataset.appDel)}`, { method: "DELETE" });
-        await poll(true);
+      } else if (t.dataset.sysOffboard) {
+        const s = (state.data.systems || []).find((x) => x.id === t.dataset.sysOffboard) || { id: t.dataset.sysOffboard };
+        chatCtrl.openOffboardChat({ kind: `System (${s.kind || "api"})`, id: s.id, name: s.name || s.id, detail: s.target || "" });
+      } else if (t.dataset.appChat) {
+        const a = (state.data.apps || []).find((x) => x.id === t.dataset.appChat) || { id: t.dataset.appChat };
+        chatCtrl.openOffboardChat({ kind: "App", id: a.id, name: a.name || a.id, detail: a.url || "", action: t.dataset.appMode || "offboard" });
       }
     } catch (err) {
       t.disabled = false;
@@ -570,36 +571,6 @@
       await poll(true);
     }
   });
-
-  function bindMiniForm(formId, detailsId, url, errLabel, buildPayload) {
-    $(formId)?.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const f = ev.target;
-      const btn = f.querySelector("button[type='submit']");
-      if (btn) btn.disabled = true;
-      try {
-        await api(url, { method: "POST", body: JSON.stringify(buildPayload(new FormData(f))) });
-        f.reset();
-        const det = $(detailsId);
-        if (det) det.open = false;
-        await poll(true);
-      } catch (err) {
-        alert(`${errLabel}: ${err.message}`);
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    });
-  }
-
-  bindMiniForm("form-add-system", "sec-add-system", "/api/systems", "System-Fehler", (fd) => ({
-    name: String(fd.get("name") || "").trim(), kind: String(fd.get("kind") || "mcp").trim(),
-    target: String(fd.get("target") || "").trim(), secret_env: String(fd.get("secret_env") || "").trim(),
-    note: String(fd.get("note") || "").trim(),
-  }));
-  bindMiniForm("form-add-app", "sec-add-app", "/api/apps", "App-Fehler", (fd) => ({
-    name: String(fd.get("name") || "").trim(), description: String(fd.get("description") || "").trim(),
-    url: String(fd.get("url") || "").trim(), enabled: true,
-  }));
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) clearTimeout(state.timer);

@@ -194,7 +194,7 @@
       const map = new Map();
       map.set("default", { id: "default", label: "Allgemein", running: false, lastTs: "" });
       for (const tid of st.customThreads) {
-        const lbl = tid.startsWith("th-connect-") ? "🔗 Verbinden" : tid.replace(/^th-/, "Tab ");
+        const lbl = tid.startsWith("th-connect-") ? "🔗 Onboarding" : tid.startsWith("th-offboard-") ? "🧹 Offboarding" : tid.replace(/^th-/, "Tab ");
         if (!map.has(tid)) map.set(tid, { id: tid, label: lbl, running: false, lastTs: "" });
       }
       for (const m of chatRows || []) {
@@ -202,7 +202,7 @@
         const tid = String(m.thread_id || "default").trim() || "default";
         const firstLbl = String(m.question || "").trim().slice(0, 22) || (Array.isArray(m.attachments) && m.attachments.length ? "📷 Bild" : tid);
         const cur = map.get(tid) || { id: tid, label: firstLbl, running: false, lastTs: "" };
-        if (tid !== "default" && (cur.label.startsWith("Tab ") || cur.label === "🔗 Verbinden") && firstLbl !== tid) cur.label = firstLbl;
+        if (tid !== "default" && (cur.label.startsWith("Tab ") || cur.label === "🔗 Onboarding" || cur.label === "🧹 Offboarding") && firstLbl !== tid) cur.label = firstLbl;
         if (m.status === "open" || m.status === "streaming") cur.running = true;
         if (String(m.created_at || "") > cur.lastTs) cur.lastTs = String(m.created_at || "");
         map.set(tid, cur);
@@ -273,8 +273,13 @@
         if (!st.cardId && st.threadId.startsWith("th-connect-")) {
           const gReady = st.connectHints.get(st.threadId) === true;
           const intro = gReady
-            ? "**Was möchtest du verbinden?**\n\nSchreib einfach **Gmail**, **Google Drive**, **Google Calendar** oder einen eigenen MCP-Dienst — deine Google Agent-OAuth-App ist schon hinterlegt. Ich richte den Dienst direkt ein und gebe dir hier den 1-Klick-Login-Button."
-            : "**Was möchtest du verbinden?**\n\nSchreib z. B. **Gmail**, **Google Drive**, **Google Calendar** oder einen eigenen MCP-Dienst.\n\nFür Google MCP kannst du deine **OAuth-JSON einfach direkt hier ins Chat-Feld einfügen** (oder die `.json`-Datei per 📎 / Drag & Drop reinziehen) — sie wird vor Datenbank & LLM abgefangen und `0600` lokal gespeichert.";
+            ? "**Onboarding — was möchtest du verbinden oder aktivieren?**\n\nSchreib einfach **Gmail**, **Google Drive**, **Google Calendar**, eine **API/Webseite**, einen eigenen **MCP-Dienst** oder eine **App** — deine Google Agent-OAuth-App ist schon hinterlegt. Ich richte alles direkt ein und zeige es live im `SYSTEM`-Monitoring."
+            : "**Onboarding — was möchtest du verbinden oder aktivieren?**\n\nSchreib z. B. **Gmail**, **Google Drive**, **Google Calendar**, eine **API/Webseite**, einen **MCP-Dienst** oder eine **App**.\n\nFür Google MCP kannst du deine **OAuth-JSON einfach direkt hier ins Chat-Feld einfügen** (oder die `.json`-Datei per 📎 / Drag & Drop reinziehen) — sie wird vor Datenbank & LLM abgefangen und `0600` lokal gespeichert.";
+          el.innerHTML = `<div class="chat-welcome">${renderMarkdown(intro)}</div>`;
+          return;
+        }
+        if (!st.cardId && st.threadId.startsWith("th-offboard-")) {
+          const intro = "**Offboarding — was möchtest du sauber trennen oder zurückbauen?**\n\nNenne einfach den **MCP-Dienst**, das **System**, die **App** oder **Auto-Regel**.\n\nIch prüfe zuerst live alle abhängigen Goals, Regeln und lokalen Tokens und zeige dir kurz, was entfernt wird, bevor ich aufräume.";
           el.innerHTML = `<div class="chat-welcome">${renderMarkdown(intro)}</div>`;
           return;
         }
@@ -309,7 +314,7 @@
           const mcpBtns = mcpActions.length
             ? `<div class="mcp-chat-btns">${mcpActions.map((a) =>
                 a.mode === "token"
-                  ? `<button type="button" class="btn btn-primary btn-sm" data-mcp-token="${esc(a.slug)}">🔑 API-Key für ${esc(a.slug)} setzen</button>`
+                  ? `<form method="post" class="mcp-tok-form" data-mcp-token-form="${esc(a.slug)}"><input type="password" name="token" placeholder="API-Key für ${esc(a.slug)} (0600 lokal)" autocomplete="off" required><button type="submit" class="btn btn-primary btn-sm">🔑 Speichern</button><span class="muted mcp-tok-status"></span></form>`
                   : `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(a.slug)}">🔗 ${esc(a.slug)} jetzt verbinden →</button>`
               ).join("")}</div>`
             : "";
@@ -386,6 +391,27 @@
       render(deps.getData());
       const inp = $("chat-input");
       inp.value = "";
+      inp.focus();
+    }
+
+    function openOffboardChat(item) {
+      const isOnboard = Boolean(item && item.action === "onboard");
+      const tid = `${isOnboard ? "th-connect" : "th-offboard"}-${Date.now().toString(36)}`;
+      st.cardId = "";
+      st.customThreads.push(tid);
+      st.threadId = tid;
+      localStorage.setItem("octo_thread", tid);
+      st.lastLogSig = "";
+      render(deps.getData());
+      const inp = $("chat-input");
+      if (item && item.id) {
+        const label = `${item.kind || "Dienst"} '${item.name || item.id}' (${item.id}${item.detail ? `, ${item.detail}` : ""})`;
+        inp.value = isOnboard
+          ? `Bitte richte bzw. aktiviere ${label}. Prüfe zuerst live den Stand auf der VM und sag mir, welche Schritte oder Freigaben dafür nötig sind.`
+          : `Bitte führe ein sauberes Offboarding (oder Änderung) für ${label} durch. Prüfe zuerst abhängige Goals, Auto-Regeln und lokale Tokens/Secrets und sag mir kurz, was entfernt wird, bevor du es ausführst.`;
+      } else {
+        inp.value = "";
+      }
       inp.focus();
     }
 
@@ -583,7 +609,7 @@
     }
 
     bindEvents();
-    return { render, openCardChat, openConnectChat, openDiscussError, openPrompt };
+    return { render, openCardChat, openConnectChat, openOffboardChat, openDiscussError, openPrompt };
   }
 
   root.OctoChat = { createChatController, renderMarkdown, extractMcpActions };

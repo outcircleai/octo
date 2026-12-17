@@ -1,4 +1,4 @@
-/* Octo Slim Chat-First MCP Controller: zero legacy forms, 1-click OAuth & live test from Chat or System. */
+/* Octo Slim Chat-First MCP Controller: pure status monitoring on SYSTEM, chat-driven onboarding/offboarding & inline secret-safe token entry. */
 (() => {
   "use strict";
 
@@ -18,7 +18,7 @@
     return `${slug}: ${c}`;
   }
 
-  function createMcpController({ api, poll, setTab, esc, safeHref, openConnectChat }) {
+  function createMcpController({ api, poll, setTab, esc, safeHref, openConnectChat, openOffboardChat }) {
     const $ = (id) => document.getElementById(id);
     const st = { servers: [], googleReady: false };
 
@@ -45,19 +45,17 @@
       const el = $("panel-mcp-servers");
       if (!el) return;
       if (!st.servers.length) {
-        el.innerHTML = `<div class="card mcp-empty"><div class="muted">Noch kein MCP oder Dienst verbunden.</div>` +
-          `<button type="button" class="btn btn-primary btn-sm" data-mcp-connect-chat="1">+ Im Chat verbinden</button></div>`;
+        el.innerHTML = `<div class="card mcp-empty"><div class="muted">Noch kein MCP-Dienst verbunden.</div>` +
+          `<button type="button" class="btn btn-primary btn-sm" data-mcp-connect-chat="1">+ Onboarding im Chat</button></div>`;
         return;
       }
       el.innerHTML = st.servers.map((s) => {
         const ready = s.ready === true;
         const href = safeHref(s.url);
         const tools = Array.isArray(s.safe_auto_tools) ? s.safe_auto_tools : [];
-        const connectBtn = s.auth_type === "oauth"
-          ? `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(s.name)}">${ready ? "Neu verbinden" : "Mit Google verbinden"}</button>`
-          : s.auth_type === "bearer"
-            ? `<button type="button" class="btn btn-primary btn-sm" data-mcp-token="${esc(s.name)}">${ready ? "API-Key ändern" : "API-Key setzen"}</button>`
-            : "";
+        const loginBtn = !ready && s.auth_type === "oauth"
+          ? `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(s.name)}">Mit Google verbinden</button>`
+          : "";
         return `<article class="card">
           <div class="card-head">
             <div>
@@ -70,9 +68,9 @@
           ${s.detail ? `<div class="muted">${esc(s.detail)}</div>` : ""}
           ${tools.length ? `<div class="inv-scopes">${tools.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}
           <div class="card-btns">
-            ${connectBtn}
+            ${loginBtn}
             <button type="button" class="btn btn-sm" data-mcp-test="${esc(s.name)}">Live testen</button>
-            <button type="button" class="btn btn-sm btn-danger" data-mcp-del="${esc(s.name)}">Entfernen</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-mcp-offboard="${esc(s.name)}">Offboarding / Chat</button>
           </div>
         </article>`;
       }).join("");
@@ -114,6 +112,14 @@
         if (openConnectChat) openConnectChat(st.googleReady);
         return true;
       }
+      if (t.dataset.mcpOffboard) {
+        const slug = t.dataset.mcpOffboard;
+        const srv = st.servers.find((x) => x && x.name === slug) || { name: slug };
+        if (openOffboardChat) {
+          openOffboardChat({ kind: "MCP-Server", id: slug, name: slug, detail: srv.url || "" });
+        }
+        return true;
+      }
       if (t.dataset.mcpOauth) {
         const slug = t.dataset.mcpOauth;
         t.disabled = true;
@@ -125,29 +131,6 @@
         } catch (err) {
           t.disabled = false;
           reportErr(explainErr(slug, err.message));
-        }
-        return true;
-      }
-      if (t.dataset.mcpToken) {
-        const slug = t.dataset.mcpToken;
-        const tok = window.prompt(`API-Key / Bearer-Token für '${slug}' eingeben (wird 0600 lokal gespeichert):`);
-        if (!tok || !tok.trim()) return true;
-        t.disabled = true;
-        try {
-          const res = await api(`/api/mcp/${encodeURIComponent(slug)}/token`, {
-            method: "POST", body: JSON.stringify({ token: tok.trim() }),
-          });
-          if (res.body && res.body.test_ok) {
-            flash("ok", `🟢 ${slug} verbunden (${(res.body.test && res.body.test.tool_count) || 0} Tools live geprüft).`);
-          } else {
-            flash("warn", `🟡 Token gespeichert, Live-Test meldet: ${(res.body && res.body.test && res.body.test.error) || "Fehler"}`);
-          }
-          await refresh();
-          await poll(true);
-        } catch (err) {
-          reportErr(explainErr(slug, err.message));
-        } finally {
-          t.disabled = false;
         }
         return true;
       }
@@ -169,22 +152,41 @@
         }
         return true;
       }
-      if (t.dataset.mcpDel) {
-        const slug = t.dataset.mcpDel;
-        t.disabled = true;
-        try {
-          await api(`/api/mcp/${encodeURIComponent(slug)}`, { method: "DELETE" });
-          flash("ok", `Verbindung '${slug}' entfernt.`);
-          await refresh();
-          await poll(true);
-        } catch (err) {
-          t.disabled = false;
-          reportErr(explainErr(slug, err.message));
-        }
-        return true;
-      }
       return false;
     }
+
+    document.addEventListener("submit", async (ev) => {
+      const form = ev.target && ev.target.closest ? ev.target.closest("form[data-mcp-token-form]") : null;
+      if (!form) return;
+      ev.preventDefault();
+      const slug = form.dataset.mcpTokenForm;
+      const inp = form.querySelector("input[name='token']");
+      const btn = form.querySelector("button[type='submit']");
+      const tok = String((inp && inp.value) || "").trim();
+      if (!slug || !tok) return;
+      if (inp) inp.value = "";
+      if (btn) btn.disabled = true;
+      const statusEl = form.querySelector(".mcp-tok-status");
+      if (statusEl) statusEl.textContent = "";
+      try {
+        const res = await api(`/api/mcp/${encodeURIComponent(slug)}/token`, {
+          method: "POST", body: JSON.stringify({ token: tok }),
+        });
+        const ok = Boolean(res.body && res.body.test_ok);
+        const msg = ok
+          ? `🟢 ${slug} verbunden (${(res.body.test && res.body.test.tool_count) || 0} Tools live geprüft).`
+          : `🟡 Token für ${slug} gespeichert (0600 lokal), Live-Test meldet: ${(res.body && res.body.test && res.body.test.error) || "Fehler"}`;
+        flash(ok ? "ok" : "warn", msg);
+        if (statusEl) statusEl.textContent = ok ? "🟢 Gespeichert & getestet" : "🟡 Gespeichert (Test prüfen)";
+        await refresh();
+        await poll(true);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = "🔴 Fehler";
+        reportErr(explainErr(slug, err.message));
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
 
     handleReturnHash();
     refresh();

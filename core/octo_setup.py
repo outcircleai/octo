@@ -328,9 +328,36 @@ def cmd_mcp_remove(cfg_path: pathlib.Path, name: str) -> tuple[int, dict[str, An
     srvs = (cfg.get("mcp") or {}).get("servers")
     if not isinstance(srvs, dict) or slug not in srvs:
         return 1, {"ok": False, "error": f"mcp_server_not_found:{slug}"}
-    del srvs[slug]
+    entry = srvs.pop(slug)
     _write_cfg_atomic(cfg_path, cfg)
-    return 0, {"ok": True, "removed": slug}
+    sec_dir = (cfg_path.parent / "secrets").resolve()
+    still_used = {
+        pathlib.Path(str(v["token_path"])).expanduser().resolve()
+        for v in srvs.values()
+        if isinstance(v, dict) and str(v.get("token_path") or "").strip()
+    }
+    candidates = [sec_dir / f"mcp_{slug}.json", sec_dir / f".mcp_oauth_pending_{slug}.json"]
+    if isinstance(entry, dict) and str(entry.get("token_path") or "").strip():
+        candidates.append(pathlib.Path(str(entry["token_path"])).expanduser())
+    cleaned, seen = [], set()
+    for p in candidates:
+        if p.is_symlink():
+            continue
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        if rp.parent != sec_dir or rp in still_used or rp.name in seen or not rp.is_file():
+            continue
+        if not rp.name.startswith(("mcp_", ".mcp_oauth_pending_")) or rp.name.endswith("_client_secret.json"):
+            continue
+        seen.add(rp.name)
+        try:
+            rp.unlink()
+            cleaned.append(rp.name)
+        except OSError:
+            pass
+    return 0, {"ok": True, "removed": slug, "cleaned_secrets": cleaned}
 
 
 def cmd_mcp_test(cfg_path: pathlib.Path, name: str, *, http_fn: Any = None) -> tuple[int, dict[str, Any]]:
