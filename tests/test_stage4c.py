@@ -164,8 +164,41 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
         # Deterministic Suggestions: missing Drive MCP & VM Chrome MCP suggested; connected Gmail/Calendar/Colab/gcloud/gh NOT suggested
         self.assertIn("suggest-mcp-drive", by_id)
         self.assertIn("suggest-mcp-browser", by_id)
+        self.assertEqual(by_id["suggest-mcp-browser"]["target"], "chrome-devtools-mcp")
         for already_connected in ("suggest-mcp-gmail", "suggest-mcp-calendar", "suggest-cli-colab", "suggest-cli-gcloud", "suggest-cli-gh"):
             self.assertNotIn(already_connected, by_id)
+
+        # Standard chrome-devtools-mcp suggested even WITHOUT legacy allowlist when agy is ready,
+        # and detected cleanly (with Auto-Connect + optional account, suppressing suggestion) once configured
+        no_al_inv = octo_setup.collect_live_inventory(
+            {"inventory": {"mcp_config_paths": [str(self.tmp_dir / "none.json")], "chrome_allowlist_path": str(self.tmp_dir / "no_al.json"), "include_self_repo": False}},
+            store=self.store, cmd_runner=fake_cmd,
+        )
+        self.assertIn("suggest-mcp-browser", {x["id"]: x for x in no_al_inv["items"]})
+        cdp_file = self.tmp_dir / "cdp_mcp.json"
+        cdp_file.write_text(json.dumps({
+            "mcpServers": {
+                "devtools": {
+                    "command": "node",
+                    "args": ["/opt/app/chrome-devtools-mcp.js", "--autoConnect", "--channel=stable"],
+                },
+            },
+        }), encoding="utf-8")
+        cdp_inv = octo_setup.collect_live_inventory(
+            {"inventory": {
+                "mcp_config_paths": [str(cdp_file)],
+                "chrome_allowlist_path": str(self.tmp_dir / "no_al.json"),
+                "include_self_repo": False,
+                "mcp_accounts": {"devtools": "ultra@example.com"},
+            }},
+            store=self.store, cmd_runner=fake_cmd,
+        )
+        cdp_by_id = {x["id"]: x for x in cdp_inv["items"]}
+        self.assertEqual(cdp_by_id["mcp-devtools"]["target"], "chrome-devtools-mcp")
+        self.assertEqual(cdp_by_id["mcp-devtools"]["account"], "ultra@example.com")
+        self.assertIn("Chrome DevTools MCP", cdp_by_id["mcp-devtools"]["scopes"])
+        self.assertIn("Auto-Connect", cdp_by_id["mcp-devtools"]["scopes"])
+        self.assertNotIn("suggest-mcp-browser", cdp_by_id)
 
         # Worker publishes inventory on run_once() and throttles subsequent non-forced calls
         calls = [0]
@@ -361,10 +394,12 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
             saved_cfg = json.loads(cfg_empty_sec.read_text(encoding="utf-8"))
             self.assertTrue(len(saved_cfg["auth"]["session_secret"]) >= 32)
 
-            # 5) Persona mandates check-goal & hard stop before add-goal
+                # 5) Persona mandates check-goal, hard stop & standard chrome-devtools-mcp (control in Goal)
             persona = (REPO / "config" / "brain_persona.md").read_text(encoding="utf-8")
             self.assertIn("check-goal", persona)
             self.assertIn("HARTE STOP-REGEL", persona)
+            self.assertIn("chrome-devtools-mcp", persona)
+            self.assertIn("Schnittstellen-Prinzip", persona)
         finally:
             os.environ.pop("OCTO_TEST_SECRET_VAR", None)
 

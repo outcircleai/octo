@@ -77,6 +77,29 @@ def read_allowlist(inv_cfg: dict[str, Any]) -> tuple[pathlib.Path, list[str]]:
         return al_p, []
 
 
+def _mcp_config_item(name: str, slug: str, spec: dict[str, Any], mcp_accs: dict[str, Any]) -> dict[str, Any]:
+    url = safe_target_url(str(spec.get("serverUrl") or spec.get("url") or ""))
+    cmd_name = pathlib.Path(str(spec.get("command") or "")).name if spec.get("command") else ""
+    args_l = [str(a) for a in (spec.get("args") or []) if isinstance(a, str)] if isinstance(spec.get("args"), list) else []
+    is_cdp = any("chrome-devtools-mcp" in a for a in args_l) or "chrome-devtools-mcp" in cmd_name
+    target = url or ("chrome-devtools-mcp" if is_cdp else (f"stdio:{scrub_secret(cmd_name, 60)}" if cmd_name else "mcp"))
+    scopes = ["MCP Remote" if url else ("Chrome DevTools MCP" if is_cdp else "MCP Lokal")]
+    if isinstance(spec.get("headers"), dict) and spec["headers"]:
+        scopes.append("Auth-Header aktiv")
+    if is_cdp:
+        if "--autoConnect" in args_l:
+            scopes.append("Auto-Connect")
+        elif any(a == "--browserUrl" or a.startswith("--browserUrl=") for a in args_l):
+            scopes.append("CDP Loopback")
+    disabled = spec.get("disabled") is True
+    return {
+        "id": f"mcp-{slug}"[:48], "kind": "mcp", "name": scrub_secret(name, 80),
+        "account": scrub_secret(mcp_accs.get(name) or mcp_accs.get(slug) or "", 120),
+        "target": target, "scopes": scopes, "status": "disabled" if disabled else "connected",
+        "detail": "Deaktiviert" if disabled else ("Standard Browser-MCP (Kontrolle im Goal)" if is_cdp else ""),
+    }
+
+
 def _discover_mcp_items(inv_cfg: dict[str, Any], cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     mcp_paths = inv_cfg.get("mcp_config_paths") or ["~/.gemini/config/mcp_config.json", "~/.mcp.json"]
     items: list[dict[str, Any]] = []
@@ -97,6 +120,7 @@ def _discover_mcp_items(inv_cfg: dict[str, Any], cfg: dict[str, Any] | None = No
             "target": safe_target_url(spec.url), "scopes": scopes,
             "status": status, "detail": "Deaktiviert" if spec.disabled else scrub_secret(st["detail"], 120),
         })
+    mcp_accs = inv_cfg.get("mcp_accounts") if isinstance(inv_cfg.get("mcp_accounts"), dict) else {}
     for raw_p in mcp_paths:
         p = pathlib.Path(str(raw_p)).expanduser()
         if not p.is_file():
@@ -109,21 +133,9 @@ def _discover_mcp_items(inv_cfg: dict[str, Any], cfg: dict[str, Any] | None = No
             continue
         for name, spec in sorted(servers.items()):
             slug = re.sub(r"[^a-z0-9._-]+", "-", str(name).lower()).strip("-") or "mcp"
-            if slug in seen or not isinstance(spec, dict):
-                continue
-            seen.add(slug)
-            url = safe_target_url(str(spec.get("serverUrl") or spec.get("url") or ""))
-            cmd_name = pathlib.Path(str(spec.get("command") or "")).name if spec.get("command") else ""
-            target = url or (f"stdio:{scrub_secret(cmd_name, 60)}" if cmd_name else "mcp")
-            has_hdr = isinstance(spec.get("headers"), dict) and bool(spec["headers"])
-            scopes = ["MCP Remote" if url else "MCP Lokal"] + (["Auth-Header aktiv"] if has_hdr else [])
-            disabled = spec.get("disabled") is True
-            items.append({
-                "id": f"mcp-{slug}"[:48], "kind": "mcp", "name": scrub_secret(name, 80), "account": "",
-                "target": target, "scopes": scopes,
-                "status": "disabled" if disabled else "connected",
-                "detail": "Deaktiviert" if disabled else "",
-            })
+            if slug not in seen and isinstance(spec, dict):
+                seen.add(slug)
+                items.append(_mcp_config_item(str(name), slug, spec, mcp_accs))
     return items
 
 
@@ -369,7 +381,13 @@ def _build_suggestions(items: list[dict[str, Any]], cfg: dict[str, Any], inv_cfg
     has_google = bool(has_g_client or (mcp_slugs & {"gmail", "drive", "calendar"}) or ({"cli-gcloud", "cli-colab"} & ok_clis))
     has_gh_repo = any("github.com" in str(it.get("target") or "").lower() for it in items if it.get("kind") == "repo")
     has_browser = any(it.get("kind") == "browser" for it in items)
-    has_browser_mcp = any(any(k in m for k in ("chrome", "browser")) for m in mcp_slugs)
+    has_browser_mcp = any(
+        it.get("kind") == "mcp" and (
+            any(k in str(it.get("id") or "").lower() for k in ("chrome", "browser"))
+            or "chrome-devtools-mcp" in str(it.get("target") or "").lower()
+        )
+        for it in items
+    )
     out: list[dict[str, Any]] = []
     if has_google:
         for slug, name, url in _GOOGLE_MCP_SUGGESTIONS:
@@ -397,11 +415,11 @@ def _build_suggestions(items: list[dict[str, Any]], cfg: dict[str, Any], inv_cfg
             "target": "https://github.com", "scopes": ["Offizielle CLI", "Empfohlen"], "status": "suggestion",
             "detail": "Lokale GitHub-Repos erkannt — gh CLI für PRs & Issues",
         })
-    if has_browser and not has_browser_mcp:
+    if (has_browser or "cli-agy" in ok_clis) and not has_browser_mcp:
         out.append({
-            "id": "suggest-mcp-browser", "kind": "suggestion", "name": "VM Chrome (MCP)", "account": "",
-            "target": "browser-mcp", "scopes": ["Browser-MCP", "Fallback"], "status": "suggestion",
-            "detail": "Allowlist aktiv — Browser-MCP nur für Web-Apps ohne MCP/API/CLI",
+            "id": "suggest-mcp-browser", "kind": "suggestion", "name": "Chrome DevTools MCP (Standard)", "account": "",
+            "target": "chrome-devtools-mcp", "scopes": ["Standard-MCP", "Fallback"], "status": "suggestion",
+            "detail": "Googles Standard Browser-MCP (--autoConnect) — nur für Web-Apps ohne MCP/API/CLI; Kontrolle im Goal",
         })
     return out[:8]
 
