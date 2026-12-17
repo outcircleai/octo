@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -169,9 +170,9 @@ def _file_sha256(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def compute_skill_sha256(skill_dir: pathlib.Path) -> str:
-    """Deterministic SHA-256 over all regular skill files (excluding venvs, caches, and proofs)."""
-    base = skill_dir.resolve()
+def _compute_dir_sha256(root: pathlib.Path) -> str:
+    """Deterministic SHA-256 over all regular files in a skill or goal dir (excluding venvs, caches, proofs)."""
+    base = root.resolve()
     files: list[tuple[str, pathlib.Path]] = []
     for item in sorted(base.rglob("*")):
         if item.is_symlink() or not item.is_file() or not _is_within(base, item):
@@ -185,6 +186,16 @@ def compute_skill_sha256(skill_dir: pathlib.Path) -> str:
         h.update(rel_posix.encode("utf-8") + b"\x00")
         h.update(_file_sha256(path).encode("ascii") + b"\n")
     return h.hexdigest()
+
+
+def compute_skill_sha256(skill_dir: pathlib.Path) -> str:
+    """Deterministic SHA-256 over all regular skill files (excluding venvs, caches, and proofs)."""
+    return _compute_dir_sha256(skill_dir)
+
+
+def compute_goal_sha256(goal_dir: pathlib.Path) -> str:
+    """Deterministic SHA-256 over all regular goal files (excluding caches and hidden files)."""
+    return _compute_dir_sha256(goal_dir)
 
 
 def _model_key(model: str, effort: str) -> str:
@@ -243,6 +254,31 @@ def _check_venv_packages(skill_dir: pathlib.Path, packages: list[str]) -> list[d
     return results
 
 
+def _validate_exec_cmd(base_dir: pathlib.Path, raw_cmd: Any, field: str, errors: list[str], *, allow_placeholders: bool = False) -> tuple[list[str], int]:
+    cmd = _str_list(raw_cmd, field, errors)
+    files_found = 0
+    for idx, tok in enumerate(cmd):
+        if idx == 0 and tok in ("python3", "bash", "sh"):
+            continue
+        if tok in DISALLOWED_GATE_FLAGS or DISALLOWED_SHORT_FLAG_RE.match(tok):
+            errors.append(f"disallowed_{field}_flag:{tok}")
+            continue
+        if allow_placeholders and tok in ("{input}", "{output}"):
+            continue
+        if tok.startswith("-"):
+            continue
+        if allow_placeholders and files_found >= 1:
+            if ".." in pathlib.PurePosixPath(tok).parts or "\x00" in tok:
+                errors.append(f"unsafe_{field}_arg:{tok}")
+            continue
+        resolved = _safe_hashed_skill_path(base_dir, tok)
+        if resolved is None or not resolved.is_file():
+            errors.append(f"missing_{field}_file:{tok}")
+        else:
+            files_found += 1
+    return cmd, files_found
+
+
 def _validate_verifier(skill_dir: pathlib.Path, raw: Any) -> tuple[dict[str, Any], list[str]]:
     errors: list[str] = []
     if not isinstance(raw, dict):
@@ -277,7 +313,7 @@ def _validate_verifier(skill_dir: pathlib.Path, raw: Any) -> tuple[dict[str, Any
 def _validate_golden_test(skill_dir: pathlib.Path, raw: Any) -> tuple[dict[str, Any], list[str]]:
     errors: list[str] = []
     if not isinstance(raw, dict):
-        return {"task": "", "input_path": "", "expected_artifact": "", "known_bad_fixture": ""}, ["missing_golden_test"]
+        return {"task": "", "input_path": "", "expected_artifact": "", "known_bad_fixture": "", "run_cmd": []}, ["missing_golden_test"]
     task = str(raw.get("task") or "").strip()
     expected = str(raw.get("expected_artifact") or "").strip()
     input_path = str(raw.get("input_path") or "").strip()
@@ -300,7 +336,12 @@ def _validate_golden_test(skill_dir: pathlib.Path, raw: Any) -> tuple[dict[str, 
             for f in res_kb.rglob("*")
         )):
             errors.append(f"missing_golden_known_bad:{kb_fixture}")
-    return {"task": task, "input_path": input_path, "expected_artifact": expected, "known_bad_fixture": kb_fixture}, errors
+    run_cmd: list[str] = []
+    if raw.get("run_cmd") is not None:
+        run_cmd, run_files = _validate_exec_cmd(skill_dir, raw.get("run_cmd"), "run_cmd", errors, allow_placeholders=True)
+        if run_cmd and run_files == 0:
+            errors.append("golden_run_cmd_missing_script")
+    return {"task": task, "input_path": input_path, "expected_artifact": expected, "known_bad_fixture": kb_fixture, "run_cmd": run_cmd}, errors
 
 
 def _validate_single_proof(
@@ -342,6 +383,17 @@ def _validate_single_proof(
         issues.append("proof_invalid_artifact_sha256")
     if not str(proof.get("verified_at") or "").strip():
         issues.append("proof_missing_verified_at")
+    gate_runner = str(proof.get("gate_runner") or "").strip()
+    gate_rc = proof.get("gate_exit_code")
+    kb_rc = proof.get("known_bad_exit_code")
+    empty_rc = proof.get("empty_input_exit_code")
+    if verdict == "GREEN":
+        if gate_rc is not None and (isinstance(gate_rc, bool) or gate_rc != 0):
+            issues.append("proof_nonzero_gate_exit_code")
+        if kb_rc is not None and (isinstance(kb_rc, bool) or kb_rc == 0):
+            issues.append("proof_zero_known_bad_exit_code")
+        if empty_rc is not None and (isinstance(empty_rc, bool) or empty_rc == 0):
+            issues.append("proof_zero_empty_exit_code")
     key = _model_key(model, effort) if (model and effort) else source_name
     fresh_green = (verdict == "GREEN") and (not issues)
     fresh_red = (verdict == "RED") and (not stale) and all(i not in ("proof_invalid_model", "proof_invalid_effort", "proof_invalid_skill_sha256") for i in issues)
@@ -359,6 +411,10 @@ def _validate_single_proof(
         "artifact_sha256": art_sha[:12],
         "independent_judge": proof.get("independent_judge") is True,
         "known_bad_tested": proof.get("known_bad_tested") is True,
+        "gate_runner": gate_runner,
+        "gate_exit_code": gate_rc,
+        "known_bad_exit_code": kb_rc,
+        "empty_input_exit_code": empty_rc,
         "verified_at": str(proof.get("verified_at") or ""),
         "issues": issues,
     }
@@ -586,10 +642,11 @@ def _check_stage_model_compat(
     issues: list[str],
     warnings: list[str],
 ) -> str:
-    if not model:
-        return "unspecified"
     if sinfo.get("model_independent") and (sinfo.get("model_proofs") or {}).get("ok"):
         return "model_independent:deterministic"
+    if not model:
+        issues.append(f"missing_stage_model:{sname}")
+        return "missing_model"
     if not SAFE_SLUG_RE.fullmatch(model) or effort not in VALID_EFFORTS:
         issues.append(f"invalid_stage_model:{sname}:{model}@{effort}")
         return f"invalid:{model}@{effort}"
@@ -629,6 +686,13 @@ def probe_goal(goal_dir: pathlib.Path, skills_by_name: dict[str, dict[str, Any]]
         issues.append("name_dir_mismatch")
     if (goal_dir / ".venv").exists() or (goal_dir / "venv").exists():
         issues.append("shadow_venv_in_goal")
+    for sym in _find_unexpected_symlinks(goal_dir):
+        issues.append(f"unexpected_symlink:{sym}")
+    verify_cmd: list[str] = []
+    if meta.get("verify_cmd") is not None:
+        verify_cmd, v_files = _validate_exec_cmd(goal_dir, meta.get("verify_cmd"), "verify_cmd", issues)
+        if verify_cmd and v_files == 0:
+            issues.append("goal_verify_cmd_missing_script")
     goal_model = str(meta.get("model") or "").strip().lower()
     goal_effort = str(meta.get("effort") or "high").strip().lower()
     router = goal_dir / "run.py"
@@ -682,7 +746,20 @@ def probe_goal(goal_dir: pathlib.Path, skills_by_name: dict[str, dict[str, Any]]
                 "verifier_types": sinfo.get("verifier", {}).get("types", []),
             })
     health = "RED" if issues else ("YELLOW" if warnings else "GREEN")
-    return {"name": slug, "model": goal_model, "effort": goal_effort if goal_model else "", "health": health, "router_loc": router_loc, "total_py_loc": total_py_loc, "stages": stages_out, "issues": issues, "warnings": warnings}
+    return {
+        "name": slug,
+        "model": goal_model,
+        "effort": goal_effort if goal_model else "",
+        "goal_sha256": compute_goal_sha256(goal_dir),
+        "verify_cmd": verify_cmd,
+        "expected_artifact": str(meta.get("expected_artifact") or "").strip(),
+        "health": health,
+        "router_loc": router_loc,
+        "total_py_loc": total_py_loc,
+        "stages": stages_out,
+        "issues": issues,
+        "warnings": warnings,
+    }
 
 
 def probe_workspace(workspace: pathlib.Path, db_path: pathlib.Path | None = None) -> dict[str, Any]:
@@ -805,20 +882,26 @@ def record_model_proof(
         return False, f"proof_write_failed:{exc}"
     if not _is_within(sdir, proof_dir):
         return False, f"proofs_dir_unsafe:{proof_dir}"
-    payload = {
-        "model": m_clean,
-        "effort": e_clean,
-        "verdict": v_clean,
-        "skill_sha256": compute_skill_sha256(sdir),
-        "verifier_types": vtypes,
-        "checked_artifact": str(art),
-        "artifact_sha256": _file_sha256(art),
-        "independent_judge": bool(independent_judge),
-        "known_bad_tested": bool(known_bad_tested),
-        "verified_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "notes": notes.strip()[:400],
-    }
-    target = proof_dir / _proof_filename(m_clean, e_clean)
+    return _write_proof_payload(
+        proof_dir,
+        {
+            "model": m_clean,
+            "effort": e_clean,
+            "verdict": v_clean,
+            "skill_sha256": compute_skill_sha256(sdir),
+            "verifier_types": vtypes,
+            "checked_artifact": str(art),
+            "artifact_sha256": _file_sha256(art),
+            "independent_judge": bool(independent_judge),
+            "known_bad_tested": bool(known_bad_tested),
+            "verified_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "notes": notes.strip()[:400],
+        },
+    )
+
+
+def _write_proof_payload(proof_dir: pathlib.Path, payload: dict[str, Any]) -> tuple[bool, str]:
+    target = proof_dir / _proof_filename(str(payload["model"]), str(payload["effort"]))
     tmp = target.with_suffix(".json.tmp")
     if target.is_symlink() or tmp.is_symlink() or target.is_dir() or tmp.is_dir():
         return False, f"proof_target_unsafe:{target}"
@@ -828,6 +911,223 @@ def record_model_proof(
     except OSError as exc:
         return False, f"proof_write_failed:{exc}"
     return True, str(target)
+
+
+def resolve_local_cmd(base_dir: pathlib.Path, cmd: list[str], *, subs: dict[str, str] | None = None) -> list[str]:
+    """Resolve interpreter + local script paths inside base_dir without relying on cwd/PATH tricks."""
+    out: list[str] = []
+    for idx, tok in enumerate(cmd):
+        if subs and tok in subs:
+            out.append(subs[tok])
+            continue
+        if idx == 0 and tok == "python3":
+            out.append(sys.executable)
+            continue
+        if idx == 0 and tok in ("bash", "sh"):
+            out.append(shutil.which(tok) or tok)
+            continue
+        if tok.startswith("-"):
+            out.append(tok)
+            continue
+        resolved = _safe_hashed_skill_path(base_dir, tok)
+        out.append(str(resolved) if (resolved is not None and resolved.is_file()) else tok)
+    return out
+
+
+def _exec_cmd(argv: list[str], *, cwd: pathlib.Path, timeout_s: int, env: dict[str, str] | None = None) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout_s)
+        detail = (proc.stderr.strip() or proc.stdout.strip())[:240]
+        return proc.returncode, detail
+    except subprocess.TimeoutExpired:
+        return 124, f"timeout:{timeout_s}s"
+    except OSError as exc:
+        return 127, str(exc)[:240]
+
+
+def _is_run_gate_proof(entry: dict[str, Any] | None) -> bool:
+    if not isinstance(entry, dict) or not entry.get("ok"):
+        return False
+    return (
+        entry.get("gate_runner") == "probe.run_gate"
+        and entry.get("gate_exit_code") == 0
+        and isinstance(entry.get("known_bad_exit_code"), int)
+        and not isinstance(entry.get("known_bad_exit_code"), bool)
+        and entry.get("known_bad_exit_code") != 0
+        and isinstance(entry.get("empty_input_exit_code"), int)
+        and not isinstance(entry.get("empty_input_exit_code"), bool)
+        and entry.get("empty_input_exit_code") != 0
+    )
+
+
+def safe_artifact_name(raw: str, default: str = "result.out") -> str:
+    name = pathlib.Path(str(raw or "").strip()).name
+    if not name or name in (".", "..") or "\x00" in name:
+        return default
+    return name
+
+
+def _run_gate_subprocesses(
+    sdir: pathlib.Path,
+    verifier: dict[str, Any],
+    golden: dict[str, Any],
+    kb_path: pathlib.Path,
+    artifact_path: pathlib.Path | None,
+    sha_before: str,
+    timeout_s: int,
+) -> tuple[bool, dict[str, Any]]:
+    gate_argv = resolve_local_cmd(sdir, verifier["gate_cmd"])
+    with tempfile.TemporaryDirectory(prefix="octo-rungate-") as td:
+        tdir = pathlib.Path(td)
+        if golden.get("run_cmd"):
+            if artifact_path is not None:
+                return False, {"ok": False, "error": "run_cmd_forbids_manual_artifact"}
+            out_name = safe_artifact_name(str(golden.get("expected_artifact") or ""), "result.out")
+            art_file = tdir / out_name
+            in_rel = golden.get("input_path") or ""
+            in_abs = _safe_hashed_skill_path(sdir, in_rel) if in_rel else None
+            subs = {"{output}": str(art_file), **({"{input}": str(in_abs)} if in_abs else {})}
+            env = dict(os.environ, OCTO_GATE_OUTPUT=str(art_file), **({"OCTO_GATE_INPUT": str(in_abs)} if in_abs else {}))
+            run_rc, run_detail = _exec_cmd(resolve_local_cmd(sdir, golden["run_cmd"], subs=subs), cwd=sdir, timeout_s=timeout_s, env=env)
+            if run_rc != 0:
+                return False, {"ok": False, "error": "run_cmd_failed", "run_exit_code": run_rc, "detail": run_detail}
+            if _find_unexpected_symlinks(sdir) or compute_skill_sha256(sdir) != sha_before:
+                return False, {"ok": False, "error": "skill_mutated_during_gate"}
+            if art_file.is_symlink() or not art_file.is_file() or not _is_within(tdir, art_file) or art_file.stat().st_size == 0:
+                return False, {"ok": False, "error": "run_cmd_missing_or_empty_artifact"}
+            art_label = golden.get("expected_artifact") or out_name
+        else:
+            if artifact_path is None:
+                return False, {"ok": False, "error": "missing_artifact_or_run_cmd"}
+            art_exp = artifact_path.expanduser()
+            if art_exp.is_symlink():
+                return False, {"ok": False, "error": f"artifact_symlink_forbidden:{art_exp}"}
+            art_file = art_exp.resolve()
+            if not art_file.is_file() or art_file.stat().st_size == 0:
+                return False, {"ok": False, "error": f"artifact_missing_or_empty:{art_file}"}
+            art_label = str(art_file)
+        art_sha = _file_sha256(art_file)
+        gate_rc, gate_detail = _exec_cmd([*gate_argv, str(art_file)], cwd=sdir, timeout_s=timeout_s)
+        if gate_rc != 0:
+            return False, {"ok": False, "error": "gate_failed_on_real_artifact", "gate_exit_code": gate_rc, "detail": gate_detail}
+        kb_rc, kb_detail = _exec_cmd([*gate_argv, str(kb_path)], cwd=sdir, timeout_s=timeout_s)
+        if kb_rc == 0 or kb_rc == 124:
+            return False, {"ok": False, "error": "gate_timeout_on_known_bad" if kb_rc == 124 else "gate_accepted_known_bad_fixture", "known_bad_exit_code": kb_rc, "detail": kb_detail}
+        empty_file = tdir / "empty_input.bin"
+        empty_file.write_bytes(b"")
+        empty_rc, empty_detail = _exec_cmd([*gate_argv, str(empty_file)], cwd=sdir, timeout_s=timeout_s)
+        if empty_rc == 0 or empty_rc == 124:
+            return False, {"ok": False, "error": "gate_timeout_on_empty_input" if empty_rc == 124 else "gate_accepted_empty_input", "empty_input_exit_code": empty_rc, "detail": empty_detail}
+    return True, {"art_label": art_label, "art_sha": art_sha, "kb_rc": kb_rc, "empty_rc": empty_rc}
+
+
+def run_skill_gate(
+    workspace: pathlib.Path,
+    slug: str,
+    *,
+    model: str,
+    effort: str = "high",
+    artifact_path: pathlib.Path | None = None,
+    independent_judge: bool = False,
+    notes: str = "",
+    timeout_s: int = 120,
+) -> tuple[bool, dict[str, Any]]:
+    """Mechanically execute run_cmd (when declared) + gate_cmd(real/known_bad/empty) and write proof only on real pass."""
+    m_clean, e_clean = model.strip().lower(), effort.strip().lower()
+    if not SAFE_SLUG_RE.fullmatch(slug):
+        return False, {"ok": False, "error": f"invalid_slug:{slug}"}
+    if not SAFE_SLUG_RE.fullmatch(m_clean) or e_clean not in VALID_EFFORTS:
+        return False, {"ok": False, "error": f"invalid_model_or_effort:{m_clean}@{e_clean}"}
+    sdir = workspace / "skills" / slug
+    if sdir.is_symlink() or not sdir.is_dir() or not _is_within(workspace / "skills", sdir):
+        return False, {"ok": False, "error": f"skill_not_found:{sdir}"}
+    if _find_unexpected_symlinks(sdir):
+        return False, {"ok": False, "error": "unexpected_symlink_in_skill"}
+    meta, err = _read_json(sdir / "skill.json")
+    if err or meta is None:
+        return False, {"ok": False, "error": err or "invalid_skill_json"}
+    verifier, v_errs = _validate_verifier(sdir, meta.get("verifier"))
+    golden, g_errs = _validate_golden_test(sdir, meta.get("golden_test"))
+    if v_errs or g_errs:
+        return False, {"ok": False, "error": "invalid_manifest", "issues": v_errs + g_errs}
+    if "deterministic" not in verifier["types"] or not verifier["gate_cmd"]:
+        return False, {"ok": False, "error": "skill_not_deterministic"}
+    non_det = [t for t in verifier["types"] if t != "deterministic"]
+    if non_det and not independent_judge:
+        return False, {"ok": False, "error": f"independent_judge_required_for:{','.join(non_det)}"}
+    kb_rel = golden.get("known_bad_fixture") or ""
+    kb_path = _safe_hashed_skill_path(sdir, kb_rel) if kb_rel else None
+    if kb_path is None or not kb_path.is_file():
+        return False, {"ok": False, "error": "missing_known_bad_fixture"}
+    sha_before = compute_skill_sha256(sdir)
+    ok_sub, sub = _run_gate_subprocesses(sdir, verifier, golden, kb_path, artifact_path, sha_before, timeout_s)
+    if not ok_sub:
+        return False, sub
+    if _find_unexpected_symlinks(sdir) or compute_skill_sha256(sdir) != sha_before:
+        return False, {"ok": False, "error": "skill_mutated_during_gate"}
+    proof_dir = sdir / "proofs"
+    if proof_dir.is_symlink() or (proof_dir.exists() and (not proof_dir.is_dir() or not _is_within(sdir, proof_dir))):
+        return False, {"ok": False, "error": f"proofs_dir_unsafe:{proof_dir}"}
+    proof_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model": m_clean,
+        "effort": e_clean,
+        "verdict": "GREEN",
+        "skill_sha256": sha_before,
+        "verifier_types": verifier["types"],
+        "checked_artifact": sub["art_label"],
+        "artifact_sha256": sub["art_sha"],
+        "gate_runner": "probe.run_gate",
+        "gate_exit_code": 0,
+        "known_bad_exit_code": sub["kb_rc"],
+        "empty_input_exit_code": sub["empty_rc"],
+        "independent_judge": True,
+        "known_bad_tested": True,
+        "verified_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "notes": notes.strip()[:400],
+    }
+    ok, msg = _write_proof_payload(proof_dir, payload)
+    if not ok:
+        return False, {"ok": False, "error": msg}
+    return True, {"ok": True, "proof_path": msg, "skill_sha256": sha_before, "artifact_sha256": sub["art_sha"], "gate_exit_code": 0, "known_bad_exit_code": sub["kb_rc"], "empty_input_exit_code": sub["empty_rc"]}
+
+
+def check_goal_strict(workspace: pathlib.Path, goal_slug: str, db_path: pathlib.Path | None = None) -> tuple[bool, dict[str, Any]]:
+    """Strict pre-flight check for a goal: GREEN only, real run.py, and real probe.run_gate proofs for deterministic skills."""
+    if not SAFE_SLUG_RE.fullmatch(goal_slug):
+        return False, {"ok": False, "name": goal_slug, "health": "RED", "issues": ["invalid_slug"], "warnings": []}
+    gdir = workspace / "goals" / goal_slug
+    if gdir.is_symlink() or not gdir.is_dir() or not _is_within(workspace / "goals", gdir):
+        return False, {"ok": False, "name": goal_slug, "health": "RED", "issues": ["goal_not_found"], "warnings": []}
+    rep = probe_workspace(workspace, db_path)
+    skills_by_name = {s["name"]: s for s in rep["skills"]}
+    goal = next((g for g in rep["goals"] if g["name"] == goal_slug), None)
+    if goal is None:
+        return False, {"ok": False, "name": goal_slug, "health": "RED", "issues": ["goal_not_found"], "warnings": []}
+    issues = list(goal.get("issues") or [])
+    warnings = list(goal.get("warnings") or [])
+    router = gdir / "run.py"
+    if router.is_symlink() or not router.is_file() or not _is_within(gdir, router):
+        issues.append("missing_goal_router")
+    for st in goal.get("stages") or []:
+        sname = str(st.get("skill") or "")
+        sinfo = skills_by_name.get(sname)
+        if not sinfo:
+            continue
+        if "deterministic" not in (sinfo.get("verifier") or {}).get("types", []):
+            continue
+        by_model = (sinfo.get("model_proofs") or {}).get("by_model") or {}
+        compat = str(st.get("model_compat") or "")
+        if compat == "model_independent:deterministic":
+            if not any(_is_run_gate_proof(e) for e in by_model.values()):
+                issues.append(f"skill_missing_run_gate_proof:{sname}")
+        elif compat.startswith("verified:"):
+            mk = compat.split(":", 1)[1]
+            if not _is_run_gate_proof(by_model.get(mk)):
+                issues.append(f"skill_missing_run_gate_proof:{sname}:{mk}")
+    strict_ok = (goal.get("health") == "GREEN") and (not issues) and (not warnings)
+    out = dict(goal, ok=strict_ok, issues=issues, warnings=warnings, health="GREEN" if strict_ok else ("RED" if issues else "YELLOW"))
+    return strict_ok, out
 
 
 def _format_report(rep: dict[str, Any]) -> str:
@@ -883,6 +1183,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--known-bad-tested", action="store_true")
     p_rec.add_argument("--independent-judge", action="store_true")
     p_rec.add_argument("--notes", default="")
+    p_rg = sub.add_parser("run-gate")
+    p_rg.add_argument("skill")
+    p_rg.add_argument("--model", required=True)
+    p_rg.add_argument("--effort", default="high")
+    p_rg.add_argument("--artifact", default="")
+    p_rg.add_argument("--independent-judge", action="store_true")
+    p_rg.add_argument("--timeout", type=int, default=120)
+    p_rg.add_argument("--notes", default="")
+    p_gc = sub.add_parser("goal-check")
+    p_gc.add_argument("goal")
+    p_gc.add_argument("--strict", action="store_true")
     return ap
 
 
@@ -908,14 +1219,46 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": ok, "detail": msg}) if args.json else msg)
         return 0 if ok else 1
     if cmd == "record-proof":
+        vtypes = [x.strip() for x in args.verifier_types.split(",") if x.strip()]
+        sdir = ws / "skills" / args.skill
+        smeta, _ = _read_json(sdir / "skill.json") if (SAFE_SLUG_RE.fullmatch(args.skill) and sdir.is_dir() and not sdir.is_symlink()) else (None, "")
+        declared_vtypes = (smeta or {}).get("verifier", {}).get("types") if isinstance((smeta or {}).get("verifier"), dict) else []
+        if args.verdict == "GREEN" and ("deterministic" in vtypes or (isinstance(declared_vtypes, list) and "deterministic" in declared_vtypes)):
+            msg = "deterministic_skill_requires_run_gate"
+            print(json.dumps({"ok": False, "detail": msg}) if args.json else msg)
+            return 1
         ok, msg = record_model_proof(
             ws, args.skill, model=args.model, effort=args.effort, verdict=args.verdict,
             artifact_path=pathlib.Path(args.artifact),
-            verifier_types=[x.strip() for x in args.verifier_types.split(",") if x.strip()],
+            verifier_types=vtypes,
             known_bad_tested=args.known_bad_tested, independent_judge=args.independent_judge, notes=args.notes,
         )
         print(json.dumps({"ok": ok, "detail": msg}) if args.json else msg)
         return 0 if ok else 1
+    if cmd == "run-gate":
+        art_p = pathlib.Path(args.artifact) if args.artifact else None
+        ok, res = run_skill_gate(
+            ws, args.skill, model=args.model, effort=args.effort, artifact_path=art_p,
+            independent_judge=args.independent_judge, notes=args.notes, timeout_s=max(1, int(args.timeout)),
+        )
+        print(json.dumps(res, indent=2) if args.json else (f"GREEN: {res['proof_path']}" if ok else f"RED: {res.get('error')} {res.get('detail') or ''}".strip()))
+        return 0 if ok else 1
+    if cmd == "goal-check":
+        if args.strict:
+            ok, res = check_goal_strict(ws, args.goal, db)
+            print(json.dumps(res, indent=2) if args.json else f"[{res['health']}] {res['name']} issues={res.get('issues')} warnings={res.get('warnings')}")
+            return 0 if ok else 1
+        gdir = ws / "goals" / args.goal
+        if not SAFE_SLUG_RE.fullmatch(args.goal) or gdir.is_symlink() or not gdir.is_dir() or not _is_within(ws / "goals", gdir):
+            print(json.dumps({"ok": False, "error": "goal_not_found"}) if args.json else f"goal_not_found: {gdir}")
+            return 1
+        rep = probe_workspace(ws, db)
+        goal = next((g for g in rep["goals"] if g["name"] == args.goal), None)
+        if goal is None:
+            print(json.dumps({"ok": False, "error": "goal_not_found"}) if args.json else f"goal_not_found: {gdir}")
+            return 1
+        print(json.dumps(goal, indent=2) if args.json else f"[{goal['health']}] {goal['name']} issues={goal.get('issues')} warnings={goal.get('warnings')}")
+        return 0 if goal["health"] != "RED" else 1
     if cmd == "onboard-check":
         sdir = ws / "skills" / args.skill
         if not SAFE_SLUG_RE.fullmatch(args.skill) or sdir.is_symlink() or not sdir.is_dir() or not _is_within(ws / "skills", sdir):
