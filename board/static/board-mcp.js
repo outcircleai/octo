@@ -19,18 +19,10 @@
 
   function explainErr(slug, code) {
     const c = String(code || "fehler");
-    if (c.includes("mcp_http_401")) {
-      return `Token für ${slug} gespeichert, aber der Server meldet 401. Bei Google MCP muss die OAuth-App mit „☑ Use this client for an AI-powered agent“ erstellt sein — füge ggf. die neue JSON im Chat ein und klicke erneut „Verbinden“.`;
-    }
-    if (c.includes("oauth_requires_localhost_or_https")) {
-      return "OAuth-Rücksprung braucht http://127.0.0.1:8787, http://localhost:8787 oder https:// im Browser.";
-    }
-    if (c.includes("mcp_oauth_client_missing")) {
-      return "Noch keine Google Agent-OAuth-JSON hinterlegt — füge sie einfach direkt in den Chat ein.";
-    }
-    if (c.includes("mcp_oauth_scope_mismatch")) {
-      return `Rechte für ${slug} wurden geändert — klicke kurz auf „Mit Google verbinden“, um sie bei Google zu bestätigen.`;
-    }
+    if (c.includes("mcp_http_401")) return `Token für ${slug} gespeichert, aber der Server meldet 401. Bei Google MCP muss die OAuth-App mit „☑ Use this client for an AI-powered agent“ erstellt sein — füge ggf. die neue JSON im Chat ein und klicke erneut „Verbinden“.`;
+    if (c.includes("oauth_requires_localhost_or_https")) return "OAuth-Rücksprung braucht http://127.0.0.1:8787, http://localhost:8787 oder https:// im Browser.";
+    if (c.includes("mcp_oauth_client_missing")) return "Noch keine Google Agent-OAuth-JSON hinterlegt — füge sie einfach direkt in den Chat ein.";
+    if (c.includes("mcp_oauth_scope_mismatch")) return `Rechte für ${slug} wurden geändert — klicke kurz auf „Mit Google verbinden“, um sie bei Google zu bestätigen.`;
     if (c.includes("oauth_state_expired")) return "OAuth-Sitzung abgelaufen (>15 Min). Bitte erneut auf „Verbinden“ klicken.";
     if (c.includes("oauth_state_mismatch")) return "OAuth-Sicherheitsprüfung fehlgeschlagen. Bitte erneut auf „Verbinden“ klicken.";
     if (c.includes("cli_keyring_ready_retry")) return `${slug}: Headless-Keyring (0600) wurde automatisch eingerichtet — bitte einmal erneut auf „Verbinden“ klicken.`;
@@ -38,34 +30,15 @@
     if (c.includes("cli_login_expired")) return `${slug}: Login-Sitzung abgelaufen (>5 Min) — bitte erneut auf „Verbinden“ klicken.`;
     if (c.includes("cli_not_installed")) return `${slug}: Offizielle CLI ist auf dieser VM noch nicht installiert.`;
     if (c.includes("cli_device_login_pending")) return `${slug}: Anmeldung im Browser noch offen — bitte zuerst auf GitHub bestätigen und dann erneut prüfen.`;
+    if (c.includes("chrome_cdp_offline")) return `${slug}: VM-Chrome (CDP) ist nicht erreichbar — Browser auf der VM starten.`;
     return `${slug}: ${c}`;
   }
 
-  function normKey(v) {
-    return String(v || "").trim().toLowerCase();
-  }
-
-  function normUrl(v) {
-    const s = String(v || "").trim().toLowerCase();
-    return /^https?:\/\//.test(s) ? s.replace(/\/+$/, "") : "";
-  }
-
-  function addKeys(byKey, keys, item) {
-    for (const k of keys) {
-      if (k && !byKey.has(k)) byKey.set(k, item);
-    }
-  }
-
-  function findByKeys(byKey, keys) {
-    for (const k of keys) {
-      if (k && byKey.has(k)) return byKey.get(k);
-    }
-    return null;
-  }
-
-  function makeSearchText(parts) {
-    return parts.filter(Boolean).join(" ").toLowerCase();
-  }
+  function normKey(v) { return String(v || "").trim().toLowerCase(); }
+  function normUrl(v) { const s = String(v || "").trim().toLowerCase(); return /^https?:\/\//.test(s) ? s.replace(/\/+$/, "") : ""; }
+  function addKeys(byKey, keys, item) { for (const k of keys) { if (k && !byKey.has(k)) byKey.set(k, item); } }
+  function findByKeys(byKey, keys) { for (const k of keys) { if (k && byKey.has(k)) return byKey.get(k); } return null; }
+  function makeSearchText(parts) { return parts.filter(Boolean).join(" ").toLowerCase(); }
 
   function buildUnifiedSystemItems({ mcpServers = [], inventoryItems = [], systems = [], apps = [] } = {}) {
     const out = [];
@@ -242,7 +215,7 @@
     return `<div class="cli-login-box"><div class="card-btns">${step1}</div>${step2}</div>`;
   }
 
-  function renderUnifiedCard(it, { esc, safeHref, cliLogin = null }) {
+  function renderUnifiedCard(it, { esc, safeHref, cliLogin = null, browserOpen = null }) {
     if (it.source === "mcp") {
       const s = it.raw;
       const ready = s.ready === true;
@@ -259,21 +232,30 @@
       const raw = it.raw;
       const st = normKey(raw.status || "connected");
       const stCls = st === "connected" ? "pill-ok" : st === "needs_auth" || st === "suggestion" ? "pill-warn" : st === "red" ? "pill-danger" : "pill-muted";
-      const stTxt = st === "connected" ? "🟢 Aktiv" : st === "needs_auth" ? "🟡 Login nötig" : st === "red" ? "🔴 Fehler" : st === "suggestion" ? "💡 Vorschlag" : "⏸ Aus";
+      const stTxt = st === "connected" ? "🟢 Aktiv" : st === "needs_auth" ? "🟡 Login nötig" : st === "on_demand" ? "⚪ Bei Bedarf" : st === "red" ? "🔴 Fehler" : st === "suggestion" ? "💡 Vorschlag" : "⏸ Aus";
       const kindLbl = INV_KIND_LABELS[it.kind] || String(raw.kind || "sys").toUpperCase();
       const href = safeHref(raw.target);
       const scopes = it.chips || [];
       const cliTool = it.kind === "cli" ? normKey(raw.id).replace(/^cli-/, "") : "";
       const canCliLogin = it.kind === "cli" && CLI_LOGIN_TOOLS.has(cliTool) && st !== "connected";
       const activeCli = canCliLogin && cliLogin && cliLogin.tool === cliTool ? cliLogin : null;
+      const brSite = it.kind === "browser" ? String(raw.site_id || "") : "";
+      const brBox = brSite && browserOpen && browserOpen.site === brSite
+        ? `<div class="cli-login-box"><div class="muted">Tab im VM-Chrome geöffnet:</div><div class="card-btns">${safeHref(browserOpen.rdpUrl) ? `<a class="btn btn-primary btn-sm" href="${esc(safeHref(browserOpen.rdpUrl))}" target="_blank" rel="noopener noreferrer">1. Remote Desktop öffnen ↗</a>` : ""}<button type="button" class="btn btn-sm" data-browser-probe="${esc(brSite)}">2. ✅ Login prüfen</button></div></div>`
+        : "";
       const accLine = raw.account ? `<div><strong>Account:</strong> <code>${esc(raw.account)}</code></div>` : (it.kind === "oauth" ? `<div class="muted">🚩 Account nicht aufgelöst</div>` : "");
       const cliBtn = canCliLogin && !activeCli ? `<button type="button" class="btn btn-primary btn-sm" data-cli-login="${esc(cliTool)}">Verbinden</button> ` : "";
+      const brBtns = brSite && st !== "red"
+        ? `<button type="button" class="btn ${st === "connected" ? "btn-sm" : "btn-primary btn-sm"}" data-browser-open="${esc(brSite)}">In VM Chrome öffnen</button><button type="button" class="btn btn-sm" data-browser-probe="${esc(brSite)}">Prüfen</button>`
+        : "";
       const btnHtml = st === "suggestion"
         ? `<button type="button" class="btn btn-primary btn-sm" data-inv-onboard="${esc(raw.id)}">Im Chat einrichten</button>`
-        : st === "red" || st === "needs_auth"
-          ? `${cliBtn}<button type="button" class="btn ${cliBtn ? "btn-ghost" : "btn-primary"} btn-sm" data-inv-discuss="${esc(raw.id)}">Im Chat klären</button>`
-          : `<button type="button" class="btn btn-ghost btn-sm" data-inv-offboard="${esc(raw.id)}">Offboarding / Chat</button>`;
-      return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">${esc(kindLbl)}</span> <span class="pill ${stCls}">${stTxt}</span></div><span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(raw.target || "")}</span></div><div class="card-title">${esc(raw.name || raw.id)}</div>${accLine}${scopes.length ? `<div class="inv-scopes">${scopes.map((sc) => `<span class="chip">${esc(sc)}</span>`).join("")}</div>` : ""}${raw.detail ? `<div class="${st === "red" ? "goal-diag" : "muted"}">${esc(raw.detail)}</div>` : ""}${activeCli ? renderCliLoginBox(activeCli, { esc, safeHref }) : ""}<div class="card-btns">${btnHtml}</div></article>`;
+        : brBtns
+          ? `${brBtns}<button type="button" class="btn btn-ghost btn-sm" data-inv-offboard="${esc(raw.id)}">Chat</button>`
+          : st === "red" || st === "needs_auth"
+            ? `${cliBtn}<button type="button" class="btn ${cliBtn ? "btn-ghost" : "btn-primary"} btn-sm" data-inv-discuss="${esc(raw.id)}">Im Chat klären</button>`
+            : `<button type="button" class="btn btn-ghost btn-sm" data-inv-offboard="${esc(raw.id)}">Offboarding / Chat</button>`;
+      return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">${esc(kindLbl)}</span> <span class="pill ${stCls}">${stTxt}</span></div><span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(raw.target || "")}</span></div><div class="card-title">${esc(raw.name || raw.id)}</div>${accLine}${scopes.length ? `<div class="inv-scopes">${scopes.map((sc) => `<span class="chip">${esc(sc)}</span>`).join("")}</div>` : ""}${raw.detail ? `<div class="${st === "red" ? "goal-diag" : "muted"}">${esc(raw.detail)}</div>` : ""}${activeCli ? renderCliLoginBox(activeCli, { esc, safeHref }) : ""}${brBox}<div class="card-btns">${btnHtml}</div></article>`;
     }
 
     if (it.source === "system") {
@@ -293,7 +275,7 @@
 
   function createMcpController({ api, poll, setTab, esc, safeHref, getData, openConnectChat, openOffboardChat }) {
     const $ = (id) => document.getElementById(id);
-    const st = { servers: [], googleReady: false, filter: "all", query: "", cliLogin: null };
+    const st = { servers: [], googleReady: false, filter: "all", query: "", cliLogin: null, browserOpen: null };
 
     function flash(kind, text) {
       const box = $("mcp-flash");
@@ -357,7 +339,7 @@
         listEl.innerHTML = fallbackCli + `<div class="card mcp-empty"><div class="muted">Keine Einträge für diesen Filter.</div>` +
           `<button type="button" class="btn btn-sm" data-sys-filter-reset="1">Filter zurücksetzen</button></div>`;
       } else {
-        listEl.innerHTML = fallbackCli + visible.map((it) => renderUnifiedCard(it, { esc, safeHref, cliLogin: st.cliLogin })).join("");
+        listEl.innerHTML = fallbackCli + visible.map((it) => renderUnifiedCard(it, { esc, safeHref, cliLogin: st.cliLogin, browserOpen: st.browserOpen })).join("");
       }
       if (prevCodeVal || hadCodeFocus) {
         const nextCodeEl = listEl.querySelector("form[data-cli-code-form] input[name='code']");
@@ -546,6 +528,29 @@
         } finally {
           if (!redirecting) btns.forEach((b) => { b.disabled = false; });
         }
+        return true;
+      }
+      if (t.dataset.browserOpen || t.dataset.browserProbe) {
+        const isOpen = Boolean(t.dataset.browserOpen);
+        const site = String(isOpen ? t.dataset.browserOpen : t.dataset.browserProbe);
+        t.disabled = true;
+        try {
+          const res = await api(`/api/browser/${encodeURIComponent(site)}/${isOpen ? "open" : "probe"}`, { method: "POST", body: "{}" });
+          if (isOpen) {
+            st.browserOpen = { site, name: (res.body && res.body.name) || site, rdpUrl: (res.body && res.body.remote_desktop_url) || "" };
+            flash("ok", `Tab für ${st.browserOpen.name} im VM-Chrome geöffnet — jetzt über Remote Desktop anmelden und „Prüfen“ klicken.`);
+            renderSystem();
+          } else {
+            st.browserOpen = null;
+            const r = (res.body && res.body.result) || {};
+            const ok = r.status === "connected";
+            flash(ok ? "ok" : "warn", ok ? `🟢 ${site}: Session aktiv.` : `🟡 ${site}: ${r.detail || "Login nötig"}`);
+            await poll(true);
+          }
+        } catch (err) {
+          reportErr(explainErr(site, err.message));
+          if (!isOpen) await poll(true);
+        } finally { t.disabled = false; }
         return true;
       }
       if (t.dataset.mcpTest) {

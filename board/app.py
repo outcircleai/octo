@@ -250,6 +250,8 @@ class BoardApp:
                 return err
             body = self._json_body(req)
             return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*self.mcp.finish_cli_login(m.group(1), body))
+        if m := re.fullmatch(r"/api/browser/([^/]+)/(open|probe)", req.path):
+            return self._require_method(req, "POST") or self._json(*self.mcp.browser_action(m.group(1), m.group(2)))
         return self._json(404, {"error": "not_found"})
 
     def _handle_login(self, req: Req) -> tuple[int, dict[str, str], bytes]:

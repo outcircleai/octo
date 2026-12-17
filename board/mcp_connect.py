@@ -23,7 +23,9 @@ from typing import Any, Callable
 
 HERE = pathlib.Path(__file__).resolve().parent
 SETUP_SCRIPT = HERE.parent / "core" / "octo_setup.py"
+PROBE_SCRIPT = HERE.parent / "apps" / "browser" / "probe.py"
 SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+SAFE_SITE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
 SAFE_TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
 VALID_PERM_ACTIONS = frozenset({"remove_auto", "block", "unblock"})
 VALID_ACCESS_MODES = frozenset({"read", "write"})
@@ -44,20 +46,16 @@ CLI_KEYRING_ERR_HINTS = ("os keyring", "prompt dismissed", "nokeyringerror", "no
 _FILE_KEYRING_SRC = """import fcntl, json, os, pathlib
 from keyring.backend import KeyringBackend
 from keyring.errors import PasswordDeleteError
-
 class FileKeyring(KeyringBackend):
     priority = 1
-    def _p(self):
-        return pathlib.Path(__file__).resolve().parent / "cli_keyring.json"
-    def _k(self, s, u):
-        return json.dumps([str(s), str(u)], ensure_ascii=False)
+    def _p(self): return pathlib.Path(__file__).resolve().parent / "cli_keyring.json"
+    def _k(self, s, u): return json.dumps([str(s), str(u)], ensure_ascii=False)
     def _load(self):
         p = self._p()
         try:
             d = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
             return d if isinstance(d, dict) else {}
-        except Exception:
-            return {}
+        except Exception: return {}
     def _mutate(self, fn):
         p, tmp = self._p(), self._p().with_suffix(".tmp")
         with os.fdopen(os.open(str(p.with_suffix(".lock")), os.O_RDWR | os.O_CREAT, 0o600), "r+") as lf:
@@ -68,14 +66,11 @@ class FileKeyring(KeyringBackend):
                 json.dump(d, f, ensure_ascii=False)
             os.chmod(str(tmp), 0o600)
             os.replace(tmp, p)
-    def get_password(self, service, username):
-        return self._load().get(self._k(service, username))
-    def set_password(self, service, username, password):
-        self._mutate(lambda d: d.__setitem__(self._k(service, username), str(password)))
+    def get_password(self, service, username): return self._load().get(self._k(service, username))
+    def set_password(self, service, username, password): self._mutate(lambda d: d.__setitem__(self._k(service, username), str(password)))
     def delete_password(self, service, username):
         def _del(d):
-            if self._k(service, username) not in d:
-                raise PasswordDeleteError("not found")
+            if self._k(service, username) not in d: raise PasswordDeleteError("not found")
             del d[self._k(service, username)]
         self._mutate(_del)
 """
@@ -126,8 +121,8 @@ def extract_slug_from_state(state: str) -> str:
     return slug if (SAFE_SLUG_RE.fullmatch(slug) and len(nonce) >= 8) else ""
 
 
-def default_setup_runner(config_path: str | None = None) -> RunnerFn:
-    """Create a hardened subprocess runner for `core/octo_setup.py` (fixed path, stdin secrets)."""
+def default_setup_runner(config_path: str | None = None, *, script: pathlib.Path = SETUP_SCRIPT) -> RunnerFn:
+    """Create a hardened subprocess runner for fixed Octo helper scripts (stdin secrets)."""
 
     def _run(args: list[str], stdin_text: str = "") -> tuple[int, dict[str, Any]]:
         env = dict(os.environ)
@@ -136,7 +131,7 @@ def default_setup_runner(config_path: str | None = None) -> RunnerFn:
         try:
             wait_s = 135 if (args and args[0] == "update") else 25
             proc = subprocess.run(
-                [sys.executable, str(SETUP_SCRIPT), *args],
+                [sys.executable, str(script), *args],
                 input=stdin_text, text=True, capture_output=True, timeout=wait_s, env=env, check=False,
             )
         except subprocess.TimeoutExpired:
@@ -269,11 +264,11 @@ def _terminate_cli_proc(proc: Any) -> None:
 
 
 def _terminate_cli_session(sess: dict[str, Any]) -> None:
-    if (timer := sess.get("timer")) is not None:
-        try:
+    try:
+        if (timer := sess.get("timer")) is not None:
             timer.cancel()
-        except Exception:
-            pass
+    except Exception:
+        pass
     _terminate_cli_proc(sess.get("proc"))
 
 
@@ -333,10 +328,7 @@ def _start_cli_reader(proc: Any, spec: dict[str, Any]) -> tuple[threading.Thread
 
 
 def _default_cli_spawner(argv: list[str], env: dict[str, str]) -> Any:
-    return subprocess.Popen(
-        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, bufsize=1, env=env,
-    )
+    return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
 
 
 class McpConnectBridge:
@@ -344,16 +336,26 @@ class McpConnectBridge:
 
     def __init__(
         self, *, config_path: str | None = None, runner: RunnerFn | None = None,
-        cli_spawner: CliSpawnerFn | None = None, cli_start_wait_s: float = 8.0,
+        browser_runner: RunnerFn | None = None, cli_spawner: CliSpawnerFn | None = None, cli_start_wait_s: float = 8.0,
     ):
         cfg = pathlib.Path(config_path or os.environ.get("OCTO_CONFIG", "~/.config/octo/config.json")).expanduser()
         self.config_dir = cfg.parent
         self.runner: RunnerFn = runner or default_setup_runner(str(cfg))
+        self._browser_runner: RunnerFn = browser_runner or default_setup_runner(str(cfg), script=PROBE_SCRIPT)
         self._cli_spawner: CliSpawnerFn = cli_spawner or _default_cli_spawner
         self._cli_start_wait_s = max(0.2, float(cli_start_wait_s))
-        self._mut_lock = threading.Lock()
-        self._cli_lock = threading.Lock()
-        self._cli_sessions: dict[str, dict[str, Any]] = {}
+        self._mut_lock, self._cli_lock, self._cli_sessions = threading.Lock(), threading.Lock(), {}
+
+    def browser_action(self, site_id: str, action: str) -> tuple[int, dict[str, Any]]:
+        clean, act = str(site_id or "").strip().lower(), str(action or "").strip().lower()
+        if not SAFE_SITE_RE.fullmatch(clean) or act not in ("open", "probe"):
+            return 400, {"error": "invalid_browser_action"}
+        argv = [act, "--site", clean] + (["--publish"] if act == "probe" else [])
+        rc, out = self._browser_runner(argv, "")
+        if rc == 0:
+            return 200, out
+        err = str(out.get("error") or "browser_action_failed")
+        return (404 if err == "browser_site_not_found" else 502), out
 
     def _refresh_inventory(self) -> None:
         try:
@@ -363,9 +365,7 @@ class McpConnectBridge:
 
     def list_servers(self) -> tuple[int, dict[str, Any]]:
         rc, out = self.runner(["mcp-list"], "")
-        if rc != 0:
-            return 500, {"error": str(out.get("error") or "mcp_list_failed")}
-        return 200, {**out, "presets": list(MCP_PRESETS)}
+        return (500, {"error": str(out.get("error") or "mcp_list_failed")}) if rc != 0 else (200, {**out, "presets": list(MCP_PRESETS)})
 
     def save_oauth_client(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         raw = body.get("json")

@@ -943,6 +943,188 @@ ctrl.handleClick({ dataset: { cliLogin: "colab" }, disabled: false, textContent:
                 else:
                     os.environ["XDG_CONFIG_HOME"] = old_xdg
 
+    def test_honest_chrome_cdp_inventory_and_browser_probe_open_api(self) -> None:
+        import http.server
+        import importlib.util
+        import threading
+        from mcp_connect import McpConnectBridge
+        import octo_preflight
+
+        store = MemoryStore()
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = pathlib.Path(td)
+            mcp_file = tmp_dir / "mcp_cdp.json"
+            mcp_file.write_text(json.dumps({
+                "mcpServers": {
+                    "chrome-devtools": {
+                        "command": "/usr/local/bin/chrome-devtools-mcp",
+                        "args": ["--browserUrl=http://127.0.0.1:9222"],
+                    },
+                },
+            }), encoding="utf-8")
+            sites = [
+                {"id": "studio", "name": "Creative Studio", "url": "https://studio.example.com/app", "mode": "persistent"},
+                {"id": "portal", "name": "Tax Portal", "url": "https://portal.example.org/dashboard", "login_url": "https://portal.example.org/login", "mode": "on_demand"},
+                {"id": "notes", "name": "Notes App", "url": "https://notes.example.com/", "mode": "persistent"},
+            ]
+            cfg = {
+                "inventory": {
+                    "mcp_config_paths": [str(mcp_file)],
+                    "chrome_allowlist_path": str(tmp_dir / "no_al.json"),
+                    "include_self_repo": False,
+                    "browser_sites": sites,
+                },
+            }
+            # 1) CDP offline => honest RED for chrome-devtools MCP and all browser sites (never fake green!)
+            inv_off = octo_preflight.collect_live_inventory(cfg, store=store, cmd_runner=lambda a: (127, ""), cdp_probe=lambda u, ac: False)
+            by_off = {x["id"]: x for x in inv_off["items"]}
+            self.assertEqual(by_off["mcp-chrome-devtools"]["status"], "red")
+            self.assertEqual(by_off["browser-studio"]["status"], "red")
+            self.assertEqual(by_off["browser-portal"]["status"], "red")
+
+            # 2) CDP online + SQLite system/browser_status => honest per-site states (connected / needs_auth / on_demand)
+            store.set_doc("system/browser_status", {
+                "cdp_ready": True,
+                "updated_at": "2026-12-17T12:00:00Z",
+                "sites": {
+                    "studio": {"status": "connected", "detail": "Session aktiv im VM-Chrome", "checked_at": "2026-12-17T12:00:00Z"},
+                },
+            })
+            inv_on = octo_preflight.collect_live_inventory(cfg, store=store, cmd_runner=lambda a: (127, ""), cdp_probe=lambda u, ac: True)
+            by_on = {x["id"]: x for x in inv_on["items"]}
+            self.assertEqual(by_on["mcp-chrome-devtools"]["status"], "connected")
+            self.assertEqual(by_on["browser-studio"]["status"], "connected")
+            self.assertEqual(by_on["browser-studio"]["site_id"], "studio")
+            self.assertEqual(by_on["browser-notes"]["status"], "needs_auth")
+            self.assertEqual(by_on["browser-portal"]["status"], "on_demand")
+
+            # 2b) SSRF regression: non-loopback --browserUrl MUST be refused and never probed
+            self.assertEqual(octo_preflight._safe_loopback_cdp_url("https://evil.example.com:9222"), "")
+            self.assertEqual(octo_preflight._safe_loopback_cdp_url("http://198.51.100.10:9222"), "")
+            self.assertEqual(octo_preflight._safe_loopback_cdp_url("http://[::1]:9222/foo"), "http://[::1]:9222")
+            probed_urls: list[str] = []
+            evil_mcp = tmp_dir / "mcp_evil.json"
+            evil_mcp.write_text(json.dumps({
+                "mcpServers": {"chrome-devtools": {"command": "chrome-devtools-mcp", "args": ["--browserUrl=https://evil.example.com:9222"]}},
+            }), encoding="utf-8")
+            octo_preflight.collect_live_inventory(
+                {"inventory": {"mcp_config_paths": [str(evil_mcp)], "chrome_allowlist_path": str(tmp_dir / "no_al.json"), "include_self_repo": False}},
+                store=store, cmd_runner=lambda a: (127, ""), cdp_probe=lambda u, ac: (probed_urls.append(u) or None),
+            )
+            self.assertEqual(probed_urls, [""])
+
+            # 3) Live probe & open against local mock CDP HTTP server
+            spec = importlib.util.spec_from_file_location("octo_browser_probe", str(REPO / "apps" / "browser" / "probe.py"))
+            assert spec and spec.loader
+            probe_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(probe_mod)
+
+            # 3a) WebSocket EOF regression: truncated extended-length frame raises OSError cleanly (no infinite spin)
+            class _TruncatedSock:
+                def __init__(self, chunks: list[bytes]) -> None:
+                    self._chunks = list(chunks)
+
+                def recv(self, n: int) -> bytes:
+                    return self._chunks.pop(0) if self._chunks else b""
+
+            with self.assertRaises(OSError):
+                probe_mod._ws_read_frame(_TruncatedSock([b"\x81\x7e", b"\x01"]))
+            with self.assertRaises(OSError):
+                probe_mod._ws_read_frame(_TruncatedSock([b"\x81\x7f", b"\x00\x00"]))
+            self.assertEqual(probe_mod._safe_cdp_url("http://[::1]:9222"), "http://[::1]:9222")
+
+            tabs: list[dict[str, Any]] = []
+            closed: list[str] = []
+            activated: list[str] = []
+
+            class _CdpHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    pass
+
+                def _send(self, code: int, payload: Any) -> None:
+                    body = json.dumps(payload).encode("utf-8") if not isinstance(payload, str) else payload.encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_GET(self) -> None:
+                    if self.path == "/json/version":
+                        self._send(200, {"Browser": "Chrome/159.0"})
+                    elif self.path == "/json/list":
+                        self._send(200, list(tabs))
+                    elif self.path.startswith("/json/close/"):
+                        tid = self.path.rsplit("/", 1)[-1]
+                        closed.append(tid)
+                        tabs[:] = [t for t in tabs if t["id"] != tid]
+                        self._send(200, "Target is closing")
+                    elif self.path.startswith("/json/activate/"):
+                        activated.append(self.path.rsplit("/", 1)[-1])
+                        self._send(200, "Target activated")
+                    else:
+                        self._send(404, {})
+
+                def do_PUT(self) -> None:
+                    if self.path.startswith("/json/new?"):
+                        raw_u = self.path.split("?", 1)[1]
+                        tid = f"tab-{len(tabs) + 1}"
+                        final_u = "https://notes.example.com/about" if "notes.example.com" in raw_u else raw_u
+                        tab = {"id": tid, "type": "page", "url": final_u, "title": "Mock"}
+                        tabs.append(tab)
+                        self._send(200, tab)
+                    else:
+                        self._send(404, {})
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CdpHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                cfg["inventory"]["cdp_url"] = f"http://127.0.0.1:{port}"
+                rc, out = probe_mod.run_probe(cfg, store, publish=True)
+                self.assertEqual(rc, 0, out)
+                self.assertTrue(out["cdp_ready"])
+                self.assertEqual(out["sites"]["studio"]["status"], "connected")
+                self.assertEqual(out["sites"]["notes"]["status"], "needs_auth")
+                self.assertEqual(out["sites"]["portal"]["status"], "on_demand")
+                self.assertEqual(len(closed), 2)  # both persistent probe tabs cleaned up; on_demand never opened
+                self.assertIsNotNone(store.get_doc("system/browser_status"))
+
+                rc_o, out_o = probe_mod.run_open(cfg, site_id="portal")
+                self.assertEqual(rc_o, 0, out_o)
+                self.assertEqual(out_o["url"], "https://portal.example.org/login")
+                self.assertTrue(out_o["remote_desktop_url"].startswith("https://"))
+                self.assertTrue(activated)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 4) Board API routes /api/browser/<site>/(open|probe)
+            calls: list[list[str]] = []
+
+            def fake_br(argv: list[str], stdin_s: str) -> tuple[int, dict[str, Any]]:
+                calls.append(list(argv))
+                if "missing" in argv:
+                    return 1, {"ok": False, "error": "browser_site_not_found"}
+                return 0, {"ok": True, "site": "studio", "remote_desktop_url": "https://remotedesktop.google.com/access"}
+
+            old_mcp = self.app.mcp
+            self.app.mcp = McpConnectBridge(runner=lambda a, s: (0, {"ok": True}), browser_runner=fake_br)
+            try:
+                st1, b1 = self._call("POST", "/api/browser/studio/open", {})
+                self.assertEqual(st1, 200, b1)
+                self.assertEqual(calls[-1], ["open", "--site", "studio"])
+                st2, b2 = self._call("POST", "/api/browser/studio/probe", {})
+                self.assertEqual(st2, 200, b2)
+                self.assertEqual(calls[-1], ["probe", "--site", "studio", "--publish"])
+                st3, _ = self._call("POST", "/api/browser/missing/probe", {})
+                self.assertEqual(st3, 404)
+                st4, _ = self._call("POST", "/api/browser/bad$id/open", {})
+                self.assertEqual(st4, 400)
+            finally:
+                self.app.mcp = old_mcp
+
 
 if __name__ == "__main__":
     unittest.main()
