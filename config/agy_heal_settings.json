@@ -14,6 +14,22 @@
       "read_file(*/.ssh/*)",
       "read_file(~/.aws/*)",
       "read_file(*/.aws/*)",
+      "read_file(~/.gemini/*)",
+      "read_file(*/.gemini/*)",
+      "edit_file(~/.config/octo/*)",
+      "edit_file(*/.config/octo/*)",
+      "edit_file(~/.ssh/*)",
+      "edit_file(*/.ssh/*)",
+      "edit_file(~/.aws/*)",
+      "edit_file(*/.aws/*)",
+      "edit_file(*/core/octo_*.py)",
+      "edit_file(*/board/*)",
+      "edit_file(*/skills/*)",
+      "edit_file(*/.gemini/*)",
+      "edit_file(*/gates/*)",
+      "edit_file(*/spec.json)",
+      "write_file",
+      "write_file(*)",
       "command(*)"
     ]
   }

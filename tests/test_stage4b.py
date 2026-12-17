@@ -209,7 +209,7 @@ class TestStage4BGoalsAndSelfHeal(unittest.TestCase):
             "time.sleep(30)\n",
         )
         t0 = time.monotonic()
-        runner = octo_goals.build_agy_heal_runner({"bin": fake_bin, "timeout_s": 30})
+        runner = octo_goals.build_agy_heal_runner({"bin": fake_bin, "timeout_s": 30, "cwd": str(self.tmp_dir)})
         ok, msg = runner("fix", check_blocked=lambda: (time.monotonic() - t0) > 0.25)
         self.assertFalse(ok)
         self.assertIn("Pause/NOT-AUS", msg)
@@ -220,7 +220,9 @@ class TestStage4BGoalsAndSelfHeal(unittest.TestCase):
             "fake_agy_args.py",
             "import json, sys\nprint(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': ' '.join(sys.argv[1:])}}))\n",
         )
-        ok_heal, out_heal = octo_goals.build_agy_heal_runner({"agy_bin": fake_bin, "model": "gemini-4-neon", "effort": "high"})("fix")
+        ok_heal, out_heal = octo_goals.build_agy_heal_runner(
+            {"agy_bin": fake_bin, "model": "gemini-4-neon", "effort": "high", "cwd": str(self.tmp_dir)}
+        )("fix")
         self.assertTrue(ok_heal)
         self.assertIn("--mode accept-edits", out_heal)
         self.assertIn("--output-format stream-json", out_heal)
@@ -228,14 +230,40 @@ class TestStage4BGoalsAndSelfHeal(unittest.TestCase):
         self.assertIn("--model gemini-4-neon-high", out_heal)
         self.assertIn("agy_heal_settings.json", out_heal)
         self.assertNotIn("agy_agent_settings.json", out_heal)
-        # Missing settings file must fail closed
-        ok_miss, err_miss = octo_goals.build_agy_heal_runner({"agy_bin": fake_bin, "settings_path": "/nonexistent/settings.json"})("fix")
-        self.assertFalse(ok_miss)
-        self.assertIn("fail-closed", err_miss)
-        # Least-privilege heal & readonly profiles must deny non-workspace access & dangerous commands
+        # Missing, empty, or None settings_path must fail closed
+        for bad_sp in ("/nonexistent/settings.json", "", "   ", None):
+            ok_miss, err_miss = octo_goals.build_agy_heal_runner(
+                {"agy_bin": fake_bin, "settings_path": bad_sp, "cwd": str(self.tmp_dir)}
+            )("fix")
+            self.assertFalse(ok_miss, f"Expected fail-closed for settings_path={bad_sp!r}")
+            self.assertIn("fail-closed", err_miss)
+        # Missing, Core/Home/Root-overlapping, symlinked-to-Core, or Skills/Gates/Dotdir workspaces must fail closed
+        core_link = self.tmp_dir / "link_to_core"
+        core_link.symlink_to(REPO)
+        skills_dir = self.tmp_dir / "Skills" / "demo"
+        gates_dir = self.tmp_dir / "demo-goal" / "Gates"
+        gemini_dir = self.tmp_dir / ".gemini" / "cfg"
+        for d in (skills_dir, gates_dir, gemini_dir):
+            d.mkdir(parents=True)
+        base_runner = octo_goals.build_agy_heal_runner({"agy_bin": fake_bin})
+        for bad_cwd in (
+            "", str(self.tmp_dir / "missing"), "/", str(REPO), str(REPO / "core"),
+            str(REPO.parent), str(pathlib.Path.home()), str(core_link), str(core_link / "core"),
+            str(skills_dir), str(gates_dir), str(gemini_dir),
+        ):
+            ok_bad, err_bad = base_runner("fix", cwd=bad_cwd)
+            self.assertFalse(ok_bad, f"Expected fail-closed for cwd={bad_cwd!r}")
+            self.assertIn("fail-closed", err_bad)
+        # Least-privilege heal & readonly profiles must deny non-workspace access, Core/Skills/Gates/Secrets edits & dangerous commands
         heal_cfg = json.loads((REPO / "config" / "agy_heal_settings.json").read_text(encoding="utf-8"))
         self.assertFalse(heal_cfg.get("allowNonWorkspaceAccess"))
-        self.assertIn("command(*)", heal_cfg.get("permissions", {}).get("deny", []))
+        heal_deny = heal_cfg.get("permissions", {}).get("deny", [])
+        for must_deny in (
+            "command(*)", "write_file", "write_file(*)", "read_file(*/.gemini/*)",
+            "edit_file(*/core/octo_*.py)", "edit_file(*/board/*)", "edit_file(*/skills/*)",
+            "edit_file(*/gates/*)", "edit_file(*/spec.json)",
+        ):
+            self.assertIn(must_deny, heal_deny)
         ro_cfg = json.loads((REPO / "config" / "agy_readonly_settings.json").read_text(encoding="utf-8"))
         self.assertFalse(ro_cfg.get("allowNonWorkspaceAccess"))
         self.assertEqual(ro_cfg.get("permissions", {}).get("allow"), [])

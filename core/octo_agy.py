@@ -414,6 +414,26 @@ def build_agy_runner(cfg: dict[str, Any]) -> Callable[..., dict[str, Any]]:
     return _run
 
 
+def _validate_heal_cwd(raw_dir: str) -> tuple[str, str]:
+    """Fail closed if heal workspace is missing, overlaps Octo core/home, or targets skills/gates/dotdirs."""
+    raw = str(raw_dir or "").strip()
+    if not raw:
+        return "", "Heal-Arbeitsverzeichnis fehlt (fail-closed: repo_dir erforderlich)."
+    try:
+        p = pathlib.Path(raw).expanduser()
+        if not p.is_dir():
+            return "", f"Heal-Arbeitsverzeichnis fehlt (fail-closed): {p}"
+        resolved = p.resolve()
+    except OSError as exc:
+        return "", f"Heal-Arbeitsverzeichnis unlesbar (fail-closed): {exc}"
+    core_root, home = CORE_DIR.parent.resolve(), pathlib.Path.home().resolve()
+    if resolved in (core_root, home) or core_root in resolved.parents or resolved in core_root.parents or resolved in home.parents:
+        return "", f"Heal-Arbeitsverzeichnis gesperrt (fail-closed: Core/Home geschützt): {resolved}"
+    if {part.lower() for part in resolved.parts} & {"skills", "gates", ".ssh", ".aws", ".gemini", ".config"}:
+        return "", f"Heal-Arbeitsverzeichnis gesperrt (fail-closed: Skills/Gates/Config geschützt): {resolved}"
+    return str(resolved), ""
+
+
 def build_agy_heal_runner(cfg: dict[str, Any], *, max_out: int = 240) -> Callable[..., tuple[bool, str]]:
     """Build least-privilege bounded `agy` CLI runner (`accept-edits` + `stream-json` + heal settings)."""
     raw_bin = cfg.get("agy_bin") or cfg.get("bin") or shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")
@@ -421,10 +441,10 @@ def build_agy_heal_runner(cfg: dict[str, Any], *, max_out: int = 240) -> Callabl
     raw_m, raw_e = str(cfg.get("model") or "").strip(), str(cfg.get("effort") or "high").strip().lower()
     model, effort = resolve_agy_model(raw_m, raw_e) if raw_m else ("", raw_e if raw_e in VALID_EFFORTS else "high")
     timeout_s = max(30, min(900, int(cfg.get("timeout_s") or 300)))
-    default_cwd = str(pathlib.Path(str(cfg.get("cwd") or ".")).expanduser())
+    default_cwd = str(cfg.get("cwd") or "").strip()
     default_sp = str(CORE_DIR.parent / "config" / "agy_heal_settings.json")
     raw_sp = cfg["settings_path"] if "settings_path" in cfg else default_sp
-    settings_path = os.path.expanduser(str(raw_sp or ""))
+    settings_path = os.path.expanduser(str(raw_sp or "").strip())
 
     def _run(
         prompt: str,
@@ -435,21 +455,20 @@ def build_agy_heal_runner(cfg: dict[str, Any], *, max_out: int = 240) -> Callabl
     ) -> tuple[bool, str]:
         if check_blocked and check_blocked():
             return False, "Pause/NOT-AUS aktiv — abgebrochen."
-        if settings_path and not os.path.isfile(settings_path):
-            return False, f"Heal-Settings fehlen (fail-closed): {settings_path}"
+        if not settings_path or not os.path.isfile(settings_path):
+            return False, f"Heal-Settings fehlen (fail-closed): {settings_path or '<leer>'}"
+        work_dir, dir_err = _validate_heal_cwd(cwd or default_cwd)
+        if dir_err:
+            return False, dir_err
         argv = [
             binary, "-p", f"Task:\n{prompt}", "--mode", "accept-edits",
             "--output-format", "stream-json", "--disable-slash-commands", "--print-timeout", f"{timeout_s}s",
+            "--settings", settings_path,
         ]
         if model and is_safe_doc_id(model):
             argv.extend(["--model", model])
         if effort in VALID_EFFORTS:
             argv.extend(["--effort", effort])
-        if settings_path:
-            argv.extend(["--settings", settings_path])
-        work_dir = cwd if (cwd and os.path.isdir(cwd)) else default_cwd
-        if work_dir and not os.path.isdir(work_dir):
-            return False, f"Heal-Arbeitsverzeichnis fehlt (fail-closed): {work_dir}"
         try:
             res = _run_agy_subprocess(
                 argv,

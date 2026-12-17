@@ -443,7 +443,8 @@ def execute_heal_job(
         f"Goal '{gid}' failed and needs a safe, minimal local fix (attempt {job.get('heal_attempt', 1)}).\n"
         f"Command: {' '.join(cmd)}\nError: {str(job.get('reason') or '')[:240]}\n"
         f"Stderr tail:\n{str(job.get('summary') or '')[:1200]}\n"
-        "Fix only local/reversible bugs using read/edit tools. Do not run shell commands "
+        "Fix only local/reversible bugs inside this goal repo using read/edit tools. Never modify Octo core, "
+        "shared skills, gates/*, or spec.json. Do not run shell commands "
         "(Octo re-runs the goal command automatically to verify). Never send external messages, "
         "pay, publish, or delete user data. Reply with a concise 1-line diagnosis."
     )
