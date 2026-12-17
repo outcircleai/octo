@@ -6,7 +6,7 @@
 - **Single Local SQLite WAL Store (`~/.local/share/octo/octo.db`):** Atomic `BEGIN IMMEDIATE` transactions across 9 logical collections (`queue`, `cards`, `goals`, `chat`, `rules`, `memory`, `activity`, `system`, `stopps`).
 - **1-Click Action Board (`board/app.py`):** Mobile-friendly web UI with **1. Actions**, **2. Brain Chat**, **3. Goals**, **4. Rules & Systems**, and a global fail-closed **Pause / `NOT-AUS`** switch.
 - **4-Step Policy Gate & Post-LLM Safety Airbag (`core/octo_policy.py`):** External/destructive actions and `no_auto_retry` jobs always require 1-click approval; safe actions run `AUTO` only via an explicit owner-confirmed rule with matching `action_type`.
-- **Mechanical Architecture & Quality Guards (`core/octo_guard.py`):** Stdlib-only AST firewall, acyclic layers (`L0`→`L3` + isolated `L4` UI), `<= 650 LOC/file`, `<= 26 core/board code files`, `<= 9,000 total LOC`, `<= 80 LOC` & `CC <= 30` per function, `0` code-golf semicolons.
+- **Mechanical Architecture & Quality Guards (`core/octo_guard.py`):** Stdlib-only AST firewall, acyclic layers (`L0`→`L3` + isolated `L4` UI), `<= 650 LOC/file`, `<= 26 core/board code files`, `<= 10,000 total LOC`, `<= 80 LOC` & `CC <= 30` per function, `0` code-golf semicolons.
 
 ## 60-Second Greenfield Quickstart (Fresh Linux VM)
 
@@ -60,7 +60,7 @@ Live logs for troubleshooting: `journalctl --user -u octo-chat -f` (or `octo-wor
   ```bash
   tailscale serve --bg http://127.0.0.1:8787
   ```
-- **Optional Google Workspace / Deepgram STT:** Paths for optional local OAuth tokens (`~/.config/octo/google-oauth-desktop.json`, `~/.config/octo/secrets/*_token.json`) and speech-to-text (`DEEPGRAM_API_KEY` env var) are listed in `~/.config/octo/config.json` (see `config/octo.example.json` and `python3 core/octo_setup.py doctor`).
+- **Optional Remote MCP Servers & Deepgram STT:** Connect external services (such as Google Workspace MCP for Gmail/Drive/Calendar or any Streamable HTTP MCP server) directly via **Brain Chat (`+ Onboarding`)** or `python3 core/octo_setup.py mcp-add` / `mcp-login` / `mcp-test` (`0600` tokens stored in `~/.config/octo/secrets/mcp_<slug>.json`). Optional speech-to-text uses `DEEPGRAM_API_KEY` (see `config/octo.example.json` and `python3 core/octo_setup.py doctor`).
 - **Custom Brain Persona / Agent Permissions:** Override `chat.persona_file` or `chat.settings_path` in `~/.config/octo/config.json` (defaults: `config/brain_persona.md` and `config/agy_agent_settings.json`).
 
 ## Architecture & Verification

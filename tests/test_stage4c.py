@@ -59,36 +59,8 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
             }
         }), encoding="utf-8")
 
-        tok_dir = self.tmp_dir / "secrets"
-        tok_dir.mkdir()
-        (tok_dir / "gmail_token.json").write_text(json.dumps({
-            "access_token": "ya29." + "a" * 35,
-            "refresh_token": "1//0" + "b" * 35,
-            "client_id": "cid",
-            "client_secret": "GOCSPX-" + "c" * 22,
-            "expires_at": time.time() + 3600,
-            "scopes": ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/drive.readonly"],
-        }), encoding="utf-8")
-        (tok_dir / "calendar_token.json").write_text(json.dumps({
-            "access_token": "ya29." + "d" * 35,
-            "expires_at": time.time() - 600,
-            "scopes": ["https://www.googleapis.com/auth/calendar.events"],
-        }), encoding="utf-8")
-        (tok_dir / "youtube-token.json").write_text(json.dumps({
-            "access_token": "ya29." + "e" * 35,
-            "expires_at": time.time() + 3600,
-            "scopes": ["https://www.googleapis.com/auth/youtube.readonly"],
-        }), encoding="utf-8")
-
         al_file = self.tmp_dir / "vm-chrome-allowlist.json"
         al_file.write_text(json.dumps({"allowlist": ["analytics.example.com", "docs.example.com"]}), encoding="utf-8")
-
-        def fake_http(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
-            if "gmail.googleapis.com" in url:
-                return 200, json.dumps({"emailAddress": "owner@example.com"}).encode("utf-8")
-            if "youtube/v3/channels" in url:
-                return 200, json.dumps({"items": [{"snippet": {"title": "Demo Channel"}}]}).encode("utf-8")
-            return 404, b"{}"
 
         def fake_cmd(argv: list[str]) -> tuple[int, str]:
             if argv[:3] == ["gcloud", "auth", "list"]:
@@ -100,29 +72,49 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
                 return 0, "demo-gcp-proj"
             return 1, ""
 
+        tok_dir = self.tmp_dir / "secrets"
+        tok_dir.mkdir()
+        mcp_tok = tok_dir / "mcp_gmail.json"
+        mcp_tok.write_text(json.dumps({
+            "access_token": "ya29." + "a" * 35,
+            "refresh_token": "1//0" + "b" * 35,
+            "expires_at": time.time() + 3600,
+        }), encoding="utf-8")
         cfg = {
+            "mcp": {
+                "servers": {
+                    "gmail": {
+                        "url": "https://gmailmcp.googleapis.com/mcp/v1",
+                        "auth_type": "oauth",
+                        "token_path": str(mcp_tok),
+                        "safe_auto_tools": ["search_threads"],
+                    },
+                    "calendar": {
+                        "url": "https://calendarmcp.googleapis.com/mcp/v1",
+                        "auth_type": "oauth",
+                        "token_path": str(tok_dir / "mcp_calendar_missing.json"),
+                    },
+                },
+            },
             "inventory": {
                 "mcp_config_paths": [str(mcp_file)],
-                "token_dirs": [str(tok_dir)],
                 "chrome_allowlist_path": str(al_file),
-            }
+            },
         }
-        inv = octo_setup.collect_live_inventory(cfg, resolve_live_accounts=True, http_fn=fake_http, cmd_runner=fake_cmd)
+        inv = octo_setup.collect_live_inventory(cfg, cmd_runner=fake_cmd)
         raw_dump = json.dumps(inv)
         # Hard Principle 7: ZERO secrets/tokens/query params leaked!
         for forbidden in ("topsecret_", "ya29.", "1//0", "GOCSPX-", "api_key=", "sk-live_", "secret123"):
             self.assertNotIn(forbidden, raw_dump)
 
         by_id = {x["id"]: x for x in inv["items"]}
+        self.assertEqual(by_id["mcp-gmail"]["status"], "connected")
+        self.assertEqual(by_id["mcp-calendar"]["status"], "red")
         self.assertEqual(by_id["mcp-demo-remote"]["target"], "https://mcp.example.com/mcp")
         self.assertEqual(by_id["mcp-demo-remote"]["status"], "connected")
         self.assertEqual(by_id["mcp-local-tool"]["target"], "stdio:node")
         self.assertEqual(by_id["mcp-off-mcp"]["status"], "disabled")
         self.assertEqual(by_id["mcp-bad-port-mcp"]["target"], "mcp")
-        self.assertEqual(by_id["oauth-gmail_token"]["account"], "owner@example.com")
-        self.assertEqual(by_id["oauth-gmail_token"]["scopes"], ["gmail.modify", "drive.readonly"])
-        self.assertEqual(by_id["oauth-calendar_token"]["status"], "red")
-        self.assertEqual(by_id["oauth-youtube-token"]["account"], "Demo Channel")
         self.assertEqual(by_id["cli-gcloud"]["account"], "owner@example.com")
         self.assertEqual(by_id["cli-gcloud"]["target"], "project:demo-gcp-proj")
         self.assertEqual(by_id["browser-vm-chrome"]["detail"], "2 erlaubte Domains")
@@ -225,27 +217,35 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
         tok_dir = self.tmp_dir / "secrets"
         tok_dir.mkdir()
         secret_env_val = "sk-live_" + "z" * 24
-        (tok_dir / "gmail_token.json").write_text(json.dumps({
+        gmail_tok = tok_dir / "mcp_gmail.json"
+        gmail_tok.write_text(json.dumps({
             "access_token": "ya29." + "q" * 35,
             "refresh_token": "1//0" + "r" * 35,
             "expires_at": time.time() + 3600,
-            "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
         }), encoding="utf-8")
         al_file = self.tmp_dir / "vm-chrome-allowlist.json"
         al_file.write_text(json.dumps({"allowlist": ["*.example.com"]}), encoding="utf-8")
         cfg = {
-            "worker": {"allowed_cmd_prefixes": [sys.executable], "allowed_drive_folders": [], "self_heal": {"enabled": False}},
-            "google": {"gmail_token_path": str(tok_dir / "gmail_token.json"), "drive_token_path": str(tok_dir / "missing_drive.json")},
-            "inventory": {"chrome_allowlist_path": str(al_file)},
+            "worker": {"allowed_cmd_prefixes": [sys.executable], "self_heal": {"enabled": False}},
+            "mcp": {
+                "servers": {
+                    "gmail": {
+                        "url": "https://gmailmcp.googleapis.com/mcp/v1",
+                        "auth_type": "oauth",
+                        "token_path": str(gmail_tok),
+                    },
+                },
+            },
+            "inventory": {"chrome_allowlist_path": str(al_file), "mcp_config_paths": []},
         }
         import os
         os.environ["OCTO_TEST_SECRET_VAR"] = secret_env_val
         try:
-            # 1) New complex goal: Gmail active, Drive + Folder + Self-Heal + Env + Browser + External + Script missing -> A, B, C...
+            # 1) New complex goal: Gmail MCP active, Drive MCP + Self-Heal + Env + Browser + External + Script missing -> A, B, C...
             rc, res = octo_setup.cmd_check_goal(
                 cfg, self.store, scope="mail", cmd=[sys.executable, str(self.tmp_dir / "new_goal.py")],
                 retry_mode="safe_auto", heal_enabled=True,
-                needs=["gmail", "drive", "env:OCTO_TEST_SECRET_VAR", "env:OCTO_MISSING_API_KEY", "browser:app.example.com", "browser:other.org", "external:mail.send", "stripe"],
+                needs=["mcp:gmail", "mcp:drive", "env:OCTO_TEST_SECRET_VAR", "env:OCTO_MISSING_API_KEY", "browser:app.example.com", "browser:other.org", "external:mcp.call", "stripe"],
             )
             self.assertEqual(rc, 0)
             self.assertFalse(res["ready"])
@@ -258,14 +258,13 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
             items_txt = "\n".join(r["item"] for r in res["required_approvals"])
             self.assertIn("new_goal.py", items_txt)
             self.assertIn("worker.self_heal.enabled", items_txt)
-            self.assertIn("Drive OAuth-Token fehlt", items_txt)
-            self.assertIn("allowed_drive_folders", items_txt)
+            self.assertIn("mcp:drive", items_txt)
             self.assertIn("OCTO_MISSING_API_KEY", items_txt)
             self.assertIn("other.org", items_txt)
             self.assertIn("1-Klick-Karte", items_txt)
             self.assertIn("stripe", items_txt)
             avail_txt = "\n".join(res["available"])
-            self.assertIn("Gmail OAuth aktiv", avail_txt)
+            self.assertIn("MCP-Server 'gmail' bereit", avail_txt)
             self.assertIn("OCTO_TEST_SECRET_VAR", avail_txt)
             self.assertIn("app.example.com", avail_txt)
 

@@ -2,7 +2,7 @@
 """octo_goals.py: Goal contract, dynamic goal scheduling & visible bounded self-heal.
 
 Implements ARCHITECTURE.md Principles 1, 2, 4, 5:
-- Single Source of Truth in Firestore `goals/*` (zero standalone Goal timers)
+- Single Source of Truth in local SQLite `goals/*` (zero standalone Goal timers)
 - Honest 3-state outcome sync (`GREEN`, `NEEDS_OWNER`, `RED`) + RED goal health surfacing
 - Visible `type="heal"` queue jobs strictly capped at <= 2 attempts for safe local goals only
   (NEVER for `in_flight`, Class 3 external actions, or `no_auto_retry` jobs)

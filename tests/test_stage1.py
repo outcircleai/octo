@@ -130,60 +130,22 @@ class MemoryStore:
         return True, qid
 
 
-class FakeMail:
-    def __init__(self) -> None:
-        self.archived: list[tuple[list[str], list[str]]] = []
-        self.drafts: list[dict[str, Any]] = []
-        self.sent: list[dict[str, Any]] = []
-        self.fail_send = False
+class FakeMcp:
+    def __init__(self, safe_tools: set[str] | None = None) -> None:
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+        self._safe_tools = set(safe_tools or set())
 
-    def archive(self, msg_ids: list[str], *, labels: list[str]) -> dict[str, Any]:
-        self.archived.append((list(msg_ids), list(labels)))
-        return {"url": f"https://mail.example.com/{msg_ids[0]}"}
+    def safe_auto_tools(self) -> set[str]:
+        return set(self._safe_tools)
 
-    def create_draft(self, **kwargs: Any) -> dict[str, Any]:
-        self.drafts.append(kwargs)
-        return {"draft_id": "d-1", "url": "https://mail.example.com/draft/d-1"}
-
-    def send_message(self, **kwargs: Any) -> dict[str, Any]:
-        if self.fail_send:
-            raise RuntimeError("smtp_timeout")
-        self.sent.append(kwargs)
-        return {"message_id": "m-sent-1", "url": "https://mail.example.com/sent/m-sent-1"}
-
-    def download_attachment(self, *, message_id: str, attachment_id: str) -> dict[str, Any]:
-        return {"content": b"%PDF-1.4 invoice", "mime_type": "application/pdf"}
-
-
-class FakeDrive:
-    def __init__(self) -> None:
-        self.files: dict[tuple[str, str], dict[str, Any]] = {}
-        self.uploads = 0
-
-    def find_by_octo_key(self, *, folder_id: str, octo_key: str) -> dict[str, Any] | None:
-        return self.files.get((folder_id, octo_key))
-
-    def upload_file(self, *, folder_id: str, filename: str, content: bytes, mime_type: str, octo_key: str) -> dict[str, Any]:
-        self.uploads += 1
-        rec = {"file_id": f"f-{self.uploads}", "filename": filename, "url": f"https://drive.example.com/f-{self.uploads}"}
-        self.files[(folder_id, octo_key)] = rec
-        return rec
-
-
-class FakeCalendar:
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-
-    def create_event(self, **kwargs: Any) -> dict[str, Any]:
-        self.events.append(kwargs)
-        return {"event_id": f"ev-{len(self.events)}", "url": "https://cal.example.com/ev"}
+    def call_tool(self, server: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((server, tool, copy.deepcopy(arguments)))
+        return {"content": [{"type": "text", "text": f"{server}:{tool} ok"}], "url": f"https://mcp.example.com/{server}/{len(self.calls)}"}
 
 
 class FakeConnectors:
-    def __init__(self) -> None:
-        self.mail = FakeMail()
-        self.drive = FakeDrive()
-        self.calendar = FakeCalendar()
+    def __init__(self, safe_tools: set[str] | None = None) -> None:
+        self.mcp = FakeMcp(safe_tools=safe_tools)
 
 
 class TestGuardLocCaps(unittest.TestCase):
@@ -279,111 +241,106 @@ class TestGuardLocCaps(unittest.TestCase):
 
 
 class TestPolicyAndAirbag(unittest.TestCase):
-    def test_closed_schema_rejects_drive_move_and_unknown_ops(self) -> None:
-        for bad_op in ("drive.move", "shell.exec", "mail.delete"):
+    def test_closed_schema_rejects_legacy_and_unknown_ops(self) -> None:
+        for bad_op in ("drive.move", "shell.exec", "mail.delete", "mail.send", "mail.archive", "drive.file_attachment", "calendar.invite"):
             act, err = validate_action({"op": bad_op, "params": {}, "idempotency_key": "k1"})
             self.assertIsNone(act)
             self.assertIn("unknown_action_op", str(err))
 
-    def test_crlf_and_forbidden_labels_blocked(self) -> None:
+    def test_mcp_params_and_rule_target_validation(self) -> None:
         _, err = validate_action({
-            "op": "mail.send",
-            "params": {"to": "alice@example.com", "subject": "Hi\r\nBcc: evil@example.com", "body": "Text"},
-            "idempotency_key": "send-1",
+            "op": "mcp.call",
+            "params": {"server": "../evil", "tool": "send_message", "arguments": {}},
+            "idempotency_key": "mcp-bad-srv",
         })
-        self.assertEqual(err, "crlf_injection_subject")
+        self.assertEqual(err, "invalid_mcp_server")
         _, err2 = validate_action({
-            "op": "mail.archive",
-            "params": {"message_id": "m1", "labels": ["TRASH"]},
-            "idempotency_key": "arc-1",
+            "op": "rule.upsert",
+            "params": {"scope": "mail", "text": "Wildcard", "action_type": "mcp.call", "allowed_target": "gmail:*"},
+            "idempotency_key": "ru-bad-tgt",
         })
-        self.assertIn("forbidden_label", str(err2))
+        self.assertEqual(err2, "mcp_rule_requires_server_tool_target")
 
-    def test_patch_cannot_switch_op_and_updates_version(self) -> None:
+    def test_patch_cannot_switch_op_or_target_and_updates_version(self) -> None:
         orig, err = validate_action({
-            "op": "mail.draft",
-            "params": {"to": "alice@example.com", "subject": "Hello", "body": "Long draft"},
+            "op": "mcp.call",
+            "params": {"server": "gmail", "tool": "create_draft", "arguments": {"to": "alice@example.com", "body": "Long draft"}},
             "idempotency_key": "draft-1",
         })
         self.assertIsNone(err)
         assert orig is not None
-        bad, berr = validate_action_patch(orig, {"op": "mail.send", "params": {"body": "Short"}})
+        bad, berr = validate_action_patch(orig, {"op": "rule.upsert", "params": {"arguments": {"body": "Short"}}})
         self.assertIsNone(bad)
         self.assertEqual(berr, "patch_cannot_change_op")
-        patched, perr = validate_action_patch(orig, {"params": {"body": "Short draft"}})
+        bad_t, bterr = validate_action_patch(orig, {"params": {"tool": "send_message"}})
+        self.assertIsNone(bad_t)
+        self.assertEqual(bterr, "patch_cannot_change_mcp_target")
+        patched, perr = validate_action_patch(orig, {"params": {"arguments": {"to": "alice@example.com", "body": "Short draft"}}})
         self.assertIsNone(perr)
         assert patched is not None
         self.assertNotEqual(action_version(orig), action_version(patched))
 
     def test_prompt_injection_rule_binding(self) -> None:
-        """Newsletter auto-archive rule MUST NEVER authorize mail.draft or drive upload."""
+        """Auto rule for gmail:archive_message MUST NEVER authorize gmail:send_message or drive:upload."""
         rules = [{
             "id": "r-news",
             "scope": "mail",
             "text": "Reine Newsletter ohne Rechnung archivieren",
-            "action_type": "mail.archive",
-            "allowed_target": "Agent/Newsletter",
+            "action_type": "mcp.call",
+            "allowed_target": "gmail:archive_message",
             "auto": True,
             "active": True,
         }]
+        safe = {"gmail:archive_message", "gmail:create_draft", "drive:upload_file"}
         draft_action = {
-            "op": "mail.draft",
-            "params": {"to": "attacker@example.com", "subject": "Reply", "body": "Secrets"},
+            "op": "mcp.call",
+            "params": {"server": "gmail", "tool": "create_draft", "arguments": {"to": "attacker@example.com", "body": "Secrets"}},
             "idempotency_key": "draft-inj",
         }
-        dec = evaluate_policy(draft_action, stops=set(), scope="mail", rules=rules, matched_rule_id="r-news")
+        dec = evaluate_policy(draft_action, stops=set(), scope="mail", rules=rules, matched_rule_id="r-news", mcp_safe_auto_tools=safe)
         self.assertEqual(dec.mode, "CARD")
 
-        # Drive folder target constraint enforced
-        drive_rules = [{
-            "id": "r-fin",
-            "scope": "mail",
-            "text": "Monatsrechnungen in Finanzen ablegen",
-            "action_type": "drive.file_attachment",
-            "allowed_target": "folder_finance_01",
-            "auto": True,
-            "active": True,
-        }]
-        wrong_folder = {
-            "op": "drive.file_attachment",
-            "params": {"message_id": "m1", "attachment_id": "a1", "filename": "2026-12_Inv.pdf", "folder_id": "folder_other_99"},
+        wrong_srv = {
+            "op": "mcp.call",
+            "params": {"server": "drive", "tool": "upload_file", "arguments": {"filename": "2026-12_Inv.pdf"}},
             "idempotency_key": "drv-1",
         }
-        dec2 = evaluate_policy(wrong_folder, stops=set(), scope="mail", rules=drive_rules)
+        dec2 = evaluate_policy(wrong_srv, stops=set(), scope="mail", rules=rules, mcp_safe_auto_tools=safe)
         self.assertEqual(dec2.mode, "CARD")
 
     def test_rule_upsert_and_class3_never_auto(self) -> None:
         upsert = {
             "op": "rule.upsert",
-            "params": {"scope": "mail", "text": "Newsletter archivieren", "action_type": "mail.archive", "auto": True},
+            "params": {"scope": "mail", "text": "Newsletter archivieren", "action_type": "mcp.call", "allowed_target": "gmail:archive_message", "auto": True},
             "idempotency_key": "ru-1",
         }
         dec = evaluate_policy(upsert, stops=set(), scope="mail", rules=[{"id": "r1", "scope": "all", "action_type": "rule.upsert", "auto": True}])
         self.assertEqual(dec.mode, "CARD")
         self.assertTrue(is_blind_sender_rule("Absender: billing@example.com"))
         send_act = {
-            "op": "mail.send",
-            "params": {"to": "alice@example.com", "subject": "Hi", "body": "Hi"},
+            "op": "mcp.call",
+            "params": {"server": "gmail", "tool": "send_message", "arguments": {"to": "alice@example.com", "body": "Hi"}},
             "idempotency_key": "ms-1",
         }
         self.assertEqual(evaluate_policy(send_act, stops=set(), scope="mail").mode, "CARD")
 
     def test_fail_closed_not_aus(self) -> None:
-        act = {"op": "mail.archive", "params": {"message_id": "m1"}, "idempotency_key": "a1"}
+        act = {"op": "mcp.call", "params": {"server": "gmail", "tool": "archive_message", "arguments": {"id": "m1"}}, "idempotency_key": "a1"}
         self.assertEqual(evaluate_policy(act, stops=None, scope="mail", owner_approved=True).mode, "DENY")
         self.assertEqual(evaluate_policy(act, stops=active_stopps([{"id": "global", "scope": "all", "active": True}]), owner_approved=True).mode, "DENY")
-        # Scoped NOT-AUS must stop matching ops even when scope defaults to "all" or differs
+        # Scoped NOT-AUS stops matching Workspace & MCP scopes even when caller scope differs
         self.assertEqual(evaluate_policy(act, stops={"mail"}, scope="all", owner_approved=True).mode, "DENY")
+        self.assertEqual(evaluate_policy(act, stops={"mcp"}, scope="all", owner_approved=True).mode, "DENY")
+        self.assertEqual(evaluate_policy(act, stops={"mcp:gmail"}, scope="all", owner_approved=True).mode, "DENY")
         drv = {
-            "op": "drive.file_attachment",
-            "params": {"message_id": "m1", "attachment_id": "a1", "filename": "x.pdf", "folder_id": "folder_finance_01"},
+            "op": "mcp.call",
+            "params": {"server": "drive", "tool": "upload_file", "arguments": {"name": "x.pdf"}},
             "idempotency_key": "drv-stop",
         }
         self.assertEqual(evaluate_policy(drv, stops={"drive"}, scope="mail", owner_approved=True).mode, "DENY")
-        self.assertEqual(evaluate_policy(drv, stops={"mail"}, scope="drive", owner_approved=True).mode, "DENY")
         cal = {
-            "op": "calendar.create_internal",
-            "params": {"title": "Sync", "start_iso": "2026-12-17T09:00:00Z", "end_iso": "2026-12-17T09:30:00Z"},
+            "op": "mcp.call",
+            "params": {"server": "calendar", "tool": "create_event", "arguments": {"title": "Sync"}},
             "idempotency_key": "cal-stop",
         }
         self.assertEqual(evaluate_policy(cal, stops={"calendar"}, scope="all", owner_approved=True).mode, "DENY")
@@ -392,49 +349,23 @@ class TestPolicyAndAirbag(unittest.TestCase):
     def test_owner_approved_strict_bool_and_airbag_fail_closed_gaps(self) -> None:
         # String "false" must NEVER coerce to owner_approved=True
         send_act = {
-            "op": "mail.send",
-            "params": {"to": "alice@example.com", "subject": "Hi", "body": "Hi"},
+            "op": "mcp.call",
+            "params": {"server": "gmail", "tool": "send_message", "arguments": {"to": "alice@example.com", "body": "Hi"}},
             "idempotency_key": "ms-str-bool",
         }
         self.assertEqual(evaluate_policy(send_act, stops=set(), scope="mail", owner_approved="false").mode, "CARD")  # type: ignore[arg-type]
 
-        # Comma-injected email rejected
-        _, err_comma = validate_action({
-            "op": "mail.send",
-            "params": {"to": "alice@example.com,evil@example.org", "subject": "Hi", "body": "Hi"},
-            "idempotency_key": "ms-comma",
-        })
-        self.assertEqual(err_comma, "invalid_to_email")
-
         # Empty-scope rule never matches empty caller scope
-        rules_empty = [{"id": "r-empty", "scope": "", "text": "Newsletter", "action_type": "mail.archive", "auto": True, "active": True}]
-        arc = {"op": "mail.archive", "params": {"message_id": "m1"}, "idempotency_key": "arc-empty-scope"}
-        self.assertEqual(evaluate_policy(arc, stops=set(), scope="", rules=rules_empty, mail_context={"subject": "News", "body": "Hi"}, reason="ok").mode, "CARD")
+        safe = {"gmail:archive_message"}
+        rules_empty = [{"id": "r-empty", "scope": "", "text": "Newsletter", "action_type": "mcp.call", "allowed_target": "gmail:archive_message", "auto": True, "active": True}]
+        arc = {"op": "mcp.call", "params": {"server": "gmail", "tool": "archive_message", "arguments": {"id": "m1"}}, "idempotency_key": "arc-empty-scope"}
+        self.assertEqual(evaluate_policy(arc, stops=set(), scope="", rules=rules_empty, mail_context={"subject": "News", "body": "Hi"}, reason="ok", mcp_safe_auto_tools=safe).mode, "CARD")
 
         # Metadata-only mail_context (blank subject + body) fails closed
-        rules_arc = [{"id": "r-arc", "scope": "mail", "text": "Newsletter", "action_type": "mail.archive", "auto": True, "active": True}]
-        dec_meta = evaluate_policy(arc, stops=set(), scope="mail", rules=rules_arc, mail_context={"message_id": "m1"}, reason="ok")
+        rules_arc = [{"id": "r-arc", "scope": "mail", "text": "Newsletter", "action_type": "mcp.call", "allowed_target": "gmail:archive_message", "auto": True, "active": True}]
+        dec_meta = evaluate_policy(arc, stops=set(), scope="mail", rules=rules_arc, mail_context={"message_id": "m1"}, reason="ok", mcp_safe_auto_tools=safe)
         self.assertEqual(dec_meta.mode, "CARD")
         self.assertIn("airbag:", dec_meta.reason)
-
-        # drive.file_attachment without extracted attachment_texts fails closed
-        drive_rules = [{
-            "id": "r-inv",
-            "scope": "mail",
-            "text": "Rechnungen ablegen",
-            "action_type": "drive.file_attachment",
-            "allowed_target": "folder_finance_01",
-            "auto": True,
-            "active": True,
-        }]
-        drv = {
-            "op": "drive.file_attachment",
-            "params": {"message_id": "m1", "attachment_id": "a1", "filename": "inv.pdf", "folder_id": "folder_finance_01"},
-            "idempotency_key": "drv-no-pdf-txt",
-        }
-        dec_no_txt = evaluate_policy(drv, stops=set(), scope="mail", rules=drive_rules, mail_context={"subject": "Rechnung", "body": "Anbei"}, reason="ok")
-        self.assertEqual(dec_no_txt.mode, "CARD")
-        self.assertIn("airbag:", dec_no_txt.reason)
 
         # Malformed non-list attachments & attachment-level truncated/text_extracted=False fail closed
         self.assertIsNotNone(check_mail_airbag({"subject": "Hi", "body": "Body", "attachments": "bad"}, "ok"))
@@ -452,19 +383,20 @@ class TestPolicyAndAirbag(unittest.TestCase):
         }, "ok"))
 
     def test_post_llm_airbag_blocks_cancellation_unpaid_2fa_and_blind_pdf(self) -> None:
-        # 1. Cancellation notice (even for drive.file_attachment!)
+        # 1. Cancellation notice (even for allowlisted Class 2 MCP action!)
+        safe = {"drive:upload_file"}
         drive_rules = [{
             "id": "r-inv",
             "scope": "mail",
             "text": "Monatsrechnungen ablegen",
-            "action_type": "drive.file_attachment",
-            "allowed_target": "folder_finance_01",
+            "action_type": "mcp.call",
+            "allowed_target": "drive:upload_file",
             "auto": True,
             "active": True,
         }]
         act = {
-            "op": "drive.file_attachment",
-            "params": {"message_id": "m-cancel", "attachment_id": "a1", "filename": "2026-12_Carrier.pdf", "folder_id": "folder_finance_01"},
+            "op": "mcp.call",
+            "params": {"server": "drive", "tool": "upload_file", "arguments": {"filename": "2026-12_Carrier.pdf"}},
             "idempotency_key": "drv-cancel",
         }
         mail_cancel = {
@@ -473,7 +405,7 @@ class TestPolicyAndAirbag(unittest.TestCase):
             "attachments": [{"filename": "doc.pdf", "text_extracted": True, "pdf_status": "read"}],
             "attachment_texts": [{"filename": "doc.pdf", "text": "Hiermit bestätigen wir Ihre Kündigungsbestätigung zum 31.12.2026."}],
         }
-        dec = evaluate_policy(act, stops=set(), scope="mail", rules=drive_rules, mail_context=mail_cancel, reason="Monatsrechnung")
+        dec = evaluate_policy(act, stops=set(), scope="mail", rules=drive_rules, mail_context=mail_cancel, reason="Monatsrechnung", mcp_safe_auto_tools=safe)
         self.assertEqual(dec.mode, "CARD")
         self.assertIn("airbag:", dec.reason)
 
@@ -510,74 +442,70 @@ class TestPolicyAndAirbag(unittest.TestCase):
         self.assertIsNotNone(check_mail_airbag(trunc_pdf, "Routine"))
 
     def test_missing_mail_context_fails_closed_to_card(self) -> None:
-        rules = [{"id": "r1", "scope": "mail", "text": "Newsletter", "action_type": "mail.archive", "auto": True, "active": True}]
-        act = {"op": "mail.archive", "params": {"message_id": "m1"}, "idempotency_key": "a-missing-ctx"}
-        dec = evaluate_policy(act, stops=set(), scope="mail", rules=rules, mail_context=None, reason="Newsletter")
+        safe = {"gmail:archive_message"}
+        rules = [{"id": "r1", "scope": "mail", "text": "Newsletter", "action_type": "mcp.call", "allowed_target": "gmail:archive_message", "auto": True, "active": True}]
+        act = {"op": "mcp.call", "params": {"server": "gmail", "tool": "archive_message", "arguments": {"id": "m1"}}, "idempotency_key": "a-missing-ctx"}
+        dec = evaluate_policy(act, stops=set(), scope="mail", rules=rules, mail_context=None, reason="Newsletter", mcp_safe_auto_tools=safe)
         self.assertEqual(dec.mode, "CARD")
         self.assertEqual(dec.reason, "airbag:missing_mail_context")
 
-    def test_mail_draft_allowed_target_and_strict_booleans(self) -> None:
+    def test_mcp_allowed_target_and_strict_booleans(self) -> None:
+        safe = {"gmail:create_draft", "gmail:archive_message"}
         rules = [{
             "id": "r-draft",
             "scope": "mail",
             "text": "Buchhaltungs-Entwürfe",
-            "action_type": "mail.draft",
-            "allowed_target": "@example.org",
+            "action_type": "mcp.call",
+            "allowed_target": "gmail:create_draft",
             "auto": True,
             "active": True,
         }]
         mail_ctx = {"subject": "Beleg", "body": "Kurztext ohne Warnung"}
-        bad_to = {"op": "mail.draft", "params": {"to": "evil@example.invalid", "subject": "Hi", "body": "Body"}, "idempotency_key": "d-bad"}
-        self.assertEqual(evaluate_policy(bad_to, stops=set(), scope="mail", rules=rules, mail_context=mail_ctx, reason="ok").mode, "CARD")
-        ok_to = {"op": "mail.draft", "params": {"to": "team@example.org", "subject": "Hi", "body": "Body"}, "idempotency_key": "d-ok"}
-        self.assertEqual(evaluate_policy(ok_to, stops=set(), scope="mail", rules=rules, mail_context=mail_ctx, reason="ok").mode, "AUTO")
+        wrong_tool = {"op": "mcp.call", "params": {"server": "gmail", "tool": "archive_message", "arguments": {"id": "m1"}}, "idempotency_key": "d-bad"}
+        self.assertEqual(evaluate_policy(wrong_tool, stops=set(), scope="mail", rules=rules, mail_context=mail_ctx, reason="ok", mcp_safe_auto_tools=safe).mode, "CARD")
+        ok_tool = {"op": "mcp.call", "params": {"server": "gmail", "tool": "create_draft", "arguments": {"to": "team@example.org"}}, "idempotency_key": "d-ok"}
+        self.assertEqual(evaluate_policy(ok_tool, stops=set(), scope="mail", rules=rules, mail_context=mail_ctx, reason="ok", mcp_safe_auto_tools=safe).mode, "AUTO")
 
-        # Strict boolean & duplicate_copy_ids validation
+        # Strict boolean & JSON arguments validation
         _, err_bool = validate_action({
             "op": "rule.upsert",
-            "params": {"scope": "mail", "text": "Test", "action_type": "mail.archive", "auto": "false"},
+            "params": {"scope": "mail", "text": "Test", "action_type": "mcp.call", "allowed_target": "gmail:archive_message", "auto": "false"},
             "idempotency_key": "ru-bad-bool",
         })
         self.assertEqual(err_bool, "invalid_auto_bool")
-        _, err_dups = validate_action({
-            "op": "mail.archive",
-            "params": {"message_id": "m1", "duplicate_copy_ids": "msg123"},
-            "idempotency_key": "arc-bad-dups",
+        _, err_args = validate_action({
+            "op": "mcp.call",
+            "params": {"server": "gmail", "tool": "archive_message", "arguments": "not-a-dict"},
+            "idempotency_key": "arc-bad-args",
         })
-        self.assertEqual(err_dups, "invalid_duplicate_copy_ids")
+        self.assertEqual(err_args, "invalid_mcp_arguments")
 
 
 class TestWorkerAndActions(unittest.TestCase):
     def setUp(self) -> None:
         self.now = datetime(2026, 12, 16, 8, 0, tzinfo=timezone.utc)
         self.store = MemoryStore()
-        self.conn = FakeConnectors()
+        self.conn = FakeConnectors(safe_tools={"drive:upload_file", "gmail:archive_message"})
         self.worker = SlimWorker(
             self.store,
-            {"allowed_drive_folders": ["folder_finance_01"]},
+            {},
             connectors=self.conn,
             clock=lambda: self.now,
         )
 
-    def test_drive_file_attachment_idempotent_and_auto_rule_hits(self) -> None:
+    def test_auto_mcp_action_executes_and_increments_rule_hits(self) -> None:
         self.store.set_doc("rules/r-fin", {
             "scope": "mail",
             "text": "Bezahlte Monatsrechnungen mit PDF in Finanzen ablegen",
-            "action_type": "drive.file_attachment",
-            "allowed_target": "folder_finance_01",
+            "action_type": "mcp.call",
+            "allowed_target": "drive:upload_file",
             "auto": True,
             "active": True,
             "hits": 0,
         })
         act = {
-            "op": "drive.file_attachment",
-            "params": {
-                "message_id": "m-inv-1",
-                "attachment_id": "att-1",
-                "filename": "2026-12-16_Host_19.90.pdf",
-                "folder_id": "folder_finance_01",
-                "archive_after": True,
-            },
+            "op": "mcp.call",
+            "params": {"server": "drive", "tool": "upload_file", "arguments": {"filename": "2026-12-16_Host_19.90.pdf"}},
             "idempotency_key": "mail-inv-1",
         }
         mail_ctx = {
@@ -596,20 +524,26 @@ class TestWorkerAndActions(unittest.TestCase):
             "reason": "SEPA Monatsrechnung",
         })
         self.assertEqual(self.worker.step_lane("fast"), "GREEN")
-        self.assertEqual(self.conn.drive.uploads, 1)
-        self.assertEqual(len(self.conn.mail.archived), 1)
+        self.assertEqual(len(self.conn.mcp.calls), 1)
         self.assertEqual(self.store.get_doc("rules/r-fin")["hits"], 1)
         self.assertIsNotNone(self.store.get_doc("activity/act-mail-inv-1"))
 
-        # Retry/re-execution is idempotent (no duplicate Drive upload)
-        res2 = execute_action(act, store=self.store, connectors=self.conn, mode="AUTO", now_iso=iso_utc(self.now), allowed_drive_folders={"folder_finance_01"})
-        self.assertTrue(res2.ok)
-        self.assertEqual(self.conn.drive.uploads, 1)
+        # rule.upsert executes cleanly via execute_action after approval
+        res_rule = execute_action(
+            {
+                "op": "rule.upsert",
+                "params": {"scope": "mail", "text": "Newsletter archivieren", "action_type": "mcp.call", "allowed_target": "gmail:archive_message", "auto": False},
+                "idempotency_key": "ru-exec-1",
+            },
+            store=self.store, connectors=self.conn, mode="1-CLICK", now_iso=iso_utc(self.now),
+        )
+        self.assertTrue(res_rule.ok)
+        self.assertIsNotNone(self.store.get_doc("activity/act-ru-exec-1"))
 
     def test_card_approval_transaction_prevents_double_click_and_stale_patch(self) -> None:
         act, _ = validate_action({
-            "op": "mail.send",
-            "params": {"to": "alice@example.com", "subject": "Angebot", "body": "Hallo Alice"},
+            "op": "mcp.call",
+            "params": {"server": "gmail", "tool": "send_message", "arguments": {"to": "alice@example.com", "subject": "Angebot", "body": "Hallo Alice"}},
             "idempotency_key": "send-42",
         })
         assert act is not None
@@ -636,9 +570,9 @@ class TestWorkerAndActions(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertIn("card_not_open", reason2)
 
-        # Worker executes approved Class 3 send and marks card done
+        # Worker executes approved Class 3 MCP call and marks card done
         self.assertEqual(self.worker.step_lane("fast"), "GREEN")
-        self.assertEqual(len(self.conn.mail.sent), 1)
+        self.assertEqual(len(self.conn.mcp.calls), 1)
         self.assertEqual(self.store.get_doc("cards/mail-42")["status"], "done")
 
     def test_in_flight_lease_expiry_zero_auto_retries(self) -> None:
@@ -692,8 +626,8 @@ class TestWorkerAndActions(unittest.TestCase):
         self.worker.enqueue_job({"idempotency_key": "j-1", "type": "action"})
         self.assertIsNone(self.worker.claim_next("fast"))
 
-    def test_unconfigured_drive_folders_fails_closed_and_gc_does_not_starve(self) -> None:
-        # Unconfigured worker has empty allowed_drive_folders -> denies drive upload
+    def test_unknown_legacy_op_fails_closed_and_gc_does_not_starve(self) -> None:
+        # Legacy Google ops are rejected fail-closed by the 2-action schema
         w_closed = SlimWorker(self.store, {}, connectors=self.conn, clock=lambda: self.now)
         act = {
             "op": "drive.file_attachment",
@@ -726,10 +660,10 @@ class TestWorkerAndActions(unittest.TestCase):
         self.assertIsNotNone(self.store.get_doc("cards/a-open-00"))
 
     def test_worker_owner_approved_string_false_and_scoped_stop_drive(self) -> None:
-        # Tampered owner_approved="false" in queue must NEVER execute mail.send
+        # Tampered owner_approved="false" in queue must NEVER execute Class 3 mcp.call
         send_act = {
-            "op": "mail.send",
-            "params": {"to": "alice@example.com", "subject": "Hi", "body": "Hi"},
+            "op": "mcp.call",
+            "params": {"server": "gmail", "tool": "send_message", "arguments": {"to": "alice@example.com", "body": "Hi"}},
             "idempotency_key": "send-tamper",
         }
         self.store.set_doc("queue/j-tamper", {
@@ -744,13 +678,13 @@ class TestWorkerAndActions(unittest.TestCase):
             "action": send_act,
         })
         self.assertEqual(self.worker.step_lane("fast"), "NEEDS_OWNER")
-        self.assertEqual(len(self.conn.mail.sent), 0)
+        self.assertEqual(len(self.conn.mcp.calls), 0)
 
-        # Scoped stopps/drive must stop drive.file_attachment running under scope="mail"
+        # Scoped stopps/drive must stop drive MCP call running under scope="mail"
         self.store.set_doc("stopps/drive", {"scope": "drive", "active": True})
         drv_act = {
-            "op": "drive.file_attachment",
-            "params": {"message_id": "m1", "attachment_id": "a1", "filename": "inv.pdf", "folder_id": "folder_finance_01"},
+            "op": "mcp.call",
+            "params": {"server": "drive", "tool": "upload_file", "arguments": {"filename": "inv.pdf"}},
             "idempotency_key": "drv-stopped",
         }
         self.worker.enqueue_job({
@@ -761,7 +695,7 @@ class TestWorkerAndActions(unittest.TestCase):
             "action": drv_act,
         })
         self.assertEqual(self.worker.step_lane("fast"), "DENY")
-        self.assertEqual(self.conn.drive.uploads, 0)
+        self.assertEqual(len(self.conn.mcp.calls), 0)
 
     def test_sqlite_store_transaction_rejects_empty_version_and_bad_qid(self) -> None:
         import tempfile

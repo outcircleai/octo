@@ -2,7 +2,7 @@
 """octo_chat.py: Interactive Brain-Chat daemon for Octo Slim (agent & readonly modes).
 
 Implements ARCHITECTURE.md Principles 1, 2, 3, 5:
-- Polls Firestore `chat/*` with server-side `status=open` filter (zero unbounded scans)
+- Polls local SQLite `chat/*` with server-side `status=open` filter (zero unbounded scans)
 - Fail-closed Pause/`NOT-AUS` check before AND during every turn (watchdog thread, throttled 2s)
 - Supports explicit `readonly` mode (card review) and `agent` mode (local CLI e.g. `agy` with
   per-thread sessions in `system/chat_sessions`, model/effort routing, streaming status, cancel & images)
@@ -124,8 +124,6 @@ class SlimChatDaemon:
         self.store, self.runner, self.cfg, self.clock = store, runner, dict(cfg or {}), clock
         m = str(self.cfg.get("mode") or "readonly").strip().lower()
         self.mode, self._stop = (m if m in ("readonly", "agent") else "readonly"), threading.Event()
-        folders = self.cfg.get("allowed_drive_folders")
-        self.allowed_drive_folders: set[str] = {str(f).strip() for f in folders if str(f).strip()} if isinstance(folders, list) else set()
 
     def publish_chat_config(self) -> None:
         try:
@@ -399,7 +397,7 @@ class SlimChatDaemon:
         if not isinstance(cur_action, dict) or not base_ver:
             update["patch_rejected"] = "card_missing_action" if not isinstance(cur_action, dict) else "card_missing_action_version"
             return
-        patched, err = validate_action_patch(cur_action, patch_obj, allowed_drive_folders=self.allowed_drive_folders)
+        patched, err = validate_action_patch(cur_action, patch_obj)
         if err or patched is None:
             update["patch_rejected"] = str(err or "invalid_patch")
             update["answer"] = (update["answer"] + f"\n\n[Vorschlag abgelehnt: {update['patch_rejected']}]").strip()[:MAX_ANSWER_CHARS]
@@ -446,9 +444,6 @@ class SlimChatDaemon:
 
 def _load_chat_cfg(store: OctoStore) -> dict[str, Any]:
     chat_cfg = dict(store.cfg.get("chat") or {})
-    worker_cfg = dict(store.cfg.get("worker") or {})
-    if "allowed_drive_folders" not in chat_cfg and "allowed_drive_folders" in worker_cfg:
-        chat_cfg["allowed_drive_folders"] = worker_cfg["allowed_drive_folders"]
     if os.environ.get("OCTO_CHAT_MODE"):
         chat_cfg["mode"] = os.environ["OCTO_CHAT_MODE"].strip().lower()
     elif not chat_cfg.get("mode") and str(chat_cfg.get("runner") or "").lower() == "agy":

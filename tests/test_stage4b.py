@@ -350,55 +350,30 @@ class TestStage4BBoardGoalsSystemsApps(unittest.TestCase):
         c_csrf, _ = self._call("POST", "/api/goals/g-daily/run", {}, origin="https://evil.example.org")
         self.assertEqual(c_csrf, 403)
 
-    def test_systems_crud_url_and_secret_leak_guard(self) -> None:
-        # Rejects http://, credentials in URL, and raw API keys!
-        for bad in (
-            {"name": "Bad Web", "kind": "website", "target": "http://insecure.example.com"},
-            {"name": "Cred URL", "kind": "api", "target": "https://user:pw" + "@example.com"},
-            {"name": "Leak Key", "kind": "mcp", "target": "my-mcp", "note": "key " + "sk-" + "live_" + "a" * 24},
-            {"name": "Bad Env", "kind": "api", "target": "https://api.example.com", "secret_env": "bad-env-name"},
-            {"name": "AWS Env Leak", "kind": "api", "target": "https://api.example.com", "secret_env": "AKIA" + "1234567890ABCDEF"},
+    def test_systems_and_apps_monitoring_only_no_legacy_form_write_routes(self) -> None:
+        # Pure monitoring SYSTEM tab: legacy form write/delete routes are removed (404)
+        for method, path, body in (
+            ("POST", "/api/systems", {"name": "X", "kind": "api", "target": "https://api.example.com"}),
+            ("DELETE", "/api/systems/github-mcp", None),
+            ("POST", "/api/apps", {"name": "Portal", "url": "https://portal.example.com"}),
+            ("POST", "/api/apps/meeting/toggle", {"enabled": True}),
+            ("DELETE", "/api/apps/meeting", None),
+            ("POST", "/api/mcp/servers", {"name": "demo", "url": "https://mcp.example.com/v1"}),
+            ("DELETE", "/api/mcp/demo", None),
         ):
-            c_bad, _ = self._call("POST", "/api/systems", bad)
-            self.assertEqual(c_bad, 400, f"expected 400 for {bad}")
+            code, _ = self._call(method, path, body)
+            self.assertEqual(code, 404, f"expected 404 for removed route {method} {path}")
 
-        # Valid MCP + API
-        c_ok, d_ok = self._call("POST", "/api/systems", {
-            "name": "GitHub MCP", "kind": "mcp", "target": "github-mcp", "secret_env": "GITHUB_TOKEN", "note": "Repo issues",
+        # Bootstrap exposes clean read-only monitoring for systems + generic builtin apps (no legacy mail-triage)
+        self.store.set_doc("system/systems", {
+            "items": {"github": {"name": "GitHub MCP", "kind": "mcp", "target": "https://mcp.example.com/v1", "status": "connected"}},
+            "updated_at": self.now_s,
         })
-        self.assertEqual(c_ok, 200)
-        self.assertEqual(d_ok["id"], "github-mcp")
-        self.assertEqual(d_ok["status"], "unchecked")
-
-        c_del, d_del = self._call("DELETE", "/api/systems/github-mcp")
-        self.assertEqual(c_del, 200)
-        self.assertEqual(d_del["deleted"], "github-mcp")
-        c_404, _ = self._call("DELETE", "/api/systems/github-mcp")
-        self.assertEqual(c_404, 404)
-
-    def test_apps_catalog_toggle_custom_and_builtin_protection(self) -> None:
         c_boot, boot = self._call("GET", "/api/bootstrap")
         self.assertEqual(c_boot, 200)
         app_ids = {a["id"] for a in boot["apps"]}
-        self.assertTrue({"meeting", "chrome-bridge", "mail-triage"}.issubset(app_ids))
-
-        # Toggle builtin meeting app on
-        c_t, d_t = self._call("POST", "/api/apps/meeting/toggle", {"enabled": True})
-        self.assertEqual(c_t, 200)
-        self.assertTrue(d_t["enabled"])
-
-        # Builtin app cannot be deleted
-        c_bd, _ = self._call("DELETE", "/api/apps/meeting")
-        self.assertEqual(c_bd, 400)
-
-        # Custom app with javascript: URL rejected; valid https:// accepted and deletable
-        c_js, _ = self._call("POST", "/api/apps", {"name": "XSS", "url": "javascript:alert(1)"})
-        self.assertEqual(c_js, 400)
-        c_add, d_add = self._call("POST", "/api/apps", {"name": "Portal", "description": "Client portal", "url": "https://portal.example.com"})
-        self.assertEqual(c_add, 200)
-        self.assertEqual(d_add["id"], "portal")
-        c_del, _ = self._call("DELETE", "/api/apps/portal")
-        self.assertEqual(c_del, 200)
+        self.assertEqual(app_ids, {"meeting", "chrome-bridge"})
+        self.assertEqual([s["id"] for s in boot["systems"]], ["github"])
 
     def test_frontend_stage4b_js_syntax_and_dom_ids(self) -> None:
         html = (REPO / "board" / "static" / "board.html").read_text(encoding="utf-8")

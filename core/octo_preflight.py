@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""octo_preflight.py: Live VM inventory discovery & goal A/B/C approval preflight.
+"""octo_preflight.py: Live VM inventory discovery & goal A/B/C approval preflight (MCP-first).
 
-Layer 2 domain module (depends only on Layer 0-1: `octo_google`, `octo_policy`, `octo_store`).
+Layer 2 domain module (depends only on Layer 0-1: `octo_mcp`, `octo_policy`, `octo_store`).
 Shared cleanly by `octo_setup.py` (CLI) and `octo_worker.py` (periodic inventory publish)
 so Layer 3 entrypoints never form a circular import.
 """
@@ -13,12 +13,10 @@ import pathlib
 import re
 import shutil
 import subprocess
-import time
 import urllib.parse
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from octo_google import OAuthTokenSource, default_http
 from octo_mcp import McpAuthSource, parse_mcp_servers
 from octo_policy import active_stopps, is_cmd_allowed, is_stopped
 from octo_store import StoreError, is_safe_doc_id
@@ -59,16 +57,6 @@ def safe_target_url(raw: str) -> str:
     return scrub_secret(f"{scheme}://{host}{port}{p.path or ''}", 240)
 
 
-def short_scopes(raw: Any) -> list[str]:
-    vals = raw if isinstance(raw, list) else (str(raw).split() if isinstance(raw, str) else [])
-    out: list[str] = []
-    for s in vals:
-        short = str(s or "").strip().removeprefix("https://www.googleapis.com/auth/")
-        if short and short not in out:
-            out.append(scrub_secret(short, 64))
-    return out[:12]
-
-
 def read_allowlist(inv_cfg: dict[str, Any]) -> tuple[pathlib.Path, list[str]]:
     al_p = pathlib.Path(str(inv_cfg.get("chrome_allowlist_path") or "~/.config/octo/vm-chrome-allowlist.json")).expanduser()
     if not al_p.is_file():
@@ -79,68 +67,6 @@ def read_allowlist(inv_cfg: dict[str, Any]) -> tuple[pathlib.Path, list[str]]:
         return al_p, [scrub_secret(d, 80) for d in doms if isinstance(d, str) and d.strip()]
     except Exception:
         return al_p, []
-
-
-def read_token_meta(tp: pathlib.Path) -> tuple[dict[str, Any] | None, str]:
-    try:
-        td = json.loads(tp.read_text(encoding="utf-8"))
-        if not isinstance(td, dict):
-            raise ValueError("not_json_object")
-    except Exception as exc:
-        return None, scrub_secret(f"Unlesbar: {exc}")
-    exp = td.get("expires_at")
-    return {
-        "scopes": short_scopes(td.get("scopes") or td.get("scope")),
-        "account": scrub_secret(td.get("account") or td.get("email") or "", 120),
-        "has_refresh": bool(td.get("refresh_token")),
-        "expired": isinstance(exp, (int, float)) and float(exp) < time.time(),
-    }, ""
-
-
-def _resolve_oauth_account(
-    tok_path: pathlib.Path,
-    scopes: list[str],
-    http_fn: Callable[..., tuple[int, bytes]],
-    client_secret_path: str | None = None,
-) -> tuple[str, str]:
-    try:
-        tok = OAuthTokenSource(str(tok_path), client_secret_path=client_secret_path, http_fn=http_fn).get_access_token()
-    except Exception as exc:
-        return "", f"Token-Refresh fehlgeschlagen: {exc}"
-    url, mode = _oauth_profile_endpoint(scopes)
-    if not url:
-        return "", ""
-    try:
-        st, body = http_fn("GET", url, {"Authorization": f"Bearer {tok}"}, None)
-        if st >= 400:
-            return "", f"HTTP {st}"
-        data = json.loads(body.decode("utf-8") or "{}")
-        return scrub_secret(_extract_oauth_account(data, mode), 120), ""
-    except Exception as exc:
-        return "", f"Account-Abfrage fehlgeschlagen: {exc}"
-
-
-def _oauth_profile_endpoint(scopes: list[str]) -> tuple[str, str]:
-    if any(s.startswith("gmail") or "mail.google.com" in s for s in scopes):
-        return "https://gmail.googleapis.com/gmail/v1/users/me/profile", "gmail"
-    if any(s.startswith("calendar") for s in scopes):
-        return "https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=1", "cal"
-    if any(s.startswith("drive") for s in scopes):
-        return "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)", "drive"
-    if any(s.startswith("youtube") and "upload" not in s for s in scopes):
-        return "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true", "yt"
-    return "", ""
-
-
-def _extract_oauth_account(data: dict[str, Any], mode: str) -> Any:
-    if mode == "gmail":
-        return data.get("emailAddress")
-    if mode == "cal":
-        return data.get("summary")
-    if mode == "drive":
-        return (data.get("user") or {}).get("emailAddress")
-    items = data.get("items") or []
-    return (items[0].get("snippet") or {}).get("title") if items and isinstance(items[0], dict) else ""
 
 
 def _discover_mcp_items(inv_cfg: dict[str, Any], cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -189,67 +115,6 @@ def _discover_mcp_items(inv_cfg: dict[str, Any], cfg: dict[str, Any] | None = No
     return items
 
 
-def _collect_token_paths(cfg: dict[str, Any], inv_cfg: dict[str, Any]) -> list[pathlib.Path]:
-    gcfg = dict(cfg.get("google") or {})
-    tok_paths: list[pathlib.Path] = []
-    seen: set[str] = set()
-
-    def _add(raw: Any) -> None:
-        if not raw:
-            return
-        tp = pathlib.Path(str(raw)).expanduser()
-        if tp.is_file() and str(tp.resolve()) not in seen:
-            seen.add(str(tp.resolve()))
-            tok_paths.append(tp)
-
-    for k in ("gmail_token_path", "drive_token_path", "calendar_token_path", "token_path"):
-        _add(gcfg.get(k))
-    if "token_dirs" in inv_cfg:
-        scan_dirs = [pathlib.Path(str(d)).expanduser() for d in (inv_cfg.get("token_dirs") or []) if str(d).strip()]
-    else:
-        sdir = pathlib.Path(str(cfg.get("secret_dir") or "~/.config/octo/secrets")).expanduser()
-        scan_dirs = [sdir, sdir.parent, pathlib.Path("~/.config/octo/secrets").expanduser(), pathlib.Path("~/.config/octo").expanduser()]
-    for scan_dir in scan_dirs:
-        if scan_dir.is_dir():
-            for fp in sorted(scan_dir.glob("*token*.json")):
-                _add(fp)
-    return tok_paths[:12]
-
-
-def _discover_oauth_items(
-    cfg: dict[str, Any],
-    inv_cfg: dict[str, Any],
-    *,
-    resolve_live_accounts: bool,
-    http_fn: Callable[..., tuple[int, bytes]],
-) -> list[dict[str, Any]]:
-    gcfg = dict(cfg.get("google") or {})
-    items: list[dict[str, Any]] = []
-    for tp in _collect_token_paths(cfg, inv_cfg):
-        slug = re.sub(r"[^a-z0-9._-]+", "-", tp.stem.lower()).strip("-") or "oauth"
-        meta, err = read_token_meta(tp)
-        if err or meta is None:
-            items.append({
-                "id": f"oauth-{slug}"[:48], "kind": "oauth", "name": scrub_secret(tp.stem, 80),
-                "account": "", "target": scrub_secret(tp.name, 80), "scopes": [], "status": "red", "detail": err,
-            })
-            continue
-        scopes, account, status, detail = meta["scopes"], meta["account"], "connected", ""
-        if meta["expired"] and not meta["has_refresh"]:
-            status, detail = "red", "Token abgelaufen (kein refresh_token)"
-        elif resolve_live_accounts and (meta["has_refresh"] or not meta["expired"]) and scopes:
-            live_acc, lerr = _resolve_oauth_account(tp, scopes, http_fn, gcfg.get("client_secret_path"))
-            if lerr:
-                status, detail = "red", scrub_secret(lerr, 140)
-            elif live_acc:
-                account = live_acc
-        items.append({
-            "id": f"oauth-{slug}"[:48], "kind": "oauth", "name": scrub_secret(tp.stem.replace("_", " ").title(), 80),
-            "account": account, "target": scrub_secret(tp.name, 80), "scopes": scopes, "status": status, "detail": detail,
-        })
-    return items
-
-
 def _discover_gcloud_item(cmd_runner: Callable[[list[str]], tuple[int, str]] | None) -> dict[str, Any] | None:
     def _run_cmd(argv: list[str]) -> tuple[int, str]:
         if cmd_runner is not None:
@@ -286,15 +151,12 @@ def _discover_gcloud_item(cmd_runner: Callable[[list[str]], tuple[int, str]] | N
 def collect_live_inventory(
     cfg: dict[str, Any] | None = None,
     *,
-    resolve_live_accounts: bool = False,
-    http_fn: Callable[..., tuple[int, bytes]] = default_http,
     cmd_runner: Callable[[list[str]], tuple[int, str]] | None = None,
 ) -> dict[str, Any]:
-    """Discover real VM connections (MCP, OAuth tokens, gcloud CLI, Browser allowlist) without leaking secrets."""
+    """Discover real VM connections (MCP, optional gcloud CLI, Browser allowlist) without leaking secrets."""
     cfg = dict(cfg or {})
     inv_cfg = dict(cfg.get("inventory") or {})
     items = _discover_mcp_items(inv_cfg, cfg=cfg)
-    items.extend(_discover_oauth_items(cfg, inv_cfg, resolve_live_accounts=resolve_live_accounts, http_fn=http_fn))
     if gcloud_item := _discover_gcloud_item(cmd_runner):
         items.append(gcloud_item)
     al_path, clean_doms = read_allowlist(inv_cfg)
@@ -311,29 +173,11 @@ def publish_inventory(
     store: Any,
     cfg: dict[str, Any] | None = None,
     *,
-    resolve_live_accounts: bool = True,
-    http_fn: Callable[..., tuple[int, bytes]] = default_http,
     cmd_runner: Callable[[list[str]], tuple[int, str]] | None = None,
 ) -> dict[str, Any]:
-    inv = collect_live_inventory(cfg, resolve_live_accounts=resolve_live_accounts, http_fn=http_fn, cmd_runner=cmd_runner)
+    inv = collect_live_inventory(cfg, cmd_runner=cmd_runner)
     store.set_doc("system/inventory", inv)
     return inv
-
-
-def _check_oauth_need(svc: str, gcfg: dict[str, Any], avail: list[str], reqs: list[dict[str, str]]) -> None:
-    fallback = gcfg.get("token_path") if svc == "gmail" else None
-    raw_tp = gcfg.get(f"{svc}_token_path") or fallback or f"~/.config/octo/secrets/{svc}_token.json"
-    tp = pathlib.Path(str(raw_tp)).expanduser()
-    if not tp.is_file():
-        reqs.append({"category": "Zugang", "item": f"{svc.title()} OAuth-Token fehlt ({tp.name}) — Google OAuth einrichten"})
-        return
-    meta, err = read_token_meta(tp)
-    if err or meta is None:
-        reqs.append({"category": "Zugang", "item": f"{svc.title()} OAuth-Token unlesbar ({tp.name}) — neu einrichten"})
-    elif meta["expired"] and not meta["has_refresh"]:
-        reqs.append({"category": "Zugang", "item": f"{svc.title()} OAuth-Token abgelaufen ({tp.name}) — neu anmelden"})
-    else:
-        avail.append(f"{svc.title()} OAuth aktiv (Scopes: {', '.join(meta['scopes']) or 'unbekannt'})")
 
 
 def _check_goal_stopps(store: Any | None, scope: str, need_list: list[str], avail: list[str], reqs: list[dict[str, str]]) -> None:
@@ -431,22 +275,12 @@ def _check_single_need(
     *,
     cfg: dict[str, Any],
     inv_cfg: dict[str, Any],
-    gcfg: dict[str, Any],
-    drive_folders: list[str],
     al_doms: list[str],
     avail: list[str],
     reqs: list[dict[str, str]],
 ) -> None:
     if nk in ("gmail", "drive", "calendar"):
-        if nk in parse_mcp_servers(cfg):
-            _check_mcp_need(nk, cfg, inv_cfg, avail, reqs)
-        else:
-            _check_oauth_need(nk, gcfg, avail, reqs)
-        if nk == "drive":
-            if drive_folders:
-                avail.append(f"Drive-Zielordner freigegeben ({len(drive_folders)})")
-            else:
-                reqs.append({"category": "Config", "item": "Drive-Zielordner-ID in worker.allowed_drive_folders (config.json) freigeben"})
+        _check_mcp_need(nk, cfg, inv_cfg, avail, reqs)
     elif nk.startswith("mcp:") and raw_n[4:].strip():
         _check_mcp_need(raw_n[4:].strip(), cfg, inv_cfg, avail, reqs)
     elif nk.startswith("env:") and _ENV_NAME_RE.fullmatch(raw_n[4:].strip()):
@@ -494,7 +328,7 @@ def cmd_check_goal(
 ) -> tuple[int, dict[str, Any]]:
     """Live preflight for a new or existing goal: reports what exists vs. exact A/B/C approvals needed."""
     cfg = dict(cfg or {})
-    wcfg, gcfg, inv_cfg = dict(cfg.get("worker") or {}), dict(cfg.get("google") or {}), dict(cfg.get("inventory") or {})
+    wcfg, inv_cfg = dict(cfg.get("worker") or {}), dict(cfg.get("inventory") or {})
     avail: list[str] = []
     reqs: list[dict[str, str]] = []
     need_list = [str(x).strip() for x in (needs or []) if str(x).strip()]
@@ -520,8 +354,6 @@ def cmd_check_goal(
     _check_goal_stopps(store, sc, need_list, avail, reqs)
     eff_cmd = [str(x).strip() for x in (cmd or []) if str(x).strip()]
     _check_goal_cmd_and_heal(eff_cmd, rm, heal_enabled, wcfg, avail, reqs)
-    raw_df = wcfg.get("allowed_drive_folders")
-    drive_folders = [str(f).strip() for f in raw_df if str(f).strip()] if isinstance(raw_df, list) else []
     al_doms = [d.lower() for d in read_allowlist(inv_cfg)[1]]
     seen_needs: set[str] = set()
     for raw_n in need_list:
@@ -529,6 +361,6 @@ def cmd_check_goal(
         if nk in seen_needs:
             continue
         seen_needs.add(nk)
-        _check_single_need(raw_n, nk, cfg=cfg, inv_cfg=inv_cfg, gcfg=gcfg, drive_folders=drive_folders, al_doms=al_doms, avail=avail, reqs=reqs)
+        _check_single_need(raw_n, nk, cfg=cfg, inv_cfg=inv_cfg, al_doms=al_doms, avail=avail, reqs=reqs)
     labeled = [{"label": chr(65 + i) if i < 26 else f"A{i - 25}", **r} for i, r in enumerate(reqs)]
     return 0, {"ok": True, "ready": not labeled, "scope": sc, "retry_mode": rm, "available": avail, "required_approvals": labeled}

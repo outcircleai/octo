@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""octo_worker.py: Dumb 2-lane (fast/slow) Firestore queue processor daemon for Octo Slim.
+"""octo_worker.py: Dumb 2-lane (fast/slow) local SQLite queue processor daemon for Octo Slim.
 
 Implements ARCHITECTURE.md Principles 1, 2, 4, 5:
 - Single continuous Type=simple daemon with fast (<90s) and slow (1 slot) lanes
@@ -27,7 +27,7 @@ CORE_DIR = pathlib.Path(__file__).resolve().parent
 if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
-from octo_actions import execute_action
+from octo_actions import ActionConnectors, execute_action
 from octo_goals import (
     collect_red_health, execute_heal_job,
     iter_goal_schedules, maybe_enqueue_heal, sync_goal_outcome,
@@ -80,8 +80,6 @@ class SlimWorker:
         self._active_resources: set[str] = set()
         self._last_gc_mono, self._last_inv_mono = -1e9, -1e9
         self.allowed_prefixes = list(self.cfg.get("allowed_cmd_prefixes") or [str(CORE_DIR)])
-        folders = self.cfg.get("allowed_drive_folders")
-        self.allowed_drive_folders: set[str] = {str(f).strip() for f in folders if str(f).strip()} if isinstance(folders, list) else set()
         mcp_reg = getattr(connectors, "mcp", None)
         self.mcp_safe_auto_tools: set[str] = mcp_reg.safe_auto_tools() if mcp_reg is not None and hasattr(mcp_reg, "safe_auto_tools") else set()
 
@@ -260,7 +258,6 @@ class SlimWorker:
         raw_action = job.get("action")
         canonical, err = validate_action(
             raw_action,
-            allowed_drive_folders=self.allowed_drive_folders,
             mcp_safe_auto_tools=self.mcp_safe_auto_tools,
         )
         if err or canonical is None:
@@ -274,7 +271,7 @@ class SlimWorker:
             canonical, stops=stops, scope=scope, owner_approved=approved, rules=rules,
             matched_rule_id=str(job.get("matched_rule_id") or ""),
             mail_context=job.get("mail_context") if isinstance(job.get("mail_context"), dict) else None,
-            reason=str(job.get("reason") or ""), allowed_drive_folders=self.allowed_drive_folders,
+            reason=str(job.get("reason") or ""),
             mcp_safe_auto_tools=self.mcp_safe_auto_tools, now_ts=self.clock().timestamp(),
         )
         if dec.mode == "DENY":
@@ -302,7 +299,7 @@ class SlimWorker:
         try:
             ares = execute_action(
                 canonical, store=self.store, connectors=self.connectors, mode=dec.mode, now_iso=self._now_iso(),
-                allowed_drive_folders=self.allowed_drive_folders, mcp_safe_auto_tools=self.mcp_safe_auto_tools,
+                mcp_safe_auto_tools=self.mcp_safe_auto_tools,
             )
         except Exception as exc:
             return self._handle_exec_failure(job, rm, str(exc))
@@ -604,14 +601,12 @@ def main() -> int:
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
     store = OctoStore()
-    from octo_google import build_google_connectors
     from octo_mcp import build_mcp_registry
     from octo_preflight import collect_live_inventory
-    conns = build_google_connectors(store.cfg)
-    conns.mcp = build_mcp_registry(store.cfg)
+    conns = ActionConnectors(mcp=build_mcp_registry(store.cfg))
     worker = SlimWorker(
         store, store.cfg.get("worker") or {}, connectors=conns,
-        inventory_collector=lambda: collect_live_inventory(store.cfg, resolve_live_accounts=True),
+        inventory_collector=lambda: collect_live_inventory(store.cfg),
     )
     if args.once:
         print(json.dumps(worker.run_once(), ensure_ascii=False))

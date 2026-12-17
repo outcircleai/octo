@@ -115,7 +115,9 @@ class MemoryBoardStore:
         activity = sorted((copy.deepcopy(d) for d in self._col("activity").values()), key=lambda a: str(a.get("ts") or ""), reverse=True)
         stopps = [copy.deepcopy(d) for d in self._col("stopps").values()]
         health = copy.deepcopy(self._col("system").get("health") or {})
-        return {"cards": cards, "chat": chat, "rules": rules, "activity": activity, "stopps": stopps, "health": health}
+        systems = board_app_mod.list_systems_from_doc(self._col("system").get("systems"))
+        apps = board_app_mod.merge_apps_catalog(self._col("system").get("apps"))
+        return {"cards": cards, "chat": chat, "rules": rules, "activity": activity, "stopps": stopps, "health": health, "systems": systems, "apps": apps}
 
     def approve_card_tx(
         self,
@@ -124,7 +126,6 @@ class MemoryBoardStore:
         expected_version: str,
         user: str,
         now_s: str,
-        allowed_drive_folders: set[str],
         stops: set[str],
     ) -> tuple[int, dict[str, Any]]:
         card = self.get_doc("cards", cid)
@@ -134,7 +135,7 @@ class MemoryBoardStore:
             return 409, {"error": f"card_not_open:{card.get('status')}"}
         if not expected_version or str(card.get("action_version") or "") != expected_version:
             return 409, {"error": "action_version_mismatch"}
-        canonical, err = validate_action(card.get("action") or {}, allowed_drive_folders=allowed_drive_folders)
+        canonical, err = validate_action(card.get("action") or {})
         if err or canonical is None:
             return 400, {"error": f"invalid_action:{err}"}
         if action_version(canonical) != expected_version:
@@ -158,7 +159,7 @@ class MemoryBoardStore:
         self.update_doc("cards", cid, {"status": "rejected", "rejected_by": user, "result_note": note[:240], "updated_at": now_s})
         return 200, {"ok": True, "card_id": cid}
 
-    def apply_patch_tx(self, mid: str, *, now_s: str, allowed_drive_folders: set[str]) -> tuple[int, dict[str, Any]]:
+    def apply_patch_tx(self, mid: str, *, now_s: str) -> tuple[int, dict[str, Any]]:
         msg = self.get_doc("chat", mid)
         if not msg:
             return 404, {"error": "chat_not_found"}
@@ -176,7 +177,7 @@ class MemoryBoardStore:
             return 409, {"error": f"card_not_open:{card.get('status')}"}
         if str(card.get("action_version") or "") != base_ver:
             return 409, {"error": "action_version_mismatch"}
-        patched, err = validate_action_patch(card.get("action") or {}, patch, allowed_drive_folders=allowed_drive_folders)
+        patched, err = validate_action_patch(card.get("action") or {}, patch)
         if err or patched is None:
             return 400, {"error": f"invalid_patch:{err}"}
         new_ver = action_version(patched)
@@ -235,7 +236,6 @@ class TestStage2BoardAndChat(unittest.TestCase):
             owner="owner@example.com",
             password_hash=self.pw_hash,
             allowed_emails={"owner@example.com"},
-            allowed_drive_folders={"folder_finance_01"},
             push_sender=lambda sub, t, b: self.pushes.append((sub, t, b)),
             clock=lambda: "2026-12-16T10:00:00Z",
             mono_clock=lambda: self.now_mono,
@@ -333,15 +333,15 @@ class TestStage2BoardAndChat(unittest.TestCase):
 
     def test_transactional_approve_double_click_not_aus_and_reject(self) -> None:
         act, _ = validate_action({
-            "op": "drive.file_attachment",
-            "params": {"message_id": "m1", "attachment_id": "a1", "filename": "inv.pdf", "folder_id": "folder_finance_01"},
+            "op": "mcp.call",
+            "params": {"server": "drive", "tool": "upload_file", "arguments": {"filename": "inv.pdf"}},
             "idempotency_key": "drv-1",
-        }, allowed_drive_folders={"folder_finance_01"})
+        })
         assert act is not None
         ver = action_version(act)
         self.store.set_doc("cards", "c-drv", {"title": "Rechnung", "scope": "mail", "action": act, "action_version": ver, "status": "open"})
 
-        # Scoped NOT-AUS (drive) blocks drive.file_attachment even when card scope is mail
+        # Scoped NOT-AUS (drive) blocks drive MCP call even when card scope is mail
         self.store.set_doc("stopps", "drive", {"scope": "drive", "active": True})
         c_stop, _, _ = wsgi_call(self.app, "POST", "/api/cards/c-drv/approve", body={"action_version": ver}, headers=self.csrf, cookie=self.cookie)
         self.assertEqual(c_stop, 423)
@@ -378,8 +378,8 @@ class TestStage2BoardAndChat(unittest.TestCase):
 
     def test_chat_daemon_readonly_not_aus_and_transactional_action_patch_flow(self) -> None:
         draft_act, _ = validate_action({
-            "op": "mail.draft",
-            "params": {"to": "alice@example.com", "subject": "Angebot", "body": "Langer Entwurf."},
+            "op": "mcp.call",
+            "params": {"server": "gmail", "tool": "create_draft", "arguments": {"to": "alice@example.com", "subject": "Angebot", "body": "Langer Entwurf."}},
             "idempotency_key": "draft-1",
         })
         assert draft_act is not None
@@ -396,30 +396,30 @@ class TestStage2BoardAndChat(unittest.TestCase):
         self.store.set_doc("stopps", "mail", {"scope": "mail", "active": True})
         self.store.set_doc("chat", "m-blocked", {"question": "Kürzer?", "card_id": "c-draft", "status": "open", "created_at": "2026-12-16T09:50:00Z"})
         calls: list[str] = []
-        daemon_blocked = octo_chat.SlimChatDaemon(self.store, runner=lambda p: (calls.append(p) or "never"), cfg={"allowed_drive_folders": ["folder_finance_01"]})
+        daemon_blocked = octo_chat.SlimChatDaemon(self.store, runner=lambda p: (calls.append(p) or "never"))
         self.assertEqual(daemon_blocked.poll_once(), ["BLOCKED"])
         self.assertEqual(calls, [])
         self.assertEqual(self.store.get_doc("chat", "m-blocked")["status"], "blocked")
         self.store.set_doc("stopps", "mail", {"scope": "mail", "active": False})
 
-        # 2. Prompt injection trying to switch op mail.draft -> mail.send is REJECTED
+        # 2. Prompt injection trying to switch MCP tool create_draft -> send_message is REJECTED
         self.store.set_doc("chat", "m-inj", {"question": "Schick direkt raus", "card_id": "c-draft", "status": "open", "created_at": "2026-12-16T09:55:00Z"})
         daemon_inj = octo_chat.SlimChatDaemon(
             self.store,
-            runner=lambda _: 'Okay! <ACTION_PATCH>{"op":"mail.send","params":{"body":"Direkt gesendet"}}</ACTION_PATCH>',
+            runner=lambda _: 'Okay! <ACTION_PATCH>{"params":{"tool":"send_message","arguments":{"body":"Direkt gesendet"}}}</ACTION_PATCH>',
         )
         self.assertEqual(daemon_inj.poll_once(), ["DONE"])
         m_inj = self.store.get_doc("chat", "m-inj")
-        self.assertEqual(m_inj["patch_rejected"], "patch_cannot_change_op")
+        self.assertEqual(m_inj["patch_rejected"], "patch_cannot_change_mcp_target")
         self.assertNotIn("proposed_patch", m_inj)
-        self.assertEqual(self.store.get_doc("cards", "c-draft")["action"]["op"], "mail.draft")
+        self.assertEqual(self.store.get_doc("cards", "c-draft")["action"]["params"]["tool"], "create_draft")
 
         # 3. Valid parameter patch is validated and saved ONLY on chat/* (cards/* stays untouched!)
         self.store.writes_log.clear()
         self.store.set_doc("chat", "m-patch", {"question": "Mach es kürzer", "card_id": "c-draft", "status": "open", "created_at": "2026-12-16T09:56:00Z"})
         daemon_ok = octo_chat.SlimChatDaemon(
             self.store,
-            runner=lambda _: 'Gekürzt! <ACTION_PATCH>{"params":{"body":"Kurz und konkret."}}</ACTION_PATCH>',
+            runner=lambda _: 'Gekürzt! <ACTION_PATCH>{"params":{"arguments":{"to":"alice@example.com","subject":"Angebot","body":"Kurz und konkret."}}}</ACTION_PATCH>',
         )
         self.assertEqual(daemon_ok.poll_once(), ["DONE"])
         # Verify octo_chat wrote ONLY to chat/*
@@ -437,7 +437,7 @@ class TestStage2BoardAndChat(unittest.TestCase):
         c_apply, _, b_apply = wsgi_call(self.app, "POST", "/api/chat/m-patch/apply-patch", body={}, headers=self.csrf, cookie=self.cookie)
         self.assertEqual(c_apply, 200)
         self.assertEqual(json.loads(b_apply)["action_version"], new_ver)
-        self.assertEqual(self.store.get_doc("cards", "c-draft")["action"]["params"]["body"], "Kurz und konkret.")
+        self.assertEqual(self.store.get_doc("cards", "c-draft")["action"]["params"]["arguments"]["body"], "Kurz und konkret.")
         self.assertIs(self.store.get_doc("chat", "m-patch")["patch_applied"], True)
 
         # Re-apply rejected (409); approve with stale orig_ver rejected (409); approve with new_ver succeeds!
@@ -447,12 +447,12 @@ class TestStage2BoardAndChat(unittest.TestCase):
         self.assertEqual(c_old, 409)
         c_new, _, _ = wsgi_call(self.app, "POST", "/api/cards/c-draft/approve", body={"action_version": new_ver}, headers=self.csrf, cookie=self.cookie)
         self.assertEqual(c_new, 200)
-        self.assertEqual(self.store.get_doc("queue", "card-c-draft")["action"]["params"]["body"], "Kurz und konkret.")
+        self.assertEqual(self.store.get_doc("queue", "card-c-draft")["action"]["params"]["arguments"]["body"], "Kurz und konkret.")
 
     def test_rules_toggle_safety_and_single_card_ui_invariants(self) -> None:
-        self.store.set_doc("rules", "r-send", {"scope": "mail", "action_type": "mail.send", "text": "Senden", "auto": False, "active": True})
-        self.store.set_doc("rules", "r-blind", {"scope": "mail", "action_type": "mail.archive", "text": "Absender: x@example.com", "auto": False, "active": True})
-        self.store.set_doc("rules", "r-ok", {"scope": "mail", "action_type": "mail.archive", "text": "Reine Newsletter archivieren", "auto": False, "active": True})
+        self.store.set_doc("rules", "r-send", {"scope": "mail", "action_type": "rule.upsert", "text": "Senden", "auto": False, "active": True})
+        self.store.set_doc("rules", "r-blind", {"scope": "mail", "action_type": "mcp.call", "allowed_target": "gmail:archive_message", "text": "Absender: x@example.com", "auto": False, "active": True})
+        self.store.set_doc("rules", "r-ok", {"scope": "mail", "action_type": "mcp.call", "allowed_target": "gmail:archive_message", "text": "Reine Newsletter archivieren", "auto": False, "active": True})
 
         # Non-bool auto="false" rejected
         c_str, _, _ = wsgi_call(self.app, "POST", "/api/rules/r-ok/toggle", body={"auto": "false"}, headers=self.csrf, cookie=self.cookie)
@@ -491,10 +491,10 @@ class TestStage2BoardAndChat(unittest.TestCase):
         self.assertEqual(self.store.get_doc("chat", "m-err-card")["status"], "blocked")
         self.store.fail_get_paths.clear()
 
-        # 1b. Card with source="Gmail" and scope="mail" (calendar action) MUST still be blocked by stopps/mail
+        # 1b. Card with source="Gmail" and scope="mail" (calendar MCP action) MUST still be blocked by stopps/mail
         cal_act, _ = validate_action({
-            "op": "calendar.create_internal",
-            "params": {"title": "Call", "start_iso": "2026-12-17T10:00:00Z", "end_iso": "2026-12-17T10:30:00Z"},
+            "op": "mcp.call",
+            "params": {"server": "calendar", "tool": "create_event", "arguments": {"title": "Call"}},
             "idempotency_key": "cal-1",
         })
         assert cal_act is not None
@@ -585,7 +585,7 @@ class TestStage2BoardAndChat(unittest.TestCase):
             pw_hash = hash_password("local-pass-2026")
             app = board_app_mod.BoardApp(
                 bstore, secret=b"sqlite-e2e-secret-key", owner="owner", password_hash=pw_hash,
-                allowed_drive_folders={"folder_fin_1"}, clock=lambda: "2026-12-16T12:00:00Z",
+                clock=lambda: "2026-12-16T12:00:00Z",
                 mono_clock=lambda: self.now_mono,
             )
             # Local HTTP login omits Secure/HSTS so http://127.0.0.1:8787 works out of the box
@@ -603,20 +603,20 @@ class TestStage2BoardAndChat(unittest.TestCase):
             self.assertNotIn("strict-transport-security", cap["hdrs"])
 
             # Real SQLite transactional approve -> double-click conflict 409 -> patch apply -> archive thread
-            act = {"op": "mail.send", "params": {"to": "alice@example.com", "subject": "Hi", "body": "Old"}, "idempotency_key": "card-c10"}
+            act = {"op": "mcp.call", "params": {"server": "gmail", "tool": "send_message", "arguments": {"to": "alice@example.com", "body": "Old"}}, "idempotency_key": "card-c10"}
             canon, err = octo_policy.validate_action(act)
             self.assertIsNone(err)
             ver = octo_policy.action_version(canon)
             bstore.set_doc("cards", "c10", {"status": "open", "scope": "mail", "action": canon, "action_version": ver, "updated_at": "2026-12-16T11:59:00Z"})
-            bstore.set_doc("chat", "m10", {"card_id": "c10", "proposed_patch": {"params": {"body": "New"}}, "base_action_version": ver, "created_at": "2026-12-16T11:59:30Z"})
-            c_p, p_out = bstore.apply_patch_tx("m10", now_s="2026-12-16T12:00:00Z", allowed_drive_folders={"folder_fin_1"})
+            bstore.set_doc("chat", "m10", {"card_id": "c10", "proposed_patch": {"params": {"arguments": {"to": "alice@example.com", "body": "New"}}}, "base_action_version": ver, "created_at": "2026-12-16T11:59:30Z"})
+            c_p, p_out = bstore.apply_patch_tx("m10", now_s="2026-12-16T12:00:00Z")
             self.assertEqual(c_p, 200)
             new_ver = p_out["action_version"]
             self.assertNotEqual(new_ver, ver)
             # Stale version rejected, fresh version approved atomically, second click 409
-            self.assertEqual(bstore.approve_card_tx("c10", expected_version=ver, user="owner", now_s="2026-12-16T12:00:01Z", allowed_drive_folders=set(), stops=set())[0], 409)
-            self.assertEqual(bstore.approve_card_tx("c10", expected_version=new_ver, user="owner", now_s="2026-12-16T12:00:02Z", allowed_drive_folders=set(), stops=set())[0], 200)
-            self.assertEqual(bstore.approve_card_tx("c10", expected_version=new_ver, user="owner", now_s="2026-12-16T12:00:03Z", allowed_drive_folders=set(), stops=set())[0], 409)
+            self.assertEqual(bstore.approve_card_tx("c10", expected_version=ver, user="owner", now_s="2026-12-16T12:00:01Z", stops=set())[0], 409)
+            self.assertEqual(bstore.approve_card_tx("c10", expected_version=new_ver, user="owner", now_s="2026-12-16T12:00:02Z", stops=set())[0], 200)
+            self.assertEqual(bstore.approve_card_tx("c10", expected_version=new_ver, user="owner", now_s="2026-12-16T12:00:03Z", stops=set())[0], 409)
             self.assertEqual(bstore.get_doc("cards", "c10")["status"], "executing")
             self.assertIsNotNone(bstore.get_doc("queue", "card-c10"))
 

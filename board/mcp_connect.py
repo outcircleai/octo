@@ -202,40 +202,6 @@ class McpConnectBridge:
             parts.append("Bitte richte jetzt meine gewünschten Google MCP-Verbindungen ein (z. B. Gmail, Drive, Calendar) und gib mir den 1-Klick-Login-Button.")
         return 200, {"question": "\n\n".join(parts), "oauth_client_saved": True, "client_id_hint": hint}
 
-    def add_server(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        slug = str(body.get("name") or "").strip().lower()
-        url = str(body.get("url") or "").strip()
-        auth_type = str(body.get("auth_type") or "none").strip().lower()
-        if not SAFE_SLUG_RE.fullmatch(slug):
-            return 400, {"error": "invalid_mcp_server_name"}
-        if not url:
-            return 400, {"error": "missing_mcp_url"}
-        args = ["mcp-add", "--name", slug, "--url", url, "--auth-type", auth_type]
-        scopes = body.get("scopes")
-        scope_str = ",".join(str(s).strip() for s in scopes if str(s).strip()) if isinstance(scopes, list) else str(scopes or "").strip()
-        if scope_str:
-            args.extend(["--scopes", scope_str])
-        auto_tools = body.get("safe_auto_tools")
-        auto_str = ",".join(str(t).strip() for t in auto_tools if str(t).strip()) if isinstance(auto_tools, list) else str(auto_tools or "").strip()
-        if auto_str:
-            args.extend(["--safe-auto-tools", auto_str])
-        token_env = str(body.get("token_env") or "").strip()
-        if token_env:
-            args.extend(["--token-env", token_env])
-        if auth_type == "oauth":
-            csec = str(self.config_dir / "secrets" / "google_client_secret.json")
-            args.extend(["--client-secret", csec])
-        rc, out = self.runner(args, "")
-        if rc != 0:
-            return 400, out
-        bearer = str(body.get("bearer_token") or "").strip()
-        if auth_type == "bearer" and bearer:
-            rc_t, out_t = self.runner(["mcp-login", "--name", slug, "--token-stdin"], bearer)
-            if rc_t != 0:
-                return 400, out_t
-        self._refresh_inventory()
-        return 200, out
-
     def set_bearer_token(self, slug: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         clean = str(slug or "").strip().lower()
         tok = str(body.get("token") or "").strip()
@@ -287,11 +253,3 @@ class McpConnectBridge:
         rc, out = self.runner(["mcp-test", "--name", clean], "")
         self._refresh_inventory()
         return (200 if rc == 0 else 502), out
-
-    def remove_server(self, slug: str) -> tuple[int, dict[str, Any]]:
-        clean = str(slug or "").strip().lower()
-        if not SAFE_SLUG_RE.fullmatch(clean):
-            return 400, {"error": "invalid_mcp_server_name"}
-        rc, out = self.runner(["mcp-remove", "--name", clean], "")
-        self._refresh_inventory()
-        return (200 if rc == 0 else 404), out

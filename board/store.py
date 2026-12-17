@@ -22,19 +22,9 @@ from octo_policy import (
 from octo_store import OctoStore, StoreError, is_safe_doc_id
 
 ALLOWED_DG_HOSTS = frozenset({"api.deepgram.com", "api.eu.deepgram.com"})
-SYSTEM_KINDS = frozenset({"mcp", "api", "website", "oauth"})
-SYSTEM_STATUSES = frozenset({"connected", "unchecked", "red"})
-ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-SECRET_LEAK_RE = re.compile(
-    r"(?i)(?:sk-(?:live_|test_)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|GOCSPX-[0-9A-Za-z_-]{16,}|"
-    r"AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
-    r"ya29\.[0-9A-Za-z._-]{20,}|1//0[0-9A-Za-z_-]{20,}|bearer\s+[A-Za-z0-9._~+/-]{20,}|-----BEGIN)"
-)
 BUILTIN_APPS: tuple[dict[str, Any], ...] = (
     {"id": "meeting", "name": "Meeting-Assistent", "description": "Live-Briefing, Mitschrift & offene Fragen für Calls.", "url": "", "builtin": True, "enabled": False},
     {"id": "chrome-bridge", "name": "VM Chrome Bridge", "description": "24/7 authentifizierter Browser auf der VM (Allowlist-geschützt).", "url": "", "builtin": True, "enabled": False},
-    {"id": "mail-triage", "name": "Mail-Triage", "description": "Gmail & Drive Beleg-Sortierung mit deterministischem Sicherheits-Airbag.", "url": "", "builtin": True, "enabled": True},
 )
 
 
@@ -82,100 +72,6 @@ def normalize_inventory_doc(raw_doc: dict[str, Any] | None) -> dict[str, Any]:
     raw_items = raw_doc.get("items") if isinstance(raw_doc.get("items"), list) else []
     items = [dict(x) for x in raw_items[:40] if isinstance(x, dict) and str(x.get("name") or "").strip()]
     return {"updated_at": str(raw_doc.get("updated_at") or ""), "items": items}
-
-
-def upsert_system_entry(store: Any, body: dict[str, Any], *, now_s: str) -> tuple[int, dict[str, Any]]:
-    name = str(body.get("name") or "").strip()[:80]
-    kind = str(body.get("kind") or "").strip().lower()
-    target = str(body.get("target") or "").strip()[:400]
-    note = str(body.get("note") or "").strip()[:200]
-    secret_env = str(body.get("secret_env") or "").strip()
-    status = str(body.get("status") or "unchecked").strip().lower()
-    if not name or kind not in SYSTEM_KINDS or not target:
-        return 400, {"error": "invalid_system_fields"}
-    if status not in SYSTEM_STATUSES:
-        return 400, {"error": "invalid_system_status"}
-    if SECRET_LEAK_RE.search(f"{name}\n{target}\n{note}\n{secret_env}"):
-        return 400, {"error": "secret_not_allowed_in_store"}
-    if secret_env and not ENV_NAME_RE.fullmatch(secret_env):
-        return 400, {"error": "invalid_secret_env_name"}
-    if kind in ("website", "api"):
-        if not _safe_https_url(target):
-            return 400, {"error": "target_must_be_https_url"}
-    elif kind == "mcp":
-        if not (_safe_https_url(target) or SLUG_RE.fullmatch(target)):
-            return 400, {"error": "invalid_mcp_target"}
-    raw_sid = str(body.get("id") or re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "sys")[:48]
-    sid = raw_sid if is_safe_doc_id(raw_sid) else f"sys-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:8]}"
-    cur = dict((store.get_doc("system", "systems") or {}).get("items") or {})
-    if sid not in cur and len(cur) >= 40:
-        return 400, {"error": "systems_limit_reached"}
-    rec = {"name": name, "kind": kind, "target": target, "note": note, "secret_env": secret_env, "status": status, "updated_at": now_s}
-    cur[sid] = rec
-    store.set_doc("system", "systems", {"items": cur, "updated_at": now_s})
-    return 200, {"ok": True, "id": sid, **rec}
-
-
-def delete_system_entry(store: Any, sid: str, *, now_s: str) -> tuple[int, dict[str, Any]]:
-    if not is_safe_doc_id(sid):
-        return 400, {"error": "invalid_system_id"}
-    cur = dict((store.get_doc("system", "systems") or {}).get("items") or {})
-    if sid not in cur:
-        return 404, {"error": "system_not_found"}
-    cur.pop(sid, None)
-    store.set_doc("system", "systems", {"items": cur, "updated_at": now_s})
-    return 200, {"ok": True, "deleted": sid}
-
-
-def upsert_app_entry(store: Any, body: dict[str, Any], *, now_s: str) -> tuple[int, dict[str, Any]]:
-    name = str(body.get("name") or "").strip()[:80]
-    desc = str(body.get("description") or "").strip()[:200]
-    url_raw = str(body.get("url") or "").strip()
-    url = _safe_https_url(url_raw) if url_raw else ""
-    if not name or (url_raw and not url):
-        return 400, {"error": "invalid_app_fields"}
-    if SECRET_LEAK_RE.search(f"{name}\n{desc}\n{url}"):
-        return 400, {"error": "secret_not_allowed_in_store"}
-    raw_aid = str(body.get("id") or re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "app")[:48]
-    if not is_safe_doc_id(raw_aid):
-        return 400, {"error": "invalid_app_id"}
-    if raw_aid in {b["id"] for b in BUILTIN_APPS}:
-        return 409, {"error": "builtin_app_id_reserved"}
-    cur = dict((store.get_doc("system", "apps") or {}).get("items") or {})
-    if raw_aid not in cur and len(cur) >= 30:
-        return 400, {"error": "apps_limit_reached"}
-    rec = {"name": name, "description": desc, "url": url, "enabled": body.get("enabled") is not False, "updated_at": now_s}
-    cur[raw_aid] = rec
-    store.set_doc("system", "apps", {"items": cur, "updated_at": now_s})
-    return 200, {"ok": True, "id": raw_aid, **rec}
-
-
-def toggle_app_entry(store: Any, aid: str, enabled: Any, *, now_s: str) -> tuple[int, dict[str, Any]]:
-    if not is_safe_doc_id(aid) or not isinstance(enabled, bool):
-        return 400, {"error": "invalid_app_toggle"}
-    builtin_ids = {b["id"] for b in BUILTIN_APPS}
-    cur = dict((store.get_doc("system", "apps") or {}).get("items") or {})
-    if aid not in builtin_ids and aid not in cur:
-        return 404, {"error": "app_not_found"}
-    rec = dict(cur.get(aid) or {})
-    rec["enabled"] = enabled
-    rec["updated_at"] = now_s
-    cur[aid] = rec
-    store.set_doc("system", "apps", {"items": cur, "updated_at": now_s})
-    return 200, {"ok": True, "id": aid, "enabled": enabled}
-
-
-def delete_app_entry(store: Any, aid: str, *, now_s: str) -> tuple[int, dict[str, Any]]:
-    if not is_safe_doc_id(aid):
-        return 400, {"error": "invalid_app_id"}
-    if aid in {b["id"] for b in BUILTIN_APPS}:
-        return 400, {"error": "builtin_app_cannot_be_deleted"}
-    cur = dict((store.get_doc("system", "apps") or {}).get("items") or {})
-    if aid not in cur:
-        return 404, {"error": "app_not_found"}
-    cur.pop(aid, None)
-    store.set_doc("system", "apps", {"items": cur, "updated_at": now_s})
-    return 200, {"ok": True, "deleted": aid}
 
 
 def enqueue_goal_run(store: Any, gid: str, *, stops: set[str], now_s: str, user: str) -> tuple[int, dict[str, Any]]:
@@ -334,7 +230,7 @@ class SQLiteBoardStore:
 
     def approve_card_tx(
         self, cid: str, *, expected_version: str, user: str, now_s: str,
-        allowed_drive_folders: set[str], stops: set[str],
+        stops: set[str],
     ) -> tuple[int, dict[str, Any]]:
         qid = f"card-{cid}"
         with self.core.transaction() as conn:
@@ -346,7 +242,7 @@ class SQLiteBoardStore:
                 return 409, {"error": f"card_not_open:{card.get('status')}"}
             if not expected_version or str(card.get("action_version") or "") != expected_version:
                 return 409, {"error": "action_version_mismatch"}
-            canonical, err = validate_action(card.get("action") or {}, allowed_drive_folders=allowed_drive_folders)
+            canonical, err = validate_action(card.get("action") or {})
             if err or canonical is None:
                 return 400, {"error": f"invalid_action:{err}"}
             if action_version(canonical) != expected_version:
@@ -375,7 +271,7 @@ class SQLiteBoardStore:
             conn.execute("UPDATE docs SET data=?, updated_at=? WHERE col='cards' AND doc_id=?", (json.dumps(card, ensure_ascii=False, separators=(",", ":")), now_s, cid))
         return 200, {"ok": True, "card_id": cid}
 
-    def apply_patch_tx(self, mid: str, *, now_s: str, allowed_drive_folders: set[str]) -> tuple[int, dict[str, Any]]:
+    def apply_patch_tx(self, mid: str, *, now_s: str) -> tuple[int, dict[str, Any]]:
         with self.core.transaction() as conn:
             mrow = conn.execute("SELECT data FROM docs WHERE col='chat' AND doc_id=?", (mid,)).fetchone()
             if not mrow:
@@ -397,7 +293,7 @@ class SQLiteBoardStore:
                 return 409, {"error": f"card_not_open:{card.get('status')}"}
             if str(card.get("action_version") or "") != base_ver:
                 return 409, {"error": "action_version_mismatch"}
-            patched, err = validate_action_patch(card.get("action") or {}, patch, allowed_drive_folders=allowed_drive_folders)
+            patched, err = validate_action_patch(card.get("action") or {}, patch)
             if err or patched is None:
                 return 400, {"error": f"invalid_patch:{err}"}
             new_ver = action_version(patched)

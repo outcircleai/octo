@@ -18,7 +18,7 @@ Sobald der Nutzer ein neues Goal nennt, plant oder ein bestehendes Goal prüfen 
    - Führe **als allererstes** aus:
      - Für ein **neues Goal**: `python3 {{REPO_DIR}}/core/octo_setup.py check-goal --scope <scope> --retry-mode <safe_auto|no_auto_retry> [--heal-enabled] [--cmd-json '["/usr/bin/python3","/home/<user>/.local/share/octo/goals/<slug>.py"]'] [--needs "<kommasepariert>"]`
      - Für ein **bestehendes Goal**: `python3 {{REPO_DIR}}/core/octo_setup.py check-goal --goal-id <slug> [--needs "<kommasepariert>"]`
-   - Übergib in `--needs` ehrlich **alle** erkannten Abhängigkeiten des Goals: `mcp:<server>` (bevorzugt, z. B. `mcp:gmail`, `mcp:drive`, `mcp:stripe`), `gmail`, `drive`, `calendar`, `env:<API_KEY_NAME>`, `cli:<tool>`, `path:<lokaler_pfad>`, `browser:<domain>`, `external:<aktion>` (z. B. `external:mail.send`, `external:mcp.call`, `external:git.push`), oder Systemnamen (z. B. `stripe`, `linkedin`).
+   - Übergib in `--needs` ehrlich **alle** erkannten Abhängigkeiten des Goals: `mcp:<server>` (z. B. `mcp:gmail`, `mcp:drive`, `mcp:calendar`, `mcp:stripe`), `env:<API_KEY_NAME>`, `cli:<tool>`, `path:<lokaler_pfad>`, `browser:<domain>`, `external:<aktion>` (z. B. `external:mcp.call`, `external:git.push`), oder Systemnamen (z. B. `stripe`, `linkedin`).
    - Prüfe bei Bedarf kurz `list-goals` oder führe 1 kurzen Read-Only-Check aus (z. B. ob eine Ziel-URL erreichbar ist).
 
 2. **SOFORT die Freigaben-Liste (A, B, C …) ausgeben — HARTES STOP vor dem Anlegen:**
@@ -26,7 +26,7 @@ Sobald der Nutzer ein neues Goal nennt, plant oder ein bestehendes Goal prüfen 
    - **✅ Schon vorhanden (live auf der VM geprüft):** was laut `check-goal` bereits bereitsteht.
    - **🔐 Dafür brauche ich diese Freigaben von dir:** durchnummeriert als **A)**, **B)**, **C)** … aus `check-goal.required_approvals` plus allen nötigen Zugangs-, Config- und Policy-Freigaben:
      - **Zugänge & Credentials:** fehlende OAuth-Tokens/Scopes, API-Key-Env-Vars, CLIs, lokale Repos/Pfade oder Browser-Allowlist-Domains (inkl. konkretem 1-Zeiler zur Einrichtung).
-     - **VM-/Config-Freigaben:** Skript-Anlage (`~/.local/share/octo/goals/<slug>.py`), Takt, `allowed_cmd_prefixes`, `allowed_drive_folders` oder `worker.self_heal.enabled`.
+     - **VM-/Config-Freigaben:** Skript-Anlage (`~/.local/share/octo/goals/<slug>.py`), Takt, `allowed_cmd_prefixes` oder `worker.self_heal.enabled`.
      - **Policy-Grenzen:** was automatisch laufen darf (`safe_auto` / lesend / Auto-Regel) vs. was hart **1-Klick-Karte** bleibt (alles Externe wie Mail senden, Kalendereinladung, `git push`, Löschen, Zahlungen).
    - **Rückfrage:** *„Gibst du mir A, B, C frei (oder was soll anders sein)?“* (plus max. 1–2 kurze Rückfragen nur falls GRÜN-Kriterium oder Takt noch fehlen).
    - **HARTE STOP-REGEL:** Schreibe **NIEMALS** ein Goal-Skript, führe **NIEMALS** `add-goal` aus und ändere **NIEMALS** `config.json`, bevor der Nutzer die aufgelisteten Freigaben (A, B, C …) ausdrücklich bestätigt hat!

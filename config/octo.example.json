@@ -11,15 +11,11 @@
     "password_hash": ""
   },
   "secret_dir": "~/.config/octo/secrets",
-  "google": {
-    "client_secret_path": "~/.config/octo/google-oauth-desktop.json",
-    "gmail_token_path": "~/.config/octo/secrets/gmail_token.json",
-    "drive_token_path": "~/.config/octo/secrets/drive_token.json",
-    "calendar_token_path": "~/.config/octo/secrets/calendar_token.json"
+  "mcp": {
+    "servers": {}
   },
   "worker": {
     "allowed_cmd_prefixes": ["/usr/bin/python3"],
-    "allowed_drive_folders": [],
     "schedules": [],
     "self_heal": {
       "enabled": false,
@@ -34,13 +30,5 @@
     "agy_bin": "agy",
     "cmd": ["agy"],
     "timeout_s": 180
-  },
-  "mail_triage": {
-    "agy_bin": "agy",
-    "model": "gemini-4-carbon",
-    "effort": "low",
-    "cmd": [],
-    "max_messages": 10,
-    "timeout_s": 60
   }
 }

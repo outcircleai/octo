@@ -61,14 +61,14 @@ from http_utils import (
 )
 from mcp_connect import McpConnectBridge
 from octo_policy import (
-    AUTO_ELIGIBLE_OPS, MCP_TARGET_RE, VALID_RULE_SCOPES, active_stopps, is_blind_sender_rule, is_stopped,
+    MCP_TARGET_RE, VALID_RULE_SCOPES, active_stopps, is_blind_sender_rule, is_stopped,
 )
 from octo_store import StoreError, is_safe_doc_id, load_config, verify_password
 from store import (
-    ALLOWED_DG_HOSTS, SQLiteBoardStore, _approved_queue_doc, default_deepgram_granter, delete_app_entry,
-    delete_goal_entry, delete_system_entry, enqueue_goal_run, list_systems_from_doc,
-    make_webpush_sender, merge_apps_catalog, normalize_inventory_doc, toggle_app_entry,
-    toggle_goal_paused, upsert_app_entry, upsert_system_entry,
+    ALLOWED_DG_HOSTS, SQLiteBoardStore, _approved_queue_doc, default_deepgram_granter,
+    delete_goal_entry, enqueue_goal_run, list_systems_from_doc,
+    make_webpush_sender, merge_apps_catalog, normalize_inventory_doc,
+    toggle_goal_paused,
 )
 
 BOOTSTRAP_TTL_S = 15.0
@@ -83,7 +83,7 @@ class BoardApp:
 
     def __init__(
         self, store: Any, *, secret: bytes, owner: str = "owner", password_hash: str = "",
-        allowed_emails: set[str] | None = None, allowed_drive_folders: set[str] | None = None,
+        allowed_emails: set[str] | None = None,
         vapid_public_key: str = "", deepgram_api_key: str = "", deepgram_host: str = "api.deepgram.com",
         deepgram_granter: Callable[[str, str], dict[str, Any]] = default_deepgram_granter,
         push_sender: Callable[[dict[str, Any], str, str], Any] | None = None,
@@ -96,7 +96,7 @@ class BoardApp:
         self.owner = str(owner or "owner").strip().lower() or "owner"
         self.password_hash = str(password_hash or "").strip()
         self.allowed_users = {e.strip().lower() for e in (allowed_emails or set()) if e.strip()} | {self.owner}
-        self.allowed_drive_folders, self.vapid_public_key = set(allowed_drive_folders or set()), vapid_public_key.strip()
+        self.vapid_public_key = vapid_public_key.strip()
         self.deepgram_api_key = deepgram_api_key.strip()
         self.deepgram_host = deepgram_host.strip() if deepgram_host.strip() in ALLOWED_DG_HOSTS else "api.deepgram.com"
         self.deepgram_granter, self.push_sender = deepgram_granter, push_sender
@@ -186,19 +186,12 @@ class BoardApp:
             ("POST", "/api/dg-token"): self._handle_dg_token,
             ("POST", "/api/stopps"): lambda: self._handle_stopps(req, user),
             ("POST", "/api/push/subscribe"): lambda: self._handle_push_subscribe(req),
-            ("POST", "/api/systems"): lambda: self._handle_upsert_entry(req, upsert_system_entry),
-            ("POST", "/api/apps"): lambda: self._handle_upsert_entry(req, upsert_app_entry),
             ("GET", "/api/mcp/servers"): lambda: self._json(*self.mcp.list_servers()),
-            ("POST", "/api/mcp/servers"): lambda: self._handle_mcp_json(req, self.mcp.add_server),
             ("POST", "/api/mcp/oauth-client"): lambda: self._handle_mcp_json(req, self.mcp.save_oauth_client),
         }
         if handler := exact.get((req.method, req.path)):
             return handler()
         return self._route_resource_api(req, user)
-
-    def _handle_upsert_entry(self, req: Req, fn: Callable[..., tuple[int, dict[str, Any]]]) -> tuple[int, dict[str, str], bytes]:
-        body = self._json_body(req)
-        return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*fn(self.store, body, now_s=self.clock()))
 
     def _handle_mcp_json(self, req: Req, fn: Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]) -> tuple[int, dict[str, str], bytes]:
         body = self._json_body(req)
@@ -222,15 +215,6 @@ class BoardApp:
             return self._require_method(req, "DELETE") or self._json(*delete_goal_entry(self.store, m.group(1), now_s=self.clock()))
         if m := re.fullmatch(r"/api/goals/([^/]+)/(run|toggle)", req.path):
             return self._require_method(req, "POST") or self._handle_goal(req, m.group(1), m.group(2), user)
-        if m := re.fullmatch(r"/api/systems/([^/]+)", req.path):
-            return self._require_method(req, "DELETE") or self._json(*delete_system_entry(self.store, m.group(1), now_s=self.clock()))
-        if m := re.fullmatch(r"/api/apps/([^/]+)/toggle", req.path):
-            if err := self._require_method(req, "POST"):
-                return err
-            body = self._json_body(req)
-            return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*toggle_app_entry(self.store, m.group(1), body.get("enabled"), now_s=self.clock()))
-        if m := re.fullmatch(r"/api/apps/([^/]+)", req.path):
-            return self._require_method(req, "DELETE") or self._json(*delete_app_entry(self.store, m.group(1), now_s=self.clock()))
         return self._route_mcp_api(req)
 
     def _route_mcp_api(self, req: Req) -> tuple[int, dict[str, str], bytes]:
@@ -243,8 +227,6 @@ class BoardApp:
             return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*self.mcp.set_bearer_token(m.group(1), body))
         if m := re.fullmatch(r"/api/mcp/([^/]+)/test", req.path):
             return self._require_method(req, "POST") or self._json(*self.mcp.test_server(m.group(1)))
-        if m := re.fullmatch(r"/api/mcp/([^/]+)", req.path):
-            return self._require_method(req, "DELETE") or self._json(*self.mcp.remove_server(m.group(1)))
         return self._json(404, {"error": "not_found"})
 
     def _handle_login(self, req: Req) -> tuple[int, dict[str, str], bytes]:
@@ -334,8 +316,7 @@ class BoardApp:
         if not expected_ver:
             return self._json(400, {"error": "missing_action_version"})
         return self._json(*self.store.approve_card_tx(
-            cid, expected_version=expected_ver, user=user, now_s=self.clock(),
-            allowed_drive_folders=self.allowed_drive_folders, stops=stops,
+            cid, expected_version=expected_ver, user=user, now_s=self.clock(), stops=stops,
         ))
 
     def _handle_chat_post(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:
@@ -401,7 +382,7 @@ class BoardApp:
     def _handle_apply_patch(self, mid: str) -> tuple[int, dict[str, str], bytes]:
         if not is_safe_doc_id(mid):
             return self._json(400, {"error": "invalid_chat_id"})
-        return self._json(*self.store.apply_patch_tx(mid, now_s=self.clock(), allowed_drive_folders=self.allowed_drive_folders))
+        return self._json(*self.store.apply_patch_tx(mid, now_s=self.clock()))
 
     def _handle_rule(self, req: Req, rid: str) -> tuple[int, dict[str, str], bytes]:
         if not is_safe_doc_id(rid):
@@ -426,7 +407,7 @@ class BoardApp:
             if body["auto"] is True:
                 at = str(rule.get("action_type") or "")
                 mcp_ok = at == "mcp.call" and MCP_TARGET_RE.fullmatch(str(rule.get("allowed_target") or "").strip()) is not None
-                if at not in AUTO_ELIGIBLE_OPS and not mcp_ok:
+                if not mcp_ok:
                     return self._json(400, {"error": "rule_action_type_not_auto_eligible"})
                 if str(rule.get("scope") or "").strip().lower() not in VALID_RULE_SCOPES:
                     return self._json(400, {"error": "invalid_rule_scope"})
@@ -530,17 +511,16 @@ class BoardApp:
 
 def create_app(store: Any | None = None, *, config_path: str | None = None) -> BoardApp:
     cfg = load_config(config_path)
-    auth_cfg, worker_cfg = dict(cfg.get("auth") or {}), dict(cfg.get("worker") or {})
+    auth_cfg = dict(cfg.get("auth") or {})
     secret = (os.environ.get("SESSION_SECRET") or str(auth_cfg.get("session_secret") or "")).strip().encode("utf-8")
     pw_hash = (os.environ.get("OCTO_PASSWORD_HASH") or str(auth_cfg.get("password_hash") or "")).strip()
     owner = (os.environ.get("OCTO_OWNER") or str(auth_cfg.get("owner") or "owner")).strip().lower() or "owner"
     allowed = {e.strip().lower() for e in re.split(r"[\s,]+", os.environ.get("ALLOWED_EMAILS", "")) if e.strip()}
-    folders = {f.strip() for f in re.split(r"[\s,]+", os.environ.get("ALLOWED_DRIVE_FOLDERS", "")) if f.strip()} or {str(f).strip() for f in (worker_cfg.get("allowed_drive_folders") or []) if str(f).strip()}
     vapid_pub, vapid_priv = os.environ.get("VAPID_PUBLIC_KEY", "").strip(), os.environ.get("VAPID_PRIVATE_KEY", "").strip()
     vapid_sub = os.environ.get("VAPID_SUBJECT", "").strip() or "mailto:admin@example.invalid"
     return BoardApp(
         store or SQLiteBoardStore(config_path=config_path), secret=secret, owner=owner, password_hash=pw_hash,
-        allowed_emails=allowed, allowed_drive_folders=folders, vapid_public_key=vapid_pub,
+        allowed_emails=allowed, vapid_public_key=vapid_pub,
         push_sender=make_webpush_sender(vapid_priv, vapid_sub) if (vapid_priv and vapid_pub) else None,
         deepgram_api_key=os.environ.get("DEEPGRAM_API_KEY", ""), deepgram_host=os.environ.get("DEEPGRAM_HOST", "api.deepgram.com"),
         mcp_bridge=McpConnectBridge(config_path=config_path),

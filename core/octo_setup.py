@@ -91,7 +91,6 @@ def cmd_init(
         cfg.setdefault("chat", {}).update({"mode": "agent", "cmd": [cli_bin]})
         if pathlib.Path(cli_bin).name == "agy":
             cfg["chat"]["agy_bin"] = cli_bin
-            cfg.setdefault("mail_triage", {})["agy_bin"] = cli_bin
             cfg.setdefault("worker", {}).setdefault("self_heal", {})["agy_bin"] = cli_bin
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     with os.fdopen(os.open(str(cfg_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
@@ -156,11 +155,9 @@ def cmd_doctor(
     cli_ok = bool(cli_head and (pathlib.Path(cli_head).expanduser().is_file() or shutil.which(cli_head)))
     cli_detail = cli_head if cli_ok else (f"not_found:{cli_head}" if cli_head else "not configured (optional)")
     checks.append({"name": "agent_cli", "ok": cli_ok or not cli_head, "detail": cli_detail})
-    gcfg = dict(cfg.get("google") or {})
-    raw_tok = gcfg.get("gmail_token_path") or gcfg.get("token_path") or "~/.config/octo/secrets/gmail_token.json"
-    tok_path = pathlib.Path(str(raw_tok)).expanduser()
-    g_detail = f"connected ({tok_path.name})" if tok_path.is_file() else "not configured (optional)"
-    checks.append({"name": "google_optional", "ok": True, "detail": g_detail})
+    mcp_servers = parse_mcp_servers(cfg)
+    mcp_detail = f"{len(mcp_servers)} server(s) configured" if mcp_servers else "none configured (optional)"
+    checks.append({"name": "mcp_optional", "ok": True, "detail": mcp_detail})
     findings, stats = check_working_tree(repo_root)
     g_ok = f"{stats['files']}/{MAX_CORE_BOARD_FILES} files, {stats['total_lines']}/{MAX_TOTAL_LINES} LOC"
     checks.append({"name": "octo_guard", "ok": not findings, "detail": g_ok if not findings else findings[0]})
@@ -527,10 +524,7 @@ def _dispatch_cli(args: argparse.Namespace, cfg_path: pathlib.Path) -> tuple[int
         return cmd_doctor(cfg_path=cfg_path, repo_root=REPO_ROOT, check_live_store=not args.offline)
     if args.cmd == "inventory":
         cfg_data = _safe_load_cfg(cfg_path)
-        inv = (
-            publish_inventory(OctoStore(), cfg_data, resolve_live_accounts=not args.offline)
-            if args.publish else collect_live_inventory(cfg_data, resolve_live_accounts=not args.offline)
-        )
+        inv = publish_inventory(OctoStore(), cfg_data) if args.publish else collect_live_inventory(cfg_data)
         return 0, {"ok": True, **inv}
     if args.cmd == "systemd":
         units = render_systemd_units(REPO_ROOT)
