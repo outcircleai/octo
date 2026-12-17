@@ -239,105 +239,6 @@
     }).join("");
   }
 
-  function renderInventory() {
-    const el = $("panel-inventory");
-    if (!el) return;
-    const inv = state.data.inventory || { updated_at: "", items: [] };
-    const upd = $("inv-updated");
-    if (upd) upd.textContent = inv.updated_at ? `Stand: ${inv.updated_at}` : "Noch kein VM-Scan";
-    const items = Array.isArray(inv.items) ? inv.items : [];
-    if (!items.length) {
-      el.innerHTML = `<div class="card"><div class="muted">Noch kein Live-Inventar von der VM gemeldet. Starte <code>octo_worker.py</code> oder <code>octo_setup.py inventory --publish</code>.</div></div>`;
-      return;
-    }
-    el.innerHTML = items.map((it) => {
-      const st = String(it.status || "connected").toLowerCase();
-      const stCls = st === "connected" ? "pill-ok" : st === "red" ? "pill-danger" : "pill-muted";
-      const stTxt = st === "connected" ? "🟢 Aktiv" : st === "red" ? "🔴 Fehler" : "⏸ Aus";
-      const href = safeHref(it.target);
-      const scopes = Array.isArray(it.scopes) ? it.scopes : [];
-      const accLine = it.account ? `<div><strong>Account:</strong> <code>${esc(it.account)}</code></div>` : it.kind === "oauth" ? `<div class="muted">🚩 Account nicht aufgelöst</div>` : "";
-      return `<article class="card">
-        <div class="card-head">
-          <div><span class="pill pill-muted">${esc(String(it.kind || "sys").toUpperCase())}</span> <span class="pill ${stCls}">${stTxt}</span></div>
-          <span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(it.target || "")}</span>
-        </div>
-        <div class="card-title">${esc(it.name || it.id)}</div>
-        ${accLine}
-        ${scopes.length ? `<div class="inv-scopes">${scopes.map((s) => `<span class="chip">${esc(s)}</span>`).join("")}</div>` : ""}
-        ${it.detail ? `<div class="${st === "red" ? "goal-diag" : "muted"}">${esc(it.detail)}</div>` : ""}
-        <div class="card-btns">
-          ${st === "red"
-            ? `<button type="button" class="btn btn-primary btn-sm" data-inv-discuss="${esc(it.id)}">Im Chat klären</button>`
-            : `<button type="button" class="btn btn-ghost btn-sm" data-inv-offboard="${esc(it.id)}">Offboarding / Chat</button>`}
-        </div>
-      </article>`;
-    }).join("");
-  }
-
-  function renderSystems() {
-    const sec = $("sec-systems");
-    const el = $("panel-systems");
-    if (!el) return;
-    const rows = state.data.systems || [];
-    if (sec) sec.classList.toggle("hidden", rows.length === 0);
-    if (!rows.length) {
-      el.innerHTML = "";
-      return;
-    }
-    el.innerHTML = rows.map((s) => {
-      const st = String(s.status || "unchecked").toLowerCase();
-      const stCls = st === "connected" ? "pill-ok" : st === "red" ? "pill-danger" : "pill-muted";
-      const stTxt = st === "connected" ? "🟢 Verbunden" : st === "red" ? "🔴 Fehler" : "⚪ Ungeprüft";
-      const href = safeHref(s.target);
-      return `<article class="card">
-        <div class="card-head">
-          <div>
-            <span class="pill pill-muted">${esc(String(s.kind || "api").toUpperCase())}</span>
-            <span class="pill ${stCls}">${stTxt}</span>
-            ${s.secret_env ? `<span class="pill pill-muted">Env: ${esc(s.secret_env)}</span>` : ""}
-          </div>
-          <span class="muted">${esc(s.updated_at || "")}</span>
-        </div>
-        <div class="card-title">${esc(s.name || s.id)}</div>
-        <div>${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : `<code>${esc(s.target || "")}</code>`}</div>
-        ${s.note ? `<div class="muted">${esc(s.note)}</div>` : ""}
-        <div class="card-btns">
-          ${st === "red" ? `<button type="button" class="btn btn-primary btn-sm" data-sys-discuss="${esc(s.id)}">Im Chat klären</button>` : ""}
-          <button type="button" class="btn btn-ghost btn-sm" data-sys-offboard="${esc(s.id)}">Offboarding / Chat</button>
-        </div>
-      </article>`;
-    }).join("");
-  }
-
-  function renderApps() {
-    const el = $("panel-apps");
-    if (!el) return;
-    const apps = state.data.apps || [];
-    if (!apps.length) {
-      el.innerHTML = `<div class="card"><div class="muted">Keine Apps installiert.</div></div>`;
-      return;
-    }
-    el.innerHTML = apps.map((a) => {
-      const on = a.enabled === true;
-      const href = safeHref(a.url);
-      return `<article class="card">
-        <div class="card-head">
-          <div>
-            <span class="pill ${on ? "pill-ok" : "pill-muted"}">${on ? "🟢 Aktiv" : "⏸ Inaktiv"}</span>
-            <span class="pill pill-muted">${a.builtin ? "Octo App" : "Eigene App"}</span>
-          </div>
-          ${on && href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">Öffnen ↗</a>` : ""}
-        </div>
-        <div class="card-title">${esc(a.name || a.id)}</div>
-        ${a.description ? `<div class="muted">${esc(a.description)}</div>` : ""}
-        <div class="card-btns">
-          <button type="button" class="btn btn-ghost btn-sm" data-app-chat="${esc(a.id)}" data-app-mode="${on ? "offboard" : "onboard"}">${on ? "Offboarding / Chat" : "Onboarding / Chat"}</button>
-        </div>
-      </article>`;
-    }).join("");
-  }
-
   function renderRules() {
     const rules = state.data.rules || [];
     $("cnt-rules").textContent = String(rules.filter((r) => r.active !== false && r.auto === true).length);
@@ -406,9 +307,7 @@
     renderBannerAndHealth();
     renderCards();
     renderGoals();
-    renderInventory();
-    renderSystems();
-    renderApps();
+    if (mcpCtrl) mcpCtrl.renderSystem(state.data);
     renderRules();
     renderActivity();
     if (chatCtrl) chatCtrl.render(state.data);
@@ -472,6 +371,7 @@
   mcpCtrl = window.OctoMcp
     ? window.OctoMcp.createMcpController({
         api, poll, setTab, esc, safeHref,
+        getData: () => state.data,
         openConnectChat: (ready) => chatCtrl.openConnectChat(ready),
         openOffboardChat: (item) => chatCtrl.openOffboardChat(item),
       })

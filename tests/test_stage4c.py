@@ -370,16 +370,62 @@ class TestStage4CBoardInventoryAndPromptGoalsAPI(unittest.TestCase):
 
         html = (REPO / "board" / "static" / "board.html").read_text(encoding="utf-8")
         js = (REPO / "board" / "static" / "board.js").read_text(encoding="utf-8")
-        for dom_id in ("panel-inventory", "inv-updated", "panel-goals-list"):
+        mcp_js = (REPO / "board" / "static" / "board-mcp.js").read_text(encoding="utf-8")
+        for dom_id in ("panel-system-list", "sys-filters", "sys-search", "inv-updated", "panel-goals-list"):
             self.assertIn(f'id="{dom_id}"', html)
         self.assertNotIn('id="form-add-goal"', html)
-        for marker in ("renderInventory", "data-goal-del", "data-inv-discuss", "/api/goals/"):
-            self.assertIn(marker, js)
+        for marker in ("buildUnifiedSystemItems", "filterSystemItems", "data-goal-del", "data-inv-discuss", "/api/goals/"):
+            self.assertIn(marker, js + "\n" + mcp_js)
         node_bin = shutil.which("node")
         if node_bin:
-            for js_file in ("board.js", "board-chat.js", "stt.js", "sw.js"):
+            for js_file in ("board.js", "board-chat.js", "board-mcp.js", "stt.js", "sw.js"):
                 r = subprocess.run([node_bin, "--check", str(REPO / "board" / "static" / js_file)], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, f"{js_file} syntax error: {r.stderr}")
+            probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.argv[1], "utf8");
+const sandbox = { window: {}, document: { addEventListener() {} } };
+vm.runInNewContext(code, sandbox);
+const { buildUnifiedSystemItems, computeFilterCounts, filterSystemItems } = sandbox.window.OctoMcp;
+const unified = buildUnifiedSystemItems({
+  mcpServers: [
+    { name: "gmail", url: "https://gmailmcp.googleapis.com/mcp/v1", auth_type: "oauth", ready: true, safe_auto_tools: ["list_labels"] },
+    { name: "calendar", url: "https://calendarmcp.googleapis.com/mcp/v1", auth_type: "oauth", ready: false, detail: "Token fehlt" },
+  ],
+  inventoryItems: [
+    { id: "mcp-gmail", kind: "mcp", name: "gmail", target: "https://gmailmcp.googleapis.com/mcp/v1/", status: "connected", account: "owner@example.com" },
+    { id: "mcp-calendar", kind: "mcp", name: "calendar", target: "https://calendarmcp.googleapis.com/mcp/v1", status: "red", detail: "Token fehlt" },
+    { id: "cli-gcloud", kind: "cli", name: "Google Cloud CLI", target: "gcloud", status: "red", detail: "Kein aktiver Account" },
+  ],
+  systems: [
+    { id: "gmail-dup", kind: "api", name: "Gmail Dup", target: "https://gmailmcp.googleapis.com/mcp/v1/", status: "connected" },
+    { id: "github", kind: "api", name: "GitHub", target: "https://api.github.com", status: "connected" },
+  ],
+  apps: [
+    { id: "meeting", name: "Meeting", url: "https://meet.example.com", enabled: true },
+  ],
+});
+const counts = computeFilterCounts(unified);
+const out = {
+  ids: unified.map((x) => `${x.source}:${x.id}`),
+  gmailAccount: unified.find((x) => x.id === "gmail").account,
+  counts,
+  mcpIds: filterSystemItems(unified, { filter: "mcp" }).map((x) => x.id),
+  attIds: filterSystemItems(unified, { filter: "attention" }).map((x) => x.id),
+  searchIds: filterSystemItems(unified, { filter: "all", query: "gcloud" }).map((x) => x.id),
+};
+console.log(JSON.stringify(out));
+"""
+            r = subprocess.run([node_bin, "-e", probe, str(REPO / "board" / "static" / "board-mcp.js")], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"unified catalog test failed: {r.stderr}")
+            res = json.loads(r.stdout)
+            self.assertEqual(res["ids"], ["mcp:gmail", "mcp:calendar", "inventory:cli-gcloud", "system:github", "app:meeting"])
+            self.assertEqual(res["gmailAccount"], "owner@example.com")
+            self.assertEqual(res["counts"], {"all": 5, "mcp": 2, "vm": 1, "system": 1, "app": 1, "attention": 2})
+            self.assertEqual(res["mcpIds"], ["gmail", "calendar"])
+            self.assertEqual(res["attIds"], ["calendar", "cli-gcloud"])
+            self.assertEqual(res["searchIds"], ["cli-gcloud"])
 
 
 if __name__ == "__main__":

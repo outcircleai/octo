@@ -54,36 +54,16 @@
               </div>
               <div id="mcp-flash" class="hidden" role="status"></div>
 
-              <section class="sys-section" id="sec-mcp-connect">
+              <section class="sys-section" id="sec-system-catalog">
                 <div class="sec-head">
-                  <strong>Verbindungen (MCP)</strong>
-                  <span class="muted">Live-Status · Test · Offboarding im Chat</span>
+                  <strong>System-Katalog</strong>
+                  <span id="inv-updated" class="muted">MCP · CLI · Browser · Systeme · Apps</span>
                 </div>
-                <div id="panel-mcp-servers" class="panel"></div>
-              </section>
-
-              <section class="sys-section">
-                <div class="sec-head">
-                  <strong>Live-Inventar (VM)</strong>
-                  <span id="inv-updated" class="muted">Accounts · MCP · OAuth · CLI · Browser</span>
+                <div class="sys-toolbar">
+                  <div id="sys-filters" class="sys-filters" role="group" aria-label="System-Filter"></div>
+                  <input id="sys-search" class="sys-search" type="search" placeholder="Filtern …" aria-label="Systeme filtern">
                 </div>
-                <div id="panel-inventory" class="panel"></div>
-              </section>
-
-              <section class="sys-section hidden" id="sec-systems">
-                <div class="sec-head">
-                  <strong>Weitere Systeme</strong>
-                  <span class="muted">Webseiten · APIs · OAuth</span>
-                </div>
-                <div id="panel-systems" class="panel"></div>
-              </section>
-
-              <section class="sys-section">
-                <div class="sec-head">
-                  <strong>Apps</strong>
-                  <span class="muted">Status · Aktivierung &amp; Offboarding im Chat</span>
-                </div>
-                <div id="panel-apps" class="panel"></div>
+                <div id="panel-system-list" class="panel"></div>
               </section>
 
               <details class="sys-box" id="sec-activity" open>

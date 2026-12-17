@@ -388,12 +388,13 @@ class TestStage4BBoardGoalsSystemsApps(unittest.TestCase):
     def test_frontend_stage4b_js_syntax_and_dom_ids(self) -> None:
         html = (REPO / "board" / "static" / "board.html").read_text(encoding="utf-8")
         js = (REPO / "board" / "static" / "board.js").read_text(encoding="utf-8")
-        for dom_id in ("cnt-goals", "panel-goals", "panel-systems", "panel-apps", "cnt-activity", "btn-sys-offboard-chat"):
+        mcp_js = (REPO / "board" / "static" / "board-mcp.js").read_text(encoding="utf-8")
+        for dom_id in ("cnt-goals", "panel-goals", "panel-system-list", "sys-filters", "sys-search", "cnt-activity", "btn-sys-offboard-chat"):
             self.assertIn(f'id="{dom_id}"', html)
         for removed_form in ("form-add-system", "form-add-app", "form-add-mcp"):
             self.assertNotIn(f'id="{removed_form}"', html)
-        for marker in ("renderGoals", "renderSystems", "renderApps", "data-goal-run", "data-goal-discuss", "data-app-chat", "data-sys-offboard"):
-            self.assertIn(marker, js)
+        for marker in ("renderGoals", "renderSystem", "data-goal-run", "data-goal-discuss", "data-app-chat", "data-sys-offboard"):
+            self.assertIn(marker, js + "\n" + mcp_js)
         node_bin = shutil.which("node")
         if node_bin:
             for js_file in ("board.js", "board-chat.js", "board-mcp.js", "stt.js"):

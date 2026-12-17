@@ -1,6 +1,15 @@
-/* Octo Slim Chat-First MCP Controller: pure status monitoring on SYSTEM, chat-driven onboarding/offboarding & inline secret-safe token entry. */
+/* Octo Slim Unified System Catalog & Chat-First MCP Controller (deduplicated, filterable, monitoring-only). */
 (() => {
   "use strict";
+
+  const FILTER_DEFS = [
+    { key: "all", label: "Alle" },
+    { key: "mcp", label: "MCP" },
+    { key: "vm", label: "VM & CLI" },
+    { key: "system", label: "Systeme" },
+    { key: "app", label: "Apps" },
+    { key: "attention", label: "Handlungsbedarf", warn: true },
+  ];
 
   function explainErr(slug, code) {
     const c = String(code || "fehler");
@@ -18,9 +27,314 @@
     return `${slug}: ${c}`;
   }
 
-  function createMcpController({ api, poll, setTab, esc, safeHref, openConnectChat, openOffboardChat }) {
+  function normKey(v) {
+    return String(v || "").trim().toLowerCase();
+  }
+
+  function normUrl(v) {
+    const s = String(v || "").trim().toLowerCase();
+    return /^https?:\/\//.test(s) ? s.replace(/\/+$/, "") : "";
+  }
+
+  function addKeys(byKey, keys, item) {
+    for (const k of keys) {
+      if (k && !byKey.has(k)) byKey.set(k, item);
+    }
+  }
+
+  function findByKeys(byKey, keys) {
+    for (const k of keys) {
+      if (k && byKey.has(k)) return byKey.get(k);
+    }
+    return null;
+  }
+
+  function makeSearchText(parts) {
+    return parts.filter(Boolean).join(" ").toLowerCase();
+  }
+
+  function buildUnifiedSystemItems({ mcpServers = [], inventoryItems = [], systems = [], apps = [] } = {}) {
+    const out = [];
+    const byKey = new Map();
+
+    for (const s of Array.isArray(mcpServers) ? mcpServers : []) {
+      if (!s || typeof s !== "object") continue;
+      const slug = normKey(s.name);
+      if (!slug) continue;
+      const urlKey = normUrl(s.url);
+      const keys = [`mcp:${slug}`, `id:mcp-${slug}`, `id:${slug}`, urlKey ? `url:${urlKey}` : ""];
+      if (findByKeys(byKey, keys)) continue;
+      const ready = s.ready === true;
+      const tools = Array.isArray(s.safe_auto_tools) ? s.safe_auto_tools : [];
+      const item = {
+        source: "mcp",
+        category: "mcp",
+        id: String(s.name),
+        name: String(s.name),
+        kind: "mcp",
+        statusGroup: ready ? "ok" : "warn",
+        needsAttention: !ready,
+        target: String(s.url || ""),
+        detail: String(s.detail || ""),
+        account: "",
+        chips: tools,
+        raw: s,
+      };
+      item.searchText = makeSearchText([
+        "mcp", s.auth_type, s.name, s.url, s.detail, ready ? "bereit aktiv" : "login nötig", ...tools,
+      ]);
+      out.push(item);
+      addKeys(byKey, keys, item);
+    }
+
+    for (const it of Array.isArray(inventoryItems) ? inventoryItems : []) {
+      if (!it || typeof it !== "object") continue;
+      const kind = normKey(it.kind || "sys");
+      const isMcp = kind === "mcp";
+      const idSlug = normKey(it.id).replace(/^mcp-/, "");
+      const nameSlug = normKey(it.name).replace(/^mcp-/, "");
+      const urlKey = normUrl(it.target);
+      const keys = isMcp
+        ? [
+            idSlug ? `mcp:${idSlug}` : "",
+            nameSlug ? `mcp:${nameSlug}` : "",
+            idSlug ? `id:mcp-${idSlug}` : "",
+            idSlug ? `id:${idSlug}` : "",
+            urlKey ? `url:${urlKey}` : "",
+          ]
+        : [
+            normKey(it.id) ? `id:${normKey(it.id)}` : "",
+            normKey(it.name) ? `inv:${kind}:${normKey(it.name)}` : "",
+            urlKey ? `url:${urlKey}` : "",
+          ];
+      const existing = findByKeys(byKey, keys);
+      if (existing) {
+        if (!existing.account && it.account) {
+          existing.account = String(it.account);
+          existing.searchText = makeSearchText([existing.searchText, existing.account]);
+        }
+        addKeys(byKey, keys, existing);
+        continue;
+      }
+      const st = normKey(it.status || "connected");
+      const statusGroup = st === "connected" ? "ok" : st === "red" ? "red" : "off";
+      const scopes = Array.isArray(it.scopes) ? it.scopes : [];
+      const item = {
+        source: "inventory",
+        category: isMcp ? "mcp" : "vm",
+        id: String(it.id || it.name || ""),
+        name: String(it.name || it.id || ""),
+        kind,
+        statusGroup,
+        needsAttention: statusGroup === "red",
+        target: String(it.target || ""),
+        detail: String(it.detail || ""),
+        account: String(it.account || ""),
+        chips: scopes,
+        raw: it,
+      };
+      item.searchText = makeSearchText([
+        kind, item.category, item.id, item.name, item.target, item.account, item.detail,
+        statusGroup === "ok" ? "aktiv" : statusGroup === "red" ? "fehler red" : "aus", ...scopes,
+      ]);
+      out.push(item);
+      addKeys(byKey, keys, item);
+    }
+
+    for (const s of Array.isArray(systems) ? systems : []) {
+      if (!s || typeof s !== "object") continue;
+      const urlKey = normUrl(s.target);
+      const keys = [
+        normKey(s.id) ? `id:${normKey(s.id)}` : "",
+        normKey(s.name) ? `sys:${normKey(s.name)}` : "",
+        urlKey ? `url:${urlKey}` : "",
+      ];
+      if (findByKeys(byKey, keys)) continue;
+      const st = normKey(s.status || "unchecked");
+      const statusGroup = st === "connected" ? "ok" : st === "red" ? "red" : "warn";
+      const item = {
+        source: "system",
+        category: "system",
+        id: String(s.id || s.name || ""),
+        name: String(s.name || s.id || ""),
+        kind: normKey(s.kind || "api"),
+        statusGroup,
+        needsAttention: statusGroup === "red" || statusGroup === "warn",
+        target: String(s.target || ""),
+        detail: String(s.note || ""),
+        account: "",
+        chips: s.secret_env ? [`Env: ${s.secret_env}`] : [],
+        raw: s,
+      };
+      item.searchText = makeSearchText([
+        "system", item.kind, item.id, item.name, item.target, item.detail, s.secret_env,
+        statusGroup === "ok" ? "verbunden aktiv" : statusGroup === "red" ? "fehler red" : "ungeprüft",
+      ]);
+      out.push(item);
+      addKeys(byKey, keys, item);
+    }
+
+    for (const a of Array.isArray(apps) ? apps : []) {
+      if (!a || typeof a !== "object") continue;
+      const urlKey = normUrl(a.url);
+      const keys = [
+        normKey(a.id) ? `app:${normKey(a.id)}` : "",
+        urlKey ? `url:${urlKey}` : "",
+      ];
+      if (findByKeys(byKey, keys)) continue;
+      const on = a.enabled === true;
+      const item = {
+        source: "app",
+        category: "app",
+        id: String(a.id || a.name || ""),
+        name: String(a.name || a.id || ""),
+        kind: "app",
+        statusGroup: on ? "ok" : "off",
+        needsAttention: false,
+        target: String(a.url || ""),
+        detail: String(a.description || ""),
+        account: "",
+        chips: [],
+        raw: a,
+      };
+      item.searchText = makeSearchText([
+        "app", item.id, item.name, item.target, item.detail, on ? "aktiv" : "inaktiv",
+      ]);
+      out.push(item);
+      addKeys(byKey, keys, item);
+    }
+
+    return out;
+  }
+
+  function computeFilterCounts(items) {
+    const counts = { all: 0, mcp: 0, vm: 0, system: 0, app: 0, attention: 0 };
+    for (const it of Array.isArray(items) ? items : []) {
+      counts.all += 1;
+      if (it.category in counts) counts[it.category] += 1;
+      if (it.needsAttention) counts.attention += 1;
+    }
+    return counts;
+  }
+
+  function filterSystemItems(items, { filter = "all", query = "" } = {}) {
+    const f = String(filter || "all");
+    const q = String(query || "").trim().toLowerCase();
+    return (Array.isArray(items) ? items : []).filter((it) => {
+      if (f === "attention" && !it.needsAttention) return false;
+      if (f !== "all" && f !== "attention" && it.category !== f) return false;
+      if (q && !String(it.searchText || "").includes(q)) return false;
+      return true;
+    });
+  }
+
+  function renderUnifiedCard(it, { esc, safeHref }) {
+    if (it.source === "mcp") {
+      const s = it.raw;
+      const ready = s.ready === true;
+      const href = safeHref(s.url);
+      const tools = it.chips || [];
+      const loginBtn = !ready && s.auth_type === "oauth"
+        ? `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(s.name)}">Mit Google verbinden</button>`
+        : "";
+      const accLine = it.account ? `<div><strong>Account:</strong> <code>${esc(it.account)}</code></div>` : "";
+      return `<article class="card">
+        <div class="card-head">
+          <div>
+            <span class="pill pill-muted">MCP · ${esc(String(s.auth_type || "none").toUpperCase())}</span>
+            <span class="pill ${ready ? "pill-ok" : "pill-warn"}">${ready ? "🟢 Bereit" : "🟡 Login nötig"}</span>
+          </div>
+          <span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(s.url || "")}</span>
+        </div>
+        <div class="card-title">${esc(s.name)}</div>
+        ${accLine}
+        ${s.detail ? `<div class="muted">${esc(s.detail)}</div>` : ""}
+        ${tools.length ? `<div class="inv-scopes">${tools.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}
+        <div class="card-btns">
+          ${loginBtn}
+          <button type="button" class="btn btn-sm" data-mcp-test="${esc(s.name)}">Live testen</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-mcp-offboard="${esc(s.name)}">Offboarding / Chat</button>
+        </div>
+      </article>`;
+    }
+
+    if (it.source === "inventory") {
+      const raw = it.raw;
+      const st = normKey(raw.status || "connected");
+      const stCls = st === "connected" ? "pill-ok" : st === "red" ? "pill-danger" : "pill-muted";
+      const stTxt = st === "connected" ? "🟢 Aktiv" : st === "red" ? "🔴 Fehler" : "⏸ Aus";
+      const href = safeHref(raw.target);
+      const scopes = it.chips || [];
+      const accLine = raw.account
+        ? `<div><strong>Account:</strong> <code>${esc(raw.account)}</code></div>`
+        : it.kind === "oauth"
+          ? `<div class="muted">🚩 Account nicht aufgelöst</div>`
+          : "";
+      return `<article class="card">
+        <div class="card-head">
+          <div><span class="pill pill-muted">${esc(String(raw.kind || "sys").toUpperCase())}</span> <span class="pill ${stCls}">${stTxt}</span></div>
+          <span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(raw.target || "")}</span>
+        </div>
+        <div class="card-title">${esc(raw.name || raw.id)}</div>
+        ${accLine}
+        ${scopes.length ? `<div class="inv-scopes">${scopes.map((sc) => `<span class="chip">${esc(sc)}</span>`).join("")}</div>` : ""}
+        ${raw.detail ? `<div class="${st === "red" ? "goal-diag" : "muted"}">${esc(raw.detail)}</div>` : ""}
+        <div class="card-btns">
+          ${st === "red"
+            ? `<button type="button" class="btn btn-primary btn-sm" data-inv-discuss="${esc(raw.id)}">Im Chat klären</button>`
+            : `<button type="button" class="btn btn-ghost btn-sm" data-inv-offboard="${esc(raw.id)}">Offboarding / Chat</button>`}
+        </div>
+      </article>`;
+    }
+
+    if (it.source === "system") {
+      const s = it.raw;
+      const st = normKey(s.status || "unchecked");
+      const stCls = st === "connected" ? "pill-ok" : st === "red" ? "pill-danger" : "pill-muted";
+      const stTxt = st === "connected" ? "🟢 Verbunden" : st === "red" ? "🔴 Fehler" : "⚪ Ungeprüft";
+      const href = safeHref(s.target);
+      return `<article class="card">
+        <div class="card-head">
+          <div>
+            <span class="pill pill-muted">${esc(String(s.kind || "api").toUpperCase())}</span>
+            <span class="pill ${stCls}">${stTxt}</span>
+            ${s.secret_env ? `<span class="pill pill-muted">Env: ${esc(s.secret_env)}</span>` : ""}
+          </div>
+          <span class="muted">${esc(s.updated_at || "")}</span>
+        </div>
+        <div class="card-title">${esc(s.name || s.id)}</div>
+        <div>${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : `<code>${esc(s.target || "")}</code>`}</div>
+        ${s.note ? `<div class="muted">${esc(s.note)}</div>` : ""}
+        <div class="card-btns">
+          ${st === "red" ? `<button type="button" class="btn btn-primary btn-sm" data-sys-discuss="${esc(s.id)}">Im Chat klären</button>` : ""}
+          <button type="button" class="btn btn-ghost btn-sm" data-sys-offboard="${esc(s.id)}">Offboarding / Chat</button>
+        </div>
+      </article>`;
+    }
+
+    const a = it.raw;
+    const on = a.enabled === true;
+    const href = safeHref(a.url);
+    return `<article class="card">
+      <div class="card-head">
+        <div>
+          <span class="pill pill-muted">APP</span>
+          <span class="pill ${on ? "pill-ok" : "pill-muted"}">${on ? "🟢 Aktiv" : "⏸ Inaktiv"}</span>
+          <span class="pill pill-muted">${a.builtin ? "Octo App" : "Eigene App"}</span>
+        </div>
+        ${on && href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">Öffnen ↗</a>` : ""}
+      </div>
+      <div class="card-title">${esc(a.name || a.id)}</div>
+      ${a.description ? `<div class="muted">${esc(a.description)}</div>` : ""}
+      <div class="card-btns">
+        <button type="button" class="btn btn-ghost btn-sm" data-app-chat="${esc(a.id)}" data-app-mode="${on ? "offboard" : "onboard"}">${on ? "Offboarding / Chat" : "Onboarding / Chat"}</button>
+      </div>
+    </article>`;
+  }
+
+  function createMcpController({ api, poll, setTab, esc, safeHref, getData, openConnectChat, openOffboardChat }) {
     const $ = (id) => document.getElementById(id);
-    const st = { servers: [], googleReady: false };
+    const st = { servers: [], googleReady: false, filter: "all", query: "" };
 
     function flash(kind, text) {
       const box = $("mcp-flash");
@@ -36,44 +350,51 @@
       if (sysPanel && sysPanel.classList.contains("hidden")) alert(msg);
     }
 
-    function renderServers() {
+    function renderSystem(bootData) {
+      const data = bootData || (getData ? getData() : {}) || {};
       const pill = $("mcp-client-pill");
       if (pill) {
         pill.textContent = st.googleReady ? "🟢 OAuth-App bereit" : "🟡 OAuth-JSON fehlt";
         pill.className = `pill ${st.googleReady ? "pill-ok" : "pill-warn"}`;
       }
-      const el = $("panel-mcp-servers");
-      if (!el) return;
-      if (!st.servers.length) {
-        el.innerHTML = `<div class="card mcp-empty"><div class="muted">Noch kein MCP-Dienst verbunden.</div>` +
+      const inv = data.inventory || { updated_at: "", items: [] };
+      const upd = $("inv-updated");
+      if (upd) upd.textContent = inv.updated_at ? `VM-Stand: ${inv.updated_at}` : "MCP · CLI · Browser · Systeme · Apps";
+
+      const items = buildUnifiedSystemItems({
+        mcpServers: st.servers,
+        inventoryItems: inv.items,
+        systems: data.systems,
+        apps: data.apps,
+      });
+      const counts = computeFilterCounts(items);
+      if (st.filter !== "all" && !counts[st.filter]) st.filter = "all";
+
+      const fltEl = $("sys-filters");
+      if (fltEl) {
+        fltEl.innerHTML = FILTER_DEFS
+          .filter((d) => d.key === "all" || counts[d.key] > 0)
+          .map((d) => {
+            const cls = `flt-btn${d.warn ? " flt-warn" : ""}${st.filter === d.key ? " active" : ""}`;
+            return `<button type="button" class="${cls}" data-sys-filter="${d.key}" aria-pressed="${st.filter === d.key}">${esc(d.label)} <span>(${counts[d.key]})</span></button>`;
+          })
+          .join("");
+      }
+
+      const listEl = $("panel-system-list");
+      if (!listEl) return;
+      if (!items.length) {
+        listEl.innerHTML = `<div class="card mcp-empty"><div class="muted">Noch keine Verbindungen, VM-Tools oder Apps aktiv.</div>` +
           `<button type="button" class="btn btn-primary btn-sm" data-mcp-connect-chat="1">+ Onboarding im Chat</button></div>`;
         return;
       }
-      el.innerHTML = st.servers.map((s) => {
-        const ready = s.ready === true;
-        const href = safeHref(s.url);
-        const tools = Array.isArray(s.safe_auto_tools) ? s.safe_auto_tools : [];
-        const loginBtn = !ready && s.auth_type === "oauth"
-          ? `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(s.name)}">Mit Google verbinden</button>`
-          : "";
-        return `<article class="card">
-          <div class="card-head">
-            <div>
-              <span class="pill pill-muted">MCP · ${esc(String(s.auth_type || "none").toUpperCase())}</span>
-              <span class="pill ${ready ? "pill-ok" : "pill-warn"}">${ready ? "🟢 Bereit" : "🟡 Login nötig"}</span>
-            </div>
-            <span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(s.url || "")}</span>
-          </div>
-          <div class="card-title">${esc(s.name)}</div>
-          ${s.detail ? `<div class="muted">${esc(s.detail)}</div>` : ""}
-          ${tools.length ? `<div class="inv-scopes">${tools.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}
-          <div class="card-btns">
-            ${loginBtn}
-            <button type="button" class="btn btn-sm" data-mcp-test="${esc(s.name)}">Live testen</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-mcp-offboard="${esc(s.name)}">Offboarding / Chat</button>
-          </div>
-        </article>`;
-      }).join("");
+      const visible = filterSystemItems(items, { filter: st.filter, query: st.query });
+      if (!visible.length) {
+        listEl.innerHTML = `<div class="card mcp-empty"><div class="muted">Keine Einträge für diesen Filter.</div>` +
+          `<button type="button" class="btn btn-sm" data-sys-filter-reset="1">Filter zurücksetzen</button></div>`;
+        return;
+      }
+      listEl.innerHTML = visible.map((it) => renderUnifiedCard(it, { esc, safeHref })).join("");
     }
 
     async function refresh() {
@@ -82,7 +403,7 @@
         if (res.status === 200 && res.body) {
           st.servers = Array.isArray(res.body.servers) ? res.body.servers : [];
           st.googleReady = res.body.google_client_ready === true;
-          renderServers();
+          renderSystem();
         }
       } catch (err) {
         flash("err", `MCP-Status nicht ladbar: ${err.message}`);
@@ -108,6 +429,19 @@
     }
 
     async function handleClick(t) {
+      if (t.dataset.sysFilter) {
+        st.filter = t.dataset.sysFilter;
+        renderSystem();
+        return true;
+      }
+      if (t.dataset.sysFilterReset) {
+        st.filter = "all";
+        st.query = "";
+        const inp = $("sys-search");
+        if (inp) inp.value = "";
+        renderSystem();
+        return true;
+      }
       if (t.dataset.mcpConnectChat) {
         if (openConnectChat) openConnectChat(st.googleReady);
         return true;
@@ -155,6 +489,14 @@
       return false;
     }
 
+    const searchInp = $("sys-search");
+    if (searchInp) {
+      searchInp.addEventListener("input", () => {
+        st.query = String(searchInp.value || "");
+        renderSystem();
+      });
+    }
+
     document.addEventListener("submit", async (ev) => {
       const form = ev.target && ev.target.closest ? ev.target.closest("form[data-mcp-token-form]") : null;
       if (!form) return;
@@ -190,8 +532,8 @@
 
     handleReturnHash();
     refresh();
-    return { refresh, handleClick, isGoogleReady: () => st.googleReady };
+    return { refresh, renderSystem, handleClick, isGoogleReady: () => st.googleReady };
   }
 
-  window.OctoMcp = { createMcpController };
+  window.OctoMcp = { createMcpController, buildUnifiedSystemItems, filterSystemItems, computeFilterCounts };
 })();
