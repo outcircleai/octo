@@ -99,6 +99,7 @@ class BoardApp:
         self.push_sender = push_sender
         self.clock, self.mono_clock, self.static_dir = clock, mono_clock, static_dir
         self.mcp = mcp_bridge or McpConnectBridge()
+        self.boot_id = uuid.uuid4().hex[:12]
         self._cache_lock, self._bootstrap_cache, self._login_fails = threading.Lock(), None, []
 
     def _clear_cache(self) -> None:
@@ -141,7 +142,7 @@ class BoardApp:
 
     def _handle(self, req: Req) -> tuple[int, dict[str, str], bytes]:
         if req.path in ("/healthz", "/readyz", "/api/health") and req.method == "GET":
-            return 200, {"Content-Type": "text/plain"}, b"ok"
+            return 200, {"Content-Type": "text/plain", "X-Octo-Boot": self.boot_id}, b"ok"
         if req.path == "/auth/login" and req.method == "POST":
             return self._handle_login(req)
         if req.path == "/api/push/notify" and req.method == "POST":
@@ -184,6 +185,8 @@ class BoardApp:
             ("POST", "/api/push/subscribe"): lambda: self._handle_push_subscribe(req),
             ("GET", "/api/mcp/servers"): lambda: self._json(*self.mcp.list_servers()),
             ("POST", "/api/mcp/oauth-client"): lambda: self._handle_mcp_json(req, self.mcp.save_oauth_client),
+            ("POST", "/api/system/update/check"): lambda: self._json(*self.mcp.check_update()),
+            ("POST", "/api/system/update/apply"): lambda: self._handle_system_update_apply(),
         }
         if handler := exact.get((req.method, req.path)):
             return handler()
@@ -192,6 +195,13 @@ class BoardApp:
     def _handle_mcp_json(self, req: Req, fn: Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]) -> tuple[int, dict[str, str], bytes]:
         body = self._json_body(req)
         return self._json(400, {"error": "invalid_json"}) if body is None else self._json(*fn(body))
+
+    def _handle_system_update_apply(self) -> tuple[int, dict[str, str], bytes]:
+        if (stops := self._read_stops_fail_closed()) is None:
+            return self._json(503, {"error": "stopps_unreadable_fail_closed"})
+        if is_stopped(stops, "all"):
+            return self._json(409, {"error": "blocked_by_not_aus"})
+        return self._json(*self.mcp.apply_update())
 
     def _route_resource_api(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:
         if m := re.fullmatch(r"/api/cards/([^/]+)/(approve|reject)", req.path):

@@ -35,6 +35,7 @@ from octo_mcp import (
 from octo_policy import active_stopps
 from octo_preflight import cmd_check_goal, collect_live_inventory, publish_inventory, safe_target_url
 from octo_store import OctoStore, StoreError, hash_password, resolve_db_path
+from octo_update import apply_update, check_update, restart_board_delayed
 
 VALID_STOP_SCOPES = ("all", "mail", "drive", "calendar", "mcp")
 _TOKEN_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
@@ -493,6 +494,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ))
     sub.add_parser("set-password").add_argument("--password", required=True)
     sub.add_parser("doctor").add_argument("--offline", action="store_true")
+    _add_args(sub.add_parser("update"), (
+        ("--apply", {"action": "store_true"}), ("--no-fetch", {"action": "store_true"}),
+        ("--no-restart", {"action": "store_true"}), ("--restart-board-delay", {"type": float, "default": 0.0}),
+    ))
     _add_args(sub.add_parser("inventory"), (("--publish", {"action": "store_true"}), ("--offline", {"action": "store_true"})))
     _add_args(sub.add_parser("systemd"), (("--install", {"action": "store_true"}), ("--unit-dir", {"default": "~/.config/systemd/user"})))
     sub.add_parser("stop").add_argument("scope", nargs="?", default="all")
@@ -540,6 +545,12 @@ def _dispatch_cli(args: argparse.Namespace, cfg_path: pathlib.Path) -> tuple[int
         return cmd_set_password(cfg_path, args.password)
     if args.cmd == "doctor":
         return cmd_doctor(cfg_path=cfg_path, repo_root=REPO_ROOT, check_live_store=not args.offline)
+    if args.cmd == "update":
+        if args.restart_board_delay > 0:
+            return restart_board_delayed(args.restart_board_delay)
+        if args.apply:
+            return apply_update(REPO_ROOT, config_path=cfg_path, restart_services=not args.no_restart)
+        return check_update(REPO_ROOT, fetch=not args.no_fetch)
     if args.cmd == "inventory":
         cfg_data = _safe_load_cfg(cfg_path)
         inv = publish_inventory(OctoStore(), cfg_data) if args.publish else collect_live_inventory(cfg_data)

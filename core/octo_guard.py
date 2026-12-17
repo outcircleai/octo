@@ -45,6 +45,7 @@ MODULE_LAYERS: dict[str, str] = {
     "core/octo_goals.py": "L2",
     "core/octo_chat.py": "L2",
     "core/octo_preflight.py": "L2",
+    "core/octo_update.py": "L2",
     "core/octo_worker.py": "L3",
     "core/octo_setup.py": "L3",
     "core/octo_verify.py": "L3",

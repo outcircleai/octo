@@ -61,7 +61,12 @@
     }
     if (res.status === 304) return { status: 304 };
     const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(body.error || `HTTP ${res.status}`);
+      err.detail = String(body.detail || "");
+      err.body = body;
+      throw err;
+    }
     return { status: res.status, body, etag: res.headers.get("ETag") || "" };
   }
 
@@ -377,6 +382,134 @@
       })
     : null;
 
+  function explainUpdateErr(code, detail = "") {
+    const c = String(code || "update_failed");
+    if (c === "working_tree_dirty") return "Lokale uncommittete Änderungen im Repo — Update abgebrochen (nichts überschrieben).";
+    if (c === "branch_diverged_ff_only_required") return "Branch hat eigene lokale Commits — nur Fast-Forward-Updates sind sicher erlaubt.";
+    if (c === "blocked_by_not_aus") return "Pause / NOT-AUS ist aktiv — erst oben rechts fortsetzen, dann updaten.";
+    if (c === "no_upstream_configured") return "Kein Git-Upstream-Branch konfiguriert — bitte einmalig Branch-Tracking setzen.";
+    if (c === "detached_head") return "Repo steht auf Detached HEAD — Update benötigt einen regulären Branch.";
+    if (c === "git_fetch_failed") return `Git-Fetch fehlgeschlagen${detail ? ": " + detail : ""}.`;
+    if (c === "git_status_failed") return `Git-Status nicht lesbar (fail-closed)${detail ? ": " + detail : ""}.`;
+    if (c === "service_restart_failed") return `Code aktualisiert, aber Dienst-Neustart fehlgeschlagen${detail ? ": " + detail : ""}.`;
+    if (c === "update_verification_failed_rolled_back") return `Update-Prüfung fehlgeschlagen — automatisch auf alten Stand zurückgerollt${detail ? " (" + detail + ")" : ""}.`;
+    return `${c}${detail ? ": " + detail : ""}`;
+  }
+
+  function renderUpdateBox(info, errMsg = "") {
+    const box = $("sys-update-box");
+    if (!box) return;
+    if (!info && !errMsg) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    const closeBtn = '<button type="button" id="btn-sys-update-close" class="btn-x" title="Schließen">×</button>';
+    if (errMsg) {
+      box.innerHTML = `<div class="card-head"><strong>🔴 Update</strong>${closeBtn}</div><div class="muted">${esc(errMsg)}</div>`;
+      return;
+    }
+    const br = `${info.branch || "?"} · ${info.head || "?"}`;
+    if (info.up_to_date) {
+      box.innerHTML = `<div class="card-head"><strong>🟢 Octo Slim ist aktuell (${esc(br)})</strong>${closeBtn}</div>`;
+      return;
+    }
+    const behind = Number(info.behind || 0);
+    const commits = Array.isArray(info.commits) ? info.commits : [];
+    const listHtml = commits.length
+      ? `<ul class="upd-commits">${commits.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>`
+      : "";
+    let warn = "";
+    if (info.dirty) warn = "⚠️ Lokale Änderungen vorhanden — erst sauber committen/verwerfen.";
+    else if (Number(info.ahead || 0) > 0) warn = `⚠️ ${info.ahead} lokale(r) Commit(s) voraus — kein Fast-Forward möglich.`;
+    else if (isGlobalStopped()) warn = "⏸ Pause / NOT-AUS aktiv — vor dem Update oben rechts fortsetzen.";
+    const canApply = Boolean(info.can_update) && !isGlobalStopped();
+    box.innerHTML = `<div class="card-head"><strong>🟡 ${behind} neue(s) Update(s) (${esc(info.branch || "?")} · ${esc(info.head || "?")} → ${esc(info.upstream_head || "?")})</strong>${closeBtn}</div>`
+      + listHtml
+      + (warn ? `<div class="muted">${esc(warn)}</div>` : "")
+      + `<div class="card-btns"><button type="button" id="btn-sys-update-apply" class="btn btn-primary btn-sm"${canApply ? "" : " disabled"}>⬇ Update installieren</button></div>`;
+  }
+
+  async function waitForBoardReload(oldBootId = "") {
+    clearTimeout(state.timer);
+    await new Promise((r) => setTimeout(r, 1800));
+    for (let i = 0; i < 30; i++) {
+      try {
+        const res = await fetch("/healthz", { cache: "no-store" });
+        const curBoot = res.headers.get("x-octo-boot") || "";
+        const isFresh = oldBootId && curBoot ? curBoot !== oldBootId : i >= 3;
+        if (res.ok && isFresh) {
+          if ("caches" in window) await caches.delete("octo-v1").catch(() => {});
+          window.location.reload();
+          return;
+        }
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    const box = $("sys-update-box");
+    if (box) {
+      box.classList.remove("hidden");
+      box.innerHTML = '<div class="card-head"><strong>🟡 Neustart dauert etwas länger</strong></div>'
+        + '<div class="card-btns"><button type="button" id="btn-sys-reload-now" class="btn btn-primary btn-sm">Seite neu laden</button></div>';
+    }
+  }
+
+  async function runUpdateCheck(btn) {
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = "Prüfe …";
+    try {
+      const res = await api("/api/system/update/check", { method: "POST", body: "{}" });
+      renderUpdateBox(res.body || {});
+    } catch (err) {
+      renderUpdateBox(null, explainUpdateErr(err.message, err.detail));
+    } finally {
+      btn.textContent = prev;
+      btn.disabled = false;
+    }
+  }
+
+  async function runUpdateApply(btn) {
+    btn.disabled = true;
+    btn.textContent = "⏳ Installiere & starte neu …";
+    let oldBoot = "";
+    try {
+      const h = await fetch("/healthz", { cache: "no-store" });
+      oldBoot = h.headers.get("x-octo-boot") || "";
+    } catch (_) {}
+    try {
+      const res = await api("/api/system/update/apply", { method: "POST", body: "{}" });
+      const b = res.body || {};
+      const box = $("sys-update-box");
+      if (!b.updated) {
+        renderUpdateBox({ ...b, up_to_date: true });
+        return;
+      }
+      if (box) {
+        box.classList.remove("hidden");
+        box.innerHTML = `<div class="card-head"><strong>🟢 Update installiert (${esc(b.old_sha || "?")} → ${esc(b.new_sha || "?")})</strong></div>`
+          + `<div class="muted">${b.board_restarting ? "Board & Dienste starten kurz neu — Seite lädt automatisch …" : "Code aktualisiert."}</div>`;
+      }
+      if (b.board_restarting) await waitForBoardReload(oldBoot);
+      else await poll(true);
+    } catch (err) {
+      const b = (err && err.body) || {};
+      if (err.message === "service_restart_failed" && b.updated) {
+        const box = $("sys-update-box");
+        const failedList = Array.isArray(b.restart_failed) ? b.restart_failed.join(", ") : (err.detail || "");
+        if (box) {
+          box.classList.remove("hidden");
+          box.innerHTML = `<div class="card-head"><strong>🟡 Update installiert (${esc(b.old_sha || "?")} → ${esc(b.new_sha || "?")}), aber Neustart unvollständig</strong></div>`
+            + `<div class="muted">Fehlgeschlagene Dienste: ${esc(failedList || "unbekannt")}. Bitte im Chat prüfen.</div>`
+            + '<div class="card-btns"><button type="button" id="btn-sys-reload-now" class="btn btn-sm">Seite neu laden</button></div>';
+        }
+        return;
+      }
+      renderUpdateBox(null, explainUpdateErr(err.message, err.detail));
+    }
+  }
+
   document.addEventListener("click", async (ev) => {
     const t = ev.target.closest("button");
     if (!t) return;
@@ -415,6 +548,14 @@
         t.disabled = true;
         await api(`/api/chat/${encodeURIComponent(t.dataset.applyPatch)}/apply-patch`, { method: "POST", body: "{}" });
         await poll(true);
+      } else if (t.id === "btn-sys-update-check") {
+        await runUpdateCheck(t);
+      } else if (t.id === "btn-sys-update-apply") {
+        await runUpdateApply(t);
+      } else if (t.id === "btn-sys-update-close") {
+        renderUpdateBox(null);
+      } else if (t.id === "btn-sys-reload-now") {
+        window.location.reload();
       } else if (t.dataset.sysOffboardChat) {
         chatCtrl.openOffboardChat(null);
       } else if (t.dataset.ruleToggle) {

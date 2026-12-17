@@ -95,9 +95,10 @@ def default_setup_runner(config_path: str | None = None) -> RunnerFn:
         if config_path:
             env["OCTO_CONFIG"] = str(config_path)
         try:
+            wait_s = 135 if (args and args[0] == "update") else 25
             proc = subprocess.run(
                 [sys.executable, str(SETUP_SCRIPT), *args],
-                input=stdin_text, text=True, capture_output=True, timeout=25, env=env, check=False,
+                input=stdin_text, text=True, capture_output=True, timeout=wait_s, env=env, check=False,
             )
         except subprocess.TimeoutExpired:
             return 1, {"ok": False, "error": "mcp_setup_timeout"}
@@ -296,3 +297,27 @@ class McpConnectBridge:
                 if o_code == 200 and o_res.get("auth_url"):
                     res["auth_url"] = str(o_res["auth_url"])
             return 200, res
+
+    def check_update(self) -> tuple[int, dict[str, Any]]:
+        rc, out = self.runner(["update"], "")
+        if rc == 0:
+            return 200, out
+        err = str(out.get("error") or "update_check_failed")
+        code = 502 if "fetch" in err or "timeout" in err else 400
+        return code, out
+
+    def apply_update(self) -> tuple[int, dict[str, Any]]:
+        with self._mut_lock:
+            rc, out = self.runner(["update", "--apply"], "")
+            if rc == 0:
+                return 200, out
+            err = str(out.get("error") or "update_apply_failed")
+            if err in ("working_tree_dirty", "branch_diverged_ff_only_required", "blocked_by_not_aus"):
+                code = 409
+            elif err == "stopps_unreadable_fail_closed":
+                code = 503
+            elif "fetch" in err or "timeout" in err:
+                code = 502
+            else:
+                code = 500
+            return code, out
