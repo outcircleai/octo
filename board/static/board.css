@@ -239,8 +239,10 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); fon
 .inv-scopes { display: flex; flex-wrap: wrap; gap: 5px; }
 .chip { font-family: var(--mono); font-size: 10.5px; background: var(--surface); border: 1px solid var(--line); padding: 1px 6px; color: var(--fg); }
 .mini-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.mcp-google-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.mcp-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.mcp-empty { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.mcp-chat-btns { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 6px; border-top: 1px dashed var(--line); }
+.chat-welcome { background: var(--card); border: 1.5px solid var(--ink); border-left: 4px solid var(--red); padding: 12px 14px; }
+.chat-drop-active { outline: 2px dashed var(--red); outline-offset: -3px; background: var(--surface); }
 .mcp-warn { padding: 8px 10px; border-left: 3px solid var(--amber, #b45309); background: #fef3c7; color: #78350f; font-family: var(--mono); font-size: 12px; word-break: break-word; }
 
 @media (max-width: 960px) {

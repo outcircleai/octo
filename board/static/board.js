@@ -463,8 +463,14 @@
     poll,
     getData: () => state.data,
     formatActionPreview,
+    onMcpUpdated: () => mcpCtrl && mcpCtrl.refresh(),
   });
-  mcpCtrl = window.OctoMcp ? window.OctoMcp.createMcpController({ api, poll, setTab, esc, safeHref }) : null;
+  mcpCtrl = window.OctoMcp
+    ? window.OctoMcp.createMcpController({
+        api, poll, setTab, esc, safeHref,
+        openConnectChat: (ready) => chatCtrl.openConnectChat(ready),
+      })
+    : null;
 
   document.addEventListener("click", async (ev) => {
     const t = ev.target.closest("button");

@@ -21,6 +21,22 @@
   const safeHref = (u) => (typeof u === "string" && /^https:\/\/[^\s"'<>]+$/i.test(u) ? u : "");
   const safeDataImg = (u) => (typeof u === "string" && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(u) ? u : "");
 
+  function extractMcpActions(raw) {
+    const actions = [];
+    const seen = new Set();
+    const clean = String(raw || "").replace(/<MCP_CONNECT>\s*([^<]{1,240})\s*<\/MCP_CONNECT>/gi, (_, inner) => {
+      for (const tok of inner.split(/[\s,]+/)) {
+        const cleanTok = tok.trim().toLowerCase();
+        const m = cleanTok.match(/^([a-z0-9][a-z0-9_-]{0,39})(?::(token))?$/);
+        if (!m || seen.has(m[1]) || actions.length >= 6) continue;
+        seen.add(m[1]);
+        actions.push({ slug: m[1], mode: m[2] === "token" ? "token" : "oauth" });
+      }
+      return "";
+    }).trim();
+    return { clean, actions };
+  }
+
   function renderInline(raw) {
     let s = esc(raw);
     const saved = [];
@@ -146,6 +162,7 @@
     const st = {
       threadId: localStorage.getItem("octo_thread") || "default",
       customThreads: [],
+      connectHints: new Map(),
       cardId: "",
       attachments: [],
       configRendered: false,
@@ -177,14 +194,15 @@
       const map = new Map();
       map.set("default", { id: "default", label: "Allgemein", running: false, lastTs: "" });
       for (const tid of st.customThreads) {
-        if (!map.has(tid)) map.set(tid, { id: tid, label: tid.replace(/^th-/, "Tab "), running: false, lastTs: "" });
+        const lbl = tid.startsWith("th-connect-") ? "🔗 Verbinden" : tid.replace(/^th-/, "Tab ");
+        if (!map.has(tid)) map.set(tid, { id: tid, label: lbl, running: false, lastTs: "" });
       }
       for (const m of chatRows || []) {
         if (m.archived === true || m.card_id) continue;
         const tid = String(m.thread_id || "default").trim() || "default";
         const firstLbl = String(m.question || "").trim().slice(0, 22) || (Array.isArray(m.attachments) && m.attachments.length ? "📷 Bild" : tid);
         const cur = map.get(tid) || { id: tid, label: firstLbl, running: false, lastTs: "" };
-        if (tid !== "default" && cur.label.startsWith("Tab ") && firstLbl !== tid) cur.label = firstLbl;
+        if (tid !== "default" && (cur.label.startsWith("Tab ") || cur.label === "🔗 Verbinden") && firstLbl !== tid) cur.label = firstLbl;
         if (m.status === "open" || m.status === "streaming") cur.running = true;
         if (String(m.created_at || "") > cur.lastTs) cur.lastTs = String(m.created_at || "");
         map.set(tid, cur);
@@ -252,7 +270,15 @@
       const el = $("chat-log");
       const nearBottom = forceScroll || (el.scrollHeight - el.scrollTop - el.clientHeight < 60);
       if (!msgs.length) {
-        el.innerHTML = `<div class="muted">${st.cardId ? "Noch keine Fragen zu dieser Karte." : "Schreib eine Nachricht, diktiere mit 🎤 oder füge einen Screenshot per Strg+V ein."}</div>`;
+        if (!st.cardId && st.threadId.startsWith("th-connect-")) {
+          const gReady = st.connectHints.get(st.threadId) === true;
+          const intro = gReady
+            ? "**Was möchtest du verbinden?**\n\nSchreib einfach **Gmail**, **Google Drive**, **Google Calendar** oder einen eigenen MCP-Dienst — deine Google Agent-OAuth-App ist schon hinterlegt. Ich richte den Dienst direkt ein und gebe dir hier den 1-Klick-Login-Button."
+            : "**Was möchtest du verbinden?**\n\nSchreib z. B. **Gmail**, **Google Drive**, **Google Calendar** oder einen eigenen MCP-Dienst.\n\nFür Google MCP kannst du deine **OAuth-JSON einfach direkt hier ins Chat-Feld einfügen** (oder die `.json`-Datei per 📎 / Drag & Drop reinziehen) — sie wird vor Datenbank & LLM abgefangen und `0600` lokal gespeichert.";
+          el.innerHTML = `<div class="chat-welcome">${renderMarkdown(intro)}</div>`;
+          return;
+        }
+        el.innerHTML = `<div class="muted">${st.cardId ? "Noch keine Fragen zu dieser Karte." : "Schreib eine Nachricht, diktiere mit 🎤 oder füge ein Bild / eine OAuth-JSON per Strg+V ein."}</div>`;
         return;
       }
 
@@ -278,10 +304,19 @@
             ? `<div class="live-head"><span class="muted live-st"><span class="th-dot run"></span>${esc(cancelling ? "Bricht ab …" : (m.stream_status || "🟣 Denkt nach …"))}</span>` +
               `<button type="button" class="btn btn-sm btn-danger" data-cancel-chat="${esc(m.id)}" ${cancelling ? "disabled" : ""}>${cancelling ? "Bricht ab …" : "Stopp"}</button></div>`
             : (Array.isArray(m.stream_steps) && m.stream_steps.length ? `<div class="msg-steps">${m.stream_steps.map((s) => esc(s)).join(" → ")}</div>` : "");
-          const ansBody = m.answer ? renderMarkdown(m.answer) : isLive ? "" : `<div class="muted">(Keine Antwort)</div>`;
+          const { clean: ansClean, actions: mcpActions } = extractMcpActions(m.answer || "");
+          const ansBody = ansClean ? renderMarkdown(ansClean) : isLive ? "" : (mcpActions.length ? "" : `<div class="muted">(Keine Antwort)</div>`);
+          const mcpBtns = mcpActions.length
+            ? `<div class="mcp-chat-btns">${mcpActions.map((a) =>
+                a.mode === "token"
+                  ? `<button type="button" class="btn btn-primary btn-sm" data-mcp-token="${esc(a.slug)}">🔑 API-Key für ${esc(a.slug)} setzen</button>`
+                  : `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(a.slug)}">🔗 ${esc(a.slug)} jetzt verbinden →</button>`
+              ).join("")}</div>`
+            : "";
           return `<div class="msg">
             <div class="msg-q">${esc(m.question || "")}${atts}</div>
             <div class="msg-a">${liveHead}${ansBody}</div>
+            ${mcpBtns}
             ${patchHtml}
           </div>`;
         })
@@ -289,9 +324,38 @@
       if (nearBottom) el.scrollTop = el.scrollHeight;
     }
 
+    async function uploadOauthJsonFile(file) {
+      try {
+        const raw = await file.text();
+        if (!raw.trim() || raw.length > 32768) throw new Error("JSON-Datei ist leer oder zu groß (>32 KB).");
+        const res = await deps.api("/api/mcp/oauth-client", { method: "POST", body: JSON.stringify({ slot: "google", json: raw }) });
+        if (deps.onMcpUpdated) deps.onMcpUpdated();
+        const hint = String((res.body && res.body.client_id_hint) || "ok");
+        const mSel = $("chat-model");
+        const eSel = $("chat-effort");
+        const note = `🔒 Google Agent-OAuth-JSON sicher lokal (0600) gespeichert (Client: ${hint}).\n\nBitte richte jetzt meine gewünschten Google MCP-Verbindungen ein (z. B. Gmail, Drive, Calendar) und gib mir den 1-Klick-Login-Button.`;
+        await deps.api("/api/chat", {
+          method: "POST",
+          body: JSON.stringify({
+            question: note,
+            card_id: st.cardId,
+            thread_id: st.cardId ? "default" : st.threadId,
+            model: mSel ? mSel.value : "",
+            effort: eSel ? eSel.value : "",
+          }),
+        });
+        st.lastLogSig = "";
+        await deps.poll(true);
+      } catch (err) {
+        alert(`OAuth-JSON konnte nicht gespeichert werden: ${err.message}`);
+      }
+    }
+
     async function addFiles(files) {
       let skipped = 0;
       for (const f of Array.from(files || [])) {
+        const isJson = (f.name && f.name.toLowerCase().endsWith(".json")) || f.type === "application/json";
+        if (isJson) { await uploadOauthJsonFile(f); continue; }
         if (!f.type || !f.type.startsWith("image/")) continue;
         if (st.attachments.length >= 3) { skipped++; continue; }
         try {
@@ -309,6 +373,20 @@
       st.lastLogSig = "";
       render(deps.getData());
       $("chat-input").focus();
+    }
+
+    function openConnectChat(googleReady) {
+      const tid = `th-connect-${Date.now().toString(36)}`;
+      st.cardId = "";
+      st.customThreads.push(tid);
+      st.connectHints.set(tid, Boolean(googleReady));
+      st.threadId = tid;
+      localStorage.setItem("octo_thread", tid);
+      st.lastLogSig = "";
+      render(deps.getData());
+      const inp = $("chat-input");
+      inp.value = "";
+      inp.focus();
     }
 
     function openPrompt(text) {
@@ -392,6 +470,17 @@
         micBtn.addEventListener("click", () => dictation.toggle());
       }
 
+      const chatPane = document.querySelector(".chat-col");
+      if (chatPane) {
+        chatPane.addEventListener("dragover", (ev) => { ev.preventDefault(); chatPane.classList.add("chat-drop-active"); });
+        chatPane.addEventListener("dragleave", () => chatPane.classList.remove("chat-drop-active"));
+        chatPane.addEventListener("drop", (ev) => {
+          ev.preventDefault();
+          chatPane.classList.remove("chat-drop-active");
+          if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) addFiles(ev.dataTransfer.files);
+        });
+      }
+
       $("chat-form").addEventListener("submit", async (ev) => {
         ev.preventDefault();
         if ($("chat-send").disabled) return;
@@ -400,7 +489,7 @@
         if (!q && !st.attachments.length) return;
         $("chat-send").disabled = true;
         try {
-          await deps.api("/api/chat", {
+          const res = await deps.api("/api/chat", {
             method: "POST",
             body: JSON.stringify({
               question: q,
@@ -411,6 +500,7 @@
               attachments: st.attachments,
             }),
           });
+          if (res.body && res.body.oauth_client_saved && deps.onMcpUpdated) deps.onMcpUpdated();
           inp.value = "";
           st.attachments = [];
           st.lastLogSig = "";
@@ -493,8 +583,8 @@
     }
 
     bindEvents();
-    return { render, openCardChat, openDiscussError, openPrompt };
+    return { render, openCardChat, openConnectChat, openDiscussError, openPrompt };
   }
 
-  root.OctoChat = { createChatController, renderMarkdown };
+  root.OctoChat = { createChatController, renderMarkdown, extractMcpActions };
 })(window);

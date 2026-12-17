@@ -359,6 +359,10 @@ class BoardApp:
             return self._json(400, {"error": "invalid_model"})
         if effort and effort not in VALID_EFFORTS:
             return self._json(400, {"error": "invalid_effort"})
+        ic_code, ic_res = self.mcp.intercept_chat_secrets(question) if (question and hasattr(self.mcp, "intercept_chat_secrets")) else (200, {"question": question, "oauth_client_saved": False})
+        if ic_code != 200:
+            return self._json(ic_code, ic_res)
+        question, oauth_saved = str(ic_res.get("question", "")), bool(ic_res.get("oauth_client_saved"))
         now_s, mid = self.clock(), f"msg-{int(time.time())}-{uuid.uuid4().hex[:8]}"
         doc: dict[str, Any] = {
             "question": question, "card_id": card_id, "thread_id": thread_id,
@@ -366,7 +370,7 @@ class BoardApp:
             **({"model": model} if model else {}), **({"effort": effort} if effort else {}), **({"attachments": atts} if atts else {}),
         }
         self.store.set_doc("chat", mid, doc)
-        return self._json(200, {"ok": True, "id": mid, **doc})
+        return self._json(200, {"ok": True, "id": mid, **doc, **({"oauth_client_saved": True} if oauth_saved else {})})
 
     def _handle_chat_cancel(self, mid: str) -> tuple[int, dict[str, str], bytes]:
         if not is_safe_doc_id(mid):

@@ -473,6 +473,88 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
             self.assertNotIn("tok_secret_xyz", " ".join(tok_call[0]))
             self.assertEqual(tok_call[1], "tok_secret_xyz")
 
+    def test_chat_first_oauth_json_interceptor_and_fail_closed(self) -> None:
+        import mcp_connect
+
+        calls: list[tuple[list[str], str]] = []
+
+        def stub_runner(args: list[str], stdin_text: str = "") -> tuple[int, dict[str, Any]]:
+            calls.append((list(args), stdin_text))
+            if args[0] == "mcp-client-save":
+                return 0, {"ok": True, "slot": "google", "client_id_hint": "1234567890-a…"}
+            return 0, {"ok": True}
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = pathlib.Path(td) / "config.json"
+            bstore = SQLiteBoardStore(db_path=str(pathlib.Path(td) / "board_chat_sec.db"))
+            bridge = mcp_connect.McpConnectBridge(config_path=str(cfg_path), runner=stub_runner)
+            bapp = board_app.BoardApp(bstore, secret=b"8" * 32, owner="owner", mcp_bridge=bridge)
+            sess = bapp.sign_session("owner")
+            hdrs = {"origin": "http://127.0.0.1:8787"}
+            secret_val = "dummy_oauth_secret_never_in_db_999"
+            good_json = json.dumps({
+                "installed": {
+                    "client_id": "1234567890-abc.apps.googleusercontent.com",
+                    "project_id": "example-octo-slim",
+                    "client_secret": secret_val,
+                }
+            })
+
+            # 1) Mixed text + fenced OAuth JSON -> saved via stdin, secret NEVER persisted in octo.db
+            msg1 = f"Verbinde Gmail und Drive\n```json\n{good_json}\n```"
+            st1, _, body1 = bapp._handle(board_app.Req("POST", "/api/chat", {}, hdrs, {"octo_sess": sess}, json.dumps({"question": msg1, "thread_id": "th-connect-1"}).encode(), "http", "127.0.0.1:8787"))
+            self.assertEqual(st1, 200, body1)
+            res1 = json.loads(body1)
+            self.assertTrue(res1.get("oauth_client_saved"))
+            self.assertNotIn(secret_val, res1["question"])
+            self.assertIn("Verbinde Gmail und Drive", res1["question"])
+            self.assertIn("example-octo-slim", res1["question"])
+            stored1 = bstore.get_doc("chat", res1["id"])
+            self.assertIsNotNone(stored1)
+            self.assertNotIn(secret_val, json.dumps(stored1))
+            save_calls = [c for c in calls if c[0][0] == "mcp-client-save"]
+            self.assertEqual(len(save_calls), 1)
+            self.assertIn(secret_val, save_calls[0][1])
+            self.assertNotIn(secret_val, " ".join(save_calls[0][0]))
+
+            # 2) Malformed / truncated / single-quoted / raw GOCSPX secrets -> fail closed (400, NOT stored in octo.db)
+            before_count = len(bstore.list_bootstrap()["chat"])
+            raw_g_secret = "GOCSPX" + "-AbCd1234EfGh5678IjKl90"
+            for bad_msg in (
+                '{"installed":{"client_id":"123","client_secret":"dummy_broken_secret_123"',
+                "{'installed': {'client_id': '123', 'client_secret': 'dummy_single_quote_99'}}",
+                f"Hier mein Secret: {raw_g_secret}",
+            ):
+                st2, _, body2 = bapp._handle(board_app.Req("POST", "/api/chat", {}, hdrs, {"octo_sess": sess}, json.dumps({"question": bad_msg}).encode(), "http", "127.0.0.1:8787"))
+                self.assertEqual(st2, 400, body2)
+                self.assertEqual(json.loads(body2)["error"], "oauth_json_malformed_not_stored")
+            self.assertEqual(len(bstore.list_bootstrap()["chat"]), before_count)
+
+            # 3) Multiple pasted OAuth secrets or leftover raw GOCSPX -> fail closed without calling runner
+            calls_before = len(calls)
+            for dup_msg in (f"{good_json}\n{good_json}", f"{good_json}\n{raw_g_secret}"):
+                st3, _, body3 = bapp._handle(board_app.Req("POST", "/api/chat", {}, hdrs, {"octo_sess": sess}, json.dumps({"question": dup_msg}).encode(), "http", "127.0.0.1:8787"))
+                self.assertEqual(st3, 400, body3)
+                self.assertEqual(json.loads(body3)["error"], "multiple_oauth_secrets_not_stored")
+            self.assertEqual(len(calls), calls_before)
+
+            # 4) Invalid thread_id rejected BEFORE saving secret (no disk side effect)
+            st4, _, body4 = bapp._handle(board_app.Req("POST", "/api/chat", {}, hdrs, {"octo_sess": sess}, json.dumps({"question": good_json, "thread_id": "../evil"}).encode(), "http", "127.0.0.1:8787"))
+            self.assertEqual(st4, 400, body4)
+            self.assertEqual(len(calls), calls_before)
+
+            # 5) Normal German question mentioning client_secret passes through untouched
+            st5, _, body5 = bapp._handle(board_app.Req("POST", "/api/chat", {}, hdrs, {"octo_sess": sess}, json.dumps({"question": "Wo liegt mein client_secret?"}).encode(), "http", "127.0.0.1:8787"))
+            self.assertEqual(st5, 200, body5)
+            self.assertFalse(json.loads(body5).get("oauth_client_saved", False))
+            self.assertEqual(len(calls), calls_before)
+
+            # 6) Board HTML has chat-first connect button & zero legacy MCP form
+            repo_root = pathlib.Path(__file__).resolve().parent.parent
+            html = (repo_root / "board" / "static" / "board.html").read_text(encoding="utf-8")
+            self.assertIn('data-mcp-connect-chat="1"', html)
+            self.assertNotIn("form-add-mcp", html)
+
 
 if __name__ == "__main__":
     unittest.main()

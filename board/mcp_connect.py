@@ -21,6 +21,9 @@ HERE = pathlib.Path(__file__).resolve().parent
 SETUP_SCRIPT = HERE.parent / "core" / "octo_setup.py"
 SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 SAFE_ERR_RE = re.compile(r"[^A-Za-z0-9._:-]+")
+OAUTH_SECRET_JSON_RE = re.compile(r"""['"]client_secret['"]\s*:\s*['"][^\s'"]+|\bGOCSPX-[0-9A-Za-z_-]{16,}""")
+FENCE_WRAP_RE = re.compile(r"```(?:json)?\s*\Z", re.IGNORECASE)
+FENCE_END_RE = re.compile(r"\A\s*```")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 RunnerFn = Callable[[list[str], str], tuple[int, dict[str, Any]]]
 
@@ -112,6 +115,31 @@ def _redirect(fragment: str) -> tuple[int, dict[str, str], bytes]:
     return 302, {"Location": f"/#{fragment}"}, b""
 
 
+def _find_oauth_json_span(text: str) -> tuple[int, int, dict[str, Any], dict[str, Any]] | None:
+    """Locate the first embedded Google OAuth client JSON object in free-form chat text."""
+    dec = json.JSONDecoder()
+    idx = 0
+    while (pos := text.find("{", idx)) != -1:
+        try:
+            obj, end = dec.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            idx = pos + 1
+            continue
+        if isinstance(obj, dict):
+            node = obj.get("installed") if isinstance(obj.get("installed"), dict) else (obj.get("web") if isinstance(obj.get("web"), dict) else obj)
+            if isinstance(node, dict) and str(node.get("client_id") or "").strip() and str(node.get("client_secret") or "").strip():
+                return pos, end, obj, node
+        idx = pos + 1
+    return None
+
+
+def _expand_fenced_span(text: str, start: int, end: int) -> tuple[int, int]:
+    """Also consume optional surrounding ```json ... ``` fences when redacting pasted JSON."""
+    if (m_pre := FENCE_WRAP_RE.search(text[:start])) and (m_post := FENCE_END_RE.match(text[end:])):
+        return m_pre.start(), end + m_post.end()
+    return start, end
+
+
 class McpConnectBridge:
     """Handles authenticated Board API calls for 1-click MCP setup, OAuth callback & live test."""
 
@@ -147,6 +175,32 @@ class McpConnectBridge:
             return 400, {"error": "invalid_client_slot"}
         rc, out = self.runner(["mcp-client-save", "--slot", slot, "--stdin"], raw_text)
         return (200 if rc == 0 else 400), out
+
+    def intercept_chat_secrets(self, question: str) -> tuple[int, dict[str, Any]]:
+        """Intercept pasted Google OAuth client JSON before it ever touches octo.db or the LLM."""
+        text = str(question or "")
+        found = _find_oauth_json_span(text)
+        if found is None:
+            if OAUTH_SECRET_JSON_RE.search(text):
+                return 400, {"error": "oauth_json_malformed_not_stored"}
+            return 200, {"question": text, "oauth_client_saved": False}
+        start, end, obj, node = found
+        f_start, f_end = _expand_fenced_span(text, start, end)
+        rest_before, rest_after = text[:f_start].strip(), text[f_end:].strip()
+        if OAUTH_SECRET_JSON_RE.search(rest_before) or OAUTH_SECRET_JSON_RE.search(rest_after):
+            return 400, {"error": "multiple_oauth_secrets_not_stored"}
+        s_code, out = self.save_oauth_client({"slot": "google", "json": obj})
+        if s_code != 200:
+            return 400, {"error": f"oauth_client_save_failed:{_safe_err_code(out.get('error'))}"}
+        raw_proj = str(node.get("project_id") or "").strip()
+        proj = _safe_err_code(raw_proj) if raw_proj else ""
+        hint = str(out.get("client_id_hint") or "").strip()
+        meta = ", ".join(p for p in (f"Projekt: {proj}" if proj else "", f"Client: {hint}" if hint else "") if p)
+        badge = f"🔒 Google Agent-OAuth-JSON sicher lokal (0600) gespeichert{f' ({meta})' if meta else ''}."
+        parts = [p for p in (rest_before, badge, rest_after) if p]
+        if not rest_before and not rest_after:
+            parts.append("Bitte richte jetzt meine gewünschten Google MCP-Verbindungen ein (z. B. Gmail, Drive, Calendar) und gib mir den 1-Klick-Login-Button.")
+        return 200, {"question": "\n\n".join(parts), "oauth_client_saved": True, "client_id_hint": hint}
 
     def add_server(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         slug = str(body.get("name") or "").strip().lower()

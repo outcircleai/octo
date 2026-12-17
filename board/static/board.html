@@ -22,6 +22,7 @@
           <span id="health-pill" class="pill pill-muted">Lade …</span>
         </div>
         <div class="controls">
+          <button type="button" id="btn-top-connect" class="btn btn-primary btn-sm" data-mcp-connect-chat="1" title="Neuen Dienst oder MCP im Chat verbinden">+ Verbinden</button>
           <button type="button" id="btn-push" class="btn btn-ghost btn-sm hidden">Push an</button>
           <button type="button" id="btn-stop" class="stop-btn" title="Alle Hintergrund-Jobs & Auto-Aktionen pausieren">⏸ Pause</button>
           <button type="button" id="btn-logout" class="btn btn-ghost btn-sm">Abmelden</button>
@@ -43,55 +44,14 @@
             <div id="panel-system" class="panel hidden">
               <section class="sys-section" id="sec-mcp-connect">
                 <div class="sec-head">
-                  <strong>MCP-Verbindungen (1-Klick)</strong>
-                  <span id="mcp-client-pill" class="pill pill-muted">Prüfe …</span>
+                  <strong>Verbindungen (MCP)</strong>
+                  <div class="card-btns">
+                    <span id="mcp-client-pill" class="pill pill-muted">Prüfe …</span>
+                    <button type="button" id="btn-mcp-connect-chat" class="btn btn-primary btn-sm" data-mcp-connect-chat="1">+ Verbinden</button>
+                  </div>
                 </div>
                 <div id="mcp-flash" class="hidden" role="status"></div>
-                <div class="card mcp-google-bar">
-                  <div>
-                    <strong>Google Agent-OAuth-App</strong>
-                    <div id="mcp-google-info" class="muted">Einmalig nötig für Gmail, Drive &amp; Calendar MCP.</div>
-                  </div>
-                  <div class="card-btns">
-                    <input id="mcp-client-file" type="file" accept=".json,application/json" hidden>
-                    <button type="button" id="btn-mcp-upload-client" class="btn btn-sm">Google Agent-JSON hochladen</button>
-                    <a class="btn btn-ghost btn-sm" href="https://console.cloud.google.com/auth/clients/create" target="_blank" rel="noopener noreferrer">Client erstellen ↗</a>
-                  </div>
-                </div>
                 <div id="panel-mcp-servers" class="panel"></div>
-                <details class="sys-box" id="sec-add-mcp">
-                  <summary>+ MCP-Verbindung hinzufügen (Gmail, Drive, Calendar, Eigener MCP)</summary>
-                  <div class="mcp-presets">
-                    <button type="button" class="btn btn-sm" data-mcp-preset="gmail">Gmail MCP</button>
-                    <button type="button" class="btn btn-sm" data-mcp-preset="drive">Google Drive</button>
-                    <button type="button" class="btn btn-sm" data-mcp-preset="calendar">Google Calendar</button>
-                    <button type="button" class="btn btn-ghost btn-sm" data-mcp-preset="custom">Eigener MCP</button>
-                  </div>
-                  <form id="form-add-mcp" class="mini-form">
-                    <div class="mini-row">
-                      <input name="name" type="text" placeholder="Slug (z. B. gmail, acme)" required maxlength="40">
-                      <input name="url" type="url" placeholder="https://gmailmcp.googleapis.com/mcp/v1" required maxlength="400">
-                    </div>
-                    <div class="mini-row">
-                      <select name="auth_type" aria-label="Authentifizierung">
-                        <option value="oauth">OAuth (1-Klick Login)</option>
-                        <option value="bearer">Bearer / API-Key</option>
-                        <option value="none">Kein Login</option>
-                      </select>
-                      <input name="safe_auto_tools" type="text" placeholder="Safe-Auto-Tools (kommagetrennt, optional)" maxlength="400">
-                    </div>
-                    <div id="mcp-row-oauth">
-                      <input name="scopes" type="text" placeholder="OAuth-Scopes (kommagetrennt, z. B. https://www.googleapis.com/auth/gmail.modify)" maxlength="500" style="width:100%">
-                    </div>
-                    <div id="mcp-row-bearer" class="hidden">
-                      <input name="bearer_token" type="password" placeholder="API-Key / Bearer-Token (optional, wird 0600 lokal gespeichert)" maxlength="500" style="width:100%">
-                    </div>
-                    <div class="mini-foot">
-                      <span class="muted">Secrets liegen 0600 lokal — niemals in octo.db.</span>
-                      <button type="submit" class="btn btn-primary btn-sm">Anlegen</button>
-                    </div>
-                  </form>
-                </details>
               </section>
 
               <section class="sys-section">
@@ -180,9 +140,9 @@
           <div id="chat-log" class="chat-log"></div>
           <div id="chat-att-bar" class="chat-att-bar hidden"></div>
           <form id="chat-form" class="chat-form">
-            <input id="chat-file" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
-            <button type="button" id="chat-att-btn" class="btn btn-ghost btn-icon" title="Bild/Screenshot anhängen (oder Strg+V)">📎</button>
-            <textarea id="chat-input" rows="2" placeholder="Nachricht an Brain … (Enter senden · Shift+Enter Umbruch · Strg+V Bild)"></textarea>
+            <input id="chat-file" type="file" accept="image/png,image/jpeg,image/webp,.json,application/json" multiple hidden>
+            <button type="button" id="chat-att-btn" class="btn btn-ghost btn-icon" title="Bild oder OAuth-JSON anhängen (oder per Drag &amp; Drop)">📎</button>
+            <textarea id="chat-input" rows="2" placeholder="Nachricht an Brain … (Enter senden · Strg+V Bild oder OAuth-JSON)"></textarea>
             <button type="button" id="chat-mic" class="btn btn-ghost btn-icon" aria-pressed="false" title="Live diktieren">🎤</button>
             <button type="submit" id="chat-send" class="btn btn-primary">Senden</button>
           </form>
