@@ -5,7 +5,7 @@ Implements ARCHITECTURE.md Principles 1, 2, 3, 4, 5, 7:
 - Single 9-collection local SQLite WAL API (cards, goals, chat + threads/attachments/cancel, rules, activity, stopps, system)
 - Transactional 1-click approval (`open -> executing` + `queue/card-<cid>`) with `action_version` & fail-closed Pause
 - Transactional `<ACTION_PATCH>` apply verifying `base_action_version` & `octo_policy.validate_action_patch`
-- Local PBKDF2 owner passcode login + signed HttpOnly cookie, uniform Same-Origin CSRF, ETag/304, optional Deepgram STT
+- Local PBKDF2 owner passcode login + signed HttpOnly cookie, uniform Same-Origin CSRF, ETag/304, browser STT
 """
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ from octo_policy import (
 )
 from octo_store import StoreError, is_safe_doc_id, load_config, verify_password
 from store import (
-    ALLOWED_DG_HOSTS, SQLiteBoardStore, _approved_queue_doc, default_deepgram_granter,
+    SQLiteBoardStore, _approved_queue_doc,
     delete_goal_entry, enqueue_goal_run, list_systems_from_doc,
     make_webpush_sender, merge_apps_catalog, normalize_inventory_doc,
     toggle_goal_paused,
@@ -84,8 +84,7 @@ class BoardApp:
     def __init__(
         self, store: Any, *, secret: bytes, owner: str = "owner", password_hash: str = "",
         allowed_emails: set[str] | None = None,
-        vapid_public_key: str = "", deepgram_api_key: str = "", deepgram_host: str = "api.deepgram.com",
-        deepgram_granter: Callable[[str, str], dict[str, Any]] = default_deepgram_granter,
+        vapid_public_key: str = "",
         push_sender: Callable[[dict[str, Any], str, str], Any] | None = None,
         clock: Callable[[], str] = now_iso, mono_clock: Callable[[], float] = time.monotonic,
         static_dir: pathlib.Path = STATIC_DIR, mcp_bridge: Any | None = None,
@@ -97,9 +96,7 @@ class BoardApp:
         self.password_hash = str(password_hash or "").strip()
         self.allowed_users = {e.strip().lower() for e in (allowed_emails or set()) if e.strip()} | {self.owner}
         self.vapid_public_key = vapid_public_key.strip()
-        self.deepgram_api_key = deepgram_api_key.strip()
-        self.deepgram_host = deepgram_host.strip() if deepgram_host.strip() in ALLOWED_DG_HOSTS else "api.deepgram.com"
-        self.deepgram_granter, self.push_sender = deepgram_granter, push_sender
+        self.push_sender = push_sender
         self.clock, self.mono_clock, self.static_dir = clock, mono_clock, static_dir
         self.mcp = mcp_bridge or McpConnectBridge()
         self._cache_lock, self._bootstrap_cache, self._login_fails = threading.Lock(), None, []
@@ -172,7 +169,7 @@ class BoardApp:
         if req.path == "/logout" and req.method == "POST":
             return 200, {"Content-Type": "application/json", "Set-Cookie": f"{COOKIE_NAME}=; {self._cookie_attrs(req, max_age=0)}"}, b'{"ok":true}'
         res = self._route_api(req, user)
-        if req.method not in ("GET", "HEAD", "OPTIONS") and req.path not in ("/api/push/subscribe", "/api/dg-token") and res[0] < 400:
+        if req.method not in ("GET", "HEAD", "OPTIONS") and req.path != "/api/push/subscribe" and res[0] < 400:
             self._clear_cache()
         return res
 
@@ -183,7 +180,6 @@ class BoardApp:
         exact: dict[tuple[str, str], Callable[[], tuple[int, dict[str, str], bytes]]] = {
             ("GET", "/api/bootstrap"): lambda: self._handle_bootstrap(req),
             ("POST", "/api/chat"): lambda: self._handle_chat_post(req, user),
-            ("POST", "/api/dg-token"): self._handle_dg_token,
             ("POST", "/api/stopps"): lambda: self._handle_stopps(req, user),
             ("POST", "/api/push/subscribe"): lambda: self._handle_push_subscribe(req),
             ("GET", "/api/mcp/servers"): lambda: self._json(*self.mcp.list_servers()),
@@ -267,7 +263,7 @@ class BoardApp:
             payload = {
                 "goals": [], "systems": list_systems_from_doc(None), "apps": merge_apps_catalog(None),
                 "inventory": normalize_inventory_doc(None), **data,
-                "vapid_public_key": self.vapid_public_key, "stt_enabled": bool(self.deepgram_api_key),
+                "vapid_public_key": self.vapid_public_key,
             }
             raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             etag = etag_of(raw)
@@ -279,14 +275,6 @@ class BoardApp:
         if etag_matches(req.headers.get("if-none-match", ""), etag):
             return 304, {"ETag": etag}, b""
         return 200, {"Content-Type": "application/json; charset=utf-8", "ETag": etag}, raw
-
-    def _handle_dg_token(self) -> tuple[int, dict[str, str], bytes]:
-        if not self.deepgram_api_key:
-            return self._json(503, {"error": "stt_not_configured"})
-        try:
-            return self._json(200, self.deepgram_granter(self.deepgram_api_key, self.deepgram_host))
-        except Exception as exc:
-            return self._json(502, {"error": f"deepgram_failed:{str(exc)[:120]}"})
 
     def _read_stops_fail_closed(self) -> set[str] | None:
         try:
@@ -522,7 +510,6 @@ def create_app(store: Any | None = None, *, config_path: str | None = None) -> B
         store or SQLiteBoardStore(config_path=config_path), secret=secret, owner=owner, password_hash=pw_hash,
         allowed_emails=allowed, vapid_public_key=vapid_pub,
         push_sender=make_webpush_sender(vapid_priv, vapid_sub) if (vapid_priv and vapid_pub) else None,
-        deepgram_api_key=os.environ.get("DEEPGRAM_API_KEY", ""), deepgram_host=os.environ.get("DEEPGRAM_HOST", "api.deepgram.com"),
         mcp_bridge=McpConnectBridge(config_path=config_path),
     )
 

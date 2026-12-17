@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 4A verification suite: Brain-Chat agent mode, threads, attachments, cancel, Deepgram STT & Swiss UI."""
+"""Stage 4A verification suite: Brain-Chat agent mode, threads, attachments, cancel, Browser STT & Swiss UI."""
 from __future__ import annotations
 
 import base64
@@ -25,23 +25,15 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
     def setUp(self) -> None:
         self.store = MemoryBoardStore()
         self.secret = b"stage4a-unit-test-secret-0123456789"
-        self.dg_calls: list[tuple[str, str]] = []
         self.app = board_app_mod.BoardApp(
             self.store,
             secret=self.secret,
             allowed_emails={"owner@example.com"},
-            deepgram_api_key="dg-test-key",
-            deepgram_host="api.eu.deepgram.com",
-            deepgram_granter=self._fake_dg,
             clock=lambda: "2026-12-16T12:00:00Z",
             mono_clock=lambda: 100.0,
         )
         self.cookie = self.app.sign_session("owner@example.com")
         self.csrf = {"Origin": "https://octo.example.com"}
-
-    def _fake_dg(self, key: str, host: str) -> dict[str, Any]:
-        self.dg_calls.append((key, host))
-        return {"token": "ephemeral-jwt", "ws_url": f"wss://{host}/v1/listen", "host": host}
 
     def test_chat_threads_attachments_cancel_and_archive(self) -> None:
         # Reject invalid attachment format (XSS svg / javascript)
@@ -100,26 +92,12 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         self.assertEqual(json.loads(araw)["archived"], 1)
         self.assertIs(self.store.get_doc("chat", mid)["archived"], True)
 
-    def test_deepgram_token_endpoint_and_503_when_unconfigured(self) -> None:
-        c_ok, _, raw = wsgi_call(self.app, "POST", "/api/dg-token", body={}, headers=self.csrf, cookie=self.cookie)
-        self.assertEqual(c_ok, 200)
-        body = json.loads(raw)
-        self.assertEqual(body["token"], "ephemeral-jwt")
-        self.assertEqual(body["ws_url"], "wss://api.eu.deepgram.com/v1/listen")
-        self.assertEqual(self.dg_calls, [("dg-test-key", "api.eu.deepgram.com")])
-
-        # Without Deepgram key -> 503 (triggers browser SpeechRecognition fallback in stt.js)
-        app_no_dg = board_app_mod.BoardApp(self.store, secret=self.secret, allowed_emails={"owner@example.com"})
-        tok = app_no_dg.sign_session("owner@example.com")
-        c_503, _, _ = wsgi_call(app_no_dg, "POST", "/api/dg-token", body={}, headers=self.csrf, cookie=tok)
-        self.assertEqual(c_503, 503)
-
-        # Unallowed Deepgram host falls back to api.deepgram.com
-        app_bad_host = board_app_mod.BoardApp(
-            self.store, secret=self.secret, allowed_emails={"owner@example.com"},
-            deepgram_api_key="k", deepgram_host="evil.example.com",
-        )
-        self.assertEqual(app_bad_host.deepgram_host, "api.deepgram.com")
+    def test_legacy_deepgram_route_removed_and_csp_strict(self) -> None:
+        c_404, hdrs, _ = wsgi_call(self.app, "POST", "/api/dg-token", body={}, headers=self.csrf, cookie=self.cookie)
+        self.assertEqual(c_404, 404)
+        csp = {k.lower(): v for k, v in hdrs.items()}.get("content-security-policy", "")
+        self.assertIn("connect-src 'self';", csp)
+        self.assertNotIn("deepgram", csp)
 
     def test_agent_mode_session_persistence_attachments_and_cancel(self) -> None:
         seen_calls: list[dict[str, Any]] = []
@@ -251,10 +229,9 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         self.assertIn("/board-chat.js", html_txt)
         self.assertIn("data-copy-block", chat_js)
         self.assertIn("safeDataImg", chat_js)
-        self.assertIn("ALLOWED_WS_RE", stt_js)
+        self.assertIn("SpeechRecognition", stt_js)
         self.assertIn("if (active || connecting) return;", stt_js)
-        self.assertIn("/api/dg-token", stt_js)
-        # Ensure CSP allows Deepgram WSS and static assets are served
+        self.assertNotIn("deepgram", stt_js.lower())
         c_js, _, _ = wsgi_call(self.app, "GET", "/board-chat.js")
         c_stt, _, _ = wsgi_call(self.app, "GET", "/stt.js")
         self.assertEqual(c_js, 200)

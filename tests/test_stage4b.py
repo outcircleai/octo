@@ -364,16 +364,26 @@ class TestStage4BBoardGoalsSystemsApps(unittest.TestCase):
             code, _ = self._call(method, path, body)
             self.assertEqual(code, 404, f"expected 404 for removed route {method} {path}")
 
-        # Bootstrap exposes clean read-only monitoring for systems + generic builtin apps (no legacy mail-triage)
+        # Bootstrap exposes clean read-only monitoring for systems + zero hardcoded placeholder apps
         self.store.set_doc("system/systems", {
             "items": {"github": {"name": "GitHub MCP", "kind": "mcp", "target": "https://mcp.example.com/v1", "status": "connected"}},
             "updated_at": self.now_s,
         })
         c_boot, boot = self._call("GET", "/api/bootstrap")
         self.assertEqual(c_boot, 200)
-        app_ids = {a["id"] for a in boot["apps"]}
-        self.assertEqual(app_ids, {"meeting", "chrome-bridge"})
+        self.assertEqual(boot["apps"], [])
         self.assertEqual([s["id"] for s in boot["systems"]], ["github"])
+
+        # Installed apps registered in system/apps appear cleanly in bootstrap
+        self.store.set_doc("system/apps", {
+            "items": {"meeting": {"name": "Meeting-Assistent", "description": "Live-Briefing", "url": "https://meet.example.com", "enabled": True}},
+            "updated_at": self.now_s,
+        })
+        self.app._clear_cache()
+        c_boot2, boot2 = self._call("GET", "/api/bootstrap")
+        self.assertEqual(c_boot2, 200)
+        self.assertEqual([a["id"] for a in boot2["apps"]], ["meeting"])
+        self.assertTrue(boot2["apps"][0]["enabled"])
 
     def test_frontend_stage4b_js_syntax_and_dom_ids(self) -> None:
         html = (REPO / "board" / "static" / "board.html").read_text(encoding="utf-8")

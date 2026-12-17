@@ -470,15 +470,13 @@
       let micStatusText = "";
       if (micBtn && root.OctoSTT) {
         dictation = root.OctoSTT.createDictation({
-          isDeepgramEnabled: () => Boolean((deps.getData() || {}).stt_enabled),
           onState: (s) => {
             micBtn.setAttribute("aria-pressed", s === "live" || s === "live-browser" ? "true" : "false");
             if (s === "error") return;
             micStatusText =
               s === "connecting" ? "Verbinde Mikrofon …"
-                : s === "live" ? "🎤 Live-Diktat aktiv (Deepgram) — klicke zum Beenden"
-                  : s === "live-browser" ? "🎤 Live-Diktat aktiv (Browser)"
-                    : s === "stopping" ? "Schließe Diktat …" : "";
+                : s === "live" || s === "live-browser" ? "🎤 Live-Diktat aktiv — klicke zum Beenden"
+                  : s === "stopping" ? "Schließe Diktat …" : "";
             if (micInfo) micInfo.textContent = micStatusText;
           },
           onFinal: (txt) => {

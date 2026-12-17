@@ -50,7 +50,7 @@ LOGIN_FORM = (
 CSP_HEADER = (
     "default-src 'self'; script-src 'self' 'unsafe-inline'; "
     "style-src 'self' 'unsafe-inline'; font-src 'none'; frame-src 'none'; "
-    "connect-src 'self' wss://api.deepgram.com wss://api.eu.deepgram.com; "
+    "connect-src 'self'; "
     "media-src 'self' blob: data:; img-src 'self' data: blob:; frame-ancestors 'none'"
 )
 

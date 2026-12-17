@@ -60,7 +60,7 @@ Live logs for troubleshooting: `journalctl --user -u octo-chat -f` (or `octo-wor
   ```bash
   tailscale serve --bg http://127.0.0.1:8787
   ```
-- **Optional Remote MCP Servers & Deepgram STT:** Connect external services (such as Google Workspace MCP for Gmail/Drive/Calendar or any Streamable HTTP MCP server) directly via **Brain Chat (`+ Onboarding`)** or `python3 core/octo_setup.py mcp-add` / `mcp-login` / `mcp-test` (`0600` tokens stored in `~/.config/octo/secrets/mcp_<slug>.json`). Optional speech-to-text uses `DEEPGRAM_API_KEY` (see `config/octo.example.json` and `python3 core/octo_setup.py doctor`).
+- **Optional Remote MCP Servers & Voice Dictation:** Connect external services (such as Google Workspace MCP for Gmail/Drive/Calendar, a 24/7 browser MCP connector, or any Streamable HTTP MCP server) directly via **Brain Chat (`+ Onboarding`)** or `python3 core/octo_setup.py mcp-add` / `mcp-login` / `mcp-test` (`0600` tokens stored in `~/.config/octo/secrets/mcp_<slug>.json`). Voice input uses the browser Web Speech API by default (see `config/octo.example.json` and `python3 core/octo_setup.py doctor`).
 - **Custom Brain Persona / Agent Permissions:** Override `chat.persona_file` or `chat.settings_path` in `~/.config/octo/config.json` (defaults: `config/brain_persona.md` and `config/agy_agent_settings.json`).
 
 ## Architecture & Verification

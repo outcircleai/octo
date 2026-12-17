@@ -315,7 +315,7 @@
     if (!el) return;
     const apps = state.data.apps || [];
     if (!apps.length) {
-      el.innerHTML = `<div class="card"><div class="muted">Keine Apps verfügbar.</div></div>`;
+      el.innerHTML = `<div class="card"><div class="muted">Keine Apps installiert.</div></div>`;
       return;
     }
     el.innerHTML = apps.map((a) => {

@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""board/store.py: Local SQLite WAL backend + WebPush/Deepgram helpers for Octo Slim Board."""
+"""board/store.py: Local SQLite WAL backend + optional WebPush helper for Octo Slim Board."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 import re
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any, Callable
 
 from octo_goals import clear_goal_queue_state, sync_red_health
@@ -21,11 +19,7 @@ from octo_policy import (
 )
 from octo_store import OctoStore, StoreError, is_safe_doc_id
 
-ALLOWED_DG_HOSTS = frozenset({"api.deepgram.com", "api.eu.deepgram.com"})
-BUILTIN_APPS: tuple[dict[str, Any], ...] = (
-    {"id": "meeting", "name": "Meeting-Assistent", "description": "Live-Briefing, Mitschrift & offene Fragen für Calls.", "url": "", "builtin": True, "enabled": False},
-    {"id": "chrome-bridge", "name": "VM Chrome Bridge", "description": "24/7 authentifizierter Browser auf der VM (Allowlist-geschützt).", "url": "", "builtin": True, "enabled": False},
-)
+BUILTIN_APPS: tuple[dict[str, Any], ...] = ()
 
 
 def _safe_https_url(val: str) -> str:
@@ -327,20 +321,3 @@ def make_webpush_sender(vapid_private_key: str, vapid_subject: str) -> Callable[
             raise
 
     return _send
-
-
-def default_deepgram_granter(api_key: str, host: str) -> dict[str, Any]:
-    """Request a short-lived (30s) Deepgram WebSocket token without exposing the permanent key."""
-    safe_host = host if host in ALLOWED_DG_HOSTS else "api.deepgram.com"
-    req = urllib.request.Request(
-        f"https://{safe_host}/v1/auth/grant",
-        data=b'{"ttl_seconds":30}',
-        headers={"Authorization": f"Token {api_key}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    tok = str(data.get("access_token") or "").strip()
-    if not tok:
-        raise RuntimeError("deepgram_empty_token")
-    return {"token": tok, "ws_url": f"wss://{safe_host}/v1/listen", "host": safe_host}
