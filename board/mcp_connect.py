@@ -37,32 +37,59 @@ CLI_URL_RE = re.compile(r"https://[^\s\"'<>()]+")
 CLI_DEVICE_CODE_RE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4})\b")
 CLI_LOGIN_SPECS: dict[str, dict[str, Any]] = {
     "colab": {"argv": ["colab", "usage"], "mode": "code", "hosts": frozenset({"accounts.google.com"})},
-    "gcloud": {"argv": ["gcloud", "auth", "login", "--no-launch-browser"], "mode": "code", "hosts": frozenset({"accounts.google.com"})},
+    "gcloud": {"argv": ["gcloud", "auth", "login", "--no-launch-browser", "--force"], "mode": "code", "hosts": frozenset({"accounts.google.com"})},
     "gh": {"argv": ["gh", "auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web"], "mode": "device", "hosts": frozenset({"github.com"})},
 }
+CLI_KEYRING_ERR_HINTS = ("os keyring", "prompt dismissed", "nokeyringerror", "no recommended backend")
+_FILE_KEYRING_SRC = """import fcntl, json, os, pathlib
+from keyring.backend import KeyringBackend
+from keyring.errors import PasswordDeleteError
+
+class FileKeyring(KeyringBackend):
+    priority = 1
+    def _p(self):
+        return pathlib.Path(__file__).resolve().parent / "cli_keyring.json"
+    def _k(self, s, u):
+        return json.dumps([str(s), str(u)], ensure_ascii=False)
+    def _load(self):
+        p = self._p()
+        try:
+            d = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+    def _mutate(self, fn):
+        p, tmp = self._p(), self._p().with_suffix(".tmp")
+        with os.fdopen(os.open(str(p.with_suffix(".lock")), os.O_RDWR | os.O_CREAT, 0o600), "r+") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            d = self._load()
+            fn(d)
+            with os.fdopen(os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False)
+            os.chmod(str(tmp), 0o600)
+            os.replace(tmp, p)
+    def get_password(self, service, username):
+        return self._load().get(self._k(service, username))
+    def set_password(self, service, username, password):
+        self._mutate(lambda d: d.__setitem__(self._k(service, username), str(password)))
+    def delete_password(self, service, username):
+        def _del(d):
+            if self._k(service, username) not in d:
+                raise PasswordDeleteError("not found")
+            del d[self._k(service, username)]
+        self._mutate(_del)
+"""
 RunnerFn = Callable[[list[str], str], tuple[int, dict[str, Any]]]
 CliSpawnerFn = Callable[[list[str], dict[str, str]], Any]
 
 MCP_PRESETS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "gmail", "name": "Gmail (Google MCP)", "url": "https://gmailmcp.googleapis.com/mcp/v1",
-        "auth_type": "oauth", "scopes": ["https://www.googleapis.com/auth/gmail.modify"],
-        "safe_auto_tools": [
-            "search_threads", "get_thread", "get_message", "list_labels",
-            "list_drafts", "get_draft", "list_filters",
-        ],
-        "needs_google_client": True,
-    },
-    {
-        "id": "drive", "name": "Google Drive (MCP)", "url": "https://drivemcp.googleapis.com/mcp/v1",
-        "auth_type": "oauth", "scopes": ["https://www.googleapis.com/auth/drive.readonly"],
-        "safe_auto_tools": [], "needs_google_client": True,
-    },
-    {
-        "id": "calendar", "name": "Google Calendar (MCP)", "url": "https://calendarmcp.googleapis.com/mcp/v1",
-        "auth_type": "oauth", "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
-        "safe_auto_tools": [], "needs_google_client": True,
-    },
+    {"id": "gmail", "name": "Gmail (Google MCP)", "url": "https://gmailmcp.googleapis.com/mcp/v1", "auth_type": "oauth",
+     "scopes": ["https://www.googleapis.com/auth/gmail.modify"], "needs_google_client": True,
+     "safe_auto_tools": ["search_threads", "get_thread", "get_message", "list_labels", "list_drafts", "get_draft", "list_filters"]},
+    {"id": "drive", "name": "Google Drive (MCP)", "url": "https://drivemcp.googleapis.com/mcp/v1", "auth_type": "oauth",
+     "scopes": ["https://www.googleapis.com/auth/drive.readonly"], "safe_auto_tools": [], "needs_google_client": True},
+    {"id": "calendar", "name": "Google Calendar (MCP)", "url": "https://calendarmcp.googleapis.com/mcp/v1", "auth_type": "oauth",
+     "scopes": ["https://www.googleapis.com/auth/calendar.readonly"], "safe_auto_tools": [], "needs_google_client": True},
 )
 
 
@@ -157,8 +184,60 @@ def _expand_fenced_span(text: str, start: int, end: int) -> tuple[int, int]:
     return start, end
 
 
-def _extract_cli_auth_url(text: str, allowed_hosts: frozenset[str]) -> str:
-    for m in CLI_URL_RE.finditer(text or ""):
+def _cli_search_path() -> str:
+    extra = (str(pathlib.Path("~/.local/bin").expanduser()), "/snap/bin", "/usr/local/bin", "/opt/homebrew/bin")
+    parts = [p for p in str(os.environ.get("PATH") or "").split(os.pathsep) if p]
+    return os.pathsep.join(parts + [e for e in extra if e not in parts])
+
+
+def _has_keyring_error(text: str) -> bool:
+    low = (text or "").lower()
+    return any(h in low for h in CLI_KEYRING_ERR_HINTS)
+
+
+def _write_owner_file(path: pathlib.Path, content: str) -> bool:
+    if path.is_symlink() or path.parent.is_symlink():
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(path.parent), 0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with os.fdopen(os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(str(tmp), 0o600)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        return False
+
+
+def _ensure_headless_keyring(secret_dir: pathlib.Path) -> bool:
+    if sys.platform != "linux":
+        return False
+    cfg_p = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser() / "python_keyring" / "keyringrc.cfg"
+    if cfg_p.is_symlink():
+        return False
+    if cfg_p.exists():
+        try:
+            if "octo_file_keyring.FileKeyring" not in cfg_p.read_text(encoding="utf-8", errors="ignore"):
+                return False
+        except OSError:
+            return False
+    sec = secret_dir.expanduser()
+    if not _write_owner_file(sec / "octo_file_keyring.py", _FILE_KEYRING_SRC):
+        return False
+    return _write_owner_file(cfg_p, f"[backend]\nkeyring-path = {sec.resolve()}\ndefault-keyring = octo_file_keyring.FileKeyring\n")
+
+
+def _extract_cli_auth_url(text: str, allowed_hosts: frozenset[str], *, complete_only: bool = False) -> str:
+    raw = text or ""
+    for m in CLI_URL_RE.finditer(raw):
+        if complete_only and (m.end() >= len(raw) or not raw[m.end()].isspace()):
+            continue
         cand = m.group(0).rstrip(".,;:")
         try:
             host = (urllib.parse.urlsplit(cand).hostname or "").lower()
@@ -190,8 +269,7 @@ def _terminate_cli_proc(proc: Any) -> None:
 
 
 def _terminate_cli_session(sess: dict[str, Any]) -> None:
-    timer = sess.get("timer")
-    if timer is not None:
+    if (timer := sess.get("timer")) is not None:
         try:
             timer.cancel()
         except Exception:
@@ -229,7 +307,7 @@ def _start_cli_reader(proc: Any, spec: dict[str, Any]) -> tuple[threading.Thread
                 chunks.append(chunk)
                 buf = "".join(chunks)
                 if not state["url"]:
-                    state["url"] = _extract_cli_auth_url(buf, spec["hosts"])
+                    state["url"] = _extract_cli_auth_url(buf, spec["hosts"], complete_only=True)
                 if spec["mode"] == "device" and not state["code"]:
                     if m_dc := CLI_DEVICE_CODE_RE.search(buf):
                         state["code"] = m_dc.group(1)
@@ -242,6 +320,8 @@ def _start_cli_reader(proc: Any, spec: dict[str, Any]) -> tuple[threading.Thread
                         pass
                 if state["url"] and (spec["mode"] != "device" or state["code"]):
                     ready.set()
+            if not state["url"] and chunks:
+                state["url"] = _extract_cli_auth_url("".join(chunks), spec["hosts"], complete_only=False)
         except Exception:
             pass
         finally:
@@ -289,12 +369,9 @@ class McpConnectBridge:
 
     def save_oauth_client(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         raw = body.get("json")
-        if isinstance(raw, dict):
-            raw_text = json.dumps(raw, ensure_ascii=False)
-        elif isinstance(raw, str):
-            raw_text = raw
-        else:
+        if not isinstance(raw, (dict, str)):
             return 400, {"error": "missing_client_json"}
+        raw_text = json.dumps(raw, ensure_ascii=False) if isinstance(raw, dict) else raw
         if not raw_text.strip() or len(raw_text.encode("utf-8")) > 32768:
             return 400, {"error": "invalid_client_json_size"}
         slot = str(body.get("slot") or "google").strip().lower()
@@ -398,11 +475,8 @@ class McpConnectBridge:
                 return 200, out
             return 400, out
 
-    def set_access_mode(
-        self, slug: str, body: dict[str, Any], *, scheme: str = "", host: str = "",
-    ) -> tuple[int, dict[str, Any]]:
-        clean = str(slug or "").strip().lower()
-        mode = str(body.get("mode") or "").strip().lower()
+    def set_access_mode(self, slug: str, body: dict[str, Any], *, scheme: str = "", host: str = "") -> tuple[int, dict[str, Any]]:
+        clean, mode = str(slug or "").strip().lower(), str(body.get("mode") or "").strip().lower()
         if not SAFE_SLUG_RE.fullmatch(clean):
             return 400, {"error": "invalid_mcp_server_name"}
         if mode not in VALID_ACCESS_MODES:
@@ -424,8 +498,7 @@ class McpConnectBridge:
         if rc == 0:
             return 200, out
         err = str(out.get("error") or "update_check_failed")
-        code = 502 if "fetch" in err or "timeout" in err else 400
-        return code, out
+        return (502 if "fetch" in err or "timeout" in err else 400), out
 
     def apply_update(self) -> tuple[int, dict[str, Any]]:
         with self._mut_lock:
@@ -434,14 +507,10 @@ class McpConnectBridge:
                 return 200, out
             err = str(out.get("error") or "update_apply_failed")
             if err in ("working_tree_dirty", "branch_diverged_ff_only_required", "blocked_by_not_aus"):
-                code = 409
-            elif err == "stopps_unreadable_fail_closed":
-                code = 503
-            elif "fetch" in err or "timeout" in err:
-                code = 502
-            else:
-                code = 500
-            return code, out
+                return 409, out
+            if err == "stopps_unreadable_fail_closed":
+                return 503, out
+            return (502 if "fetch" in err or "timeout" in err else 500), out
 
     def _cleanup_cli_sessions(self, *, replace_tool: str = "") -> None:
         now = time.monotonic()
@@ -454,24 +523,37 @@ class McpConnectBridge:
         for sess in stale:
             _terminate_cli_session(sess)
 
+    def _spawn_cli_attempt(self, argv: list[str], spec: dict[str, Any], env: dict[str, str]) -> tuple[Any, threading.Thread, list[str], dict[str, str]]:
+        proc = self._cli_spawner(argv, env)
+        reader, chunks, state, ready = _start_cli_reader(proc, spec)
+        ready.wait(timeout=self._cli_start_wait_s)
+        return proc, reader, chunks, state
+
     def start_cli_login(self, tool: str) -> tuple[int, dict[str, Any]]:
         clean = str(tool or "").strip().lower()
         spec = CLI_LOGIN_SPECS.get(clean)
         if not spec:
             return 400, {"error": "unsupported_cli_tool"}
         argv = list(spec["argv"])
-        if self._cli_spawner is _default_cli_spawner and not shutil.which(argv[0]):
-            return 400, {"error": "cli_not_installed"}
+        search_path = _cli_search_path()
+        if self._cli_spawner is _default_cli_spawner:
+            exe = shutil.which(argv[0], path=search_path)
+            if not exe:
+                return 400, {"error": "cli_not_installed"}
+            argv[0] = exe
         self._cleanup_cli_sessions(replace_tool=clean)
-        env = dict(os.environ)
-        env["PYTHONUNBUFFERED"] = "1"
-        env["BROWSER"] = "/bin/true"
+        env = {**os.environ, "PATH": search_path, "PYTHONUNBUFFERED": "1", "BROWSER": "/bin/true"}
         try:
-            proc = self._cli_spawner(argv, env)
+            proc, reader, chunks, state = self._spawn_cli_attempt(argv, spec, env)
         except OSError as exc:
             return 500, {"error": f"cli_spawn_failed:{_safe_err_code(exc)}"}
-        reader, chunks, state, ready = _start_cli_reader(proc, spec)
-        ready.wait(timeout=self._cli_start_wait_s)
+        if clean == "colab" and _has_keyring_error("".join(chunks)) and _ensure_headless_keyring(self.config_dir / "secrets"):
+            _terminate_cli_proc(proc)
+            reader.join(timeout=1.0)
+            try:
+                proc, reader, chunks, state = self._spawn_cli_attempt(argv, spec, env)
+            except OSError as exc:
+                return 500, {"error": f"cli_spawn_failed:{_safe_err_code(exc)}"}
         has_prompt = bool(state["url"] and (spec["mode"] != "device" or state["code"]))
         if has_prompt and (spec["mode"] != "code" or proc.poll() is None):
             sid = secrets.token_urlsafe(16)
@@ -490,10 +572,7 @@ class McpConnectBridge:
             timer.start()
             for old_s in replaced:
                 _terminate_cli_session(old_s)
-            return 200, {
-                "ok": True, "tool": clean, "mode": spec["mode"], "session_id": sid,
-                "auth_url": state["url"], "device_code": state["code"],
-            }
+            return 200, {"ok": True, "tool": clean, "mode": spec["mode"], "session_id": sid, "auth_url": state["url"], "device_code": state["code"]}
         rc = proc.poll()
         if rc is None:
             _terminate_cli_proc(proc)
@@ -504,7 +583,7 @@ class McpConnectBridge:
         if rc == 0 and "could not save the oauth token to the os keyring" not in joined:
             self._refresh_inventory()
             return 200, {"ok": True, "tool": clean, "already_connected": True}
-        return 400, {"error": "cli_keyring_unavailable" if "keyring" in joined else "cli_start_failed"}
+        return 400, {"error": "cli_keyring_unavailable" if _has_keyring_error(joined) else "cli_start_failed"}
 
     def finish_cli_login(self, tool: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         clean = str(tool or "").strip().lower()
@@ -560,6 +639,8 @@ class McpConnectBridge:
             reader.join(timeout=1.0)
         joined = "".join(lines).lower()
         if "could not save the oauth token to the os keyring" in joined:
+            if clean == "colab" and _ensure_headless_keyring(self.config_dir / "secrets"):
+                return 502, {"ok": False, "error": "cli_keyring_ready_retry"}
             return 502, {"ok": False, "error": "cli_keyring_unavailable"}
         if rc == 0:
             self._refresh_inventory()

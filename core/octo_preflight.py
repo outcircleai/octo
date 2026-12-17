@@ -139,16 +139,23 @@ def _discover_mcp_items(inv_cfg: dict[str, Any], cfg: dict[str, Any] | None = No
     return items
 
 
+def _cli_search_path() -> str:
+    extra = (str(pathlib.Path("~/.local/bin").expanduser()), "/snap/bin", "/usr/local/bin", "/opt/homebrew/bin")
+    parts = [p for p in str(os.environ.get("PATH") or "").split(os.pathsep) if p]
+    return os.pathsep.join(parts + [e for e in extra if e not in parts])
+
+
 def _make_cmd_runner(cmd_runner: Callable[[list[str]], tuple[int, str]] | None) -> Callable[[list[str]], tuple[int, str]]:
     def _run(argv: list[str]) -> tuple[int, str]:
         if cmd_runner is not None:
             return cmd_runner(argv)
-        if not argv or not shutil.which(argv[0]):
+        sp = _cli_search_path()
+        exe = shutil.which(argv[0], path=sp) if argv else None
+        if not exe:
             return 127, ""
         try:
-            res = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
-            out, err = (res.stdout or "").strip(), (res.stderr or "").strip()
-            name = pathlib.Path(argv[0]).name
+            res = subprocess.run([exe, *argv[1:]], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, env={**os.environ, "PATH": sp})
+            out, err, name = (res.stdout or "").strip(), (res.stderr or "").strip(), pathlib.Path(argv[0]).name
             if name == "colab":
                 out = "\n".join(p for p in (out, err) if p)
             elif not out and name == "gh":
@@ -176,8 +183,8 @@ def _discover_gcloud_item(run_cmd: Callable[[list[str]], tuple[int, str]]) -> di
         "account": scrub_secret(active[0], 120) if active else "",
         "target": f"project:{proj_s}" if proj_s else "gcloud",
         "scopes": ["Offizielle CLI"] + ([f"Projekt: {proj_s}"] if proj_s else []),
-        "status": "connected" if active else "red",
-        "detail": (f"+{len(others)} weitere Accounts" if others else "") if active else "Kein aktiver Account",
+        "status": "connected" if active else "needs_auth",
+        "detail": (f"+{len(others)} weitere Accounts" if others else "") if active else "Nicht eingeloggt — über „Verbinden“ anmelden",
     }
 
 
@@ -204,7 +211,7 @@ def _discover_gh_item(run_cmd: Callable[[list[str]], tuple[int, str]]) -> dict[s
     if "not logged" in out.lower() or "gh auth login" in out.lower():
         return {
             "id": "cli-gh", "kind": "cli", "name": "GitHub (gh)", "account": "", "target": "https://github.com",
-            "scopes": ["Offizielle CLI"], "status": "red", "detail": "Nicht eingeloggt (gh auth login)",
+            "scopes": ["Offizielle CLI"], "status": "needs_auth", "detail": "Nicht eingeloggt — über „Verbinden“ anmelden",
         }
     return None
 

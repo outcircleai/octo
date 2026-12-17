@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import shutil
 import stat
@@ -708,15 +709,27 @@ console.log(JSON.stringify({
             self.assertEqual(b_rep["error"], "cli_login_expired")
 
             # 3) Colab keyring failure fails closed (502, never false 200)
-            scenario["next"] = lambda argv, env: FakeProc(
-                ["https://accounts.google.com/o/oauth2/auth?client_id=test\n"],
-                finish_rc=0,
-                finish_lines=["Warning: Could not save the OAuth token to the OS keyring (locked).\n"],
-            )
-            _, b_kr = self._call("POST", "/api/cli/colab/login/start", {})
-            c_kr, r_kr = self._call("POST", "/api/cli/colab/login/finish", {"session_id": b_kr["session_id"], "code": "4/0A-code"})
-            self.assertEqual(c_kr, 502)
-            self.assertEqual(r_kr["error"], "cli_keyring_unavailable")
+            old_xdg = os.environ.get("XDG_CONFIG_HOME")
+            xdg_custom = pathlib.Path(td) / "xdg_custom"
+            (xdg_custom / "python_keyring").mkdir(parents=True, exist_ok=True)
+            (xdg_custom / "python_keyring" / "keyringrc.cfg").write_text("[backend]\ndefault-keyring = custom.Backend\n", encoding="utf-8")
+            os.environ["XDG_CONFIG_HOME"] = str(xdg_custom)
+            try:
+                scenario["next"] = lambda argv, env: FakeProc(
+                    ["https://accounts.google.com/o/oauth2/auth?client_id=test\n"],
+                    finish_rc=0,
+                    finish_lines=["Warning: Could not save the OAuth token to the OS keyring (locked).\n"],
+                )
+                _, b_kr = self._call("POST", "/api/cli/colab/login/start", {})
+                c_kr, r_kr = self._call("POST", "/api/cli/colab/login/finish", {"session_id": b_kr["session_id"], "code": "4/0A-code"})
+                self.assertEqual(c_kr, 502)
+                self.assertEqual(r_kr["error"], "cli_keyring_unavailable")
+                self.assertIn("custom.Backend", (xdg_custom / "python_keyring" / "keyringrc.cfg").read_text(encoding="utf-8"))
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_xdg
 
             # 4) GitHub device flow over a real OS pipe WITHOUT trailing newline (no readline deadlock!)
             r_fd, w_fd = os.pipe()
@@ -816,6 +829,119 @@ ctrl.handleClick({ dataset: { cliLogin: "colab" }, disabled: false, textContent:
                 self.assertEqual(r.returncode, 0, r.stderr)
                 res_ui = json.loads(r.stdout)
                 self.assertTrue(res_ui["hasFallbackForm"] and res_ui["searchCleared"], res_ui)
+
+    def test_headless_keyring_fallback_split_url_and_cli_path(self) -> None:
+        from board.mcp_connect import CLI_LOGIN_SPECS, McpConnectBridge, _cli_search_path, _ensure_headless_keyring
+        from core.octo_preflight import collect_live_inventory
+        from core.octo_setup import render_systemd_units
+
+        # 1) PATH includes /snap/bin & ~/.local/bin; gcloud uses --force; unauth gcloud/gh are needs_auth
+        self.assertIn("/snap/bin", _cli_search_path().split(os.pathsep))
+        self.assertIn("--force", CLI_LOGIN_SPECS["gcloud"]["argv"])
+        units = render_systemd_units(REPO)
+        self.assertIn("/snap/bin", units["octo-board.service"])
+
+        def fake_unauth_cmd(argv: list[str]) -> tuple[int, str]:
+            if argv[:3] == ["gcloud", "auth", "list"]:
+                return 0, "[]"
+            if argv[:3] == ["gh", "auth", "status"]:
+                return 1, "You are not logged into any GitHub hosts. Run gh auth login"
+            return 127, ""
+
+        inv = collect_live_inventory({"inventory": {"suggestions_enabled": False}}, cmd_runner=fake_unauth_cmd)
+        by_id = {it["id"]: it for it in inv["items"]}
+        self.assertEqual(by_id["cli-gcloud"]["status"], "needs_auth")
+        self.assertEqual(by_id["cli-gh"]["status"], "needs_auth")
+        self.assertIn("Verbinden", by_id["cli-gcloud"]["detail"])
+        self.assertIn("Verbinden", by_id["cli-gh"]["detail"])
+
+        # 2) Headless keyring auto-bootstrap on colab start + split-chunk OAuth URL integrity
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            xdg_dir = td_p / "xdg"
+            cfg_p = td_p / "cfg" / "config.json"
+            cfg_p.parent.mkdir(parents=True, exist_ok=True)
+            cfg_p.write_text("{}", encoding="utf-8")
+            old_xdg = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = str(xdg_dir)
+            try:
+                calls: list[list[str]] = []
+
+                class ChunkStream:
+                    def __init__(self, chunks: list[str]):
+                        self._chunks = list(chunks)
+                        self._idx = 0
+
+                    def read_chunk(self) -> str:
+                        if self._idx < len(self._chunks):
+                            c = self._chunks[self._idx]
+                            self._idx += 1
+                            return c
+                        return ""
+
+                class FakeChunkProc:
+                    def __init__(self, chunks: list[str]):
+                        self.stdout = ChunkStream(chunks)
+                        self.stdin = type("S", (), {"write": lambda s, d: len(d), "flush": lambda s: None, "close": lambda s: None})()
+                        self._rc: int | None = None
+                        self.terminated = False
+
+                    def poll(self) -> int | None:
+                        return self._rc
+
+                    def wait(self, timeout: float | None = None) -> int:
+                        return int(self._rc or 0)
+
+                    def terminate(self) -> None:
+                        self.terminated = True
+                        self._rc = -15
+
+                    def kill(self) -> None:
+                        self.terminated = True
+                        self._rc = -9
+
+                procs: list[FakeChunkProc] = []
+
+                def spawner(argv: list[str], env: dict[str, str]):
+                    calls.append(list(argv))
+                    if len(calls) == 1:
+                        p = FakeChunkProc([
+                            "Warning: Could not read the OAuth token from the OS keyring (Failed to create the collection: Prompt dismissed..).\n",
+                            "https://accounts.google.com/o/oauth2/auth?part=1\n",
+                        ])
+                    else:
+                        # Split long OAuth URL across two read chunks to verify no premature truncation
+                        p = FakeChunkProc([
+                            "Visit: https://accounts.google.com/o/oauth2/auth?response_type=co",
+                            "de&state=full_ok\nEnter the authorization code: ",
+                        ])
+                    procs.append(p)
+                    return p
+
+                bridge = McpConnectBridge(config_path=str(cfg_p), runner=lambda a, s: (0, {"ok": True}), cli_spawner=spawner, cli_start_wait_s=2.0)
+                code, res = bridge.start_cli_login("colab")
+                self.assertEqual(code, 200, res)
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(procs[0].terminated)
+                self.assertEqual(res["auth_url"], "https://accounts.google.com/o/oauth2/auth?response_type=code&state=full_ok")
+                mod_p = cfg_p.parent / "secrets" / "octo_file_keyring.py"
+                rc_p = xdg_dir / "python_keyring" / "keyringrc.cfg"
+                self.assertTrue(mod_p.is_file() and rc_p.is_file())
+                self.assertEqual(mod_p.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(rc_p.stat().st_mode & 0o777, 0o600)
+                self.assertIn("octo_file_keyring.FileKeyring", rc_p.read_text(encoding="utf-8"))
+
+                # Symlink refusal check
+                sym_dir = td_p / "sym_xdg"
+                (sym_dir / "python_keyring").mkdir(parents=True, exist_ok=True)
+                os.symlink("/tmp/nonexistent_target", sym_dir / "python_keyring" / "keyringrc.cfg")
+                os.environ["XDG_CONFIG_HOME"] = str(sym_dir)
+                self.assertFalse(_ensure_headless_keyring(cfg_p.parent / "secrets"))
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_xdg
 
 
 if __name__ == "__main__":

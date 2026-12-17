@@ -33,6 +33,7 @@
     }
     if (c.includes("oauth_state_expired")) return "OAuth-Sitzung abgelaufen (>15 Min). Bitte erneut auf „Verbinden“ klicken.";
     if (c.includes("oauth_state_mismatch")) return "OAuth-Sicherheitsprüfung fehlgeschlagen. Bitte erneut auf „Verbinden“ klicken.";
+    if (c.includes("cli_keyring_ready_retry")) return `${slug}: Headless-Keyring (0600) wurde automatisch eingerichtet — bitte einmal erneut auf „Verbinden“ klicken.`;
     if (c.includes("cli_keyring_unavailable")) return `${slug}: OS-Keyring auf der VM gesperrt/nicht verfügbar — Token konnte nicht dauerhaft gespeichert werden.`;
     if (c.includes("cli_login_expired")) return `${slug}: Login-Sitzung abgelaufen (>5 Min) — bitte erneut auf „Verbinden“ klicken.`;
     if (c.includes("cli_not_installed")) return `${slug}: Offizielle CLI ist auf dieser VM noch nicht installiert.`;
@@ -231,7 +232,7 @@
       ? `<a class="btn btn-primary btn-sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">1. Login im Browser öffnen ↗</a>`
       : "";
     const step2 = c.mode === "device"
-      ? `<div class="muted">2. Einmalcode im Browser eingeben: <code>${esc(c.device_code || "")}</code></div>` +
+      ? `<div class="muted">2. Einmalcode im Browser eingeben: <code>${esc(c.device_code || "")}</code> <button type="button" class="btn btn-ghost btn-sm" data-cli-copy-code="${esc(c.device_code || "")}">Kopieren</button></div>` +
         `<div class="card-btns"><button type="button" class="btn btn-primary btn-sm" data-cli-device-finish="${esc(c.tool)}" data-cli-sid="${esc(c.session_id)}">✅ Anmeldung prüfen</button>` +
         `<button type="button" class="btn btn-ghost btn-sm" data-cli-cancel="1">Abbrechen</button></div>`
       : `<form method="post" class="mcp-tok-form" data-cli-code-form="${esc(c.tool)}" data-cli-sid="${esc(c.session_id)}">` +
@@ -484,6 +485,13 @@
         } finally {
           t.textContent = prev;
           t.disabled = false;
+        }
+        return true;
+      }
+      if (t.dataset.cliCopyCode) {
+        const dc = String(t.dataset.cliCopyCode || "");
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(dc).then(() => flash("ok", `Einmalcode ${dc} kopiert.`)).catch(() => {});
         }
         return true;
       }

@@ -58,7 +58,7 @@ def render_systemd_units(repo_root: pathlib.Path, python_bin: str = "/usr/bin/py
         "[Unit]\nDescription={desc}\nAfter=network-online.target\nWants=network-online.target\n\n"
         "[Service]\nType=simple\nWorkingDirectory={root}\nExecStart={py} {root}/{script}\n"
         "Restart=always\nRestartSec=5\nEnvironment=PYTHONUNBUFFERED=1\n"
-        "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n\n[Install]\nWantedBy=default.target\n"
+        "Environment=PATH=%h/.local/bin:/snap/bin:/usr/local/bin:/usr/bin:/bin\n\n[Install]\nWantedBy=default.target\n"
     )
     return {
         "octo-board.service": tmpl.format(desc="Octo Slim Local Board Server", root=root, py=python_bin, script="board/app.py"),
