@@ -913,7 +913,31 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
             self.assertEqual(octo_mcp.google_mcp_kind(custom_oauth_spec), "")
             self.assertEqual(octo_mcp.resolve_access_mode(custom_oauth_spec), "")
 
-            # 5) UI board-mcp.js renders clean Read/Write toggle with zero per-tool permission chips
+            # 5) OAuth id_token email extraction persists account & identity scopes don't break scope-mismatch guard
+            import base64
+            jwt_hdr = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode()
+            jwt_pay = base64.urlsafe_b64encode(b'{"email":"owner@example.com"}').rstrip(b"=").decode()
+            auth_info = octo_mcp.build_pkce_auth_url(cal_spec_ro, redirect_uri="https://octo.example/cb")
+            self.assertIn("openid", auth_info["auth_url"])
+            self.assertIn("email", auth_info["auth_url"])
+
+            def mock_id_token_http(_m: str, _u: str, _h: dict[str, str], _b: bytes | None, _t: int) -> tuple[int, dict[str, str], bytes]:
+                return 200, {}, json.dumps({
+                    "access_token": "tok-with-id", "refresh_token": "ref-with-id", "expires_in": 3600,
+                    "scope": "openid email https://www.googleapis.com/auth/calendar.readonly",
+                    "id_token": f"{jwt_hdr}.{jwt_pay}.sig",
+                }).encode()
+
+            octo_mcp.exchange_oauth_code(cal_spec_ro, code="c2", redirect_uri="https://octo.example/cb", http_fn=mock_id_token_http)
+            st_cal = octo_mcp.McpAuthSource(cal_spec_ro).status_meta()
+            self.assertTrue(st_cal["ready"])
+            self.assertEqual(st_cal["account"], "owner@example.com")
+            rc_ml, out_ml = octo_setup.cmd_mcp_list(cfg_path)
+            self.assertEqual(rc_ml, 0)
+            cal_row = next(s for s in out_ml["servers"] if s["name"] == "calendar")
+            self.assertEqual(cal_row["account"], "owner@example.com")
+
+            # 6) UI board-mcp.js renders clean Read/Write toggle with zero per-tool permission chips
             mcp_js = (pathlib.Path(__file__).resolve().parent.parent / "board" / "static" / "board-mcp.js").read_text(encoding="utf-8")
             self.assertIn('data-mcp-access="read"', mcp_js)
             self.assertIn('data-mcp-access="write"', mcp_js)

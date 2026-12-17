@@ -5,11 +5,16 @@
   const FILTER_DEFS = [
     { key: "all", label: "Alle" },
     { key: "mcp", label: "MCP" },
-    { key: "vm", label: "VM & CLI" },
+    { key: "cli", label: "CLI" },
+    { key: "repo", label: "Repos" },
+    { key: "browser", label: "Browser" },
     { key: "system", label: "Systeme" },
     { key: "app", label: "Apps" },
+    { key: "suggestion", label: "Vorschläge" },
     { key: "attention", label: "Handlungsbedarf", warn: true },
   ];
+  const INV_CATS = { mcp: "mcp", cli: "cli", repo: "repo", browser: "browser", suggestion: "suggestion" };
+  const INV_KIND_LABELS = { cli: "Offizielle CLI", repo: "Git-Repo", browser: "VM Chrome", suggestion: "Vorschlag", mcp: "MCP" };
 
   function explainErr(slug, code) {
     const c = String(code || "fehler");
@@ -80,12 +85,12 @@
         needsAttention: !ready,
         target: String(s.url || ""),
         detail: String(s.detail || ""),
-        account: "",
+        account: String(s.account || ""),
         chips: [],
         raw: s,
       };
       item.searchText = makeSearchText([
-        "mcp", s.auth_type, s.name, s.url, s.detail,
+        "mcp", s.auth_type, s.name, s.url, s.account, s.detail,
         ready ? "bereit aktiv" : "login nötig",
         mode === "read" ? "nur lesen read only" : mode === "write" ? "lesen schreiben write" : "",
         ...scopes,
@@ -124,11 +129,11 @@
         continue;
       }
       const st = normKey(it.status || "connected");
-      const statusGroup = st === "connected" ? "ok" : st === "red" ? "red" : "off";
+      const statusGroup = st === "connected" ? "ok" : st === "red" ? "red" : st === "suggestion" ? "suggest" : "off";
       const scopes = Array.isArray(it.scopes) ? it.scopes : [];
       const item = {
         source: "inventory",
-        category: isMcp ? "mcp" : "vm",
+        category: INV_CATS[kind] || "cli",
         id: String(it.id || it.name || ""),
         name: String(it.name || it.id || ""),
         kind,
@@ -142,7 +147,7 @@
       };
       item.searchText = makeSearchText([
         kind, item.category, item.id, item.name, item.target, item.account, item.detail,
-        statusGroup === "ok" ? "aktiv" : statusGroup === "red" ? "fehler red" : "aus", ...scopes,
+        statusGroup === "ok" ? "aktiv" : statusGroup === "red" ? "fehler red" : statusGroup === "suggest" ? "vorschlag emp" : "aus", ...scopes,
       ]);
       out.push(item);
       addKeys(byKey, keys, item);
@@ -215,7 +220,7 @@
   }
 
   function computeFilterCounts(items) {
-    const counts = { all: 0, mcp: 0, vm: 0, system: 0, app: 0, attention: 0 };
+    const counts = { all: 0, mcp: 0, cli: 0, repo: 0, browser: 0, system: 0, app: 0, suggestion: 0, attention: 0 };
     for (const it of Array.isArray(items) ? items : []) {
       counts.all += 1;
       if (it.category in counts) counts[it.category] += 1;
@@ -281,8 +286,9 @@
     if (it.source === "inventory") {
       const raw = it.raw;
       const st = normKey(raw.status || "connected");
-      const stCls = st === "connected" ? "pill-ok" : st === "red" ? "pill-danger" : "pill-muted";
-      const stTxt = st === "connected" ? "🟢 Aktiv" : st === "red" ? "🔴 Fehler" : "⏸ Aus";
+      const stCls = st === "connected" ? "pill-ok" : st === "red" ? "pill-danger" : st === "suggestion" ? "pill-warn" : "pill-muted";
+      const stTxt = st === "connected" ? "🟢 Aktiv" : st === "red" ? "🔴 Fehler" : st === "suggestion" ? "💡 Vorschlag" : "⏸ Aus";
+      const kindLbl = INV_KIND_LABELS[it.kind] || String(raw.kind || "sys").toUpperCase();
       const href = safeHref(raw.target);
       const scopes = it.chips || [];
       const accLine = raw.account
@@ -290,20 +296,21 @@
         : it.kind === "oauth"
           ? `<div class="muted">🚩 Account nicht aufgelöst</div>`
           : "";
+      const btnHtml = st === "suggestion"
+        ? `<button type="button" class="btn btn-primary btn-sm" data-inv-onboard="${esc(raw.id)}">Im Chat einrichten</button>`
+        : st === "red"
+          ? `<button type="button" class="btn btn-primary btn-sm" data-inv-discuss="${esc(raw.id)}">Im Chat klären</button>`
+          : `<button type="button" class="btn btn-ghost btn-sm" data-inv-offboard="${esc(raw.id)}">Offboarding / Chat</button>`;
       return `<article class="card">
         <div class="card-head">
-          <div><span class="pill pill-muted">${esc(String(raw.kind || "sys").toUpperCase())}</span> <span class="pill ${stCls}">${stTxt}</span></div>
+          <div><span class="pill pill-muted">${esc(kindLbl)}</span> <span class="pill ${stCls}">${stTxt}</span></div>
           <span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(raw.target || "")}</span>
         </div>
         <div class="card-title">${esc(raw.name || raw.id)}</div>
         ${accLine}
         ${scopes.length ? `<div class="inv-scopes">${scopes.map((sc) => `<span class="chip">${esc(sc)}</span>`).join("")}</div>` : ""}
         ${raw.detail ? `<div class="${st === "red" ? "goal-diag" : "muted"}">${esc(raw.detail)}</div>` : ""}
-        <div class="card-btns">
-          ${st === "red"
-            ? `<button type="button" class="btn btn-primary btn-sm" data-inv-discuss="${esc(raw.id)}">Im Chat klären</button>`
-            : `<button type="button" class="btn btn-ghost btn-sm" data-inv-offboard="${esc(raw.id)}">Offboarding / Chat</button>`}
-        </div>
+        <div class="card-btns">${btnHtml}</div>
       </article>`;
     }
 
@@ -379,7 +386,7 @@
       }
       const inv = data.inventory || { updated_at: "", items: [] };
       const upd = $("inv-updated");
-      if (upd) upd.textContent = inv.updated_at ? `VM-Stand: ${inv.updated_at}` : "MCP · CLI · Browser · Systeme · Apps";
+      if (upd) upd.textContent = inv.updated_at ? `VM-Stand: ${inv.updated_at}` : "MCP · CLI · Repos · Browser · Vorschläge";
 
       const items = buildUnifiedSystemItems({
         mcpServers: st.servers,

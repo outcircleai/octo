@@ -64,7 +64,7 @@ def normalize_inventory_doc(raw_doc: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(raw_doc, dict):
         return {"updated_at": "", "items": []}
     raw_items = raw_doc.get("items") if isinstance(raw_doc.get("items"), list) else []
-    items = [dict(x) for x in raw_items[:40] if isinstance(x, dict) and str(x.get("name") or "").strip()]
+    items = [dict(x) for x in raw_items[:80] if isinstance(x, dict) and str(x.get("name") or "").strip()]
     return {"updated_at": str(raw_doc.get("updated_at") or ""), "items": items}
 
 

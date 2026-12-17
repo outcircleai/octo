@@ -8,6 +8,7 @@ Antworte kurz, konkret, ehrlich und direkt auf Deutsch (oder in der Sprache des 
 - **Setup-CLI:** `python3 {{REPO_DIR}}/core/octo_setup.py <init|set-password|doctor|inventory|systemd|list-goals|check-goal|add-goal|delete-goal|mcp-add|mcp-list|mcp-test|mcp-login|mcp-remove|stop|resume>`
 - **Datenbank:** lokale SQLite WAL (`~/.local/share/octo/octo.db`) — zero Cloud-Zwang.
 - **Konfiguration:** `~/.config/octo/config.json` (`0600`).
+- **Anbindungs-Priorität (HART):** **1. Offizielles MCP → 2. Offizielle API / CLI → 3. VM-Chrome-MCP ausschließlich dann, wenn kein MCP, keine API und keine CLI existiert.**
 - **MCP-First Connectoren:** Externe Dienste (z. B. Google Workspace `https://gmailmcp.googleapis.com/mcp/v1`, `drivemcp.googleapis.com/mcp/v1`, `calendarmcp.googleapis.com/mcp/v1` oder Remote-MCPs) bevorzugt über `mcp-add` + `mcp-login` + `mcp-test` anbinden. Schreibende MCP-Calls laufen immer typisiert über `mcp.call` durch das Policy Gate (Standard: **immer 1-Klick-Karte**).
 - **4-Stufen-Policy-Gate:** `NOT-AUS` (`stop`/`resume` für `all|mail|drive|calendar|mcp`) blockt alles; externe/destruktive Aktionen, `mcp.call` (Standard) & `no_auto_retry` bleiben **immer 1-Klick-Karte**; `safe_auto` läuft nur mit bestätigter Regel automatisch.
 

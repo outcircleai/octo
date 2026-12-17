@@ -62,6 +62,13 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
         al_file = self.tmp_dir / "vm-chrome-allowlist.json"
         al_file.write_text(json.dumps({"allowlist": ["analytics.example.com", "docs.example.com"]}), encoding="utf-8")
 
+        repo_dir = self.tmp_dir / "demo-app"
+        (repo_dir / ".git").mkdir(parents=True)
+        self.store.set_doc("goals/deploy-demo", {
+            "id": "deploy-demo", "name": "Deploy Demo", "scope": "ops",
+            "repo_dir": str(repo_dir), "cmd": [sys.executable, "-c", "pass"],
+        })
+
         def fake_cmd(argv: list[str]) -> tuple[int, str]:
             if argv[:3] == ["gcloud", "auth", "list"]:
                 return 0, json.dumps([
@@ -70,6 +77,21 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
                 ])
             if argv[:3] == ["gcloud", "config", "get-value"]:
                 return 0, "demo-gcp-proj"
+            if argv[:3] == ["gh", "auth", "status"]:
+                return 0, "github.com\n  ✓ Logged in to github.com account octo-dev (keyring)\n  - Active account: true\n"
+            if argv[:2] == ["agy", "--version"]:
+                return 0, "1.5.32"
+            if argv[:2] == ["colab", "version"]:
+                return 0, "Version: 0.8.0"
+            if argv[:3] == ["git", "-C", str(repo_dir.resolve())]:
+                if argv[3:5] == ["rev-parse", "--abbrev-ref"]:
+                    return 0, "main"
+                if argv[3:5] == ["remote", "get-url"]:
+                    return 0, "https://user:ghp_" + "z" * 28 + "@github.com/octo-dev/demo-app.git"
+                if argv[3:5] == ["config", "user.email"]:
+                    return 0, "dev@example.com"
+                if argv[3:5] == ["status", "--porcelain"]:
+                    return 0, " M app.py\n"
             return 1, ""
 
         tok_dir = self.tmp_dir / "secrets"
@@ -79,8 +101,10 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
             "access_token": "ya29." + "a" * 35,
             "refresh_token": "1//0" + "b" * 35,
             "expires_at": time.time() + 3600,
+            "account": "owner@example.com",
         }), encoding="utf-8")
         cfg = {
+            "secret_dir": str(tok_dir),
             "mcp": {
                 "servers": {
                     "gmail": {
@@ -99,25 +123,49 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
             "inventory": {
                 "mcp_config_paths": [str(mcp_file)],
                 "chrome_allowlist_path": str(al_file),
+                "include_self_repo": False,
+                "cli_accounts": {"agy": "ultra@example.com", "colab": "ultra@example.com"},
+                "browser_accounts": {"analytics.example.com": "owner@example.com"},
             },
         }
-        inv = octo_setup.collect_live_inventory(cfg, cmd_runner=fake_cmd)
+        inv = octo_setup.collect_live_inventory(cfg, store=self.store, cmd_runner=fake_cmd)
         raw_dump = json.dumps(inv)
         # Hard Principle 7: ZERO secrets/tokens/query params leaked!
-        for forbidden in ("topsecret_", "ya29.", "1//0", "GOCSPX-", "api_key=", "sk-live_", "secret123"):
+        for forbidden in ("topsecret_", "ya29.", "1//0", "GOCSPX-", "api_key=", "sk-live_", "secret123", "ghp_"):
             self.assertNotIn(forbidden, raw_dump)
 
         by_id = {x["id"]: x for x in inv["items"]}
         self.assertEqual(by_id["mcp-gmail"]["status"], "connected")
+        self.assertEqual(by_id["mcp-gmail"]["account"], "owner@example.com")
         self.assertEqual(by_id["mcp-calendar"]["status"], "red")
         self.assertEqual(by_id["mcp-demo-remote"]["target"], "https://mcp.example.com/mcp")
         self.assertEqual(by_id["mcp-demo-remote"]["status"], "connected")
         self.assertEqual(by_id["mcp-local-tool"]["target"], "stdio:node")
         self.assertEqual(by_id["mcp-off-mcp"]["status"], "disabled")
         self.assertEqual(by_id["mcp-bad-port-mcp"]["target"], "mcp")
+        # Separate CLI cards
         self.assertEqual(by_id["cli-gcloud"]["account"], "owner@example.com")
         self.assertEqual(by_id["cli-gcloud"]["target"], "project:demo-gcp-proj")
-        self.assertEqual(by_id["browser-vm-chrome"]["detail"], "2 erlaubte Domains")
+        self.assertEqual(by_id["cli-gh"]["account"], "octo-dev")
+        self.assertEqual(by_id["cli-gh"]["target"], "https://github.com")
+        self.assertEqual(by_id["cli-agy"]["account"], "ultra@example.com")
+        self.assertEqual(by_id["cli-colab"]["account"], "ultra@example.com")
+        # Separate Repo card (credentials stripped from remote, linked goal shown)
+        self.assertEqual(by_id["repo-demo-app"]["kind"], "repo")
+        self.assertEqual(by_id["repo-demo-app"]["account"], "dev@example.com")
+        self.assertEqual(by_id["repo-demo-app"]["target"], "https://github.com/octo-dev/demo-app")
+        self.assertIn("Branch: main", by_id["repo-demo-app"]["scopes"])
+        self.assertIn("1 geändert", by_id["repo-demo-app"]["scopes"])
+        self.assertIn("Goals: deploy-demo", by_id["repo-demo-app"]["scopes"])
+        # Separate per-domain Browser cards
+        self.assertEqual(by_id["browser-analytics.example.com"]["kind"], "browser")
+        self.assertEqual(by_id["browser-analytics.example.com"]["account"], "owner@example.com")
+        self.assertEqual(by_id["browser-docs.example.com"]["target"], "https://docs.example.com")
+        # Deterministic Suggestions: missing Drive MCP & VM Chrome MCP suggested; connected Gmail/Calendar/Colab/gcloud/gh NOT suggested
+        self.assertIn("suggest-mcp-drive", by_id)
+        self.assertIn("suggest-mcp-browser", by_id)
+        for already_connected in ("suggest-mcp-gmail", "suggest-mcp-calendar", "suggest-cli-colab", "suggest-cli-gcloud", "suggest-cli-gh"):
+            self.assertNotIn(already_connected, by_id)
 
         # Worker publishes inventory on run_once() and throttles subsequent non-forced calls
         calls = [0]
@@ -387,45 +435,66 @@ const vm = require("vm");
 const code = fs.readFileSync(process.argv[1], "utf8");
 const sandbox = { window: {}, document: { addEventListener() {} } };
 vm.runInNewContext(code, sandbox);
-const { buildUnifiedSystemItems, computeFilterCounts, filterSystemItems } = sandbox.window.OctoMcp;
+const { buildUnifiedSystemItems, computeFilterCounts, filterSystemItems, renderUnifiedCard } = sandbox.window.OctoMcp;
 const unified = buildUnifiedSystemItems({
   mcpServers: [
-    { name: "gmail", url: "https://gmailmcp.googleapis.com/mcp/v1", auth_type: "oauth", ready: true, safe_auto_tools: ["list_labels"] },
+    { name: "gmail", url: "https://gmailmcp.googleapis.com/mcp/v1", auth_type: "oauth", ready: true, account: "owner@example.com", safe_auto_tools: ["list_labels"] },
     { name: "calendar", url: "https://calendarmcp.googleapis.com/mcp/v1", auth_type: "oauth", ready: false, detail: "Token fehlt" },
   ],
   inventoryItems: [
     { id: "mcp-gmail", kind: "mcp", name: "gmail", target: "https://gmailmcp.googleapis.com/mcp/v1/", status: "connected", account: "owner@example.com" },
     { id: "mcp-calendar", kind: "mcp", name: "calendar", target: "https://calendarmcp.googleapis.com/mcp/v1", status: "red", detail: "Token fehlt" },
-    { id: "cli-gcloud", kind: "cli", name: "Google Cloud CLI", target: "gcloud", status: "red", detail: "Kein aktiver Account" },
+    { id: "cli-gcloud", kind: "cli", name: "Google Cloud (gcloud)", target: "gcloud", status: "red", detail: "Kein aktiver Account" },
+    { id: "cli-gh", kind: "cli", name: "GitHub (gh)", target: "https://github.com", status: "connected", account: "octo-dev" },
+    { id: "repo-demo", kind: "repo", name: "demo-app", target: "https://github.com/octo-dev/demo-app", status: "connected", account: "dev@example.com", scopes: ["Branch: main"] },
+    { id: "browser-flow.example.com", kind: "browser", name: "flow.example.com", target: "https://flow.example.com", status: "connected" },
+    { id: "suggest-mcp-drive", kind: "suggestion", name: "Google Drive (MCP)", target: "https://drivemcp.googleapis.com/mcp/v1", status: "suggestion", detail: "MCP-First" },
   ],
   systems: [
     { id: "gmail-dup", kind: "api", name: "Gmail Dup", target: "https://gmailmcp.googleapis.com/mcp/v1/", status: "connected" },
-    { id: "github", kind: "api", name: "GitHub", target: "https://api.github.com", status: "connected" },
+    { id: "github", kind: "api", name: "GitHub API", target: "https://api.github.com", status: "connected" },
   ],
   apps: [
     { id: "meeting", name: "Meeting", url: "https://meet.example.com", enabled: true },
   ],
 });
 const counts = computeFilterCounts(unified);
+const esc = (v) => String(v || "");
+const safeHref = (u) => (String(u || "").startsWith("https://") ? String(u) : "");
+const sugHtml = renderUnifiedCard(unified.find((x) => x.id === "suggest-mcp-drive"), { esc, safeHref });
 const out = {
   ids: unified.map((x) => `${x.source}:${x.id}`),
   gmailAccount: unified.find((x) => x.id === "gmail").account,
   counts,
   mcpIds: filterSystemItems(unified, { filter: "mcp" }).map((x) => x.id),
+  cliIds: filterSystemItems(unified, { filter: "cli" }).map((x) => x.id),
+  repoIds: filterSystemItems(unified, { filter: "repo" }).map((x) => x.id),
+  browserIds: filterSystemItems(unified, { filter: "browser" }).map((x) => x.id),
+  sugIds: filterSystemItems(unified, { filter: "suggestion" }).map((x) => x.id),
   attIds: filterSystemItems(unified, { filter: "attention" }).map((x) => x.id),
   searchIds: filterSystemItems(unified, { filter: "all", query: "gcloud" }).map((x) => x.id),
+  sugHasOnboardBtn: sugHtml.includes('data-inv-onboard="suggest-mcp-drive"'),
 };
 console.log(JSON.stringify(out));
 """
             r = subprocess.run([node_bin, "-e", probe, str(REPO / "board" / "static" / "board-mcp.js")], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"unified catalog test failed: {r.stderr}")
             res = json.loads(r.stdout)
-            self.assertEqual(res["ids"], ["mcp:gmail", "mcp:calendar", "inventory:cli-gcloud", "system:github", "app:meeting"])
+            self.assertEqual(res["ids"], [
+                "mcp:gmail", "mcp:calendar", "inventory:cli-gcloud", "inventory:cli-gh",
+                "inventory:repo-demo", "inventory:browser-flow.example.com", "inventory:suggest-mcp-drive",
+                "system:github", "app:meeting",
+            ])
             self.assertEqual(res["gmailAccount"], "owner@example.com")
-            self.assertEqual(res["counts"], {"all": 5, "mcp": 2, "vm": 1, "system": 1, "app": 1, "attention": 2})
+            self.assertEqual(res["counts"], {"all": 9, "mcp": 2, "cli": 2, "repo": 1, "browser": 1, "system": 1, "app": 1, "suggestion": 1, "attention": 2})
             self.assertEqual(res["mcpIds"], ["gmail", "calendar"])
+            self.assertEqual(res["cliIds"], ["cli-gcloud", "cli-gh"])
+            self.assertEqual(res["repoIds"], ["repo-demo"])
+            self.assertEqual(res["browserIds"], ["browser-flow.example.com"])
+            self.assertEqual(res["sugIds"], ["suggest-mcp-drive"])
             self.assertEqual(res["attIds"], ["calendar", "cli-gcloud"])
             self.assertEqual(res["searchIds"], ["cli-gcloud"])
+            self.assertTrue(res["sugHasOnboardBtn"])
 
 
 if __name__ == "__main__":

@@ -449,6 +449,9 @@
         t.disabled = true;
         await api(`/api/goals/${encodeURIComponent(t.dataset.goalDel)}`, { method: "DELETE" });
         await poll(true);
+      } else if (t.dataset.invOnboard) {
+        const it = ((state.data.inventory && state.data.inventory.items) || []).find((x) => x.id === t.dataset.invOnboard) || { id: t.dataset.invOnboard };
+        chatCtrl.openOffboardChat({ kind: "Vorschlag", id: it.id, name: it.name || it.id, detail: it.detail || it.target || "", action: "onboard" });
       } else if (t.dataset.invDiscuss) {
         const it = ((state.data.inventory && state.data.inventory.items) || []).find((x) => x.id === t.dataset.invDiscuss) || { id: t.dataset.invDiscuss };
         chatCtrl.openPrompt(`VM-Verbindung '${it.name || it.id}' (${it.kind || "sys"}, Account: ${it.account || "unbekannt"}) meldet Fehler: ${it.detail || "RED"}. Bitte prüfe das.`);

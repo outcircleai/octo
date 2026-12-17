@@ -50,7 +50,21 @@ _GOOGLE_MCP_HOSTS: dict[str, str] = {
     "drivemcp.googleapis.com": "drive",
     "calendarmcp.googleapis.com": "calendar",
 }
+_IDENTITY_SCOPES = frozenset({"openid", "email", "https://www.googleapis.com/auth/userinfo.email"})
 HttpCallFn = Callable[[str, str, dict[str, str], bytes | None, int], tuple[int, dict[str, str], bytes]]
+
+
+def _extract_jwt_email(raw_jwt: str) -> str:
+    parts = str(raw_jwt or "").strip().split(".")
+    if len(parts) < 2:
+        return ""
+    try:
+        seg = parts[1] + "=" * (-len(parts[1]) % 4)
+        obj = json.loads(base64.urlsafe_b64decode(seg.encode("ascii")).decode("utf-8"))
+        em = str(obj.get("email") or "").strip() if isinstance(obj, dict) else ""
+        return em[:120] if "@" in em and not any(c.isspace() for c in em) else ""
+    except Exception:
+        return ""
 
 
 class McpError(RuntimeError):
@@ -241,28 +255,29 @@ class McpAuthSource:
         return data, tok, has_ref, expired, ""
 
     def _token_scopes_mismatch(self, data: dict[str, Any]) -> bool:
-        wanted = {str(s).strip() for s in self.spec.scopes if str(s).strip()}
+        wanted = {str(s).strip() for s in self.spec.scopes if str(s).strip()} - _IDENTITY_SCOPES
         if self.spec.auth_type != "oauth" or not wanted:
             return False
         raw = data.get("scopes")
         if not isinstance(raw, list):
             return True
-        granted = {str(s).strip() for s in raw if str(s).strip()}
+        granted = {str(s).strip() for s in raw if str(s).strip()} - _IDENTITY_SCOPES
         return not granted or granted != wanted
 
     def status_meta(self) -> dict[str, Any]:
         if self.spec.auth_type == "none":
-            return {"ready": True, "needs_reauth": False, "detail": "Kein Auth nötig"}
+            return {"ready": True, "needs_reauth": False, "detail": "Kein Auth nötig", "account": ""}
         if self.spec.token_env and os.environ.get(self.spec.token_env, "").strip():
-            return {"ready": True, "needs_reauth": False, "detail": f"Env {self.spec.token_env} gesetzt"}
+            return {"ready": True, "needs_reauth": False, "detail": f"Env {self.spec.token_env} gesetzt", "account": ""}
         data, tok, has_ref, expired, err = self._read_token_doc(margin_s=30)
         if err or data is None:
-            return {"ready": False, "needs_reauth": False, "detail": err}
+            return {"ready": False, "needs_reauth": False, "detail": err, "account": ""}
+        acc = str(data.get("account") or "").strip()[:120]
         if (not tok and not has_ref) or (expired and not has_ref):
-            return {"ready": False, "needs_reauth": False, "detail": f"Token abgelaufen/leer ({self.token_file().name})"}
+            return {"ready": False, "needs_reauth": False, "detail": f"Token abgelaufen/leer ({self.token_file().name})", "account": acc}
         if self._token_scopes_mismatch(data):
-            return {"ready": False, "needs_reauth": True, "detail": "Google-Freigabe nötig (Rechte geändert)"}
-        return {"ready": True, "needs_reauth": False, "detail": "OAuth aktiv" if self.spec.auth_type == "oauth" else "Bearer aktiv"}
+            return {"ready": False, "needs_reauth": True, "detail": "Google-Freigabe nötig (Rechte geändert)", "account": acc}
+        return {"ready": True, "needs_reauth": False, "detail": "OAuth aktiv" if self.spec.auth_type == "oauth" else "Bearer aktiv", "account": acc}
 
     def get_bearer_token(self, *, force_refresh: bool = False) -> str:
         if self.spec.auth_type == "none":
@@ -413,8 +428,9 @@ def build_pkce_auth_url(spec: McpServerSpec, *, redirect_uri: str, state: str = 
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
     st = state or secrets.token_urlsafe(16)
+    req_scopes = list(spec.scopes) + (["openid", "email"] if google_mcp_kind(spec) else [])
     params = {
-        "response_type": "code", "client_id": cid, "redirect_uri": redirect_uri, "scope": " ".join(spec.scopes),
+        "response_type": "code", "client_id": cid, "redirect_uri": redirect_uri, "scope": " ".join(dict.fromkeys(req_scopes)),
         "state": st, "code_challenge": challenge, "code_challenge_method": "S256", "access_type": "offline", "prompt": "consent",
     }
     return {"auth_url": f"{auth_url}?{urllib.parse.urlencode(params)}", "code_verifier": verifier, "state": st, "redirect_uri": redirect_uri}
@@ -434,11 +450,14 @@ def exchange_oauth_code(
     out = _post_oauth_form(tok_uri or spec.oauth_token_url, form, http_fn, "mcp_oauth_exchange_failed")
     granted = [s for s in str(out.get("scope") or "").split() if s] or list(spec.scopes)
     tp = McpAuthSource(spec, http_fn=http_fn).token_file()
-    write_secret_json(tp, {
+    tok_doc = {
         "access_token": str(out["access_token"]), "refresh_token": str(out.get("refresh_token") or ""),
         "expires_at": int(time.time()) + int(out.get("expires_in") or 3600),
         "token_type": str(out.get("token_type") or "Bearer"), "scopes": granted, "client_id": cid,
-    })
+    }
+    if acc := _extract_jwt_email(str(out.get("id_token") or "")):
+        tok_doc["account"] = acc
+    write_secret_json(tp, tok_doc)
     return tp
 
 

@@ -289,7 +289,7 @@ def cmd_mcp_list(cfg_path: pathlib.Path) -> tuple[int, dict[str, Any]]:
         out.append({
             "name": slug, "url": safe_target_url(spec.url), "auth_type": spec.auth_type,
             "ready": st["ready"], "needs_reauth": bool(st.get("needs_reauth")), "detail": st["detail"],
-            "access_mode": resolve_access_mode(spec), "oauth_client_ready": csec_ok,
+            "account": str(st.get("account") or ""), "access_mode": resolve_access_mode(spec), "oauth_client_ready": csec_ok,
             "scopes": list(spec.scopes), "safe_auto_tools": list(spec.safe_auto_tools),
             "blocked_tools": list(spec.blocked_tools), "disabled": spec.disabled,
         })

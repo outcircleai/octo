@@ -17,11 +17,12 @@ import urllib.parse
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from octo_mcp import McpAuthSource, parse_mcp_servers
+from octo_mcp import McpAuthSource, parse_mcp_servers, resolve_access_mode
 from octo_policy import active_stopps, is_cmd_allowed, is_stopped
 from octo_store import StoreError, is_safe_doc_id
 
 CORE_DIR = pathlib.Path(__file__).resolve().parent
+MAX_INVENTORY_ITEMS = 80
 _SECRET_REDACT_RE = re.compile(
     r"(?i)(?:sk-(?:live_|test_)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|GOCSPX-[0-9A-Za-z_-]{16,}|"
     r"AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
@@ -29,6 +30,13 @@ _SECRET_REDACT_RE = re.compile(
 )
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _CLI_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,40}")
+_GH_ACC_RE = re.compile(r"Logged in to\s+(\S+)\s+(?:account|as)\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
+_SSH_REMOTE_RE = re.compile(r"^[^@:/\s]+@([A-Za-z0-9.-]+):(.+)$")
+_GOOGLE_MCP_SUGGESTIONS = (
+    ("gmail", "Gmail (MCP)", "https://gmailmcp.googleapis.com/mcp/v1"),
+    ("drive", "Google Drive (MCP)", "https://drivemcp.googleapis.com/mcp/v1"),
+    ("calendar", "Google Calendar (MCP)", "https://calendarmcp.googleapis.com/mcp/v1"),
+)
 
 
 def _now_iso() -> str:
@@ -77,11 +85,15 @@ def _discover_mcp_items(inv_cfg: dict[str, Any], cfg: dict[str, Any] | None = No
         seen.add(slug)
         st = McpAuthSource(spec).status_meta()
         status = "disabled" if spec.disabled else ("connected" if st["ready"] else "red")
-        scopes = ["MCP Remote", f"Auth: {spec.auth_type}"]
+        mode = resolve_access_mode(spec)
+        scopes = ["Offizielles MCP", f"Auth: {spec.auth_type}"]
+        if mode:
+            scopes.append("Nur Lesen" if mode == "read" else "Lesen & Schreiben")
         if spec.safe_auto_tools:
             scopes.append(f"Auto-Tools: {len(spec.safe_auto_tools)}")
         items.append({
-            "id": f"mcp-{slug}"[:48], "kind": "mcp", "name": scrub_secret(slug, 80), "account": "",
+            "id": f"mcp-{slug}"[:48], "kind": "mcp", "name": scrub_secret(slug, 80),
+            "account": scrub_secret(st.get("account"), 120),
             "target": safe_target_url(spec.url), "scopes": scopes,
             "status": status, "detail": "Deaktiviert" if spec.disabled else scrub_secret(st["detail"], 120),
         })
@@ -115,58 +127,308 @@ def _discover_mcp_items(inv_cfg: dict[str, Any], cfg: dict[str, Any] | None = No
     return items
 
 
-def _discover_gcloud_item(cmd_runner: Callable[[list[str]], tuple[int, str]] | None) -> dict[str, Any] | None:
-    def _run_cmd(argv: list[str]) -> tuple[int, str]:
+def _make_cmd_runner(cmd_runner: Callable[[list[str]], tuple[int, str]] | None) -> Callable[[list[str]], tuple[int, str]]:
+    def _run(argv: list[str]) -> tuple[int, str]:
         if cmd_runner is not None:
             return cmd_runner(argv)
-        if not shutil.which(argv[0]):
+        if not argv or not shutil.which(argv[0]):
             return 127, ""
         try:
             res = subprocess.run(argv, capture_output=True, text=True, timeout=5)
-            return res.returncode, (res.stdout or "").strip()
+            out = (res.stdout or "").strip()
+            if not out and pathlib.Path(argv[0]).name == "gh":
+                out = (res.stderr or "").strip()
+            return res.returncode, out
         except Exception:
             return 1, ""
+    return _run
 
-    rc_g, out_g = _run_cmd(["gcloud", "auth", "list", "--format=json"])
+
+def _discover_gcloud_item(run_cmd: Callable[[list[str]], tuple[int, str]]) -> dict[str, Any] | None:
+    rc_g, out_g = run_cmd(["gcloud", "auth", "list", "--format=json"])
     if rc_g != 0 or not out_g:
         return None
     try:
         accs = json.loads(out_g)
         active = [str(a.get("account") or "") for a in accs if isinstance(a, dict) and a.get("status") == "ACTIVE"]
         others = [str(a.get("account") or "") for a in accs if isinstance(a, dict) and a.get("status") != "ACTIVE" and a.get("account")]
-        _, proj = _run_cmd(["gcloud", "config", "get-value", "project"])
+        _, proj = run_cmd(["gcloud", "config", "get-value", "project"])
         proj_s = scrub_secret(proj if proj and "(unset)" not in proj else "", 80)
     except Exception:
         return None
     return {
-        "id": "cli-gcloud", "kind": "cli", "name": "Google Cloud CLI",
+        "id": "cli-gcloud", "kind": "cli", "name": "Google Cloud (gcloud)",
         "account": scrub_secret(active[0], 120) if active else "",
         "target": f"project:{proj_s}" if proj_s else "gcloud",
-        "scopes": ["gcloud CLI"] + ([f"Projekt: {proj_s}"] if proj_s else []),
+        "scopes": ["Offizielle CLI"] + ([f"Projekt: {proj_s}"] if proj_s else []),
         "status": "connected" if active else "red",
         "detail": (f"+{len(others)} weitere Accounts" if others else "") if active else "Kein aktiver Account",
     }
 
 
+def _discover_gh_item(run_cmd: Callable[[list[str]], tuple[int, str]]) -> dict[str, Any] | None:
+    rc, out = run_cmd(["gh", "auth", "status"])
+    if rc == 127 or not out:
+        return None
+    matches = _GH_ACC_RE.findall(out)
+    if matches:
+        host, acc = matches[0]
+        if "Active account: true" in out:
+            for block in out.split("Logged in to "):
+                if "Active account: true" in block:
+                    m = _GH_ACC_RE.search("Logged in to " + block)
+                    if m:
+                        host, acc = m.group(1), m.group(2)
+                        break
+        return {
+            "id": "cli-gh", "kind": "cli", "name": "GitHub (gh)",
+            "account": scrub_secret(acc, 120), "target": safe_target_url(f"https://{host}") or scrub_secret(host, 80),
+            "scopes": ["Offizielle CLI", scrub_secret(host, 60)], "status": "connected",
+            "detail": f"+{len(matches) - 1} weitere Accounts" if len(matches) > 1 else "GitHub CLI eingeloggt",
+        }
+    if "not logged" in out.lower() or "gh auth login" in out.lower():
+        return {
+            "id": "cli-gh", "kind": "cli", "name": "GitHub (gh)", "account": "", "target": "https://github.com",
+            "scopes": ["Offizielle CLI"], "status": "red", "detail": "Nicht eingeloggt (gh auth login)",
+        }
+    return None
+
+
+def _discover_agy_item(cfg: dict[str, Any], inv_cfg: dict[str, Any], run_cmd: Callable[[list[str]], tuple[int, str]]) -> dict[str, Any] | None:
+    agy_bin = str((cfg.get("chat") or {}).get("agy_bin") or "agy").strip() or "agy"
+    rc, out = run_cmd([agy_bin, "--version"])
+    if rc != 0 or not out:
+        return None
+    ver = scrub_secret(out.splitlines()[0].strip(), 40)
+    cli_accs = inv_cfg.get("cli_accounts") if isinstance(inv_cfg.get("cli_accounts"), dict) else {}
+    return {
+        "id": "cli-agy", "kind": "cli", "name": "Antigravity (agy)",
+        "account": scrub_secret(cli_accs.get("agy"), 120), "target": f"v{ver}" if ver and not ver.startswith("v") else ver,
+        "scopes": ["Offizielle CLI", "Brain-Chat"], "status": "connected", "detail": "Lokale Agent-CLI bereit",
+    }
+
+
+def _discover_colab_item(inv_cfg: dict[str, Any], run_cmd: Callable[[list[str]], tuple[int, str]]) -> dict[str, Any] | None:
+    rc, out = run_cmd(["colab", "version"])
+    if rc != 0 or not out:
+        return None
+    ver_line = next((ln.strip() for ln in out.splitlines() if ln.strip() and not ln.strip().startswith("[")), out.splitlines()[0].strip())
+    ver = scrub_secret(ver_line.replace("Version:", "").strip(), 40)
+    cli_accs = inv_cfg.get("cli_accounts") if isinstance(inv_cfg.get("cli_accounts"), dict) else {}
+    sess_p = pathlib.Path(str(inv_cfg.get("colab_sessions_path") or "~/.config/colab-cli/sessions.json")).expanduser()
+    sess_cnt = 0
+    if sess_p.is_file():
+        try:
+            raw_s = json.loads(sess_p.read_text(encoding="utf-8"))
+            sess_cnt = len(raw_s) if isinstance(raw_s, (dict, list)) else 0
+        except Exception:
+            sess_cnt = 0
+    return {
+        "id": "cli-colab", "kind": "cli", "name": "Google Colab (colab)",
+        "account": scrub_secret(cli_accs.get("colab"), 120), "target": f"v{ver}" if ver and not ver.startswith("v") else ver,
+        "scopes": ["Offizielle CLI", f"Sessions: {sess_cnt}"], "status": "connected", "detail": "Colab GPU-CLI bereit",
+    }
+
+
+def _safe_git_remote(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if m := _SSH_REMOTE_RE.match(s):
+        host, path = m.group(1), m.group(2).lstrip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        return safe_target_url(f"https://{host}/{path}")
+    try:
+        p = urllib.parse.urlparse(s)
+        if p.scheme.lower() == "https" and p.hostname:
+            path = (p.path or "")[:-4] if (p.path or "").endswith(".git") else (p.path or "")
+            port = f":{p.port}" if p.port else ""
+            return safe_target_url(f"https://{p.hostname}{port}{path}")
+    except ValueError:
+        return ""
+    return ""
+
+
+def _short_home_path(p: pathlib.Path) -> str:
+    home = str(pathlib.Path.home())
+    raw = str(p)
+    return "~" + raw[len(home):] if raw == home or raw.startswith(home + "/") else raw
+
+
+def _collect_repo_candidates(inv_cfg: dict[str, Any], store: Any | None) -> tuple[list[pathlib.Path], dict[str, list[str]]]:
+    goal_links: dict[str, list[str]] = {}
+    ordered: list[pathlib.Path] = []
+    seen: set[str] = set()
+
+    def _add(p: pathlib.Path, gid: str = "") -> None:
+        try:
+            rp = p.expanduser().resolve()
+        except OSError:
+            return
+        if not rp.is_dir() or not (rp / ".git").exists():
+            return
+        key = str(rp)
+        if gid:
+            goal_links.setdefault(key, [])
+            if gid not in goal_links[key]:
+                goal_links[key].append(gid)
+        if key not in seen:
+            seen.add(key)
+            ordered.append(rp)
+
+    if store is not None:
+        try:
+            for g in store.list_col("goals", limit=50):
+                if isinstance(g, dict) and g.get("repo_dir"):
+                    _add(pathlib.Path(str(g["repo_dir"])), str(g.get("id") or ""))
+        except Exception:
+            pass
+    for raw_r in inv_cfg.get("repos") or []:
+        if isinstance(raw_r, str) and raw_r.strip():
+            _add(pathlib.Path(raw_r.strip()))
+    for raw_root in inv_cfg.get("repo_roots") or []:
+        if not isinstance(raw_root, str) or not raw_root.strip():
+            continue
+        root = pathlib.Path(raw_root.strip()).expanduser()
+        try:
+            children = sorted(root.iterdir(), key=lambda x: x.name.lower()) if root.is_dir() else []
+        except OSError:
+            children = []
+        for child in children:
+            if child.is_dir() and not child.name.startswith("."):
+                _add(child)
+    if inv_cfg.get("include_self_repo", True):
+        _add(CORE_DIR.parent)
+    return ordered[:15], goal_links
+
+
+def _discover_repo_items(
+    inv_cfg: dict[str, Any], store: Any | None, run_cmd: Callable[[list[str]], tuple[int, str]],
+) -> list[dict[str, Any]]:
+    repos, goal_links = _collect_repo_candidates(inv_cfg, store)
+    items: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    for rp in repos:
+        rc_b, branch = run_cmd(["git", "-C", str(rp), "rev-parse", "--abbrev-ref", "HEAD"])
+        if rc_b != 0 or not branch:
+            continue
+        _, rem = run_cmd(["git", "-C", str(rp), "remote", "get-url", "origin"])
+        _, email = run_cmd(["git", "-C", str(rp), "config", "user.email"])
+        rc_s, porcelain = run_cmd(["git", "-C", str(rp), "status", "--porcelain"])
+        dirty = len([ln for ln in porcelain.splitlines() if ln.strip()]) if rc_s == 0 else 0
+        linked = goal_links.get(str(rp)) or []
+        short_p = scrub_secret(_short_home_path(rp), 120)
+        slug = re.sub(r"[^a-z0-9._-]+", "-", rp.name.lower()).strip("-") or "repo"
+        rid = f"repo-{slug}"[:48]
+        n = 2
+        while rid in used_ids:
+            rid = f"repo-{slug[:40]}-{n}"
+            n += 1
+        used_ids.add(rid)
+        scopes = [f"Branch: {scrub_secret(branch, 40)}", f"{dirty} geändert" if dirty else "Sauber"]
+        if linked:
+            scopes.append(f"Goals: {', '.join(linked[:3])}")
+        items.append({
+            "id": rid, "kind": "repo", "name": scrub_secret(rp.name, 80),
+            "account": scrub_secret(email, 120), "target": _safe_git_remote(rem) or short_p,
+            "scopes": scopes, "status": "connected", "detail": short_p,
+        })
+    return items
+
+
+def _discover_browser_items(inv_cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    _, clean_doms = read_allowlist(inv_cfg)
+    br_accs = inv_cfg.get("browser_accounts") if isinstance(inv_cfg.get("browser_accounts"), dict) else {}
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for dom in clean_doms[:16]:
+        clean_dom = dom.lstrip("*.").strip().lower()
+        if not clean_dom or clean_dom in seen:
+            continue
+        seen.add(clean_dom)
+        slug = re.sub(r"[^a-z0-9._-]+", "-", clean_dom).strip("-") or "site"
+        acc = br_accs.get(dom) or br_accs.get(clean_dom) or ""
+        items.append({
+            "id": f"browser-{slug}"[:48], "kind": "browser", "name": scrub_secret(clean_dom, 80),
+            "account": scrub_secret(acc, 120), "target": safe_target_url(f"https://{clean_dom}") or clean_dom,
+            "scopes": ["VM Chrome", "Allowlist"], "status": "connected",
+            "detail": "Browser-Fallback (nur ohne MCP/API/CLI)",
+        })
+    return items
+
+
+def _build_suggestions(items: list[dict[str, Any]], cfg: dict[str, Any], inv_cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    if inv_cfg.get("suggestions_enabled") is False:
+        return []
+    mcp_slugs = {str(it.get("id") or "").removeprefix("mcp-") for it in items if it.get("kind") == "mcp"}
+    all_clis = {str(it.get("id") or "") for it in items if it.get("kind") == "cli"}
+    ok_clis = {str(it.get("id") or "") for it in items if it.get("kind") == "cli" and it.get("status") == "connected"}
+    sec_dir = pathlib.Path(str(cfg.get("secret_dir") or os.environ.get("OCTO_CONFIG_DIR", "~/.config/octo") + "/secrets")).expanduser()
+    has_g_client = (sec_dir / "google_client_secret.json").is_file()
+    has_google = bool(has_g_client or (mcp_slugs & {"gmail", "drive", "calendar"}) or ({"cli-gcloud", "cli-colab"} & ok_clis))
+    has_gh_repo = any("github.com" in str(it.get("target") or "").lower() for it in items if it.get("kind") == "repo")
+    has_browser = any(it.get("kind") == "browser" for it in items)
+    has_browser_mcp = any(any(k in m for k in ("chrome", "browser")) for m in mcp_slugs)
+    out: list[dict[str, Any]] = []
+    if has_google:
+        for slug, name, url in _GOOGLE_MCP_SUGGESTIONS:
+            if slug not in mcp_slugs:
+                out.append({
+                    "id": f"suggest-mcp-{slug}", "kind": "suggestion", "name": name, "account": "",
+                    "target": url, "scopes": ["Offizielles MCP", "Empfohlen"], "status": "suggestion",
+                    "detail": "Offizielles Google MCP verfügbar (MCP-First)",
+                })
+        if "cli-colab" not in all_clis:
+            out.append({
+                "id": "suggest-cli-colab", "kind": "suggestion", "name": "Google Colab (colab CLI)", "account": "",
+                "target": "colab", "scopes": ["Offizielle CLI", "Empfohlen"], "status": "suggestion",
+                "detail": "Offizielle Colab-CLI statt Browser-Automation",
+            })
+        if "cli-gcloud" not in all_clis:
+            out.append({
+                "id": "suggest-cli-gcloud", "kind": "suggestion", "name": "Google Cloud (gcloud CLI)", "account": "",
+                "target": "gcloud", "scopes": ["Offizielle CLI", "Empfohlen"], "status": "suggestion",
+                "detail": "Offizielle GCP-CLI für Projekte & Logs",
+            })
+    if has_gh_repo and "cli-gh" not in all_clis:
+        out.append({
+            "id": "suggest-cli-gh", "kind": "suggestion", "name": "GitHub (gh CLI)", "account": "",
+            "target": "https://github.com", "scopes": ["Offizielle CLI", "Empfohlen"], "status": "suggestion",
+            "detail": "Lokale GitHub-Repos erkannt — gh CLI für PRs & Issues",
+        })
+    if has_browser and not has_browser_mcp:
+        out.append({
+            "id": "suggest-mcp-browser", "kind": "suggestion", "name": "VM Chrome (MCP)", "account": "",
+            "target": "browser-mcp", "scopes": ["Browser-MCP", "Fallback"], "status": "suggestion",
+            "detail": "Allowlist aktiv — Browser-MCP nur für Web-Apps ohne MCP/API/CLI",
+        })
+    return out[:8]
+
+
 def collect_live_inventory(
     cfg: dict[str, Any] | None = None,
     *,
+    store: Any | None = None,
     cmd_runner: Callable[[list[str]], tuple[int, str]] | None = None,
 ) -> dict[str, Any]:
-    """Discover real VM connections (MCP, optional gcloud CLI, Browser allowlist) without leaking secrets."""
+    """Discover real VM connections (MCP, CLIs, repos, browser sites, deterministic suggestions) without secrets."""
     cfg = dict(cfg or {})
     inv_cfg = dict(cfg.get("inventory") or {})
+    run_cmd = _make_cmd_runner(cmd_runner)
     items = _discover_mcp_items(inv_cfg, cfg=cfg)
-    if gcloud_item := _discover_gcloud_item(cmd_runner):
-        items.append(gcloud_item)
-    al_path, clean_doms = read_allowlist(inv_cfg)
-    if clean_doms:
-        items.append({
-            "id": "browser-vm-chrome", "kind": "browser", "name": "VM Chrome Allowlist", "account": "",
-            "target": scrub_secret(al_path.name, 80), "scopes": clean_doms[:8], "status": "connected",
-            "detail": f"{len(clean_doms)} erlaubte Domains",
-        })
-    return {"updated_at": _now_iso(), "items": items[:40]}
+    for cli_item in (
+        _discover_gcloud_item(run_cmd),
+        _discover_gh_item(run_cmd),
+        _discover_agy_item(cfg, inv_cfg, run_cmd),
+        _discover_colab_item(inv_cfg, run_cmd),
+    ):
+        if cli_item:
+            items.append(cli_item)
+    items.extend(_discover_repo_items(inv_cfg, store, run_cmd))
+    items.extend(_discover_browser_items(inv_cfg))
+    items.extend(_build_suggestions(items, cfg, inv_cfg))
+    return {"updated_at": _now_iso(), "items": items[:MAX_INVENTORY_ITEMS]}
 
 
 def publish_inventory(
@@ -175,7 +437,7 @@ def publish_inventory(
     *,
     cmd_runner: Callable[[list[str]], tuple[int, str]] | None = None,
 ) -> dict[str, Any]:
-    inv = collect_live_inventory(cfg, cmd_runner=cmd_runner)
+    inv = collect_live_inventory(cfg, store=store, cmd_runner=cmd_runner)
     store.set_doc("system/inventory", inv)
     return inv
 

@@ -611,7 +611,7 @@ def main() -> int:
     conns = ActionConnectors(mcp=build_mcp_registry(store.cfg, config_path=cfg_path))
     worker = SlimWorker(
         store, store.cfg.get("worker") or {}, connectors=conns,
-        inventory_collector=lambda: collect_live_inventory(load_config(cfg_path)),
+        inventory_collector=lambda: collect_live_inventory(load_config(cfg_path), store=store),
     )
     if args.once:
         print(json.dumps(worker.run_once(), ensure_ascii=False))
