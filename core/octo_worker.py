@@ -255,20 +255,38 @@ class SlimWorker:
         finally:
             self._release(jid, res)
 
+    def _verify_owner_approval(self, job: dict[str, Any], canonical: dict[str, Any]) -> bool:
+        """Accept `owner_approved` ONLY when backed by an `executing` card with matching `action_version`."""
+        cid = str(job.get("card_id") or "").strip() if job.get("owner_approved") is True else ""
+        card = self.store.get_doc(f"cards/{cid}") if (cid and is_safe_doc_id(cid)) else None
+        if not isinstance(card, dict) or str(card.get("status") or "") != "executing":
+            return False
+        ver = str(card.get("action_version") or "").strip()
+        return bool(ver) and ver == action_version(canonical)
+
+    def _precommit_in_flight(self, jid: str, job: dict[str, Any], *, mark_card: bool = False) -> bool:
+        try:
+            self.store.update_doc(f"queue/{jid}", {"in_flight": True, "updated_at": self._now_iso()})
+            job["in_flight"] = True
+            return True
+        except StoreError:
+            try:
+                self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": "in_flight_precommit_failed", "updated_at": self._now_iso()})
+            except StoreError:
+                pass
+            if mark_card:
+                self._mark_card_terminal(job, "failed", "in_flight Pre-Commit fehlgeschlagen.")
+            return False
+
     def _execute_action_job(self, job: dict[str, Any], stops: set[str]) -> str:
-        jid = str(job.get("id") or "")
-        scope = str(job.get("scope") or "all")
-        raw_action = job.get("action")
-        canonical, err = validate_action(
-            raw_action,
-            mcp_safe_auto_tools=self.mcp_safe_auto_tools,
-        )
+        jid, scope = str(job.get("id") or ""), str(job.get("scope") or "all")
+        canonical, err = validate_action(job.get("action"), mcp_safe_auto_tools=self.mcp_safe_auto_tools)
         if err or canonical is None:
             self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"invalid_action:{err}", "updated_at": self._now_iso()})
             self._mark_card_terminal(job, "failed", f"Ungültige Aktion: {err}")
             return "DENY"
 
-        approved = job.get("owner_approved") is True
+        approved = self._verify_owner_approval(job, canonical)
         rules = [] if approved else self.store.list_col("rules")
         dec = evaluate_policy(
             canonical, stops=stops, scope=scope, owner_approved=approved, rules=rules,
@@ -287,17 +305,8 @@ class SlimWorker:
             return "NEEDS_OWNER"
 
         rm = canonical["retry_mode"]
-        if rm == "no_auto_retry":
-            try:
-                self.store.update_doc(f"queue/{jid}", {"in_flight": True, "updated_at": self._now_iso()})
-                job["in_flight"] = True
-            except StoreError:
-                try:
-                    self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": "in_flight_precommit_failed", "updated_at": self._now_iso()})
-                except StoreError:
-                    pass
-                self._mark_card_terminal(job, "failed", "in_flight Pre-Commit fehlgeschlagen.")
-                return "NEEDS_OWNER"
+        if rm == "no_auto_retry" and not self._precommit_in_flight(jid, job, mark_card=True):
+            return "NEEDS_OWNER"
 
         try:
             ares = execute_action(
@@ -352,21 +361,15 @@ class SlimWorker:
                 sync_goal_outcome(self.store, gid, outcome="RED", summary="Befehl nicht erlaubt (allowed_cmd_prefixes).", job_id=jid, now_iso=now_s)
             return "DENY"
         rm = str(job.get("retry_mode") or "no_auto_retry")
-        if rm == "no_auto_retry":
-            try:
-                self.store.update_doc(f"queue/{jid}", {"in_flight": True, "updated_at": self._now_iso()})
-                job["in_flight"] = True
-            except StoreError:
-                try:
-                    self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": "in_flight_precommit_failed", "updated_at": self._now_iso()})
-                except StoreError:
-                    pass
-                return "NEEDS_OWNER"
+        if rm == "no_auto_retry" and not self._precommit_in_flight(jid, job):
+            return "NEEDS_OWNER"
         rc, out, err = self._run_subprocess(jid, argv, job, lane)
+        if rc == 130 and err == "not_aus_aborted":
+            self.store.update_doc(f"queue/{jid}", {"status": "denied", "in_flight": False, "reason": "not_aus_aborted", "updated_at": self._now_iso()})
+            return "DENY"
         parsed = _parse_last_json(out)
         outcome = str(parsed.get("outcome") or "").upper()
         summary = str(parsed.get("summary") or err or f"rc={rc}")[:240]
-        gid = str(job.get("goal_id") or "").strip()
         if rc != 0 or outcome not in VALID_OUTCOMES:
             res = self._handle_exec_failure(job, rm, summary)
             if gid and res in ("RED", "NEEDS_OWNER"):
@@ -384,35 +387,46 @@ class SlimWorker:
                 self.store.notify(f"Goal RED: {jid}", summary)
         return outcome
 
+    @staticmethod
+    def _kill_pg(proc: subprocess.Popen[str]) -> None:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+                proc.wait(timeout=5 if sig == signal.SIGTERM else 1)
+                return
+            except Exception:
+                pass
+
     def _run_subprocess(self, jid: str, argv: list[str], job: dict[str, Any], lane: str) -> tuple[int, str, str]:
-        timeout_s = int(job.get("timeout_s") or LANE_TIMEOUT_S.get(lane, 90))
+        timeout_s, scope = int(job.get("timeout_s") or LANE_TIMEOUT_S.get(lane, 90)), str(job.get("scope") or "all")
         env = dict(os.environ, OCTO_JOB_JSON=json.dumps(job, ensure_ascii=False))
         try:
             proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         except OSError as exc:
             return 127, "", str(exc)
-        hb_stop = threading.Event()
+        hb_stop, aborted = threading.Event(), {"stop": False}
 
         def _hb() -> None:
-            while not hb_stop.wait(self.heartbeat_s) and proc.poll() is None:
-                try:
-                    self.store.update_doc(f"queue/{jid}", {"lease_until": iso_utc(self.clock() + timedelta(seconds=self.lease_ttl_s)), "updated_at": self._now_iso()})
-                except StoreError:
-                    pass
+            tick, last_hb = min(1.0, max(0.05, float(self.heartbeat_s))), time.monotonic()
+            while not hb_stop.wait(tick) and proc.poll() is None:
+                if is_stopped(self._read_stops(), scope):
+                    aborted["stop"] = True
+                    self._kill_pg(proc)
+                    return
+                if (time.monotonic() - last_hb) >= self.heartbeat_s:
+                    last_hb = time.monotonic()
+                    try:
+                        self.store.update_doc(f"queue/{jid}", {"lease_until": iso_utc(self.clock() + timedelta(seconds=self.lease_ttl_s)), "updated_at": self._now_iso()})
+                    except StoreError:
+                        pass
 
         t = threading.Thread(target=_hb, daemon=True)
         t.start()
         try:
             out, err = proc.communicate(timeout=timeout_s)
-            return proc.returncode, out, err
+            return (130, "", "not_aus_aborted") if aborted["stop"] else (proc.returncode, out, err)
         except subprocess.TimeoutExpired:
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                try:
-                    os.killpg(proc.pid, sig)
-                    proc.wait(timeout=5 if sig == signal.SIGTERM else 1)
-                    break
-                except Exception:
-                    pass
+            self._kill_pg(proc)
             return 124, "", f"timeout_after_{timeout_s}s"
         finally:
             hb_stop.set()

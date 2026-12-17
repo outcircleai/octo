@@ -128,7 +128,7 @@ def validate_action(
     if op == "mcp.call" and mcp_safe_auto_tools:
         target = f"{str(params['server']).strip().lower()}:{str(params['tool']).strip()}"
         if target in mcp_safe_auto_tools:
-            action_class, retry_mode = 2, "safe_auto"
+            action_class = 2  # AUTO-eligible via rule, while keeping no_auto_retry + in_flight protection
     canonical = {
         "op": op,
         "params": copy.deepcopy(params),
@@ -226,6 +226,11 @@ def active_stopps(docs: list[dict[str, Any]] | None) -> set[str] | None:
         if scope:
             out.add(scope)
     return out
+
+
+def is_valid_stop_scope(scope: str) -> bool:
+    sc = str(scope or "").strip().lower()
+    return sc in VALID_RULE_SCOPES or (sc.startswith("mcp:") and MCP_SERVER_RE.fullmatch(sc[4:]) is not None)
 
 
 def is_stopped(stops: set[str] | None, scope: str = "all") -> bool:
@@ -410,8 +415,9 @@ def evaluate_policy(
     if owner_approved is True:
         return PolicyDecision("ALLOW", "owner_approved")
     spec = ACTION_SPECS[canonical["op"]]
-    always_card = bool(spec["always_card"]) and not (canonical["op"] == "mcp.call" and canonical["action_class"] == 2)
-    if canonical["action_class"] == 3 or canonical["retry_mode"] == "no_auto_retry" or always_card:
+    mcp_auto_ok = canonical["op"] == "mcp.call" and canonical["action_class"] == 2
+    always_card = bool(spec["always_card"]) and not mcp_auto_ok
+    if canonical["action_class"] == 3 or (canonical["retry_mode"] == "no_auto_retry" and not mcp_auto_ok) or always_card:
         return PolicyDecision("CARD", f"requires_1click:{canonical['op']}")
     candidates = [
         r for r in (rules or [])

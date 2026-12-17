@@ -341,7 +341,7 @@ class TestSkillsOnboardingAndProbe(unittest.TestCase):
         self.assertIn("shadow_venv_in_goal", by_g["shadow-goal"]["issues"])
         self.assertIn("unknown_skill:nonexistent-shadow", by_g["shadow-goal"]["issues"])
         self.assertIn("deprecated_skill:old-dep", by_g["shadow-goal"]["issues"])
-        self.assertTrue(any("bloated_goal_router" in w for w in by_g["shadow-goal"]["warnings"]))
+        self.assertTrue(any("bloated_goal_router" in i for i in by_g["shadow-goal"]["issues"]))
 
         # Scaffold supports docker & podman, generates golden_test, defaults to experimental
         ok_bad, _ = skills_probe.scaffold_skill(self.ws, "bad-v", "docker", ["magic_vibes"])

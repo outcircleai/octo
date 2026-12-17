@@ -42,12 +42,32 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 VALID_STATUSES = frozenset({"experimental", "verified", "deprecated"})
 VALID_RUNTIMES = frozenset({"local_bins", "local_venv", "docker", "podman", "colab", "hybrid"})
 VALID_VERIFIER_TYPES = frozenset({"deterministic", "blind_review", "visual_judge", "llm_judge"})
-VALID_EFFORTS = frozenset({"low", "medium", "high"})
+VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 DISALLOWED_GATE_FLAGS = frozenset({"-c", "-m", "-e", "--eval"})
 DISALLOWED_SHORT_FLAG_RE = re.compile(r"^-[A-Za-z]*[cme]")
 MAX_GOAL_ROUTER_LOC = 200
+MAX_GOAL_TOTAL_LOC = 300
+MAX_SKILL_TOTAL_LOC = 1000
+LOC_IGNORED_PARTS = frozenset({"__pycache__", ".venv", "venv", ".git", "proofs", "golden", "tests"})
 IGNORED_HASH_PARTS = frozenset({"__pycache__", ".venv", "venv", ".git", "proofs"})
 IGNORED_HASH_FILES = frozenset({"onboarding_proof.json"})
+
+
+def _count_py_loc(root: pathlib.Path) -> int:
+    total = 0
+    if not root.is_dir():
+        return 0
+    for p in root.rglob("*.py"):
+        if p.is_symlink() or not p.is_file() or not _is_within(root, p):
+            continue
+        rel_parts = p.relative_to(root).parts
+        if any(part in LOC_IGNORED_PARTS for part in rel_parts):
+            continue
+        try:
+            total += len(p.read_text(encoding="utf-8", errors="ignore").splitlines())
+        except OSError:
+            pass
+    return total
 
 
 def _read_json(path: pathlib.Path) -> tuple[dict[str, Any] | None, str]:
@@ -503,9 +523,17 @@ def probe_skill(
     issues.extend(f"missing_venv_pkg:{vp['package']}" for vp in venv_pkgs if not vp["ok"])
     auth_checks = _check_skill_auth(_str_list(meta.get("required_auth"), "required_auth", issues), auth_inv, auth_err, issues)
     ephemeral_stack = _str_list(meta.get("ephemeral_stack"), "ephemeral_stack", issues)
+    side_effects = _str_list(meta.get("side_effects"), "side_effects", issues)
+    rails = _str_list(meta.get("rails"), "rails", issues)
+    if side_effects and not rails:
+        issues.append("missing_side_effect_rails")
+    skill_py_loc = _count_py_loc(skill_dir)
+    if skill_py_loc > MAX_SKILL_TOTAL_LOC:
+        issues.append(f"bloated_skill_total:{skill_py_loc}>{MAX_SKILL_TOTAL_LOC}")
     verifier, v_errs = _validate_verifier(skill_dir, meta.get("verifier"))
     golden, g_errs = _validate_golden_test(skill_dir, meta.get("golden_test"))
     issues.extend(v_errs + g_errs)
+    model_independent = meta.get("model_independent") is True and verifier.get("types") == ["deterministic"]
     skill_sha = compute_skill_sha256(skill_dir)
     proof_summary = _load_model_proofs(skill_dir, verifier, skill_sha)
     if proof_summary["corrupt_files"]:
@@ -513,7 +541,10 @@ def probe_skill(
     if status == "verified" and not proof_summary["ok"]:
         reason = "stale_proofs" if proof_summary["stale_models"] else "missing_or_invalid_proof"
         issues.append(f"unverified_claim:{reason}")
-    model_ok, m_issues, m_warnings = _evaluate_target_model(proof_summary, target_model, target_effort)
+    if model_independent and proof_summary["ok"]:
+        model_ok, m_issues, m_warnings = True, [], []
+    else:
+        model_ok, m_issues, m_warnings = _evaluate_target_model(proof_summary, target_model, target_effort)
     issues.extend(m_issues)
     warnings.extend(m_warnings)
     if proof_summary["stale_models"] and not target_model:
@@ -531,6 +562,10 @@ def probe_skill(
         "local_venv_packages": venv_pkgs,
         "required_auth": auth_checks,
         "ephemeral_stack": ephemeral_stack,
+        "side_effects": side_effects,
+        "rails": rails,
+        "model_independent": model_independent,
+        "total_py_loc": skill_py_loc,
         "verifier": verifier,
         "golden_test": golden,
         "model_proofs": proof_summary,
@@ -553,6 +588,8 @@ def _check_stage_model_compat(
 ) -> str:
     if not model:
         return "unspecified"
+    if sinfo.get("model_independent") and (sinfo.get("model_proofs") or {}).get("ok"):
+        return "model_independent:deterministic"
     if not SAFE_SLUG_RE.fullmatch(model) or effort not in VALID_EFFORTS:
         issues.append(f"invalid_stage_model:{sname}:{model}@{effort}")
         return f"invalid:{model}@{effort}"
@@ -604,7 +641,10 @@ def probe_goal(goal_dir: pathlib.Path, skills_by_name: dict[str, dict[str, Any]]
         except OSError:
             router_loc = 0
     if router_loc > MAX_GOAL_ROUTER_LOC:
-        warnings.append(f"bloated_goal_router:{router_loc}>{MAX_GOAL_ROUTER_LOC}")
+        issues.append(f"bloated_goal_router:{router_loc}>{MAX_GOAL_ROUTER_LOC}")
+    total_py_loc = _count_py_loc(goal_dir)
+    if total_py_loc > MAX_GOAL_TOTAL_LOC:
+        issues.append(f"bloated_goal_total:{total_py_loc}>{MAX_GOAL_TOTAL_LOC}")
     stages_out: list[dict[str, Any]] = []
     raw_stages = meta.get("stages")
     if not isinstance(raw_stages, list) or not raw_stages:
@@ -642,7 +682,7 @@ def probe_goal(goal_dir: pathlib.Path, skills_by_name: dict[str, dict[str, Any]]
                 "verifier_types": sinfo.get("verifier", {}).get("types", []),
             })
     health = "RED" if issues else ("YELLOW" if warnings else "GREEN")
-    return {"name": slug, "model": goal_model, "effort": goal_effort if goal_model else "", "health": health, "router_loc": router_loc, "stages": stages_out, "issues": issues, "warnings": warnings}
+    return {"name": slug, "model": goal_model, "effort": goal_effort if goal_model else "", "health": health, "router_loc": router_loc, "total_py_loc": total_py_loc, "stages": stages_out, "issues": issues, "warnings": warnings}
 
 
 def probe_workspace(workspace: pathlib.Path, db_path: pathlib.Path | None = None) -> dict[str, Any]:

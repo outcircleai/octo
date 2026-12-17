@@ -463,7 +463,12 @@ class TestStage2BoardAndChat(unittest.TestCase):
         # Blind sender rule cannot be toggled to auto=True
         c_blind, _, _ = wsgi_call(self.app, "POST", "/api/rules/r-blind/toggle", body={"auto": True}, headers=self.csrf, cookie=self.cookie)
         self.assertEqual(c_blind, 400)
-        # Valid Class 2 rule toggles cleanly
+        # Unallowlisted target cannot be toggled to auto=True (no silent UI/worker drift)
+        self.app.mcp = type("_McpEmpty", (), {"safe_auto_tools": lambda _self: set()})()
+        c_unallow, _, _ = wsgi_call(self.app, "POST", "/api/rules/r-ok/toggle", body={"auto": True}, headers=self.csrf, cookie=self.cookie)
+        self.assertEqual(c_unallow, 400)
+        # Valid Class 2 allowlisted rule toggles cleanly
+        self.app.mcp = type("_McpStub", (), {"safe_auto_tools": lambda _self: {"gmail:archive_message"}})()
         c_ok, _, _ = wsgi_call(self.app, "POST", "/api/rules/r-ok/toggle", body={"auto": True}, headers=self.csrf, cookie=self.cookie)
         self.assertEqual(c_ok, 200)
         self.assertIs(self.store.get_doc("rules", "r-ok")["auto"], True)

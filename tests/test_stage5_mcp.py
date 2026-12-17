@@ -201,11 +201,12 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
             self.assertEqual(calls, [])
 
             # 2) Owner-approved mcp.call -> executes deterministically + writes activity receipt
-            store.set_doc("cards/c-mcp-1", {"status": "executing", "title": "Publish via MCP"})
+            act_ok = _mcp_action("buffer", "publish", {"id": "p1"}, "mcp-ok-1")
+            store.set_doc("cards/c-mcp-1", {"status": "executing", "title": "Publish via MCP", "action_version": octo_policy.action_version(act_ok)})
             worker.enqueue_job({
                 "idempotency_key": "j-mcp-ok", "type": "action", "lane": "fast", "scope": "mcp",
                 "owner_approved": True, "card_id": "c-mcp-1",
-                "action": _mcp_action("buffer", "publish", {"id": "p1"}, "mcp-ok-1"),
+                "action": act_ok,
             })
             self.assertEqual(worker.step_lane("fast"), "GREEN")
             self.assertEqual(len(calls), 1)
@@ -214,10 +215,12 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
 
             # 3) Crash during in_flight mcp.call -> NEEDS_OWNER (0 auto-retries!)
             fail_next["flag"] = True
+            act_fail = _mcp_action("buffer", "publish", {"id": "p2"}, "mcp-fail-1")
+            store.set_doc("cards/c-mcp-2", {"status": "executing", "title": "Publish fail", "action_version": octo_policy.action_version(act_fail)})
             worker.enqueue_job({
                 "idempotency_key": "j-mcp-fail", "type": "action", "lane": "fast", "scope": "mcp",
-                "owner_approved": True,
-                "action": _mcp_action("buffer", "publish", {"id": "p2"}, "mcp-fail-1"),
+                "owner_approved": True, "card_id": "c-mcp-2",
+                "action": act_fail,
             })
             self.assertEqual(worker.step_lane("fast"), "NEEDS_OWNER")
             qdoc = store.get_doc("queue/j-mcp-fail")
@@ -351,13 +354,17 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
             self.assertEqual(refresh_calls["n"], 1)
             self.assertEqual(results, ["new_once"] * 4)
 
-            # 3) Board rule toggle allows target-bound mcp.call rule and rejects wildcard mcp.call rule
+            # 3) Board rule toggle allows target-bound allowlisted mcp.call rule and rejects unallowlisted/wildcard rules
             bstore = SQLiteBoardStore(db_path=str(pathlib.Path(td) / "board.db"))
             bstore.set_doc("rules", "r-mcp-good", {"scope": "mcp", "action_type": "mcp.call", "allowed_target": "gmail:modify_labels", "text": "Label newsletter", "auto": False, "active": True})
+            bstore.set_doc("rules", "r-mcp-unallow", {"scope": "mcp", "action_type": "mcp.call", "allowed_target": "gmail:send_message", "text": "Unallowlisted send", "auto": False, "active": True})
             bstore.set_doc("rules", "r-mcp-wild", {"scope": "mcp", "action_type": "mcp.call", "allowed_target": "", "text": "Wildcard MCP", "auto": False, "active": True})
-            bapp = board_app.BoardApp(bstore, secret=b"0" * 32, owner="owner")
+            stub_mcp = type("_StubMcp", (), {"safe_auto_tools": lambda _self: {"gmail:modify_labels"}})()
+            bapp = board_app.BoardApp(bstore, secret=b"0" * 32, owner="owner", mcp_bridge=stub_mcp)
             st_ok, _, body_ok = bapp._handle_rule(board_app.Req("POST", "/api/rules/r-mcp-good/toggle", {}, {}, {}, json.dumps({"auto": True}).encode(), "http", "127.0.0.1:8787"), "r-mcp-good")
             self.assertEqual(st_ok, 200, body_ok)
+            st_unallow, _, body_unallow = bapp._handle_rule(board_app.Req("POST", "/api/rules/r-mcp-unallow/toggle", {}, {}, {}, json.dumps({"auto": True}).encode(), "http", "127.0.0.1:8787"), "r-mcp-unallow")
+            self.assertEqual(st_unallow, 400, body_unallow)
             st_bad, _, body_bad = bapp._handle_rule(board_app.Req("POST", "/api/rules/r-mcp-wild/toggle", {}, {}, {}, json.dumps({"auto": True}).encode(), "http", "127.0.0.1:8787"), "r-mcp-wild")
             self.assertEqual(st_bad, 400, body_bad)
 

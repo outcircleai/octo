@@ -61,7 +61,7 @@ from http_utils import (
 )
 from mcp_connect import McpConnectBridge
 from octo_policy import (
-    MCP_TARGET_RE, VALID_RULE_SCOPES, active_stopps, is_blind_sender_rule, is_stopped,
+    MCP_TARGET_RE, VALID_RULE_SCOPES, active_stopps, is_blind_sender_rule, is_stopped, is_valid_stop_scope,
 )
 from octo_store import StoreError, is_safe_doc_id, load_config, verify_password
 from store import (
@@ -72,7 +72,6 @@ from store import (
 )
 
 BOOTSTRAP_TTL_S = 15.0
-STOP_SCOPES = frozenset({"all", "mail", "drive", "calendar", "mcp"})
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 LOGIN_FAIL_LIMIT = 10
 LOGIN_FAIL_WINDOW_S = 60.0
@@ -422,14 +421,15 @@ class BoardApp:
             if not isinstance(body["auto"], bool):
                 return self._json(400, {"error": "invalid_auto_bool"})
             if body["auto"] is True:
-                at = str(rule.get("action_type") or "")
-                mcp_ok = at == "mcp.call" and MCP_TARGET_RE.fullmatch(str(rule.get("allowed_target") or "").strip()) is not None
-                if not mcp_ok:
+                at, tgt = str(rule.get("action_type") or ""), str(rule.get("allowed_target") or "").strip()
+                if at != "mcp.call" or MCP_TARGET_RE.fullmatch(tgt) is None:
                     return self._json(400, {"error": "rule_action_type_not_auto_eligible"})
                 if str(rule.get("scope") or "").strip().lower() not in VALID_RULE_SCOPES:
                     return self._json(400, {"error": "invalid_rule_scope"})
                 if is_blind_sender_rule(str(rule.get("text") or "")):
                     return self._json(400, {"error": "blind_sender_rule_forbidden"})
+                if tgt not in self._safe_auto_targets():
+                    return self._json(400, {"error": "target_not_in_safe_auto_tools"})
             patch["auto"] = body["auto"]
         self.store.update_doc("rules", rid, patch)
         return self._json(200, {"ok": True, "rule_id": rid, **patch})
@@ -443,16 +443,22 @@ class BoardApp:
             return self._json(400, {"error": "invalid_json"})
         return self._json(*toggle_goal_paused(self.store, gid, body.get("paused"), now_s=self.clock()))
 
+    def _safe_auto_targets(self) -> set[str]:
+        if hasattr(self.mcp, "safe_auto_tools"):
+            return set(self.mcp.safe_auto_tools())
+        srvs = ((load_config(getattr(self.mcp, "config_path", None)) or {}).get("mcp") or {}).get("servers") or {}
+        return {f"{k.strip().lower()}:{str(t).strip()}" for k, v in srvs.items() if isinstance(v, dict) and not v.get("disabled") for t in (v.get("safe_auto_tools") or []) if str(t).strip() and str(t).strip() not in {str(b).strip() for b in (v.get("blocked_tools") or [])}}
+
     def _handle_stopps(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:
         if (body := self._json_body(req)) is None:
             return self._json(400, {"error": "invalid_json"})
         scope = str(body.get("scope") or "all").strip().lower()
-        if scope not in STOP_SCOPES:
+        if not is_valid_stop_scope(scope):
             return self._json(400, {"error": "invalid_stop_scope"})
         if not isinstance(body.get("active"), bool):
             return self._json(400, {"error": "invalid_active_bool"})
         doc = {"scope": scope, "active": body["active"], "updated_at": self.clock(), "updated_by": user}
-        self.store.set_doc("stopps", scope, doc)
+        self.store.set_doc("stopps", scope.replace(":", "-"), doc)
         return self._json(200, {"ok": True, **doc})
 
     def _handle_push_subscribe(self, req: Req) -> tuple[int, dict[str, str], bytes]:

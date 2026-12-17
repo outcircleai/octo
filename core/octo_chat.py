@@ -232,6 +232,9 @@ class SlimChatDaemon:
         if history and not has_session:
             lines = [f"Nutzer: {str(h.get('question') or '')[:600]}\nOcto: {str(h.get('answer') or '')[:800]}" for h in history]
             parts.append("BISHERIGER VERLAUF:\n" + "\n".join(lines))
+        stops = self._read_stops()
+        if stops:
+            parts.append("AKTIVE TEIL-STOPPS (NOT-AUS — strikt respektieren, keine Aktionen in diesen Scopes): " + ", ".join(sorted(stops)))
         if att_paths:
             parts.append("ANGEHÄNGTE BILDER (lokale Pfade zum Lesen):\n" + "\n".join(f"- {p}" for p in att_paths))
         parts.append("AKTUELLE FRAGE:\n" + str(msg.get("question") or "(siehe Bildanhang)").strip()[:8000])

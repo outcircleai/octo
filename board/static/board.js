@@ -269,7 +269,8 @@
             <div>${esc(r.text || "")}</div>
             ${r.allowed_target ? `<div class="muted">Ziel: ${esc(r.allowed_target)}</div>` : ""}
             <div class="card-btns">
-              ${active ? `<button type="button" class="btn btn-sm" data-rule-toggle="${esc(r.id)}" data-field="active" data-next="false">Deaktivieren</button>` : ""}
+              ${active ? `<button type="button" class="btn btn-sm" data-rule-toggle="${esc(r.id)}" data-field="auto" data-next="${!auto}">${auto ? "Auf 1-Klick" : "Auf Auto"}</button>` : ""}
+              ${active ? `<button type="button" class="btn btn-sm" data-rule-toggle="${esc(r.id)}" data-field="active" data-next="false">Deaktivieren</button>` : `<button type="button" class="btn btn-sm" data-rule-toggle="${esc(r.id)}" data-field="active" data-next="true">Aktivieren</button>`}
               <button type="button" class="btn btn-ghost btn-sm" data-rule-offboard="${esc(r.id)}">Offboarding / Chat</button>
             </div>
           </article>`;

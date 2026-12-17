@@ -339,7 +339,7 @@ class McpConnectBridge:
         browser_runner: RunnerFn | None = None, cli_spawner: CliSpawnerFn | None = None, cli_start_wait_s: float = 8.0,
     ):
         cfg = pathlib.Path(config_path or os.environ.get("OCTO_CONFIG", "~/.config/octo/config.json")).expanduser()
-        self.config_dir = cfg.parent
+        self.config_path, self.config_dir = str(cfg), cfg.parent
         self.runner: RunnerFn = runner or default_setup_runner(str(cfg))
         self._browser_runner: RunnerFn = browser_runner or default_setup_runner(str(cfg), script=PROBE_SCRIPT)
         self._cli_spawner: CliSpawnerFn = cli_spawner or _default_cli_spawner

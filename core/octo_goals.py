@@ -62,7 +62,11 @@ def _validate_goal_fields(gid: str, raw: dict[str, Any]) -> tuple[dict[str, Any]
     cmd_raw = raw.get("cmd")
     if not isinstance(cmd_raw, list) or not cmd_raw or not all(isinstance(x, str) and x.strip() for x in cmd_raw):
         return None, "missing_goal_cmd" if not cmd_raw else "invalid_goal_cmd"
-    return {"name": name, "scope": scope, "lane": lane, "retry_mode": retry_mode, "cmd": [x.strip() for x in cmd_raw]}, ""
+    res = str(raw.get("resource") or "").strip().lower()
+    if res and not SAFE_SCOPE_RE.fullmatch(res):
+        return None, "invalid_goal_resource"
+    out = {"name": name, "scope": scope, "lane": lane, "retry_mode": retry_mode, "cmd": [x.strip() for x in cmd_raw]}
+    return ({**out, "resource": res} if res else out), ""
 
 
 def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[dict[str, Any] | None, str]:
@@ -137,6 +141,8 @@ def iter_goal_schedules(store: Any, existing_names: set[str]) -> list[dict[str, 
             entry["interval_s"] = int(g["interval_s"])
         if g.get("timeout_s"):
             entry["timeout_s"] = int(g["timeout_s"])
+        if str(g.get("resource") or "").strip():
+            entry["resource"] = str(g["resource"]).strip().lower()
         out.append(entry)
     return out
 

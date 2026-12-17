@@ -26,7 +26,11 @@
       "command(git reset --hard*)",
       "command(git clean*)",
       "command(ssh*)",
-      "command(scp*)"
+      "command(scp*)",
+      "command(*octo.db*)",
+      "command(*secrets/*)",
+      "command(*octo_setup.py*mcp-add*)",
+      "command(*octo_setup.py*resume*)"
     ]
   }
 }

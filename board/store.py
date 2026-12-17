@@ -101,6 +101,8 @@ def enqueue_goal_run(store: Any, gid: str, *, stops: set[str], now_s: str, user:
             qdoc["timeout_s"] = max(10, min(1800, int(goal["timeout_s"])))
         except (TypeError, ValueError):
             pass
+    if str(goal.get("resource") or "").strip():
+        qdoc["resource"] = str(goal["resource"]).strip().lower()
     store.set_doc("queue", qid, qdoc)
     return 200, {"ok": True, "goal_id": gid, "queue_id": qid}
 
