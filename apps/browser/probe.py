@@ -161,6 +161,23 @@ _ACCOUNT_EXTRACT_JS = r"""(() => {
   if (fallbackAttrEmail) return fallbackAttrEmail;
   if (accountHandle) return accountHandle;
   try {
+    const scSet = new Set();
+    const jsonEmailRe = /(?:\\?"(?:email|user_?email|account_?email)\\?"\s*:\s*\\?")([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/gi;
+    const sn = Math.min(document.scripts.length || 0, 60);
+    for (let i = 0; i < sn; i++) {
+      const t = document.scripts[i].textContent || "";
+      if (!t || t.length > 262144 || !t.includes("@")) continue;
+      jsonEmailRe.lastIndex = 0;
+      let m;
+      while ((m = jsonEmailRe.exec(t)) !== null) {
+        for (const em of cleanEmails(m[1])) scSet.add(em.toLowerCase());
+        if (scSet.size > 1) break;
+      }
+      if (scSet.size > 1) break;
+    }
+    if (scSet.size === 1) return [...scSet][0];
+  } catch (e) {}
+  try {
     const lsSet = new Set();
     const n = Math.min(localStorage.length || 0, 40);
     for (let i = 0; i < n; i++) {
@@ -171,6 +188,12 @@ _ACCOUNT_EXTRACT_JS = r"""(() => {
       if (lsSet.size > 1) break;
     }
     if (lsSet.size === 1) return [...lsSet][0];
+  } catch (e) {}
+  try {
+    const nav = document.querySelector("ytcp-navigation-drawer");
+    const ent = document.querySelector("#entity-name");
+    const ch = String((ent && ent.textContent) || (nav && (nav.entityName || (nav.model && nav.model.entityName))) || "").replace(/\s+/g, " ").trim();
+    if (ch && ch.length <= 60) return ch;
   } catch (e) {}
   return "";
 })()"""
@@ -434,8 +457,10 @@ def _probe_single_site(
         acc = ""
         if st == "connected" and tab_ws:
             acc = _sanitize_account(extract_acc(tab_ws))
-            if not acc:
-                time.sleep(0.6)
+            for _ in range(3):
+                if acc:
+                    break
+                time.sleep(0.8)
                 acc = _sanitize_account(extract_acc(tab_ws))
         return {"status": st, "detail": det, "account": acc, "target": safe_target_url(site["url"]), "checked_at": checked_at}
     except Exception as exc:

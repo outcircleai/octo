@@ -144,20 +144,17 @@ def _mcp_config_item(name: str, slug: str, spec: dict[str, Any], mcp_accs: dict[
     return {"id": f"mcp-{slug}"[:48], "kind": "mcp", "name": scrub_secret(name, 80), "account": scrub_secret(mcp_accs.get(name) or mcp_accs.get(slug) or "", 120), "target": target, "scopes": scopes, "status": status, "detail": detail}
 
 
-def _discover_mcp_items(inv_cfg: dict[str, Any], cfg: dict[str, Any] | None = None, cdp_probe: Callable[[str, bool], bool | None] | None = None) -> list[dict[str, Any]]:
+def _discover_mcp_items(inv_cfg: dict[str, Any], cfg: dict[str, Any] | None = None, cdp_probe: Callable[[str, bool], bool | None] | None = None, mcp_http_fn: Any = None) -> list[dict[str, Any]]:
     mcp_paths = inv_cfg.get("mcp_config_paths") or ["~/.gemini/config/mcp_config.json", "~/.mcp.json"]
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    items, seen = [], set()
     for slug, spec in sorted(parse_mcp_servers(cfg).items()):
         seen.add(slug)
-        st, mode = McpAuthSource(spec).status_meta(), resolve_access_mode(spec)
+        auth = McpAuthSource(spec, http_fn=mcp_http_fn) if mcp_http_fn is not None else McpAuthSource(spec)
+        st, mode = auth.status_meta(), resolve_access_mode(spec)
+        acc = st.get("account") or (auth.resolve_account() if st["ready"] and not spec.disabled else "")
         status = "disabled" if spec.disabled else ("connected" if st["ready"] else "red")
-        scopes = ["Offizielles MCP", f"Auth: {spec.auth_type}"]
-        if mode:
-            scopes.append("Nur Lesen" if mode == "read" else "Lesen & Schreiben")
-        if spec.safe_auto_tools:
-            scopes.append(f"Auto-Tools: {len(spec.safe_auto_tools)}")
-        items.append({"id": f"mcp-{slug}"[:48], "kind": "mcp", "name": scrub_secret(slug, 80), "account": scrub_secret(st.get("account"), 120), "target": safe_target_url(spec.url), "scopes": scopes, "status": status, "detail": "Deaktiviert" if spec.disabled else scrub_secret(st["detail"], 120)})
+        scopes = ["Offizielles MCP", f"Auth: {spec.auth_type}"] + (["Nur Lesen" if mode == "read" else "Lesen & Schreiben"] if mode else []) + ([f"Auto-Tools: {len(spec.safe_auto_tools)}"] if spec.safe_auto_tools else [])
+        items.append({"id": f"mcp-{slug}"[:48], "kind": "mcp", "name": scrub_secret(slug, 80), "account": scrub_secret(acc, 120), "target": safe_target_url(spec.url), "scopes": scopes, "status": status, "detail": "Deaktiviert" if spec.disabled else scrub_secret(st["detail"], 120)})
     mcp_accs = inv_cfg.get("mcp_accounts") if isinstance(inv_cfg.get("mcp_accounts"), dict) else {}
     for raw_p in mcp_paths:
         p = pathlib.Path(str(raw_p)).expanduser()
@@ -478,10 +475,11 @@ def collect_live_inventory(
     cmd_runner: Callable[[list[str]], tuple[int, str]] | None = None,
     cdp_probe: Callable[[str, bool], bool | None] | None = None,
     userinfo_fn: Callable[[str], str] | None = None,
+    mcp_http_fn: Any = None,
 ) -> dict[str, Any]:
     """Discover real VM connections (MCP, CLIs, repos, browser sites, deterministic suggestions) without secrets."""
     cfg, inv_cfg, run_cmd = dict(cfg or {}), dict((cfg or {}).get("inventory") or {}), _make_cmd_runner(cmd_runner)
-    items = _discover_mcp_items(inv_cfg, cfg=cfg, cdp_probe=cdp_probe)
+    items = _discover_mcp_items(inv_cfg, cfg=cfg, cdp_probe=cdp_probe, mcp_http_fn=mcp_http_fn)
     cdp_item = next((x for x in items if x.get("kind") == "mcp" and x.get("status") != "disabled" and "chrome-devtools-mcp" in str(x.get("target") or "")), None)
     cfg_cdp = _safe_loopback_cdp_url(str(inv_cfg.get("cdp_url") or ""))
     cdp_ready: bool | None = (cdp_item.get("status") == "connected") if cdp_item else ((cdp_probe or _default_cdp_probe)(cfg_cdp, False) if cfg_cdp else None)

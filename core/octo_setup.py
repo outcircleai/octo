@@ -285,12 +285,13 @@ def cmd_mcp_list(cfg_path: pathlib.Path) -> tuple[int, dict[str, Any]]:
     cfg = _safe_load_cfg(cfg_path)
     out = []
     for slug, spec in sorted(parse_mcp_servers(cfg).items()):
-        st = McpAuthSource(spec).status_meta()
-        csec_ok = bool(spec.client_secret_path and pathlib.Path(spec.client_secret_path).expanduser().is_file())
+        auth = McpAuthSource(spec)
+        st, csec_ok = auth.status_meta(), bool(spec.client_secret_path and pathlib.Path(spec.client_secret_path).expanduser().is_file())
+        acc = str(st.get("account") or (auth.resolve_account() if st["ready"] and not spec.disabled else ""))
         out.append({
             "name": slug, "url": safe_target_url(spec.url), "auth_type": spec.auth_type,
             "ready": st["ready"], "needs_reauth": bool(st.get("needs_reauth")), "detail": st["detail"],
-            "account": str(st.get("account") or ""), "access_mode": resolve_access_mode(spec), "oauth_client_ready": csec_ok,
+            "account": acc, "access_mode": resolve_access_mode(spec), "oauth_client_ready": csec_ok,
             "scopes": list(spec.scopes), "safe_auto_tools": list(spec.safe_auto_tools),
             "blocked_tools": list(spec.blocked_tools), "disabled": spec.disabled,
         })

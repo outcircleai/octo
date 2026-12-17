@@ -944,6 +944,68 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
             self.assertNotIn("data-mcp-perm", mcp_js)
             self.assertNotIn("renderMcpPermissions", mcp_js)
 
+    def test_google_mcp_legacy_account_backfill_and_cache(self) -> None:
+        """Legacy Google OAuth tokens without `account` resolve once via readonly profile API and persist to 0600 file."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            sec_dir = tmp / "secrets"
+            sec_dir.mkdir(parents=True)
+            cfg_path = tmp / "config.json"
+            csec = sec_dir / "google_client_secret.json"
+            csec.write_text(json.dumps({"installed": {"client_id": "cid", "client_secret": "csec"}}), encoding="utf-8")
+            cfg = {
+                "mcp": {
+                    "servers": {
+                        "gmail": {"url": "https://gmailmcp.googleapis.com/mcp/v1", "auth_type": "oauth", "token_path": str(sec_dir / "mcp_gmail.json"), "client_secret_path": str(csec), "scopes": ["https://www.googleapis.com/auth/gmail.modify"]},
+                        "drive": {"url": "https://drivemcp.googleapis.com/mcp/v1", "auth_type": "oauth", "token_path": str(sec_dir / "mcp_drive.json"), "client_secret_path": str(csec), "scopes": ["https://www.googleapis.com/auth/drive"]},
+                        "calendar": {"url": "https://calendarmcp.googleapis.com/mcp/v1", "auth_type": "oauth", "token_path": str(sec_dir / "mcp_calendar.json"), "client_secret_path": str(csec), "scopes": ["https://www.googleapis.com/auth/calendar"]},
+                    }
+                },
+                "inventory": {"include_self_repo": False, "suggestions_enabled": False, "mcp_config_paths": [], "chrome_allowlist_path": str(tmp / "no-al.json")},
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            future = int(time.time()) + 3600
+            for slug, sc in (("gmail", "https://www.googleapis.com/auth/gmail.modify"), ("drive", "https://www.googleapis.com/auth/drive"), ("calendar", "https://www.googleapis.com/auth/calendar")):
+                (sec_dir / f"mcp_{slug}.json").write_text(json.dumps({"access_token": f"tok-{slug}", "refresh_token": f"ref-{slug}", "expires_at": future, "scopes": [sc]}), encoding="utf-8")
+
+            calls: list[str] = []
+
+            def fake_http(method: str, url: str, hdrs: dict[str, str], _body: bytes | None, _t: int) -> tuple[int, dict[str, str], bytes]:
+                calls.append(url)
+                if "gmail.googleapis.com" in url:
+                    return 200, {}, json.dumps({"emailAddress": "mail@example.com"}).encode()
+                if "drive/v3/about" in url:
+                    return 200, {}, json.dumps({"user": {"emailAddress": "drive@example.com"}}).encode()
+                if "calendar/v3/calendars/primary" in url:
+                    return 200, {}, json.dumps({"id": "cal@example.com"}).encode()
+                return 404, {}, b"{}"
+
+            octo_mcp._ACCOUNT_FAIL_CACHE.clear()
+            inv1 = octo_preflight.collect_live_inventory(cfg, cmd_runner=lambda a: (127, ""), mcp_http_fn=fake_http)
+            by_id = {it["id"]: it for it in inv1["items"]}
+            self.assertEqual(by_id["mcp-gmail"]["account"], "mail@example.com")
+            self.assertEqual(by_id["mcp-drive"]["account"], "drive@example.com")
+            self.assertEqual(by_id["mcp-calendar"]["account"], "cal@example.com")
+            self.assertEqual(len(calls), 3)
+            # Persisted in 0600 token files -> 2nd inventory call makes ZERO HTTP requests
+            self.assertEqual(json.loads((sec_dir / "mcp_gmail.json").read_text(encoding="utf-8"))["account"], "mail@example.com")
+            inv2 = octo_preflight.collect_live_inventory(cfg, cmd_runner=lambda a: (127, ""), mcp_http_fn=fake_http)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual({it["id"]: it for it in inv2["items"]}["mcp-drive"]["account"], "drive@example.com")
+
+            # Negative cache prevents repeated network calls on failing/offline token
+            (sec_dir / "mcp_gmail.json").write_text(json.dumps({"access_token": "tok-bad", "refresh_token": "ref-bad", "expires_at": future, "scopes": ["https://www.googleapis.com/auth/gmail.modify"]}), encoding="utf-8")
+            fail_calls: list[str] = []
+
+            def fail_http(_m: str, u: str, _h: dict[str, str], _b: bytes | None, _t: int) -> tuple[int, dict[str, str], bytes]:
+                fail_calls.append(u)
+                return 401, {}, b"{}"
+
+            g_spec = octo_mcp.parse_mcp_servers(cfg)["gmail"]
+            self.assertEqual(octo_mcp.McpAuthSource(g_spec, http_fn=fail_http).resolve_account(), "")
+            self.assertEqual(octo_mcp.McpAuthSource(g_spec, http_fn=fail_http).resolve_account(), "")
+            self.assertEqual(len(fail_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

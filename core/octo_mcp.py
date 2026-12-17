@@ -32,26 +32,24 @@ AUTH_TYPES = frozenset({"none", "bearer", "oauth"})
 GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_ACCESS_MODES: dict[str, dict[str, tuple[str, ...]]] = {
-    "gmail": {
-        "read": ("https://www.googleapis.com/auth/gmail.readonly",),
-        "write": ("https://www.googleapis.com/auth/gmail.modify",),
-    },
-    "drive": {
-        "read": ("https://www.googleapis.com/auth/drive.readonly",),
-        "write": ("https://www.googleapis.com/auth/drive",),
-    },
-    "calendar": {
-        "read": ("https://www.googleapis.com/auth/calendar.readonly",),
-        "write": ("https://www.googleapis.com/auth/calendar",),
-    },
+    "gmail": {"read": ("https://www.googleapis.com/auth/gmail.readonly",), "write": ("https://www.googleapis.com/auth/gmail.modify",)},
+    "drive": {"read": ("https://www.googleapis.com/auth/drive.readonly",), "write": ("https://www.googleapis.com/auth/drive",)},
+    "calendar": {"read": ("https://www.googleapis.com/auth/calendar.readonly",), "write": ("https://www.googleapis.com/auth/calendar",)},
 }
-_GOOGLE_MCP_HOSTS: dict[str, str] = {
-    "gmailmcp.googleapis.com": "gmail",
-    "drivemcp.googleapis.com": "drive",
-    "calendarmcp.googleapis.com": "calendar",
+_GOOGLE_MCP_HOSTS: dict[str, str] = {"gmailmcp.googleapis.com": "gmail", "drivemcp.googleapis.com": "drive", "calendarmcp.googleapis.com": "calendar"}
+_GOOGLE_PROFILE_URLS: dict[str, str] = {
+    "gmail": "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+    "drive": "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)",
+    "calendar": "https://www.googleapis.com/calendar/v3/calendars/primary?fields=id",
 }
 _IDENTITY_SCOPES = frozenset({"openid", "email", "https://www.googleapis.com/auth/userinfo.email"})
+_ACCOUNT_FAIL_CACHE: set[str] = set()
 HttpCallFn = Callable[[str, str, dict[str, str], bytes | None, int], tuple[int, dict[str, str], bytes]]
+
+
+def _valid_email(raw: Any) -> str:
+    em = str(raw or "").strip()
+    return em[:120] if ("@" in em and not any(c.isspace() for c in em)) else ""
 
 
 def _extract_jwt_email(raw_jwt: str) -> str:
@@ -61,8 +59,7 @@ def _extract_jwt_email(raw_jwt: str) -> str:
     try:
         seg = parts[1] + "=" * (-len(parts[1]) % 4)
         obj = json.loads(base64.urlsafe_b64decode(seg.encode("ascii")).decode("utf-8"))
-        em = str(obj.get("email") or "").strip() if isinstance(obj, dict) else ""
-        return em[:120] if "@" in em and not any(c.isspace() for c in em) else ""
+        return _valid_email(obj.get("email") if isinstance(obj, dict) else "")
     except Exception:
         return ""
 
@@ -90,23 +87,33 @@ def validate_mcp_url(raw: str) -> tuple[str, str]:
     host = (p.hostname or "").lower()
     if p.username or p.password or not host:
         return "", "invalid_mcp_url_host"
-    if p.scheme == "https" or (p.scheme == "http" and host in LOOPBACK_HOSTS):
-        return url, ""
-    return "", "mcp_url_requires_https"
+    return (url, "") if (p.scheme == "https" or (p.scheme == "http" and host in LOOPBACK_HOSTS)) else ("", "mcp_url_requires_https")
 
 
-def default_mcp_http(
-    method: str, url: str, headers: dict[str, str], body: bytes | None = None, timeout: int = 25,
-) -> tuple[int, dict[str, str], bytes]:
+def default_mcp_http(method: str, url: str, headers: dict[str, str], body: bytes | None = None, timeout: int = 25) -> tuple[int, dict[str, str], bytes]:
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             return int(resp.status), {k.lower(): v for k, v in resp.headers.items()}, resp.read(MAX_MCP_BODY_BYTES)
     except urllib.error.HTTPError as exc:
-        hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
-        return int(exc.code), hdrs, exc.read(MAX_MCP_BODY_BYTES)
+        return int(exc.code), {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}, exc.read(MAX_MCP_BODY_BYTES)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise McpError(f"mcp_network_error:{exc}") from exc
+
+
+def _fetch_google_mcp_account(kind: str, access_token: str, http_fn: HttpCallFn = default_mcp_http) -> str:
+    url = _GOOGLE_PROFILE_URLS.get(kind, "")
+    if not url or not str(access_token or "").strip():
+        return ""
+    try:
+        st, _, raw = http_fn("GET", url, {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}, None, 3)
+        obj = json.loads(raw.decode("utf-8", errors="replace")) if st == 200 else None
+    except Exception:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    raw_em = obj.get("emailAddress") if kind == "gmail" else ((obj.get("user") or {}).get("emailAddress") if kind == "drive" and isinstance(obj.get("user"), dict) else (obj.get("id") if kind == "calendar" else ""))
+    return _valid_email(raw_em)
 
 
 @contextlib.contextmanager
@@ -279,6 +286,41 @@ class McpAuthSource:
             return {"ready": False, "needs_reauth": True, "detail": "Google-Freigabe nötig (Rechte geändert)", "account": acc}
         return {"ready": True, "needs_reauth": False, "detail": "OAuth aktiv" if self.spec.auth_type == "oauth" else "Bearer aktiv", "account": acc}
 
+    def resolve_account(self) -> str:
+        """Resolve & persist Google OAuth account once for legacy tokens missing `account`."""
+        data, tok, has_ref, expired, err = self._read_token_doc(margin_s=30)
+        if err or data is None:
+            return ""
+        if acc := _valid_email(data.get("account")):
+            return acc
+        kind = google_mcp_kind(self.spec)
+        if not kind or self.spec.disabled or self._token_scopes_mismatch(data) or ((not tok and not has_ref) or (expired and not has_ref)):
+            return ""
+        fp = hashlib.sha256(f"{kind}:{tok or data.get('refresh_token') or ''}".encode("utf-8")).hexdigest()[:16]
+        if fp in _ACCOUNT_FAIL_CACHE:
+            return ""
+        try:
+            bearer = self.get_bearer_token()
+            acc = _fetch_google_mcp_account(kind, bearer, self.http_fn)
+        except Exception:
+            acc, bearer = "", ""
+        if not acc:
+            if len(_ACCOUNT_FAIL_CACHE) >= 32:
+                _ACCOUNT_FAIL_CACHE.clear()
+            _ACCOUNT_FAIL_CACHE.add(fp)
+            return ""
+        tp = self.token_file()
+        try:
+            with dir_lock(tp):
+                fresh = json.loads(tp.read_text(encoding="utf-8")) if (tp.is_file() and not tp.is_symlink()) else None
+                same_tok = isinstance(fresh, dict) and (fresh.get("access_token") == bearer or (bool(data.get("refresh_token")) and fresh.get("refresh_token") == data.get("refresh_token")))
+                if same_tok and not _valid_email(fresh.get("account")):
+                    fresh["account"] = acc
+                    write_secret_json(tp, fresh)
+        except Exception:
+            pass
+        return acc
+
     def get_bearer_token(self, *, force_refresh: bool = False) -> str:
         if self.spec.auth_type == "none":
             return ""
@@ -308,15 +350,13 @@ class McpAuthSource:
         if csec:
             form["client_secret"] = csec
         out = _post_oauth_form(tok_uri or self.spec.oauth_token_url, form, self.http_fn, "mcp_oauth_refresh_failed")
-        updated = {
-            **data, "access_token": str(out["access_token"]),
-            "expires_at": int(time.time()) + int(out.get("expires_in") or 3600),
-            "token_type": str(out.get("token_type") or "Bearer"),
-        }
+        updated = {**data, "access_token": str(out["access_token"]), "expires_at": int(time.time()) + int(out.get("expires_in") or 3600), "token_type": str(out.get("token_type") or "Bearer")}
         if out.get("refresh_token"):
             updated["refresh_token"] = str(out["refresh_token"])
         if ref_scopes := [s for s in str(out.get("scope") or "").split() if s]:
             updated["scopes"] = ref_scopes
+        if not _valid_email(updated.get("account")) and (acc := _extract_jwt_email(str(out.get("id_token") or ""))):
+            updated["account"] = acc
         write_secret_json(tp, updated)
         return str(out["access_token"])
 
@@ -344,10 +384,7 @@ class McpHttpClient:
         raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         for attempt in range(2):
             token = self.auth.get_bearer_token(force_refresh=(attempt == 1))
-            headers = {
-                "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
-            }
+            headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION}
             if token:
                 headers["Authorization"] = f"Bearer {token}"
             with self._lock:
@@ -379,10 +416,7 @@ class McpHttpClient:
         with self._lock:
             if self._initialized:
                 return {"ok": True}
-        out = self._rpc("initialize", {
-            "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
-            "clientInfo": {"name": "octo-slim", "version": "4.0"},
-        })
+        out = self._rpc("initialize", {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "octo-slim", "version": "4.0"}})
         with self._lock:
             self._initialized = True
         try:
@@ -427,18 +461,12 @@ def build_pkce_auth_url(spec: McpServerSpec, *, redirect_uri: str, state: str = 
         raise McpError(f"mcp_oauth_client_missing:{spec.name}")
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
-    st = state or secrets.token_urlsafe(16)
-    req_scopes = list(spec.scopes) + (["openid", "email"] if google_mcp_kind(spec) else [])
-    params = {
-        "response_type": "code", "client_id": cid, "redirect_uri": redirect_uri, "scope": " ".join(dict.fromkeys(req_scopes)),
-        "state": st, "code_challenge": challenge, "code_challenge_method": "S256", "access_type": "offline", "prompt": "consent",
-    }
+    st, req_scopes = state or secrets.token_urlsafe(16), list(spec.scopes) + (["openid", "email"] if google_mcp_kind(spec) else [])
+    params = {"response_type": "code", "client_id": cid, "redirect_uri": redirect_uri, "scope": " ".join(dict.fromkeys(req_scopes)), "state": st, "code_challenge": challenge, "code_challenge_method": "S256", "access_type": "offline", "prompt": "consent"}
     return {"auth_url": f"{auth_url}?{urllib.parse.urlencode(params)}", "code_verifier": verifier, "state": st, "redirect_uri": redirect_uri}
 
 
-def exchange_oauth_code(
-    spec: McpServerSpec, *, code: str, redirect_uri: str, code_verifier: str = "", http_fn: HttpCallFn = default_mcp_http,
-) -> pathlib.Path:
+def exchange_oauth_code(spec: McpServerSpec, *, code: str, redirect_uri: str, code_verifier: str = "", http_fn: HttpCallFn = default_mcp_http) -> pathlib.Path:
     cid, csec, tok_uri = _load_client_secret(spec.client_secret_path)
     if not cid:
         raise McpError(f"mcp_oauth_client_missing:{spec.name}")
@@ -450,12 +478,8 @@ def exchange_oauth_code(
     out = _post_oauth_form(tok_uri or spec.oauth_token_url, form, http_fn, "mcp_oauth_exchange_failed")
     granted = [s for s in str(out.get("scope") or "").split() if s] or list(spec.scopes)
     tp = McpAuthSource(spec, http_fn=http_fn).token_file()
-    tok_doc = {
-        "access_token": str(out["access_token"]), "refresh_token": str(out.get("refresh_token") or ""),
-        "expires_at": int(time.time()) + int(out.get("expires_in") or 3600),
-        "token_type": str(out.get("token_type") or "Bearer"), "scopes": granted, "client_id": cid,
-    }
-    if acc := _extract_jwt_email(str(out.get("id_token") or "")):
+    tok_doc = {"access_token": str(out["access_token"]), "refresh_token": str(out.get("refresh_token") or ""), "expires_at": int(time.time()) + int(out.get("expires_in") or 3600), "token_type": str(out.get("token_type") or "Bearer"), "scopes": granted, "client_id": cid}
+    if acc := (_extract_jwt_email(str(out.get("id_token") or "")) or _fetch_google_mcp_account(google_mcp_kind(spec), str(out["access_token"]), http_fn)):
         tok_doc["account"] = acc
     write_secret_json(tp, tok_doc)
     return tp
@@ -464,13 +488,7 @@ def exchange_oauth_code(
 class McpConnectorRegistry:
     """Registry of configured MCP servers for worker action execution & preflight checks."""
 
-    def __init__(
-        self,
-        servers: dict[str, McpServerSpec],
-        *,
-        http_fn: HttpCallFn = default_mcp_http,
-        config_path: str | pathlib.Path | None = None,
-    ):
+    def __init__(self, servers: dict[str, McpServerSpec], *, http_fn: HttpCallFn = default_mcp_http, config_path: str | pathlib.Path | None = None):
         self._servers, self._http_fn, self._clients, self._lock = dict(servers), http_fn, {}, threading.Lock()
         self._config_path = pathlib.Path(config_path).expanduser() if config_path else None
         self._cfg_sig = self._stat_sig()
@@ -513,12 +531,7 @@ class McpConnectorRegistry:
     def safe_auto_tools(self) -> set[str]:
         with self._lock:
             self._sync_config_locked()
-            return {
-                f"{slug}:{tool}"
-                for slug, spec in self._servers.items() if not spec.disabled
-                for tool in spec.safe_auto_tools
-                if SAFE_TOOL_RE.fullmatch(tool) and tool not in spec.blocked_tools
-            }
+            return {f"{slug}:{tool}" for slug, spec in self._servers.items() if not spec.disabled for tool in spec.safe_auto_tools if SAFE_TOOL_RE.fullmatch(tool) and tool not in spec.blocked_tools}
 
     def _client(self, name: str) -> McpHttpClient:
         slug = str(name or "").strip().lower()
@@ -554,15 +567,13 @@ def parse_mcp_servers(cfg: dict[str, Any] | None) -> dict[str, McpServerSpec]:
         blocked = tuple(str(x).strip() for x in (raw_spec.get("blocked_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip()))
         out[slug] = McpServerSpec(
             name=slug, url=url, auth_type=auth_t if auth_t in AUTH_TYPES else "none",
-            token_path=str(raw_spec.get("token_path") or "").strip(),
-            token_env=str(raw_spec.get("token_env") or "").strip(),
+            token_path=str(raw_spec.get("token_path") or "").strip(), token_env=str(raw_spec.get("token_env") or "").strip(),
             client_secret_path=str(raw_spec.get("client_secret_path") or "").strip(),
             oauth_auth_url=str(raw_spec.get("oauth_auth_url") or GOOGLE_OAUTH_AUTH_URL).strip(),
             oauth_token_url=str(raw_spec.get("oauth_token_url") or GOOGLE_OAUTH_TOKEN_URL).strip(),
             scopes=tuple(str(x).strip() for x in (raw_spec.get("scopes") or []) if str(x).strip()),
             safe_auto_tools=tuple(str(x).strip() for x in (raw_spec.get("safe_auto_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip())),
-            blocked_tools=blocked,
-            disabled=raw_spec.get("disabled") is True,
+            blocked_tools=blocked, disabled=raw_spec.get("disabled") is True,
         )
     return out
 
@@ -571,19 +582,13 @@ def google_mcp_kind(spec: McpServerSpec) -> str:
     if spec.auth_type != "oauth":
         return ""
     host = (urllib.parse.urlsplit(spec.url).hostname or "").lower()
-    if host in _GOOGLE_MCP_HOSTS:
-        return _GOOGLE_MCP_HOSTS[host]
-    if spec.oauth_auth_url == GOOGLE_OAUTH_AUTH_URL and spec.name in GOOGLE_ACCESS_MODES:
-        return spec.name
-    return ""
+    return _GOOGLE_MCP_HOSTS.get(host) or (spec.name if spec.oauth_auth_url == GOOGLE_OAUTH_AUTH_URL and spec.name in GOOGLE_ACCESS_MODES else "")
 
 
 def resolve_access_mode(spec: McpServerSpec) -> str:
     if not google_mcp_kind(spec):
         return ""
-    if spec.scopes and all(s.lower().endswith(".readonly") for s in spec.scopes):
-        return "read"
-    return "write"
+    return "read" if (spec.scopes and all(s.lower().endswith(".readonly") for s in spec.scopes)) else "write"
 
 
 def apply_mcp_access_mode(cfg: dict[str, Any], name: str, mode: str) -> tuple[bool, dict[str, Any]]:
@@ -632,10 +637,5 @@ def apply_mcp_tool_perm(cfg: dict[str, Any], name: str, *, action: str, tool: st
     return True, {"ok": True, "server": slug, "action": act, "tool": clean_tool, "safe_auto_tools": auto, "blocked_tools": blocked}
 
 
-def build_mcp_registry(
-    cfg: dict[str, Any] | None,
-    *,
-    http_fn: HttpCallFn = default_mcp_http,
-    config_path: str | pathlib.Path | None = None,
-) -> McpConnectorRegistry:
+def build_mcp_registry(cfg: dict[str, Any] | None, *, http_fn: HttpCallFn = default_mcp_http, config_path: str | pathlib.Path | None = None) -> McpConnectorRegistry:
     return McpConnectorRegistry(parse_mcp_servers(cfg), http_fn=http_fn, config_path=config_path)
