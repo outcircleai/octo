@@ -146,10 +146,13 @@ def _make_cmd_runner(cmd_runner: Callable[[list[str]], tuple[int, str]] | None) 
         if not argv or not shutil.which(argv[0]):
             return 127, ""
         try:
-            res = subprocess.run(argv, capture_output=True, text=True, timeout=5)
-            out = (res.stdout or "").strip()
-            if not out and pathlib.Path(argv[0]).name == "gh":
-                out = (res.stderr or "").strip()
+            res = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+            out, err = (res.stdout or "").strip(), (res.stderr or "").strip()
+            name = pathlib.Path(argv[0]).name
+            if name == "colab":
+                out = "\n".join(p for p in (out, err) if p)
+            elif not out and name == "gh":
+                out = err
             return res.returncode, out
         except Exception:
             return 1, ""
@@ -227,18 +230,23 @@ def _discover_colab_item(inv_cfg: dict[str, Any], run_cmd: Callable[[list[str]],
     ver_line = next((ln.strip() for ln in out.splitlines() if ln.strip() and not ln.strip().startswith("[")), out.splitlines()[0].strip())
     ver = scrub_secret(ver_line.replace("Version:", "").strip(), 40)
     cli_accs = inv_cfg.get("cli_accounts") if isinstance(inv_cfg.get("cli_accounts"), dict) else {}
-    sess_p = pathlib.Path(str(inv_cfg.get("colab_sessions_path") or "~/.config/colab-cli/sessions.json")).expanduser()
+    rc_u, out_u = run_cmd(["colab", "usage"])
+    low_u = (out_u or "").lower()
+    logged_in = rc_u == 0 and "to authorize" not in low_u and "enter the authorization code" not in low_u
     sess_cnt = 0
-    if sess_p.is_file():
+    if logged_in:
+        sess_p = pathlib.Path(str(inv_cfg.get("colab_sessions_path") or "~/.config/colab-cli/sessions.json")).expanduser()
         try:
-            raw_s = json.loads(sess_p.read_text(encoding="utf-8"))
+            raw_s = json.loads(sess_p.read_text(encoding="utf-8")) if sess_p.is_file() else []
             sess_cnt = len(raw_s) if isinstance(raw_s, (dict, list)) else 0
         except Exception:
             sess_cnt = 0
     return {
         "id": "cli-colab", "kind": "cli", "name": "Google Colab (colab)",
-        "account": scrub_secret(cli_accs.get("colab"), 120), "target": f"v{ver}" if ver and not ver.startswith("v") else ver,
-        "scopes": ["Offizielle CLI", f"Sessions: {sess_cnt}"], "status": "connected", "detail": "Colab GPU-CLI bereit",
+        "account": scrub_secret(cli_accs.get("colab"), 120) if logged_in else "", "target": f"v{ver}" if ver and not ver.startswith("v") else ver,
+        "scopes": ["Offizielle CLI", f"Sessions: {sess_cnt}"] if logged_in else ["Offizielle CLI"],
+        "status": "connected" if logged_in else "needs_auth",
+        "detail": "Colab GPU-CLI bereit" if logged_in else "Nicht eingeloggt — über „Verbinden“ anmelden",
     }
 
 
@@ -550,14 +558,8 @@ def _check_mcp_need(
 
 
 def _check_single_need(
-    raw_n: str,
-    nk: str,
-    *,
-    cfg: dict[str, Any],
-    inv_cfg: dict[str, Any],
-    al_doms: list[str],
-    avail: list[str],
-    reqs: list[dict[str, str]],
+    raw_n: str, nk: str, *, cfg: dict[str, Any], inv_cfg: dict[str, Any],
+    al_doms: list[str], avail: list[str], reqs: list[dict[str, str]],
 ) -> None:
     if nk in ("gmail", "drive", "calendar"):
         _check_mcp_need(nk, cfg, inv_cfg, avail, reqs)
@@ -596,15 +598,8 @@ def _check_single_need(
 
 
 def cmd_check_goal(
-    cfg: dict[str, Any] | None,
-    store: Any | None = None,
-    *,
-    goal_id: str = "",
-    scope: str = "all",
-    cmd: list[str] | None = None,
-    retry_mode: str = "no_auto_retry",
-    heal_enabled: bool = False,
-    needs: list[str] | None = None,
+    cfg: dict[str, Any] | None, store: Any | None = None, *, goal_id: str = "", scope: str = "all",
+    cmd: list[str] | None = None, retry_mode: str = "no_auto_retry", heal_enabled: bool = False, needs: list[str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Live preflight for a new or existing goal: reports what exists vs. exact A/B/C approvals needed."""
     cfg = dict(cfg or {})

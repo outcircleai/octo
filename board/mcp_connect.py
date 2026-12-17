@@ -12,9 +12,12 @@ import json
 import os
 import pathlib
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from typing import Any, Callable
 
@@ -29,7 +32,16 @@ OAUTH_SECRET_JSON_RE = re.compile(r"""['"]client_secret['"]\s*:\s*['"][^\s'"]+|\
 FENCE_WRAP_RE = re.compile(r"```(?:json)?\s*\Z", re.IGNORECASE)
 FENCE_END_RE = re.compile(r"\A\s*```")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+CLI_LOGIN_TTL_S = 300.0
+CLI_URL_RE = re.compile(r"https://[^\s\"'<>()]+")
+CLI_DEVICE_CODE_RE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4})\b")
+CLI_LOGIN_SPECS: dict[str, dict[str, Any]] = {
+    "colab": {"argv": ["colab", "usage"], "mode": "code", "hosts": frozenset({"accounts.google.com"})},
+    "gcloud": {"argv": ["gcloud", "auth", "login", "--no-launch-browser"], "mode": "code", "hosts": frozenset({"accounts.google.com"})},
+    "gh": {"argv": ["gh", "auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web"], "mode": "device", "hosts": frozenset({"github.com"})},
+}
 RunnerFn = Callable[[list[str], str], tuple[int, dict[str, Any]]]
+CliSpawnerFn = Callable[[list[str], dict[str, str]], Any]
 
 MCP_PRESETS: tuple[dict[str, Any], ...] = (
     {
@@ -145,14 +157,123 @@ def _expand_fenced_span(text: str, start: int, end: int) -> tuple[int, int]:
     return start, end
 
 
-class McpConnectBridge:
-    """Handles authenticated Board API calls for 1-click MCP setup, OAuth callback & live test."""
+def _extract_cli_auth_url(text: str, allowed_hosts: frozenset[str]) -> str:
+    for m in CLI_URL_RE.finditer(text or ""):
+        cand = m.group(0).rstrip(".,;:")
+        try:
+            host = (urllib.parse.urlsplit(cand).hostname or "").lower()
+        except ValueError:
+            continue
+        if host in allowed_hosts:
+            return cand
+    return ""
 
-    def __init__(self, *, config_path: str | None = None, runner: RunnerFn | None = None):
+
+def _terminate_cli_proc(proc: Any) -> None:
+    if proc is None:
+        return
+    try:
+        if getattr(proc, "stdin", None):
+            proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=1.0)
+    except Exception:
+        pass
+
+
+def _terminate_cli_session(sess: dict[str, Any]) -> None:
+    timer = sess.get("timer")
+    if timer is not None:
+        try:
+            timer.cancel()
+        except Exception:
+            pass
+    _terminate_cli_proc(sess.get("proc"))
+
+
+def _read_cli_chunk(stream: Any) -> str:
+    fileno_fn = getattr(stream, "fileno", None)
+    if callable(fileno_fn):
+        try:
+            fd = fileno_fn()
+            if isinstance(fd, int) and fd >= 0:
+                raw = os.read(fd, 4096)
+                return raw.decode("utf-8", "replace") if raw else ""
+        except OSError:
+            return ""
+    if callable(getattr(stream, "read_chunk", None)):
+        return str(stream.read_chunk() or "")
+    return str(stream.readline() or "")
+
+
+def _start_cli_reader(proc: Any, spec: dict[str, Any]) -> tuple[threading.Thread, list[str], dict[str, str], threading.Event]:
+    chunks: list[str] = []
+    ready = threading.Event()
+    state: dict[str, str] = {"url": "", "code": ""}
+
+    def _reader() -> None:
+        sent_enter = False
+        try:
+            while True:
+                chunk = _read_cli_chunk(proc.stdout)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                buf = "".join(chunks)
+                if not state["url"]:
+                    state["url"] = _extract_cli_auth_url(buf, spec["hosts"])
+                if spec["mode"] == "device" and not state["code"]:
+                    if m_dc := CLI_DEVICE_CODE_RE.search(buf):
+                        state["code"] = m_dc.group(1)
+                if spec["mode"] == "device" and not sent_enter and "press enter" in buf.lower():
+                    sent_enter = True
+                    try:
+                        proc.stdin.write("\n")
+                        proc.stdin.flush()
+                    except Exception:
+                        pass
+                if state["url"] and (spec["mode"] != "device" or state["code"]):
+                    ready.set()
+        except Exception:
+            pass
+        finally:
+            ready.set()
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    return reader, chunks, state, ready
+
+
+def _default_cli_spawner(argv: list[str], env: dict[str, str]) -> Any:
+    return subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1, env=env,
+    )
+
+
+class McpConnectBridge:
+    """Handles authenticated Board API calls for 1-click MCP & CLI setup, OAuth callback & live test."""
+
+    def __init__(
+        self, *, config_path: str | None = None, runner: RunnerFn | None = None,
+        cli_spawner: CliSpawnerFn | None = None, cli_start_wait_s: float = 8.0,
+    ):
         cfg = pathlib.Path(config_path or os.environ.get("OCTO_CONFIG", "~/.config/octo/config.json")).expanduser()
         self.config_dir = cfg.parent
         self.runner: RunnerFn = runner or default_setup_runner(str(cfg))
+        self._cli_spawner: CliSpawnerFn = cli_spawner or _default_cli_spawner
+        self._cli_start_wait_s = max(0.2, float(cli_start_wait_s))
         self._mut_lock = threading.Lock()
+        self._cli_lock = threading.Lock()
+        self._cli_sessions: dict[str, dict[str, Any]] = {}
 
     def _refresh_inventory(self) -> None:
         try:
@@ -321,3 +442,126 @@ class McpConnectBridge:
             else:
                 code = 500
             return code, out
+
+    def _cleanup_cli_sessions(self, *, replace_tool: str = "") -> None:
+        now = time.monotonic()
+        stale: list[dict[str, Any]] = []
+        with self._cli_lock:
+            for sid, sess in list(self._cli_sessions.items()):
+                if sess["expires_at"] <= now or (replace_tool and sess["tool"] == replace_tool):
+                    stale.append(sess)
+                    self._cli_sessions.pop(sid, None)
+        for sess in stale:
+            _terminate_cli_session(sess)
+
+    def start_cli_login(self, tool: str) -> tuple[int, dict[str, Any]]:
+        clean = str(tool or "").strip().lower()
+        spec = CLI_LOGIN_SPECS.get(clean)
+        if not spec:
+            return 400, {"error": "unsupported_cli_tool"}
+        argv = list(spec["argv"])
+        if self._cli_spawner is _default_cli_spawner and not shutil.which(argv[0]):
+            return 400, {"error": "cli_not_installed"}
+        self._cleanup_cli_sessions(replace_tool=clean)
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        env["BROWSER"] = "/bin/true"
+        try:
+            proc = self._cli_spawner(argv, env)
+        except OSError as exc:
+            return 500, {"error": f"cli_spawn_failed:{_safe_err_code(exc)}"}
+        reader, chunks, state, ready = _start_cli_reader(proc, spec)
+        ready.wait(timeout=self._cli_start_wait_s)
+        has_prompt = bool(state["url"] and (spec["mode"] != "device" or state["code"]))
+        if has_prompt and (spec["mode"] != "code" or proc.poll() is None):
+            sid = secrets.token_urlsafe(16)
+            timer = threading.Timer(CLI_LOGIN_TTL_S + 1.0, self._cleanup_cli_sessions)
+            timer.daemon = True
+            replaced: list[dict[str, Any]] = []
+            with self._cli_lock:
+                for old_sid, old_s in list(self._cli_sessions.items()):
+                    if old_s["tool"] == clean:
+                        replaced.append(old_s)
+                        self._cli_sessions.pop(old_sid, None)
+                self._cli_sessions[sid] = {
+                    "tool": clean, "mode": spec["mode"], "proc": proc, "timer": timer,
+                    "reader": reader, "lines": chunks, "expires_at": time.monotonic() + CLI_LOGIN_TTL_S,
+                }
+            timer.start()
+            for old_s in replaced:
+                _terminate_cli_session(old_s)
+            return 200, {
+                "ok": True, "tool": clean, "mode": spec["mode"], "session_id": sid,
+                "auth_url": state["url"], "device_code": state["code"],
+            }
+        rc = proc.poll()
+        if rc is None:
+            _terminate_cli_proc(proc)
+            reader.join(timeout=1.0)
+            return 502, {"error": "cli_auth_url_not_found"}
+        reader.join(timeout=1.0)
+        joined = "".join(chunks).lower()
+        if rc == 0 and "could not save the oauth token to the os keyring" not in joined:
+            self._refresh_inventory()
+            return 200, {"ok": True, "tool": clean, "already_connected": True}
+        return 400, {"error": "cli_keyring_unavailable" if "keyring" in joined else "cli_start_failed"}
+
+    def finish_cli_login(self, tool: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        clean = str(tool or "").strip().lower()
+        if clean not in CLI_LOGIN_SPECS:
+            return 400, {"error": "unsupported_cli_tool"}
+        sid = str(body.get("session_id") or "").strip()
+        if not sid:
+            return 400, {"error": "missing_session_id"}
+        self._cleanup_cli_sessions()
+        if body.get("cancel") is True:
+            with self._cli_lock:
+                sess = self._cli_sessions.pop(sid, None) if (self._cli_sessions.get(sid) or {}).get("tool") == clean else None
+            if sess is not None:
+                _terminate_cli_session(sess)
+            return 200, {"ok": True, "cancelled": True}
+        with self._cli_lock:
+            sess = self._cli_sessions.get(sid)
+            if not sess or sess["tool"] != clean:
+                return 410, {"error": "cli_login_expired"}
+            if sess["mode"] == "code":
+                code = str(body.get("code") or "").strip()
+                if not code or len(code) > 512 or any(c in code for c in ("\r", "\n")):
+                    return 400, {"error": "invalid_auth_code"}
+                self._cli_sessions.pop(sid, None)
+        if sess["mode"] == "code" and sess.get("timer"):
+            sess["timer"].cancel()
+        proc, reader, lines = sess["proc"], sess["reader"], sess["lines"]
+        if sess["mode"] == "code":
+            try:
+                proc.stdin.write(code + "\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+            except Exception:
+                _terminate_cli_proc(proc)
+                return 400, {"error": "cli_stdin_closed"}
+            try:
+                rc = proc.wait(timeout=32)
+            except Exception:
+                _terminate_cli_proc(proc)
+                return 502, {"error": "cli_login_timeout"}
+            reader.join(timeout=2.0)
+        else:
+            rc = proc.poll()
+            if rc is None:
+                try:
+                    rc = proc.wait(timeout=2.0)
+                except Exception:
+                    return 202, {"ok": False, "pending": True, "error": "cli_device_login_pending"}
+            with self._cli_lock:
+                self._cli_sessions.pop(sid, None)
+            if sess.get("timer"):
+                sess["timer"].cancel()
+            reader.join(timeout=1.0)
+        joined = "".join(lines).lower()
+        if "could not save the oauth token to the os keyring" in joined:
+            return 502, {"ok": False, "error": "cli_keyring_unavailable"}
+        if rc == 0:
+            self._refresh_inventory()
+            return 200, {"ok": True, "tool": clean, "connected": True}
+        return 400, {"ok": False, "error": "cli_login_failed"}

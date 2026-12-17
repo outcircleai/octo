@@ -15,6 +15,7 @@
   ];
   const INV_CATS = { mcp: "mcp", cli: "cli", repo: "repo", browser: "browser", suggestion: "suggestion" };
   const INV_KIND_LABELS = { cli: "Offizielle CLI", repo: "Git-Repo", browser: "VM Chrome", suggestion: "Vorschlag", mcp: "MCP" };
+  const CLI_LOGIN_TOOLS = new Set(["colab", "gcloud", "gh"]);
 
   function explainErr(slug, code) {
     const c = String(code || "fehler");
@@ -32,6 +33,10 @@
     }
     if (c.includes("oauth_state_expired")) return "OAuth-Sitzung abgelaufen (>15 Min). Bitte erneut auf „Verbinden“ klicken.";
     if (c.includes("oauth_state_mismatch")) return "OAuth-Sicherheitsprüfung fehlgeschlagen. Bitte erneut auf „Verbinden“ klicken.";
+    if (c.includes("cli_keyring_unavailable")) return `${slug}: OS-Keyring auf der VM gesperrt/nicht verfügbar — Token konnte nicht dauerhaft gespeichert werden.`;
+    if (c.includes("cli_login_expired")) return `${slug}: Login-Sitzung abgelaufen (>5 Min) — bitte erneut auf „Verbinden“ klicken.`;
+    if (c.includes("cli_not_installed")) return `${slug}: Offizielle CLI ist auf dieser VM noch nicht installiert.`;
+    if (c.includes("cli_device_login_pending")) return `${slug}: Anmeldung im Browser noch offen — bitte zuerst auf GitHub bestätigen und dann erneut prüfen.`;
     return `${slug}: ${c}`;
   }
 
@@ -76,18 +81,9 @@
       const mode = s.access_mode === "read" || s.access_mode === "write" ? s.access_mode : "";
       const scopes = Array.isArray(s.scopes) ? s.scopes : [];
       const item = {
-        source: "mcp",
-        category: "mcp",
-        id: String(s.name),
-        name: String(s.name),
-        kind: "mcp",
-        statusGroup: ready ? "ok" : "warn",
-        needsAttention: !ready,
-        target: String(s.url || ""),
-        detail: String(s.detail || ""),
-        account: String(s.account || ""),
-        chips: [],
-        raw: s,
+        source: "mcp", category: "mcp", id: String(s.name), name: String(s.name), kind: "mcp",
+        statusGroup: ready ? "ok" : "warn", needsAttention: !ready, target: String(s.url || ""),
+        detail: String(s.detail || ""), account: String(s.account || ""), chips: [], raw: s,
       };
       item.searchText = makeSearchText([
         "mcp", s.auth_type, s.name, s.url, s.account, s.detail,
@@ -129,25 +125,17 @@
         continue;
       }
       const st = normKey(it.status || "connected");
-      const statusGroup = st === "connected" ? "ok" : st === "red" ? "red" : st === "suggestion" ? "suggest" : "off";
+      const statusGroup = st === "connected" ? "ok" : st === "needs_auth" ? "warn" : st === "red" ? "red" : st === "suggestion" ? "suggest" : "off";
       const scopes = Array.isArray(it.scopes) ? it.scopes : [];
       const item = {
-        source: "inventory",
-        category: INV_CATS[kind] || "cli",
-        id: String(it.id || it.name || ""),
-        name: String(it.name || it.id || ""),
-        kind,
-        statusGroup,
-        needsAttention: statusGroup === "red",
-        target: String(it.target || ""),
-        detail: String(it.detail || ""),
-        account: String(it.account || ""),
-        chips: scopes,
-        raw: it,
+        source: "inventory", category: INV_CATS[kind] || "cli", id: String(it.id || it.name || ""),
+        name: String(it.name || it.id || ""), kind, statusGroup,
+        needsAttention: statusGroup === "red" || statusGroup === "warn",
+        target: String(it.target || ""), detail: String(it.detail || ""), account: String(it.account || ""), chips: scopes, raw: it,
       };
       item.searchText = makeSearchText([
         kind, item.category, item.id, item.name, item.target, item.account, item.detail,
-        statusGroup === "ok" ? "aktiv" : statusGroup === "red" ? "fehler red" : statusGroup === "suggest" ? "vorschlag emp" : "aus", ...scopes,
+        statusGroup === "ok" ? "aktiv" : statusGroup === "warn" ? "login nötig" : statusGroup === "red" ? "fehler red" : statusGroup === "suggest" ? "vorschlag emp" : "aus", ...scopes,
       ]);
       out.push(item);
       addKeys(byKey, keys, item);
@@ -165,18 +153,10 @@
       const st = normKey(s.status || "unchecked");
       const statusGroup = st === "connected" ? "ok" : st === "red" ? "red" : "warn";
       const item = {
-        source: "system",
-        category: "system",
-        id: String(s.id || s.name || ""),
-        name: String(s.name || s.id || ""),
-        kind: normKey(s.kind || "api"),
-        statusGroup,
-        needsAttention: statusGroup === "red" || statusGroup === "warn",
-        target: String(s.target || ""),
-        detail: String(s.note || ""),
-        account: "",
-        chips: s.secret_env ? [`Env: ${s.secret_env}`] : [],
-        raw: s,
+        source: "system", category: "system", id: String(s.id || s.name || ""), name: String(s.name || s.id || ""),
+        kind: normKey(s.kind || "api"), statusGroup, needsAttention: statusGroup === "red" || statusGroup === "warn",
+        target: String(s.target || ""), detail: String(s.note || ""), account: "",
+        chips: s.secret_env ? [`Env: ${s.secret_env}`] : [], raw: s,
       };
       item.searchText = makeSearchText([
         "system", item.kind, item.id, item.name, item.target, item.detail, s.secret_env,
@@ -196,18 +176,9 @@
       if (findByKeys(byKey, keys)) continue;
       const on = a.enabled === true;
       const item = {
-        source: "app",
-        category: "app",
-        id: String(a.id || a.name || ""),
-        name: String(a.name || a.id || ""),
-        kind: "app",
-        statusGroup: on ? "ok" : "off",
-        needsAttention: false,
-        target: String(a.url || ""),
-        detail: String(a.description || ""),
-        account: "",
-        chips: [],
-        raw: a,
+        source: "app", category: "app", id: String(a.id || a.name || ""), name: String(a.name || a.id || ""),
+        kind: "app", statusGroup: on ? "ok" : "off", needsAttention: false,
+        target: String(a.url || ""), detail: String(a.description || ""), account: "", chips: [], raw: a,
       };
       item.searchText = makeSearchText([
         "app", item.id, item.name, item.target, item.detail, on ? "aktiv" : "inaktiv",
@@ -253,7 +224,24 @@
       `</div>${note}</div>`;
   }
 
-  function renderUnifiedCard(it, { esc, safeHref }) {
+  function renderCliLoginBox(c, { esc, safeHref }) {
+    if (!c || !c.session_id) return "";
+    const href = safeHref(c.auth_url);
+    const step1 = href
+      ? `<a class="btn btn-primary btn-sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">1. Login im Browser öffnen ↗</a>`
+      : "";
+    const step2 = c.mode === "device"
+      ? `<div class="muted">2. Einmalcode im Browser eingeben: <code>${esc(c.device_code || "")}</code></div>` +
+        `<div class="card-btns"><button type="button" class="btn btn-primary btn-sm" data-cli-device-finish="${esc(c.tool)}" data-cli-sid="${esc(c.session_id)}">✅ Anmeldung prüfen</button>` +
+        `<button type="button" class="btn btn-ghost btn-sm" data-cli-cancel="1">Abbrechen</button></div>`
+      : `<form method="post" class="mcp-tok-form" data-cli-code-form="${esc(c.tool)}" data-cli-sid="${esc(c.session_id)}">` +
+        `<input type="password" name="code" placeholder="2. Bestätigungscode aus Browser einfügen" autocomplete="off" required>` +
+        `<button type="submit" class="btn btn-primary btn-sm">🔑 Verbinden</button>` +
+        `<button type="button" class="btn btn-ghost btn-sm" data-cli-cancel="1">Abbrechen</button></form>`;
+    return `<div class="cli-login-box"><div class="card-btns">${step1}</div>${step2}</div>`;
+  }
+
+  function renderUnifiedCard(it, { esc, safeHref, cliLogin = null }) {
     if (it.source === "mcp") {
       const s = it.raw;
       const ready = s.ready === true;
@@ -263,55 +251,28 @@
         : "";
       const accLine = it.account ? `<div><strong>Account:</strong> <code>${esc(it.account)}</code></div>` : "";
       const statusLbl = ready ? "🟢 Bereit" : (s.needs_reauth ? "🟡 Bestätigung nötig" : "🟡 Login nötig");
-      return `<article class="card">
-        <div class="card-head">
-          <div>
-            <span class="pill pill-muted">MCP · ${esc(String(s.auth_type || "none").toUpperCase())}</span>
-            <span class="pill ${ready ? "pill-ok" : "pill-warn"}">${statusLbl}</span>
-          </div>
-          <span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(s.url || "")}</span>
-        </div>
-        <div class="card-title">${esc(s.name)}</div>
-        ${accLine}
-        ${s.detail && !s.needs_reauth ? `<div class="muted">${esc(s.detail)}</div>` : ""}
-        ${renderMcpAccess(s, esc)}
-        <div class="card-btns">
-          ${loginBtn}
-          <button type="button" class="btn btn-sm" data-mcp-test="${esc(s.name)}">Live testen</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-mcp-offboard="${esc(s.name)}">Offboarding / Chat</button>
-        </div>
-      </article>`;
+      return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">MCP · ${esc(String(s.auth_type || "none").toUpperCase())}</span> <span class="pill ${ready ? "pill-ok" : "pill-warn"}">${statusLbl}</span></div><span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(s.url || "")}</span></div><div class="card-title">${esc(s.name)}</div>${accLine}${s.detail && !s.needs_reauth ? `<div class="muted">${esc(s.detail)}</div>` : ""}${renderMcpAccess(s, esc)}<div class="card-btns">${loginBtn}<button type="button" class="btn btn-sm" data-mcp-test="${esc(s.name)}">Live testen</button><button type="button" class="btn btn-ghost btn-sm" data-mcp-offboard="${esc(s.name)}">Offboarding / Chat</button></div></article>`;
     }
 
     if (it.source === "inventory") {
       const raw = it.raw;
       const st = normKey(raw.status || "connected");
-      const stCls = st === "connected" ? "pill-ok" : st === "red" ? "pill-danger" : st === "suggestion" ? "pill-warn" : "pill-muted";
-      const stTxt = st === "connected" ? "🟢 Aktiv" : st === "red" ? "🔴 Fehler" : st === "suggestion" ? "💡 Vorschlag" : "⏸ Aus";
+      const stCls = st === "connected" ? "pill-ok" : st === "needs_auth" || st === "suggestion" ? "pill-warn" : st === "red" ? "pill-danger" : "pill-muted";
+      const stTxt = st === "connected" ? "🟢 Aktiv" : st === "needs_auth" ? "🟡 Login nötig" : st === "red" ? "🔴 Fehler" : st === "suggestion" ? "💡 Vorschlag" : "⏸ Aus";
       const kindLbl = INV_KIND_LABELS[it.kind] || String(raw.kind || "sys").toUpperCase();
       const href = safeHref(raw.target);
       const scopes = it.chips || [];
-      const accLine = raw.account
-        ? `<div><strong>Account:</strong> <code>${esc(raw.account)}</code></div>`
-        : it.kind === "oauth"
-          ? `<div class="muted">🚩 Account nicht aufgelöst</div>`
-          : "";
+      const cliTool = it.kind === "cli" ? normKey(raw.id).replace(/^cli-/, "") : "";
+      const canCliLogin = it.kind === "cli" && CLI_LOGIN_TOOLS.has(cliTool) && st !== "connected";
+      const activeCli = canCliLogin && cliLogin && cliLogin.tool === cliTool ? cliLogin : null;
+      const accLine = raw.account ? `<div><strong>Account:</strong> <code>${esc(raw.account)}</code></div>` : (it.kind === "oauth" ? `<div class="muted">🚩 Account nicht aufgelöst</div>` : "");
+      const cliBtn = canCliLogin && !activeCli ? `<button type="button" class="btn btn-primary btn-sm" data-cli-login="${esc(cliTool)}">Verbinden</button> ` : "";
       const btnHtml = st === "suggestion"
         ? `<button type="button" class="btn btn-primary btn-sm" data-inv-onboard="${esc(raw.id)}">Im Chat einrichten</button>`
-        : st === "red"
-          ? `<button type="button" class="btn btn-primary btn-sm" data-inv-discuss="${esc(raw.id)}">Im Chat klären</button>`
+        : st === "red" || st === "needs_auth"
+          ? `${cliBtn}<button type="button" class="btn ${cliBtn ? "btn-ghost" : "btn-primary"} btn-sm" data-inv-discuss="${esc(raw.id)}">Im Chat klären</button>`
           : `<button type="button" class="btn btn-ghost btn-sm" data-inv-offboard="${esc(raw.id)}">Offboarding / Chat</button>`;
-      return `<article class="card">
-        <div class="card-head">
-          <div><span class="pill pill-muted">${esc(kindLbl)}</span> <span class="pill ${stCls}">${stTxt}</span></div>
-          <span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(raw.target || "")}</span>
-        </div>
-        <div class="card-title">${esc(raw.name || raw.id)}</div>
-        ${accLine}
-        ${scopes.length ? `<div class="inv-scopes">${scopes.map((sc) => `<span class="chip">${esc(sc)}</span>`).join("")}</div>` : ""}
-        ${raw.detail ? `<div class="${st === "red" ? "goal-diag" : "muted"}">${esc(raw.detail)}</div>` : ""}
-        <div class="card-btns">${btnHtml}</div>
-      </article>`;
+      return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">${esc(kindLbl)}</span> <span class="pill ${stCls}">${stTxt}</span></div><span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(raw.target || "")}</span></div><div class="card-title">${esc(raw.name || raw.id)}</div>${accLine}${scopes.length ? `<div class="inv-scopes">${scopes.map((sc) => `<span class="chip">${esc(sc)}</span>`).join("")}</div>` : ""}${raw.detail ? `<div class="${st === "red" ? "goal-diag" : "muted"}">${esc(raw.detail)}</div>` : ""}${activeCli ? renderCliLoginBox(activeCli, { esc, safeHref }) : ""}<div class="card-btns">${btnHtml}</div></article>`;
     }
 
     if (it.source === "system") {
@@ -320,48 +281,18 @@
       const stCls = st === "connected" ? "pill-ok" : st === "red" ? "pill-danger" : "pill-muted";
       const stTxt = st === "connected" ? "🟢 Verbunden" : st === "red" ? "🔴 Fehler" : "⚪ Ungeprüft";
       const href = safeHref(s.target);
-      return `<article class="card">
-        <div class="card-head">
-          <div>
-            <span class="pill pill-muted">${esc(String(s.kind || "api").toUpperCase())}</span>
-            <span class="pill ${stCls}">${stTxt}</span>
-            ${s.secret_env ? `<span class="pill pill-muted">Env: ${esc(s.secret_env)}</span>` : ""}
-          </div>
-          <span class="muted">${esc(s.updated_at || "")}</span>
-        </div>
-        <div class="card-title">${esc(s.name || s.id)}</div>
-        <div>${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : `<code>${esc(s.target || "")}</code>`}</div>
-        ${s.note ? `<div class="muted">${esc(s.note)}</div>` : ""}
-        <div class="card-btns">
-          ${st === "red" ? `<button type="button" class="btn btn-primary btn-sm" data-sys-discuss="${esc(s.id)}">Im Chat klären</button>` : ""}
-          <button type="button" class="btn btn-ghost btn-sm" data-sys-offboard="${esc(s.id)}">Offboarding / Chat</button>
-        </div>
-      </article>`;
+      return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">${esc(String(s.kind || "api").toUpperCase())}</span> <span class="pill ${stCls}">${stTxt}</span>${s.secret_env ? ` <span class="pill pill-muted">Env: ${esc(s.secret_env)}</span>` : ""}</div><span class="muted">${esc(s.updated_at || "")}</span></div><div class="card-title">${esc(s.name || s.id)}</div><div>${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : `<code>${esc(s.target || "")}</code>`}</div>${s.note ? `<div class="muted">${esc(s.note)}</div>` : ""}<div class="card-btns">${st === "red" ? `<button type="button" class="btn btn-primary btn-sm" data-sys-discuss="${esc(s.id)}">Im Chat klären</button>` : ""}<button type="button" class="btn btn-ghost btn-sm" data-sys-offboard="${esc(s.id)}">Offboarding / Chat</button></div></article>`;
     }
 
     const a = it.raw;
     const on = a.enabled === true;
     const href = safeHref(a.url);
-    return `<article class="card">
-      <div class="card-head">
-        <div>
-          <span class="pill pill-muted">APP</span>
-          <span class="pill ${on ? "pill-ok" : "pill-muted"}">${on ? "🟢 Aktiv" : "⏸ Inaktiv"}</span>
-          <span class="pill pill-muted">${a.builtin ? "Octo App" : "Eigene App"}</span>
-        </div>
-        ${on && href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">Öffnen ↗</a>` : ""}
-      </div>
-      <div class="card-title">${esc(a.name || a.id)}</div>
-      ${a.description ? `<div class="muted">${esc(a.description)}</div>` : ""}
-      <div class="card-btns">
-        <button type="button" class="btn btn-ghost btn-sm" data-app-chat="${esc(a.id)}" data-app-mode="${on ? "offboard" : "onboard"}">${on ? "Offboarding / Chat" : "Onboarding / Chat"}</button>
-      </div>
-    </article>`;
+    return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">APP</span> <span class="pill ${on ? "pill-ok" : "pill-muted"}">${on ? "🟢 Aktiv" : "⏸ Inaktiv"}</span> <span class="pill pill-muted">${a.builtin ? "Octo App" : "Eigene App"}</span></div>${on && href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">Öffnen ↗</a>` : ""}</div><div class="card-title">${esc(a.name || a.id)}</div>${a.description ? `<div class="muted">${esc(a.description)}</div>` : ""}<div class="card-btns"><button type="button" class="btn btn-ghost btn-sm" data-app-chat="${esc(a.id)}" data-app-mode="${on ? "offboard" : "onboard"}">${on ? "Offboarding / Chat" : "Onboarding / Chat"}</button></div></article>`;
   }
 
   function createMcpController({ api, poll, setTab, esc, safeHref, getData, openConnectChat, openOffboardChat }) {
     const $ = (id) => document.getElementById(id);
-    const st = { servers: [], googleReady: false, filter: "all", query: "" };
+    const st = { servers: [], googleReady: false, filter: "all", query: "", cliLogin: null };
 
     function flash(kind, text) {
       const box = $("mcp-flash");
@@ -410,18 +341,30 @@
 
       const listEl = $("panel-system-list");
       if (!listEl) return;
+      const prevCodeEl = listEl.querySelector("form[data-cli-code-form] input[name='code']");
+      const prevCodeVal = prevCodeEl ? String(prevCodeEl.value || "") : "";
+      const hadCodeFocus = Boolean(prevCodeEl && document.activeElement === prevCodeEl);
+      const visible = items.length ? filterSystemItems(items, { filter: st.filter, query: st.query }) : [];
+      const hasCliCard = st.cliLogin && visible.some((it) => it.source === "inventory" && it.kind === "cli" && normKey(it.id) === `cli-${st.cliLogin.tool}` && normKey(it.raw.status) !== "connected");
+      const fallbackCli = st.cliLogin && !hasCliCard
+        ? `<article class="card"><div class="card-title">CLI-Login: ${esc(st.cliLogin.tool)}</div>${renderCliLoginBox(st.cliLogin, { esc, safeHref })}</article>`
+        : "";
       if (!items.length) {
-        listEl.innerHTML = `<div class="card mcp-empty"><div class="muted">Noch keine Verbindungen, VM-Tools oder Apps aktiv.</div>` +
+        listEl.innerHTML = fallbackCli + `<div class="card mcp-empty"><div class="muted">Noch keine Verbindungen, VM-Tools oder Apps aktiv.</div>` +
           `<button type="button" class="btn btn-primary btn-sm" data-mcp-connect-chat="1">+ Onboarding im Chat</button></div>`;
-        return;
-      }
-      const visible = filterSystemItems(items, { filter: st.filter, query: st.query });
-      if (!visible.length) {
-        listEl.innerHTML = `<div class="card mcp-empty"><div class="muted">Keine Einträge für diesen Filter.</div>` +
+      } else if (!visible.length) {
+        listEl.innerHTML = fallbackCli + `<div class="card mcp-empty"><div class="muted">Keine Einträge für diesen Filter.</div>` +
           `<button type="button" class="btn btn-sm" data-sys-filter-reset="1">Filter zurücksetzen</button></div>`;
-        return;
+      } else {
+        listEl.innerHTML = fallbackCli + visible.map((it) => renderUnifiedCard(it, { esc, safeHref, cliLogin: st.cliLogin })).join("");
       }
-      listEl.innerHTML = visible.map((it) => renderUnifiedCard(it, { esc, safeHref })).join("");
+      if (prevCodeVal || hadCodeFocus) {
+        const nextCodeEl = listEl.querySelector("form[data-cli-code-form] input[name='code']");
+        if (nextCodeEl) {
+          nextCodeEl.value = prevCodeVal;
+          if (hadCodeFocus) nextCodeEl.focus();
+        }
+      }
     }
 
     async function refresh() {
@@ -455,6 +398,29 @@
       }
     }
 
+    async function finishCliLogin(tool, sid, code, btn) {
+      if (!tool || !sid) return;
+      if (btn) btn.disabled = true;
+      try {
+        const body = code ? { session_id: sid, code } : { session_id: sid };
+        const res = await api(`/api/cli/${encodeURIComponent(tool)}/login/finish`, { method: "POST", body: JSON.stringify(body) });
+        if (res.status === 202 || (res.body && res.body.pending)) {
+          flash("warn", `🟡 ${explainErr(tool, "cli_device_login_pending")}`);
+          return;
+        }
+        st.cliLogin = null;
+        flash("ok", `🟢 ${tool} erfolgreich verbunden.`);
+        await poll(true);
+      } catch (err) {
+        const msg = String(err.message || "");
+        if (!msg.includes("invalid_auth_code") && !msg.includes("cli_device_login_pending")) st.cliLogin = null;
+        reportErr(explainErr(tool, msg));
+        renderSystem();
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     async function handleClick(t) {
       if (t.dataset.sysFilter) {
         st.filter = t.dataset.sysFilter;
@@ -479,6 +445,50 @@
         if (openOffboardChat) {
           openOffboardChat({ kind: "MCP-Server", id: slug, name: slug, detail: srv.url || "" });
         }
+        return true;
+      }
+      if (t.dataset.cliCancel) {
+        const prev = st.cliLogin;
+        st.cliLogin = null;
+        renderSystem();
+        if (prev && prev.tool && prev.session_id) {
+          api(`/api/cli/${encodeURIComponent(prev.tool)}/login/finish`, {
+            method: "POST", body: JSON.stringify({ session_id: prev.session_id, cancel: true }),
+          }).catch(() => {});
+        }
+        return true;
+      }
+      if (t.dataset.cliLogin) {
+        const tool = normKey(t.dataset.cliLogin);
+        if (!CLI_LOGIN_TOOLS.has(tool)) return true;
+        t.disabled = true;
+        const prev = t.textContent;
+        t.textContent = "Starte …";
+        try {
+          const res = await api(`/api/cli/${encodeURIComponent(tool)}/login/start`, { method: "POST", body: "{}" });
+          setTab("system");
+          if (res.body && res.body.already_connected) {
+            st.cliLogin = null;
+            flash("ok", `🟢 ${tool} ist bereits verbunden.`);
+            await poll(true);
+          } else {
+            st.cliLogin = res.body;
+            st.filter = "all";
+            st.query = "";
+            const searchEl = $("sys-search");
+            if (searchEl) searchEl.value = "";
+            renderSystem();
+          }
+        } catch (err) {
+          reportErr(explainErr(tool, err.message));
+        } finally {
+          t.textContent = prev;
+          t.disabled = false;
+        }
+        return true;
+      }
+      if (t.dataset.cliDeviceFinish) {
+        await finishCliLogin(normKey(t.dataset.cliDeviceFinish), String(t.dataset.cliSid || ""), "", t);
         return true;
       }
       if (t.dataset.mcpOauth) {
@@ -561,6 +571,16 @@
     }
 
     document.addEventListener("submit", async (ev) => {
+      const cliForm = ev.target && ev.target.closest ? ev.target.closest("form[data-cli-code-form]") : null;
+      if (cliForm) {
+        ev.preventDefault();
+        const inp = cliForm.querySelector("input[name='code']");
+        const code = String((inp && inp.value) || "").trim();
+        if (!code) return;
+        if (inp) inp.value = "";
+        await finishCliLogin(normKey(cliForm.dataset.cliCodeForm), String(cliForm.dataset.cliSid || ""), code, cliForm.querySelector("button[type='submit']"));
+        return;
+      }
       const form = ev.target && ev.target.closest ? ev.target.closest("form[data-mcp-token-form]") : null;
       if (!form) return;
       ev.preventDefault();

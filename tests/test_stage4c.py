@@ -83,6 +83,8 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
                 return 0, "1.5.32"
             if argv[:2] == ["colab", "version"]:
                 return 0, "Version: 0.8.0"
+            if argv[:2] == ["colab", "usage"]:
+                return 0, "Current balance: 120.5 compute units"
             if argv[:3] == ["git", "-C", str(repo_dir.resolve())]:
                 if argv[3:5] == ["rev-parse", "--abbrev-ref"]:
                     return 0, "main"
@@ -530,6 +532,290 @@ console.log(JSON.stringify(out));
             self.assertEqual(res["attIds"], ["calendar", "cli-gcloud"])
             self.assertEqual(res["searchIds"], ["cli-gcloud"])
             self.assertTrue(res["sugHasOnboardBtn"])
+
+    def test_colab_unauthenticated_is_needs_auth_never_false_green(self) -> None:
+        def fake_cmd(argv: list[str]) -> tuple[int, str]:
+            if argv[:2] == ["colab", "version"]:
+                return 0, "Version: 0.8.1"
+            if argv[:2] == ["colab", "usage"]:
+                return 1, "To authorize colab-cli, visit this URL:\nhttps://accounts.google.com/o/oauth2/auth?x=1\nEOF when reading a line"
+            return 1, ""
+
+        cfg = {"inventory": {"include_self_repo": False, "cli_accounts": {"colab": "owner@example.com"}, "suggestions_enabled": False}}
+        inv = octo_setup.collect_live_inventory(cfg, store=self.store, cmd_runner=fake_cmd)
+        by_id = {x["id"]: x for x in inv["items"]}
+        self.assertIn("cli-colab", by_id)
+        self.assertEqual(by_id["cli-colab"]["status"], "needs_auth")
+        self.assertEqual(by_id["cli-colab"]["account"], "")
+        self.assertIn("Verbinden", by_id["cli-colab"]["detail"])
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            probe = r"""
+const fs = require("fs"), vm = require("vm");
+const sb = { window: {}, document: { addEventListener() {} } };
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), sb);
+const { buildUnifiedSystemItems, renderUnifiedCard } = sb.window.OctoMcp;
+const items = buildUnifiedSystemItems({
+  inventoryItems: [{ id: "cli-colab", kind: "cli", name: "Google Colab (colab)", target: "v0.8.1", status: "needs_auth", detail: "Nicht eingeloggt" }],
+});
+const esc = (v) => String(v || "");
+const safeHref = (u) => (String(u || "").startsWith("https://") ? String(u) : "");
+const cardIdle = renderUnifiedCard(items[0], { esc, safeHref });
+const cardOpen = renderUnifiedCard(items[0], {
+  esc, safeHref,
+  cliLogin: { tool: "colab", mode: "code", session_id: "sid123", auth_url: "https://accounts.google.com/o/oauth2/auth?x=1" },
+});
+console.log(JSON.stringify({
+  needsAttention: items[0].needsAttention,
+  hasWarnBadge: cardIdle.includes("Login nötig"),
+  hasConnectBtn: cardIdle.includes('data-cli-login="colab"'),
+  hasBrowserLink: cardOpen.includes("https://accounts.google.com/o/oauth2/auth?x=1"),
+  hasMaskedInput: cardOpen.includes('type="password" name="code"'),
+}));
+"""
+            r = subprocess.run([node_bin, "-e", probe, str(REPO / "board" / "static" / "board-mcp.js")], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            self.assertTrue(all(out.values()), out)
+
+    def test_board_cli_login_code_and_device_flows(self) -> None:
+        import os
+        import queue
+        import threading
+        from board.mcp_connect import McpConnectBridge
+
+        class FakeStdin:
+            def __init__(self, on_write):
+                self._on_write = on_write
+                self.received: list[str] = []
+                self.closed = False
+
+            def write(self, data: str) -> int:
+                self.received.append(data)
+                self._on_write(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeStdout:
+            def __init__(self, q: "queue.Queue[str]"):
+                self._q = q
+
+            def readline(self) -> str:
+                return self._q.get()
+
+        class FakeProc:
+            def __init__(self, initial_lines: list[str], *, finish_rc: int = 0, finish_lines: list[str] | None = None, auto_done: bool = False):
+                self._q: "queue.Queue[str]" = queue.Queue()
+                self._done = threading.Event()
+                self._rc: int | None = None
+                self._finish_rc = finish_rc
+                self._finish_lines = list(finish_lines or [])
+                self.terminated = False
+                for ln in initial_lines:
+                    self._q.put(ln)
+                if auto_done:
+                    self._complete(finish_rc)
+                self.stdout = FakeStdout(self._q)
+                self.stdin = FakeStdin(self._on_stdin)
+
+            def _on_stdin(self, data: str) -> None:
+                if data.strip():
+                    for ln in self._finish_lines:
+                        self._q.put(ln)
+                    self._complete(self._finish_rc)
+
+            def _complete(self, rc: int) -> None:
+                self._rc = rc
+                self._q.put("")
+                self._done.set()
+
+            def poll(self) -> int | None:
+                return self._rc
+
+            def wait(self, timeout: float | None = None) -> int:
+                if not self._done.wait(timeout=timeout):
+                    raise subprocess.TimeoutExpired("fake", timeout or 0)
+                return int(self._rc or 0)
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._complete(-15)
+
+            def kill(self) -> None:
+                self.terminated = True
+                self._complete(-9)
+
+        refreshed: list[list[str]] = []
+        procs: list[FakeProc] = []
+        scenario = {"next": None}
+
+        def runner(args: list[str], stdin_text: str) -> tuple[int, dict]:
+            refreshed.append(list(args))
+            return 0, {"ok": True}
+
+        def spawner(argv: list[str], env: dict[str, str]) -> FakeProc:
+            p = scenario["next"](argv, env)
+            procs.append(p)
+            return p
+
+        with tempfile.TemporaryDirectory() as td:
+            bridge = McpConnectBridge(config_path=str(pathlib.Path(td) / "cfg.json"), runner=runner, cli_spawner=spawner, cli_start_wait_s=1.0)
+            self.app = BoardApp(
+                self.store, secret=b"test-secret-stage4c-key", allowed_emails={"owner@example.com"},
+                clock=lambda: self.now_s, mcp_bridge=bridge,
+            )
+
+            # 0) CSRF mismatch rejected
+            c_csrf, _ = self._call("POST", "/api/cli/colab/login/start", {}, origin="https://evil.example.org")
+            self.assertEqual(c_csrf, 403)
+
+            # 1) Unsupported tool rejected
+            code_u, body_u = self._call("POST", "/api/cli/bash/login/start", {})
+            self.assertEqual(code_u, 400)
+            self.assertEqual(body_u["error"], "unsupported_cli_tool")
+
+            # 2) Colab code flow: ignores non-Google URLs, picks accounts.google.com, finishes via stdin, single-use
+            scenario["next"] = lambda argv, env: FakeProc([
+                "[colab] Update at https://pypi.org/project/google-colab-cli\n",
+                "  https://accounts.google.com/o/oauth2/auth?client_id=test\n",
+            ], finish_rc=0)
+            c1, b1 = self._call("POST", "/api/cli/colab/login/start", {})
+            self.assertEqual(c1, 200)
+            self.assertEqual(b1["mode"], "code")
+            self.assertTrue(b1["auth_url"].startswith("https://accounts.google.com/"))
+            sid = b1["session_id"]
+
+            # Newline injection in code rejected, session still intact
+            c_bad, b_bad = self._call("POST", "/api/cli/colab/login/finish", {"session_id": sid, "code": "abc\ndef"})
+            self.assertEqual(c_bad, 400)
+            self.assertEqual(b_bad["error"], "invalid_auth_code")
+
+            c2, b2 = self._call("POST", "/api/cli/colab/login/finish", {"session_id": sid, "code": "4/0A-demo-code"})
+            self.assertEqual(c2, 200)
+            self.assertTrue(b2["connected"])
+            self.assertEqual(procs[-1].stdin.received, ["4/0A-demo-code\n"])
+            self.assertTrue(any(a[:2] == ["inventory", "--publish"] for a in refreshed))
+
+            # Replay of consumed session rejected
+            c_rep, b_rep = self._call("POST", "/api/cli/colab/login/finish", {"session_id": sid, "code": "4/0A-demo-code"})
+            self.assertEqual(c_rep, 410)
+            self.assertEqual(b_rep["error"], "cli_login_expired")
+
+            # 3) Colab keyring failure fails closed (502, never false 200)
+            scenario["next"] = lambda argv, env: FakeProc(
+                ["https://accounts.google.com/o/oauth2/auth?client_id=test\n"],
+                finish_rc=0,
+                finish_lines=["Warning: Could not save the OAuth token to the OS keyring (locked).\n"],
+            )
+            _, b_kr = self._call("POST", "/api/cli/colab/login/start", {})
+            c_kr, r_kr = self._call("POST", "/api/cli/colab/login/finish", {"session_id": b_kr["session_id"], "code": "4/0A-code"})
+            self.assertEqual(c_kr, 502)
+            self.assertEqual(r_kr["error"], "cli_keyring_unavailable")
+
+            # 4) GitHub device flow over a real OS pipe WITHOUT trailing newline (no readline deadlock!)
+            r_fd, w_fd = os.pipe()
+            real_stdout = os.fdopen(r_fd, "r", encoding="utf-8")
+
+            class PipeDeviceProc:
+                def __init__(self):
+                    self._done = threading.Event()
+                    self._rc: int | None = None
+                    self.stdout = real_stdout
+                    self.stdin = FakeStdin(self._on_stdin)
+                    self.terminated = False
+
+                def _on_stdin(self, data: str) -> None:
+                    if data == "\n":
+                        os.write(w_fd, b"Waiting for browser...\n")
+
+                def complete(self, rc: int) -> None:
+                    self._rc = rc
+                    try:
+                        os.close(w_fd)
+                    except OSError:
+                        pass
+                    self._done.set()
+
+                def poll(self) -> int | None:
+                    return self._rc
+
+                def wait(self, timeout: float | None = None) -> int:
+                    if not self._done.wait(timeout=timeout):
+                        raise subprocess.TimeoutExpired("fake", timeout or 0)
+                    return int(self._rc or 0)
+
+                def terminate(self) -> None:
+                    self.terminated = True
+                    self.complete(-15)
+
+                def kill(self) -> None:
+                    self.terminated = True
+                    self.complete(-9)
+
+            dev_proc = PipeDeviceProc()
+            os.write(w_fd, b"! First copy your one-time code: ABCD-1234\nPress Enter to open https://github.com/login/device in your browser... ")
+            scenario["next"] = lambda argv, env: dev_proc
+            c_gh1, b_gh1 = self._call("POST", "/api/cli/gh/login/start", {})
+            self.assertEqual(c_gh1, 200)
+            self.assertEqual(b_gh1["mode"], "device")
+            self.assertEqual(b_gh1["device_code"], "ABCD-1234")
+            self.assertEqual(b_gh1["auth_url"], "https://github.com/login/device")
+            self.assertIn("\n", dev_proc.stdin.received)
+            c_gh_p, b_gh_p = self._call("POST", "/api/cli/gh/login/finish", {"session_id": b_gh1["session_id"]})
+            self.assertEqual(c_gh_p, 202)
+            self.assertTrue(b_gh_p["pending"])
+            dev_proc.complete(0)
+            c_gh_ok, b_gh_ok = self._call("POST", "/api/cli/gh/login/finish", {"session_id": b_gh1["session_id"]})
+            self.assertEqual(c_gh_ok, 200)
+            self.assertTrue(b_gh_ok["connected"])
+            real_stdout.close()
+
+            # 5) Explicit cancel terminates subprocess & frees session immediately
+            cancel_proc = FakeProc(["https://accounts.google.com/o/oauth2/auth?client_id=test\n"], finish_rc=0)
+            scenario["next"] = lambda argv, env: cancel_proc
+            _, b_can = self._call("POST", "/api/cli/colab/login/start", {})
+            c_can, r_can = self._call("POST", "/api/cli/colab/login/finish", {"session_id": b_can["session_id"], "cancel": True})
+            self.assertEqual(c_can, 200)
+            self.assertTrue(r_can["cancelled"])
+            self.assertTrue(cancel_proc.terminated)
+            c_gone, _ = self._call("POST", "/api/cli/colab/login/finish", {"session_id": b_can["session_id"], "code": "abc"})
+            self.assertEqual(c_gone, 410)
+
+            # 6) Empty SYSTEM catalog still renders fallback CLI login box
+            node_bin = shutil.which("node")
+            if node_bin:
+                probe = r"""
+const fs = require("fs"), vm = require("vm");
+const listEl = { innerHTML: "", querySelector() { return null; } };
+const els = { "panel-system-list": listEl, "sys-search": { value: "xyz", addEventListener() {} } };
+const doc = { getElementById: (id) => els[id] || null, addEventListener() {}, activeElement: null };
+const sb = { window: { location: { hash: "" } }, document: doc };
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), sb);
+const ctrl = sb.window.OctoMcp.createMcpController({
+  api: async (u) => u.includes("/login/start")
+    ? { status: 200, body: { ok: true, tool: "colab", mode: "code", session_id: "s1", auth_url: "https://accounts.google.com/o/oauth2/auth?x=1" } }
+    : { status: 200, body: { servers: [], google_client_ready: false } },
+  poll: async () => {}, setTab: () => {}, esc: (v) => String(v || ""),
+  safeHref: (u) => (String(u || "").startsWith("https://") ? String(u) : ""),
+  getData: () => ({ inventory: { items: [] }, systems: [], apps: [] }),
+});
+ctrl.handleClick({ dataset: { cliLogin: "colab" }, disabled: false, textContent: "Verbinden" }).then(() => {
+  console.log(JSON.stringify({
+    hasFallbackForm: listEl.innerHTML.includes('data-cli-code-form="colab"'),
+    searchCleared: els["sys-search"].value === "",
+  }));
+});
+"""
+                r = subprocess.run([node_bin, "-e", probe, str(REPO / "board" / "static" / "board-mcp.js")], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                res_ui = json.loads(r.stdout)
+                self.assertTrue(res_ui["hasFallbackForm"] and res_ui["searchCleared"], res_ui)
 
 
 if __name__ == "__main__":

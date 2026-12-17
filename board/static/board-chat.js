@@ -27,10 +27,10 @@
     const clean = String(raw || "").replace(/<MCP_CONNECT>\s*([^<]{1,240})\s*<\/MCP_CONNECT>/gi, (_, inner) => {
       for (const tok of inner.split(/[\s,]+/)) {
         const cleanTok = tok.trim().toLowerCase();
-        const m = cleanTok.match(/^([a-z0-9][a-z0-9_-]{0,39})(?::(token))?$/);
+        const m = cleanTok.match(/^([a-z0-9][a-z0-9_-]{0,39})(?::(token|cli))?$/);
         if (!m || seen.has(m[1]) || actions.length >= 6) continue;
         seen.add(m[1]);
-        actions.push({ slug: m[1], mode: m[2] === "token" ? "token" : "oauth" });
+        actions.push({ slug: m[1], mode: m[2] || "oauth" });
       }
       return "";
     }).trim();
@@ -315,7 +315,9 @@
             ? `<div class="mcp-chat-btns">${mcpActions.map((a) =>
                 a.mode === "token"
                   ? `<form method="post" class="mcp-tok-form" data-mcp-token-form="${esc(a.slug)}"><input type="password" name="token" placeholder="API-Key für ${esc(a.slug)} (0600 lokal)" autocomplete="off" required><button type="submit" class="btn btn-primary btn-sm">🔑 Speichern</button><span class="muted mcp-tok-status"></span></form>`
-                  : `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(a.slug)}">🔗 ${esc(a.slug)} jetzt verbinden →</button>`
+                  : a.mode === "cli"
+                    ? `<button type="button" class="btn btn-primary btn-sm" data-cli-login="${esc(a.slug)}">🔗 ${esc(a.slug)} jetzt verbinden →</button>`
+                    : `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(a.slug)}">🔗 ${esc(a.slug)} jetzt verbinden →</button>`
               ).join("")}</div>`
             : "";
           return `<div class="msg">

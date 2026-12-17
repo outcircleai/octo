@@ -267,6 +267,8 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); fon
 .mcp-chat-btns { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 6px; border-top: 1px dashed var(--line); align-items: center; }
 .mcp-tok-form { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .mcp-tok-form input { background: var(--card); color: var(--fg); border: 1.5px solid var(--ink); padding: 4px 8px; font-family: var(--mono); font-size: 12px; min-width: 190px; }
+.cli-login-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1.5px solid var(--ink); background: var(--surface); margin: 4px 0; }
+.cli-login-box .card-btns { margin-top: 0; }
 .chat-welcome { background: var(--card); border: 1.5px solid var(--ink); border-left: 4px solid var(--red); padding: 12px 14px; }
 .chat-drop-active { outline: 2px dashed var(--red); outline-offset: -3px; background: var(--surface); }
 .mcp-warn { padding: 8px 10px; border-left: 3px solid var(--amber, #b45309); background: #fef3c7; color: #78350f; font-family: var(--mono); font-size: 12px; word-break: break-word; }
