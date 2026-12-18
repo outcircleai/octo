@@ -1,7 +1,6 @@
 /* Octo Slim Board UI: 1 single card format, 3 clean tabs (Aktionen/Goals/System), ETag/304 + hidden-tab pause. */
 (() => {
   "use strict";
-
   const state = {
     tab: "cards",
     etag: "",
@@ -11,7 +10,6 @@
     data: { cards: [], goals: [], chat: [], rules: [], activity: [], stopps: [], health: {}, chat_config: {}, systems: [], apps: [], inventory: { updated_at: "", items: [] } },
     timer: null,
   };
-
   const $ = (id) => document.getElementById(id);
   const esc = (v) =>
     String(v ?? "")
@@ -20,15 +18,23 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
-
   const safeHref = (u) => (typeof u === "string" && /^https:\/\/[^\s"'<>]+$/i.test(u) ? u : "");
-
+  function cardCopyText(c) {
+    if (!c || !c.action || c.action.op !== "mcp.call") return "";
+    const a = c.action.params && c.action.params.arguments && typeof c.action.params.arguments === "object" ? c.action.params.arguments : {};
+    const raw = typeof a.text === "string" ? a.text : typeof a.body === "string" ? a.body : "";
+    return raw.trim();
+  }
+  async function copyToClipboard(txt) {
+    if (navigator.clipboard && window.isSecureContext) { try { await navigator.clipboard.writeText(txt); return true; } catch (_) {} }
+    const ta = Object.assign(document.createElement("textarea"), { value: txt, style: "position:fixed;left:-9999px" });
+    document.body.appendChild(ta); ta.select(); const ok = document.execCommand("copy"); ta.remove(); return !!ok;
+  }
   function urlB64ToBytes(b64) {
     const pad = "=".repeat((4 - (b64.length % 4)) % 4);
     const raw = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
     return Uint8Array.from(raw, (c) => c.charCodeAt(0));
   }
-
   async function ensurePushSubscribed(interactive = false) {
     const vapidKey = String((state.data && state.data.vapid_public_key) || "").trim();
     if (!vapidKey || !("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return;
@@ -47,7 +53,6 @@
       state.pushSyncedEndpoint = j.endpoint;
     }
   }
-
   async function api(path, opts = {}) {
     const res = await fetch(path, {
       credentials: "same-origin",
@@ -69,7 +74,12 @@
     }
     return { status: res.status, body, etag: res.headers.get("ETag") || "" };
   }
-
+  function formatSummary(s) {
+    return String(s || "").split(/(https:\/\/[^\s"'<>]+)/gi).map((p, i) => {
+      const u = i % 2 ? safeHref(p.replace(/[.,);]+$/, "")) : "";
+      return u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a>${esc(p.slice(u.length))}` : esc(p);
+    }).join("");
+  }
   function formatActionPreview(act) {
     if (!act || typeof act !== "object") return "(keine Aktion)";
     const op = act.op || "unknown";
@@ -81,11 +91,9 @@
     }
     return lines.join("\n");
   }
-
   function isGlobalStopped() {
     return (state.data.stopps || []).some((s) => s && s.active !== false && (s.scope === "all" || s.id === "all"));
   }
-
   function renderBannerAndHealth() {
     const h = state.data.health || {};
     const redCount = Number(h.red_count || 0);
@@ -111,7 +119,6 @@
     } else {
       banner.classList.add("hidden");
     }
-
     const pill = $("health-pill");
     const hTs = h.updated_at ? Date.parse(h.updated_at) : NaN;
     const hStale = !Number.isFinite(hTs) || Date.now() - hTs > 10 * 60 * 1000;
@@ -128,13 +135,11 @@
       pill.textContent = `LIVE · ${Number(h.queued_count || 0)} Queue`;
       pill.className = "pill pill-ok";
     }
-
     const stopBtn = $("btn-stop");
     const stopped = isGlobalStopped();
     stopBtn.textContent = stopped ? "▶ Weiter" : "⏸ Pause";
     stopBtn.classList.toggle("active", stopped);
   }
-
   /* Single Card Format (ARCHITECTURE.md Principle 3) — zero legacy layout branches, zero Snooze */
   function renderCard(c) {
     const op = String((c.action && c.action.op) || "");
@@ -158,19 +163,18 @@
           <span class="muted">v:${esc(c.action_version || "-")}</span>
         </div>
         <div class="card-title">${esc(c.title || c.id)}</div>
-        ${c.summary ? `<div>${esc(c.summary)}</div>` : ""}
-        ${c.card_reason ? `<div class="muted">Grund: ${esc(c.card_reason)}</div>` : ""}
-        <div class="card-action">${esc(formatActionPreview(c.action))}</div>
+        ${c.summary ? `<div class="card-summary">${formatSummary(c.summary)}</div>` : ""}
+        <details class="card-tech"><summary class="muted">Technik-Details (${esc(op || "aktion")})</summary><div class="card-action">${esc(formatActionPreview(c.action))}${c.card_reason ? `\nGrund: ${esc(c.card_reason)}` : ""}</div></details>
         ${c.result_note ? `<div class="muted">${esc(c.result_note)}</div>` : ""}
         ${receipt ? `<a href="${esc(receipt)}" target="_blank" rel="noopener noreferrer">Beleg öffnen</a>` : ""}
         <div class="card-btns">
           ${isOpen ? `<button type="button" class="btn btn-primary" data-act="approve" data-cid="${esc(c.id)}" data-ver="${esc(c.action_version || "")}" ${isGlobalStopped() ? "disabled" : ""}>Ausführen</button>
           <button type="button" class="btn" data-act="reject" data-cid="${esc(c.id)}">Ablehnen</button>` : ""}
+          ${cardCopyText(c) ? `<button type="button" class="btn btn-ghost" data-act="copy" data-cid="${esc(c.id)}">Text kopieren</button>` : ""}
           <button type="button" class="btn btn-ghost" data-act="chat" data-cid="${esc(c.id)}">Chat</button>
         </div>
       </article>`;
   }
-
   function renderCards() {
     const cards = state.data.cards || [];
     const active = cards.filter((c) => c.status === "open" || c.status === "executing");
@@ -179,21 +183,18 @@
     cnt.textContent = String(active.length);
     cnt.classList.toggle("badge-red", active.length > 0);
     const el = $("panel-cards");
-    if (!active.length && !recent.length) {
-      el.innerHTML = `<div class="card"><div class="muted">Alles erledigt — keine offenen Karten.</div></div>`;
-      return;
-    }
-    el.innerHTML =
-      active.map(renderCard).join("") +
-      (recent.length ? `<div class="muted">Zuletzt erledigt</div>` + recent.map(renderCard).join("") : "");
+    const histOpen = !!el.querySelector("details[data-card-history][open]");
+    const emptyBox = !active.length ? `<div class="card"><div class="muted">Alles erledigt — keine offenen Karten.</div></div>` : "";
+    const histBox = recent.length
+      ? `<details data-card-history${histOpen ? " open" : ""}><summary class="muted" style="cursor:pointer;padding:6px 2px">Verlauf (${recent.length} erledigt)</summary>${recent.map(renderCard).join("")}</details>`
+      : "";
+    el.innerHTML = (active.length ? active.map(renderCard).join("") : emptyBox) + histBox;
   }
-
   function goalScheduleLabel(g) {
     if (g.daily_at) return `Täglich ${g.daily_at}`;
     if (g.interval_s) return Number(g.interval_s) >= 3600 ? `Alle ${Math.round(Number(g.interval_s) / 3600)} Std` : `Alle ${Math.max(1, Math.round(Number(g.interval_s) / 60))} Min`;
     return "Manuell";
   }
-
   function renderGoals() {
     const el = $("panel-goals-list") || $("panel-goals");
     if (!el) return;
@@ -243,7 +244,6 @@
       </article>`;
     }).join("");
   }
-
   function renderRules() {
     const rules = state.data.rules || [];
     $("cnt-rules").textContent = String(rules.filter((r) => r.active !== false && r.auto === true).length);
@@ -277,7 +277,6 @@
       })
       .join("");
   }
-
   function renderActivity() {
     const rows = state.data.activity || [];
     const cnt = $("cnt-activity");
@@ -543,6 +542,10 @@
           body: JSON.stringify({ note: "Vom Owner abgelehnt" }),
         });
         await poll(true);
+      } else if (t.dataset.act === "copy") {
+        const card = (state.data.cards || []).find((x) => x && x.id === t.dataset.cid);
+        const txt = cardCopyText(card);
+        if (txt && await copyToClipboard(txt)) { t.textContent = "Kopiert ✓"; setTimeout(() => { t.textContent = "Text kopieren"; }, 1500); }
       } else if (t.dataset.act === "chat") {
         chatCtrl.openCardChat(t.dataset.cid);
       } else if (t.dataset.applyPatch) {

@@ -148,7 +148,7 @@ def iter_goal_schedules(store: Any, existing_names: set[str]) -> list[dict[str, 
 
 
 def sync_goal_outcome(
-    store: Any, goal_id: str, *, outcome: str, summary: str, job_id: str, now_iso: str, extra: dict[str, Any] | None = None,
+    store: Any, goal_id: str, *, outcome: str, summary: str, job_id: str, now_iso: str, extra: dict[str, Any] | None = None, resolve_red: bool = False,
 ) -> None:
     """Persist honest goal outcome (`GREEN` / `NEEDS_OWNER` / `RED`) onto `goals/<goal_id>`."""
     gid = str(goal_id or "").strip()
@@ -159,9 +159,9 @@ def sync_goal_outcome(
         "last_summary": str(summary or "")[:240], "last_run_at": now_iso,
         "last_job_id": str(job_id or "")[:128], "updated_at": now_iso,
     }
-    if patch["last_status"] == "GREEN":
+    if patch["last_status"] == "GREEN" or (patch["last_status"] == "NEEDS_OWNER" and resolve_red):
         patch.update({"heal_attempts": 0, "heal_status": "", "active_heal_job_id": ""})
-        resolve_goal_red_jobs(store, gid, resolved_by=job_id, now_iso=now_iso)
+        resolve_goal_red_jobs(store, gid, resolved_by=job_id, now_iso=now_iso, target_status=patch["last_status"])
     if extra:
         patch.update(extra)
     try:
@@ -171,9 +171,10 @@ def sync_goal_outcome(
         pass
 
 
-def resolve_goal_red_jobs(store: Any, goal_id: str, *, resolved_by: str, now_iso: str) -> int:
-    """Resolve prior RED queue jobs for a goal once the goal is honestly verified GREEN."""
+def resolve_goal_red_jobs(store: Any, goal_id: str, *, resolved_by: str, now_iso: str, target_status: str = "GREEN") -> int:
+    """Resolve prior RED queue jobs for a goal once a clean run ends in GREEN or NEEDS_OWNER."""
     gid, resolved = str(goal_id or "").strip(), 0
+    status = target_status if target_status in ("GREEN", "NEEDS_OWNER") else "GREEN"
     if not is_safe_doc_id(gid):
         return 0
     try:
@@ -182,10 +183,11 @@ def resolve_goal_red_jobs(store: Any, goal_id: str, *, resolved_by: str, now_iso
         return 0
     for d in red_jobs:
         qid = str(d.get("id") or "").strip()
-        if str(d.get("goal_id") or "").strip() != gid or not is_safe_doc_id(qid):
+        dgid = str(d.get("goal_id") or (qid[9:] if qid.startswith("per-goal-") else "")).strip()
+        if dgid != gid or not is_safe_doc_id(qid):
             continue
         try:
-            store.update_doc(f"queue/{qid}", {"status": "GREEN", "resolved_by": str(resolved_by or "")[:128], "updated_at": now_iso})
+            store.update_doc(f"queue/{qid}", {"status": status, "resolved_by": str(resolved_by or "")[:128], "updated_at": now_iso})
             resolved += 1
         except StoreError:
             pass
@@ -400,7 +402,7 @@ def _verify_and_record_heal(
         if rc == 0 and verify_outcome == "NEEDS_OWNER":
             done_s = worker._now_iso()
             extra = {"heal_status": "escalated", "heal_summary": verify_summary, "active_heal_job_id": ""}
-            sync_goal_outcome(worker.store, gid, outcome="NEEDS_OWNER", summary=verify_summary, job_id=jid, now_iso=done_s, extra=extra)
+            sync_goal_outcome(worker.store, gid, outcome="NEEDS_OWNER", summary=verify_summary, job_id=jid, now_iso=done_s, extra=extra, resolve_red=True)
             worker.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": verify_summary, "updated_at": done_s})
             return "NEEDS_OWNER"
         diag = f"Fix-Check noch {verify_outcome or f'rc={rc}'}: {verify_summary}"[:240]

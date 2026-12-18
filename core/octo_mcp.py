@@ -229,6 +229,7 @@ class McpServerSpec:
     safe_auto_tools: tuple[str, ...] = ()
     blocked_tools: tuple[str, ...] = ()
     disabled: bool = False
+    timeout_s: int = 30
 
 
 class McpAuthSource:
@@ -391,7 +392,7 @@ class McpHttpClient:
                 sid = self._session_id
             if sid:
                 headers["Mcp-Session-Id"] = sid
-            st, resp_hdrs, resp_body = self.http_fn("POST", url, headers, raw_body, 30)
+            st, resp_hdrs, resp_body = self.http_fn("POST", url, headers, raw_body, max(5, min(300, int(self.spec.timeout_s or 30))))
             if resp_hdrs.get("mcp-session-id"):
                 with self._lock:
                     self._session_id = resp_hdrs["mcp-session-id"].strip()
@@ -573,7 +574,7 @@ def parse_mcp_servers(cfg: dict[str, Any] | None) -> dict[str, McpServerSpec]:
             oauth_token_url=str(raw_spec.get("oauth_token_url") or GOOGLE_OAUTH_TOKEN_URL).strip(),
             scopes=tuple(str(x).strip() for x in (raw_spec.get("scopes") or []) if str(x).strip()),
             safe_auto_tools=tuple(str(x).strip() for x in (raw_spec.get("safe_auto_tools") or []) if SAFE_TOOL_RE.fullmatch(str(x).strip())),
-            blocked_tools=blocked, disabled=raw_spec.get("disabled") is True,
+            blocked_tools=blocked, disabled=raw_spec.get("disabled") is True, timeout_s=max(5, min(300, int(str(raw_spec.get("timeout_s") or 30)) if str(raw_spec.get("timeout_s") or 30).strip().isdigit() else 30)),
         )
     return out
 

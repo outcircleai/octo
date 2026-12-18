@@ -7,6 +7,7 @@ Writes an audit receipt to `activity/*` for every executed action.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sys
 from dataclasses import dataclass
@@ -18,11 +19,9 @@ from octo_store import is_safe_doc_id
 
 SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
-
 @dataclass
 class ActionConnectors:
     mcp: Any = None
-
 
 @dataclass(frozen=True)
 class ActionResult:
@@ -32,7 +31,6 @@ class ActionResult:
     undo_hint: str = ""
     details: dict[str, Any] | None = None
 
-
 def _safe_activity_id(idem_key: str) -> str:
     cleaned = SAFE_ID_RE.sub("-", str(idem_key or "")).strip("-")[:96]
     candidate = f"act-{cleaned}" if cleaned else ""
@@ -40,7 +38,6 @@ def _safe_activity_id(idem_key: str) -> str:
         return candidate
     digest = hashlib.sha256(str(idem_key).encode("utf-8")).hexdigest()[:16]
     return f"act-{digest}"
-
 
 def _rule_id_from_params(params: dict[str, Any]) -> str:
     explicit = str(params.get("rule_id") or "").strip()
@@ -50,7 +47,6 @@ def _rule_id_from_params(params: dict[str, Any]) -> str:
             return cleaned
     seed = f"{params.get('scope')}|{params.get('action_type')}|{params.get('text')}".encode("utf-8")
     return "rule-" + hashlib.sha256(seed).hexdigest()[:12]
-
 
 def execute_action(
     action: dict[str, Any],
@@ -96,7 +92,6 @@ def execute_action(
             print(f"[octo_actions] audit write failed for {act_id}: {exc}", file=sys.stderr)
     return res
 
-
 def _exec_rule_upsert(params: dict[str, Any], store: Any, now_iso: str) -> ActionResult:
     rid = _rule_id_from_params(params)
     existing = store.get_doc(f"rules/{rid}")
@@ -125,7 +120,6 @@ def _exec_rule_upsert(params: dict[str, Any], store: Any, now_iso: str) -> Actio
         details={"rule_id": rid, "auto": doc["auto"]},
     )
 
-
 def _exec_mcp_call(params: dict[str, Any], connectors: Any) -> ActionResult:
     mcp = getattr(connectors, "mcp", None)
     if mcp is None:
@@ -135,11 +129,14 @@ def _exec_mcp_call(params: dict[str, Any], connectors: Any) -> ActionResult:
     arguments = dict(params.get("arguments") or {})
     out = mcp.call_tool(server, tool, arguments)
     snippet = extract_mcp_text(out if isinstance(out, dict) else {"value": out}).strip()
-    summary = f"MCP {server}:{tool} OK" + (f" — {snippet[:160]}" if snippet else "")
-    return ActionResult(
-        ok=True,
-        summary=summary[:240],
-        receipt_url=str((out or {}).get("url") or "") if isinstance(out, dict) else "",
-        undo_hint=f"MCP-Aktion auf '{server}' ({tool}) prüfen.",
-        details={"server": server, "tool": tool},
-    )
+    obj: Any = None
+    try:
+        obj = json.loads(snippet) if snippet.startswith("{") else None
+        if isinstance(obj, dict):
+            pri = ("batch_id", "external_id", "file_id", "status", "receipt_url", "url")
+            snippet = json.dumps({k: obj[k] for k in pri if k in obj} | {k: v for k, v in obj.items() if k not in pri}, ensure_ascii=False, separators=(",", ":"))
+    except ValueError:
+        pass
+    summary = f"MCP {server}:{tool} OK" + (f" — {snippet[:180]}" if snippet else "")
+    rurl = str((obj.get("receipt_url") or obj.get("studio_url") or obj.get("url") if isinstance(obj, dict) else "") or ((out or {}).get("url") if isinstance(out, dict) else "") or "")
+    return ActionResult(ok=True, summary=summary[:240], receipt_url=rurl, undo_hint=f"MCP-Aktion auf '{server}' ({tool}) prüfen.", details={"server": server, "tool": tool})

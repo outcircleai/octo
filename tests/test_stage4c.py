@@ -127,6 +127,8 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
                 "mcp_config_paths": [str(mcp_file)],
                 "chrome_allowlist_path": str(al_file),
                 "include_self_repo": False,
+                "agy_token_path": str(self.tmp_dir / "no-agy-token"),
+                "colab_sessions_path": str(self.tmp_dir / "no-colab-sessions.json"),
                 "cli_accounts": {"agy": "ultra@example.com", "colab": "ultra@example.com"},
                 "browser_accounts": {"analytics.example.com": "owner@example.com"},
             },

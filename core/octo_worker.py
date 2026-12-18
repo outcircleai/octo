@@ -219,7 +219,7 @@ class SlimWorker:
             now_s = self._now_iso()
             self.store.set_doc(f"cards/{cid}", {
                 "title": str(job.get("title") or f"{canonical_action['op']}"),
-                "summary": str(job.get("summary") or reason)[:400],
+                "summary": str(job.get("summary") or reason)[:800],
                 "source": str(job.get("source") or job.get("scope") or "Octo"),
                 "source_context": job.get("mail_context") or {}, "action": canonical_action,
                 "action_class": canonical_action["action_class"], "action_version": action_version(canonical_action),
@@ -380,7 +380,7 @@ class SlimWorker:
         now_s = self._now_iso()
         self.store.update_doc(f"queue/{jid}", {"status": outcome, "in_flight": False, "summary": summary, "updated_at": now_s})
         if gid:
-            sync_goal_outcome(self.store, gid, outcome=outcome, summary=summary, job_id=jid, now_iso=now_s)
+            sync_goal_outcome(self.store, gid, outcome=outcome, summary=summary, job_id=jid, now_iso=now_s, resolve_red=(outcome in ("GREEN", "NEEDS_OWNER")))
         if outcome == "RED":
             healed = maybe_enqueue_heal(self, job, error_summary=summary, stderr_tail=err) if gid else None
             if not healed:
@@ -516,6 +516,8 @@ class SlimWorker:
         if st in ("GREEN", "denied"):
             return True
         if st == "NEEDS_OWNER":
+            if d.get("resolved_by"):
+                return True
             cid = str(d.get("card_id") or "").strip()
             if cid and is_safe_doc_id(cid):
                 card = self.store.get_doc(f"cards/{cid}")

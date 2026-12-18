@@ -323,6 +323,47 @@ class TestStage4BGoalsAndSelfHeal(unittest.TestCase):
         worker.publish_health()
         self.assertEqual(self.store.get_doc("system/health")["red_count"], 0)
 
+    def test_clean_needs_owner_resolves_prior_red_but_failure_does_not(self) -> None:
+        """A clean rc=0 NEEDS_OWNER run clears stale RED queue jobs honestly; failure NEEDS_OWNER does not."""
+        ok_script = self.tmp_dir / "needs_owner_ok.py"
+        ok_script.write_text('import json; print(json.dumps({"outcome": "NEEDS_OWNER", "summary": "10 cards open"}))\n', encoding="utf-8")
+        fail_script = self.tmp_dir / "needs_owner_fail.py"
+        fail_script.write_text('import sys; print("boom", file=sys.stderr); sys.exit(1)\n', encoding="utf-8")
+        self.store.set_doc("goals/sales", {
+            "name": "Sales", "scope": "linkedin", "lane": "fast", "retry_mode": "no_auto_retry",
+            "cmd": [sys.executable, str(ok_script)], "interval_s": 7200, "paused": False,
+        })
+        self.store.set_doc("queue/per-goal-sales", {
+            "type": "goal", "goal_id": "sales", "status": "RED", "scope": "linkedin",
+            "summary": "gaterun_blocked:skill_red:linkedin-sales-outreach", "updated_at": "2026-12-18T17:07:48Z",
+        })
+        worker = octo_worker.SlimWorker(
+            self.store, {"allowed_cmd_prefixes": [sys.executable]},
+            clock=lambda: datetime(2026, 12, 18, 17, 20, 0, tzinfo=timezone.utc),
+        )
+        # 1) Failure escalating to NEEDS_OWNER (rc=1, no_auto_retry) must NOT clear prior RED job
+        worker.enqueue_job({
+            "idempotency_key": "goalrun-sales-fail", "type": "goal", "goal_id": "sales",
+            "lane": "fast", "scope": "linkedin", "retry_mode": "no_auto_retry",
+            "cmd": [sys.executable, str(fail_script)],
+        })
+        self.assertEqual(worker.step_lane("fast"), "NEEDS_OWNER")
+        self.assertEqual(self.store.get_doc("queue/per-goal-sales")["status"], "RED")
+        self.assertEqual(self.store.get_doc("system/health")["red_count"], 1)
+
+        # 2) Clean rc=0 NEEDS_OWNER run MUST resolve prior RED job honestly to NEEDS_OWNER and clear RED banner
+        worker.enqueue_job({
+            "idempotency_key": "goalrun-sales-ok", "type": "goal", "goal_id": "sales",
+            "lane": "fast", "scope": "linkedin", "retry_mode": "safe_auto",
+            "cmd": [sys.executable, str(ok_script)],
+        })
+        self.assertEqual(worker.step_lane("fast"), "NEEDS_OWNER")
+        resolved = self.store.get_doc("queue/per-goal-sales")
+        self.assertEqual(resolved["status"], "NEEDS_OWNER")
+        self.assertEqual(resolved["resolved_by"], "goalrun-sales-ok")
+        self.assertEqual(self.store.get_doc("goals/sales")["last_status"], "NEEDS_OWNER")
+        self.assertEqual(self.store.get_doc("system/health")["red_count"], 0)
+
 
 class TestStage4BBoardGoalsSystemsApps(unittest.TestCase):
     def setUp(self) -> None:
