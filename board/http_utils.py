@@ -23,7 +23,7 @@ MAX_ATTACHMENTS = 3
 MAX_ATTACHMENT_TOTAL_CHARS = 600_000
 
 STATIC_ASSETS = frozenset({
-    "/manifest.webmanifest", "/sw.js", "/board.css", "/board.js", "/board-chat.js", "/board-mcp.js", "/stt.js",
+    "/manifest.webmanifest", "/sw.js", "/board.css", "/board.js", "/board-cal.js", "/board-chat.js", "/board-mcp.js", "/stt.js",
     "/icon-192.png", "/icon-512.png",
 })
 STATUS_TEXT = {

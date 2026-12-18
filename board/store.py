@@ -7,16 +7,11 @@ import json
 import os
 import re
 import urllib.parse
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from octo_goals import clear_goal_queue_state, sync_red_health
-from octo_policy import (
-    action_version,
-    is_stopped,
-    required_scopes_for_action,
-    validate_action,
-    validate_action_patch,
-)
+from octo_policy import action_version, is_stopped, required_scopes_for_action, validate_action, validate_action_patch
 from octo_store import OctoStore, StoreError, is_safe_doc_id
 
 BUILTIN_APPS: tuple[dict[str, Any], ...] = ()
@@ -128,10 +123,21 @@ def toggle_goal_paused(store: Any, gid: str, paused: Any, *, now_s: str) -> tupl
     return 200, {"ok": True, "goal_id": gid, "paused": paused}
 
 
-def _approved_queue_doc(cid: str, canonical: dict[str, Any], scope: str, now_s: str) -> dict[str, Any]:
+def _normalize_run_after(raw: Any) -> tuple[str, str]:
+    s = str(raw or "").strip()
+    if not s:
+        return "", ""
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return "", "invalid_run_after"
+    return (dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "") if dt.tzinfo is not None else ("", "invalid_run_after")
+
+
+def _approved_queue_doc(cid: str, canonical: dict[str, Any], scope: str, now_s: str, *, run_at: str = "") -> dict[str, Any]:
     return {
         "idempotency_key": f"card-{cid}", "type": "action", "status": "queued", "lane": "fast",
-        "priority": 0, "run_at": now_s, "scope": scope, "card_id": cid, "action": canonical,
+        "priority": 0, "run_at": run_at or now_s, "scope": scope, "card_id": cid, "action": canonical,
         "retry_mode": canonical["retry_mode"], "owner_approved": True, "in_flight": False, "attempt": 0, "updated_at": now_s,
     }
 
@@ -226,7 +232,7 @@ class SQLiteBoardStore:
 
     def approve_card_tx(
         self, cid: str, *, expected_version: str, user: str, now_s: str,
-        stops: set[str],
+        stops: set[str], run_after: str = "",
     ) -> tuple[int, dict[str, Any]]:
         qid = f"card-{cid}"
         with self.core.transaction() as conn:
@@ -243,17 +249,25 @@ class SQLiteBoardStore:
                 return 400, {"error": f"invalid_action:{err}"}
             if action_version(canonical) != expected_version:
                 return 409, {"error": "action_version_mismatch"}
+            sched_iso, sched_err = _normalize_run_after(run_after if run_after else card.get("run_after"))
+            if sched_err:
+                return 400, {"error": sched_err}
             scope = str(card.get("scope") or card.get("source") or "all").strip().lower() or "all"
             src_scope = str(card.get("source") or "").strip().lower()
             if is_stopped(stops, scope) or (src_scope and is_stopped(stops, src_scope)) or any(is_stopped(stops, sc) for sc in required_scopes_for_action(canonical)):
                 return 423, {"error": "not_aus_active"}
             if conn.execute("SELECT 1 FROM docs WHERE col='queue' AND doc_id=?", (qid,)).fetchone():
                 return 409, {"error": "queue_job_exists"}
+            effective_run_at = sched_iso if (sched_iso and sched_iso > now_s) else now_s
             card.update({"status": "executing", "approved_by": user, "updated_at": now_s})
-            qdoc = _approved_queue_doc(cid, canonical, scope, now_s)
+            if sched_iso and sched_iso > now_s:
+                card["run_after"] = sched_iso
+            else:
+                card.pop("run_after", None)
+            qdoc = _approved_queue_doc(cid, canonical, scope, now_s, run_at=effective_run_at)
             conn.execute("UPDATE docs SET data=?, updated_at=? WHERE col='cards' AND doc_id=?", (json.dumps(card, ensure_ascii=False, separators=(",", ":")), now_s, cid))
             conn.execute("INSERT INTO docs(col, doc_id, data, updated_at) VALUES ('queue', ?, ?, ?)", (qid, json.dumps(qdoc, ensure_ascii=False, separators=(",", ":")), now_s))
-        return 200, {"ok": True, "card_id": cid, "queue_id": qid}
+        return 200, {"ok": True, "card_id": cid, "queue_id": qid, "run_at": effective_run_at}
 
     def reject_card_tx(self, cid: str, *, user: str, note: str, now_s: str) -> tuple[int, dict[str, Any]]:
         with self.core.transaction() as conn:

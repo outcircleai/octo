@@ -451,9 +451,12 @@ class SlimWorker:
             scope = str(sp.get("scope") or "all")
             if is_stopped(stops, scope):
                 continue
+            wdays = sp.get("weekdays")
             if sp.get("daily_at"):
                 tz = ZoneInfo(str(sp.get("tz") or "Europe/Berlin"))
                 local = now_dt.astimezone(tz)
+                if isinstance(wdays, list) and wdays and local.weekday() not in wdays:
+                    continue
                 hh, mm = (int(x) for x in str(sp["daily_at"]).split(":", 1))
                 if (local.hour, local.minute) < (hh, mm):
                     continue
@@ -462,6 +465,9 @@ class SlimWorker:
                     self.enqueue_job({**sp, "idempotency_key": key, "run_at": self._now_iso()}, overwrite=False)
                     enqueued.append(key)
             elif sp.get("interval_s"):
+                if isinstance(wdays, list) and wdays:
+                    if now_dt.astimezone(ZoneInfo(str(sp.get("tz") or "Europe/Berlin"))).weekday() not in wdays:
+                        continue
                 key = f"per-{sp['name']}"
                 prev = self.store.get_doc(f"queue/{key}")
                 if isinstance(prev, dict) and prev.get("status") in ("queued", "running"):
@@ -475,11 +481,14 @@ class SlimWorker:
 
     def publish_health(self) -> bool:
         try:
+            now_dt = self.clock()
             running = self.store.list_col("queue", "status=running")
-            queued = self.store.list_col("queue", "status=queued")
+            queued_all = self.store.list_col("queue", "status=queued")
+            due_q = [j for j in queued_all if (parse_iso(j.get("run_at")) or now_dt) <= now_dt]
             red_count, all_red = collect_red_health(self.store)
             self.store.update_doc("system/health", {
-                "updated_at": self._now_iso(), "running_count": len(running), "queued_count": len(queued),
+                "updated_at": self._now_iso(), "running_count": len(running),
+                "queued_count": len(due_q), "scheduled_count": len(queued_all) - len(due_q),
                 "red_count": red_count, "red_items": all_red,
             })
             return True

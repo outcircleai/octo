@@ -33,31 +33,11 @@ for _cand in (HERE, HERE.parent / "core", HERE / "core"):
         sys.path.insert(0, str(_cand))
 
 from http_utils import (
-    COOKIE_NAME,
-    CSP_HEADER,
-    DATA_IMG_RE,
-    LOGIN_FORM,
-    LOGIN_HTML,
-    MAX_ATTACHMENTS,
-    MAX_ATTACHMENT_TOTAL_CHARS,
-    MAX_BODY_BYTES,
-    SESSION_TTL_S,
-    STATIC_ASSETS,
-    STATUS_TEXT,
-    Req,
-    check_csrf,
-    cookie_attrs,
-    decode_json_body,
-    etag_matches,
-    etag_of,
-    json_response,
-    now_iso,
-    parse_wsgi_request,
-    render_login_html,
-    same_origin,
-    sanitize_attachments,
-    sanitize_text,
-    security_headers,
+    COOKIE_NAME, CSP_HEADER, DATA_IMG_RE, LOGIN_FORM, LOGIN_HTML, MAX_ATTACHMENTS,
+    MAX_ATTACHMENT_TOTAL_CHARS, MAX_BODY_BYTES, SESSION_TTL_S, STATIC_ASSETS, STATUS_TEXT,
+    Req, check_csrf, cookie_attrs, decode_json_body, etag_matches, etag_of, json_response,
+    now_iso, parse_wsgi_request, render_login_html, same_origin, sanitize_attachments,
+    sanitize_text, security_headers,
 )
 from mcp_connect import McpConnectBridge
 from octo_policy import (
@@ -295,7 +275,8 @@ class BoardApp:
             }
             raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             etag = etag_of(raw)
-            live_act = any(m.get("archived") is not True and str(m.get("status") or "") in ("open", "streaming") for m in payload.get("chat") or []) or any(str(c.get("status") or "") == "executing" for c in payload.get("cards") or [])
+            now_s = self.clock()
+            live_act = any(m.get("archived") is not True and str(m.get("status") or "") in ("open", "streaming") for m in payload.get("chat") or []) or any(str(c.get("status") or "") == "executing" and not (str(c.get("run_after") or "") > now_s) for c in payload.get("cards") or [])
             with self._cache_lock:
                 self._bootstrap_cache = (now_m + (1.0 if live_act else BOOTSTRAP_TTL_S), raw, etag, fp)
         else:
@@ -331,8 +312,10 @@ class BoardApp:
         expected_ver = str(body.get("action_version") or "").strip()
         if not expected_ver:
             return self._json(400, {"error": "missing_action_version"})
+        run_after = str(body.get("run_after") or "").strip()
+        kw = {"run_after": run_after} if run_after else {}
         return self._json(*self.store.approve_card_tx(
-            cid, expected_version=expected_ver, user=user, now_s=self.clock(), stops=stops,
+            cid, expected_version=expected_ver, user=user, now_s=self.clock(), stops=stops, **kw,
         ))
 
     def _handle_chat_post(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:

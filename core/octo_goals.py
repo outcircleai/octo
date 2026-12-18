@@ -22,24 +22,47 @@ MAX_HEAL_CAP = 2
 DAILY_AT_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 SAFE_SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 VALID_OUTCOMES = frozenset({"GREEN", "NEEDS_OWNER", "RED"})
+WEEKDAY_MAP = {"mon": 0, "monday": 0, "tue": 1, "tuesday": 1, "wed": 2, "wednesday": 2, "thu": 3, "thursday": 3, "fri": 4, "friday": 4, "sat": 5, "saturday": 5, "sun": 6, "sunday": 6}
 
 
-def _parse_goal_schedule(raw: dict[str, Any]) -> tuple[str, int | None, str]:
+def _parse_weekdays(raw_val: Any) -> tuple[list[int] | None, str]:
+    if raw_val in (None, "", []):
+        return None, ""
+    items = [x.strip() for x in raw_val.split(",") if x.strip()] if isinstance(raw_val, str) else raw_val
+    if not isinstance(items, list) or not items:
+        return None, "invalid_weekdays"
+    days: set[int] = set()
+    for it in items:
+        if isinstance(it, int) and not isinstance(it, bool) and 0 <= it <= 6:
+            days.add(it)
+        elif isinstance(it, str) and it.strip().lower() in WEEKDAY_MAP:
+            days.add(WEEKDAY_MAP[it.strip().lower()])
+        elif isinstance(it, str) and it.strip().isdigit() and 0 <= int(it.strip()) <= 6:
+            days.add(int(it.strip()))
+        else:
+            return None, "invalid_weekdays"
+    return sorted(days), ""
+
+
+def _parse_goal_schedule(raw: dict[str, Any]) -> tuple[str, int | None, list[int] | None, str]:
     daily_at = str(raw.get("daily_at") or "").strip()
     if daily_at and not DAILY_AT_RE.fullmatch(daily_at):
-        return "", None, "invalid_daily_at"
+        return "", None, None, "invalid_daily_at"
+    weekdays, wd_err = _parse_weekdays(raw.get("weekdays"))
+    if wd_err:
+        return "", None, None, wd_err
     interval_s = raw.get("interval_s")
     if interval_s is None or interval_s == "":
-        return daily_at, None, ""
+        return daily_at, None, weekdays, ""
     if isinstance(interval_s, bool):
-        return "", None, "invalid_interval_s"
+        return "", None, None, "invalid_interval_s"
     try:
         clean_interval = int(interval_s)
     except (TypeError, ValueError):
-        return "", None, "invalid_interval_s"
+        return "", None, None, "invalid_interval_s"
     if clean_interval < 60:
-        return "", None, "interval_s_min_60"
-    return daily_at, clean_interval, ""
+        return "", None, None, "interval_s_min_60"
+    return daily_at, clean_interval, weekdays, ""
 
 
 def _validate_goal_fields(gid: str, raw: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
@@ -74,7 +97,7 @@ def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[d
     base, err = _validate_goal_fields(gid, raw)
     if err or base is None:
         return None, err
-    daily_at, clean_interval, sched_err = _parse_goal_schedule(raw)
+    daily_at, clean_interval, weekdays, sched_err = _parse_goal_schedule(raw)
     if sched_err:
         return None, sched_err
     doc: dict[str, Any] = {
@@ -96,6 +119,8 @@ def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[d
         doc["daily_at"] = daily_at
     if clean_interval is not None:
         doc["interval_s"] = clean_interval
+    if weekdays:
+        doc["weekdays"] = weekdays
     if raw.get("timeout_s"):
         try:
             doc["timeout_s"] = max(10, min(1800, int(raw["timeout_s"])))
@@ -139,6 +164,8 @@ def iter_goal_schedules(store: Any, existing_names: set[str]) -> list[dict[str, 
             entry["daily_at"] = str(g["daily_at"])
         if g.get("interval_s"):
             entry["interval_s"] = int(g["interval_s"])
+        if isinstance(g.get("weekdays"), list) and g["weekdays"]:
+            entry["weekdays"] = [int(d) for d in g["weekdays"] if isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6]
         if g.get("timeout_s"):
             entry["timeout_s"] = int(g["timeout_s"])
         if str(g.get("resource") or "").strip():

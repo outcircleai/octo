@@ -33,11 +33,13 @@
         <section class="main-col">
           <nav class="tabs" aria-label="Bereiche">
             <button type="button" class="tab active" data-tab="cards">AKTIONEN <span id="cnt-cards" class="badge">0</span></button>
+            <button type="button" class="tab" data-tab="calendar">KALENDER <span id="cnt-cal" class="badge">0</span></button>
             <button type="button" class="tab" data-tab="goals">GOALS <span id="cnt-goals" class="badge">0</span></button>
             <button type="button" class="tab" data-tab="system">SYSTEM</button>
           </nav>
           <div class="panels-scroll">
             <div id="panel-cards" class="panel"></div>
+            <div id="panel-calendar" class="panel hidden"></div>
             <div id="panel-goals" class="panel hidden">
               <div id="panel-goals-list" class="panel"></div>
             </div>
@@ -112,6 +114,7 @@
   </div>
 
   <script src="/stt.js" defer></script>
+  <script src="/board-cal.js" defer></script>
   <script src="/board-chat.js" defer></script>
   <script src="/board-mcp.js" defer></script>
   <script src="/board.js" defer></script>

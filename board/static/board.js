@@ -1,4 +1,4 @@
-/* Octo Slim Board UI: 1 single card format, 3 clean tabs (Aktionen/Goals/System), ETag/304 + hidden-tab pause. */
+/* Octo Slim Board UI: 1 single card format, 4 clean tabs (Aktionen/Kalender/Goals/System), ETag/304 + hidden-tab pause. */
 (() => {
   "use strict";
   const state = {
@@ -150,7 +150,11 @@
     const pillTxt = cls === 3 ? "1-Klick extern" : op === "rule.upsert" ? "1-Klick Regel" : isAirbag ? "1-Klick Airbag" : "1-Klick";
     const status = String(c.status || "open");
     const isOpen = status === "open";
-    const statusBadge = isOpen ? "" : `<span class="pill pill-muted">${esc(status)}</span>`;
+    const runAfterMs = c.run_after ? Date.parse(c.run_after) : NaN;
+    const isFuture = Number.isFinite(runAfterMs) && runAfterMs > Date.now();
+    const schedLbl = Number.isFinite(runAfterMs) && window.OctoCal ? window.OctoCal.formatLocalTs(c.run_after) : "";
+    const statusBadge = isOpen ? "" : `<span class="pill ${isFuture && status === "executing" ? "pill-ok" : "pill-muted"}">${esc(isFuture && status === "executing" ? "geplant" : status)}</span>`;
+    const schedBadge = schedLbl ? `<span class="pill pill-muted">📅 ${esc(schedLbl)}</span>` : "";
     const receipt = safeHref(c.receipt_url);
     return `
       <article class="card" data-card-id="${esc(c.id)}">
@@ -158,7 +162,7 @@
           <div>
             <span class="pill pill-muted">${esc(c.source || c.scope || "Octo")}</span>
             <span class="pill ${pillCls}">${pillTxt}</span>
-            ${statusBadge}
+            ${schedBadge}${statusBadge}
           </div>
           <span class="muted">v:${esc(c.action_version || "-")}</span>
         </div>
@@ -168,7 +172,7 @@
         ${c.result_note ? `<div class="muted">${esc(c.result_note)}</div>` : ""}
         ${receipt ? `<a href="${esc(receipt)}" target="_blank" rel="noopener noreferrer">Beleg öffnen</a>` : ""}
         <div class="card-btns">
-          ${isOpen ? `<button type="button" class="btn btn-primary" data-act="approve" data-cid="${esc(c.id)}" data-ver="${esc(c.action_version || "")}" ${isGlobalStopped() ? "disabled" : ""}>Ausführen</button>
+          ${isOpen ? `<button type="button" class="btn btn-primary" data-act="approve" data-cid="${esc(c.id)}" data-ver="${esc(c.action_version || "")}" ${isGlobalStopped() ? "disabled" : ""}>${isFuture ? "Für Termin freigeben" : "Ausführen"}</button>
           <button type="button" class="btn" data-act="reject" data-cid="${esc(c.id)}">Ablehnen</button>` : ""}
           ${cardCopyText(c) ? `<button type="button" class="btn btn-ghost" data-act="copy" data-cid="${esc(c.id)}">Text kopieren</button>` : ""}
           <button type="button" class="btn btn-ghost" data-act="chat" data-cid="${esc(c.id)}">Chat</button>
@@ -191,8 +195,12 @@
     el.innerHTML = (active.length ? active.map(renderCard).join("") : emptyBox) + histBox;
   }
   function goalScheduleLabel(g) {
-    if (g.daily_at) return `Täglich ${g.daily_at}`;
-    if (g.interval_s) return Number(g.interval_s) >= 3600 ? `Alle ${Math.round(Number(g.interval_s) / 3600)} Std` : `Alle ${Math.max(1, Math.round(Number(g.interval_s) / 60))} Min`;
+    const wd = window.OctoCal ? window.OctoCal.formatWeekdays(g.weekdays) : "Täglich";
+    if (g.daily_at) return `${wd} ${g.daily_at}`;
+    if (g.interval_s) {
+      const iv = Number(g.interval_s) >= 3600 ? `Alle ${Math.round(Number(g.interval_s) / 3600)} Std` : `Alle ${Math.max(1, Math.round(Number(g.interval_s) / 60))} Min`;
+      return Array.isArray(g.weekdays) && g.weekdays.length ? `${iv} (${wd})` : iv;
+    }
     return "Manuell";
   }
   function renderGoals() {
@@ -311,6 +319,7 @@
   function renderAll() {
     renderBannerAndHealth();
     renderCards();
+    if (window.OctoCal) window.OctoCal.render(state.data, esc);
     renderGoals();
     if (mcpCtrl) mcpCtrl.renderSystem(state.data);
     renderRules();
@@ -321,7 +330,7 @@
   function nextPollMs() {
     const pendingChat = (state.data.chat || []).some((m) => m.archived !== true && (m.status === "open" || m.status === "streaming"));
     if (pendingChat) return 1000;
-    const execCards = (state.data.cards || []).some((c) => c.status === "executing");
+    const execCards = (state.data.cards || []).some((c) => c.status === "executing" && !(c.run_after && Date.parse(c.run_after) > Date.now()));
     const queued = Number((state.data.health && state.data.health.queued_count) || 0) + Number((state.data.health && state.data.health.running_count) || 0);
     return execCards || queued > 0 ? 1500 : 15000;
   }
@@ -362,7 +371,7 @@
   function setTab(name) {
     state.tab = name;
     document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-    ["cards", "goals", "system"].forEach((t) => $(`panel-${t}`).classList.toggle("hidden", t !== name));
+    ["cards", "calendar", "goals", "system"].forEach((t) => $(`panel-${t}`).classList.toggle("hidden", t !== name));
     if (name === "system" && mcpCtrl) mcpCtrl.refresh();
   }
 
@@ -573,6 +582,8 @@
         chatCtrl.openOffboardChat({ kind: "Auto-Regel", id: r.id, name: r.text || r.id, detail: r.action_type || "" });
       } else if (t.id === "btn-new-goal") {
         chatCtrl.openPrompt("Ich möchte ein neues Goal anlegen. Bitte prüfe es sofort live auf der VM (check-goal) und sag mir direkt, welche Freigaben (A, B, C …) du dafür von mir brauchst:\n- Ziel:\n");
+      } else if (t.id === "btn-cal-chat") {
+        chatCtrl.openPrompt("Ich möchte eine neue Aktion oder einen neuen Termin im Kalender planen:\n- Wann:\n- Was:\n");
       } else if (t.dataset.goalRun) {
         t.disabled = true;
         t.textContent = "Gestartet …";
