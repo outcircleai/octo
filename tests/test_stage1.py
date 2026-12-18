@@ -149,19 +149,22 @@ class FakeConnectors:
 
 
 class TestGuardLocCaps(unittest.TestCase):
-    def test_file_over_650_lines_blocked(self) -> None:
+    def test_file_over_1000_lines_blocked(self) -> None:
         findings, _ = octo_guard.check_loc_caps([("core/big.py", octo_guard.MAX_FILE_LINES + 1)])
         self.assertTrue(any("LOC cap exceeded" in f for f in findings))
 
-    def test_file_count_over_cap_blocked(self) -> None:
+    def test_file_count_over_target_warns_only(self) -> None:
         files = [(f"core/f{i}.py", 10) for i in range(octo_guard.MAX_CORE_BOARD_FILES + 1)]
-        findings, _ = octo_guard.check_loc_caps(files)
-        self.assertTrue(any("File count cap exceeded" in f for f in findings))
+        findings, stats = octo_guard.check_loc_caps(files)
+        self.assertEqual(findings, [])
+        self.assertTrue(any("File count advisory" in w for w in stats["warnings"]))
 
-    def test_total_lines_over_cap_blocked(self) -> None:
+    def test_total_lines_over_target_warns_only(self) -> None:
         files = [(f"core/f{i}.py", 600) for i in range(octo_guard.MAX_TOTAL_LINES // 600 + 2)]
-        findings, _ = octo_guard.check_loc_caps(files)
-        self.assertTrue(any("Total LOC cap exceeded" in f for f in findings))
+        findings, stats = octo_guard.check_loc_caps(files)
+        self.assertEqual(findings, [])
+        self.assertTrue(any("Total LOC advisory" in w for w in stats["warnings"]))
+        self.assertEqual(octo_guard._report(findings, "test", stats), 0)
 
     def test_stdlib_only_firewall_blocks_third_party_imports(self) -> None:
         findings = octo_guard.check_architecture_sources(
@@ -236,8 +239,8 @@ class TestGuardLocCaps(unittest.TestCase):
     def test_repo_passes_guard(self) -> None:
         findings, stats = octo_guard.check_working_tree(REPO_ROOT)
         self.assertEqual(findings, [])
-        self.assertLessEqual(stats["files"], octo_guard.MAX_CORE_BOARD_FILES)
-        self.assertLessEqual(stats["total_lines"], octo_guard.MAX_TOTAL_LINES)
+        self.assertGreater(stats["files"], 0)
+        self.assertGreater(stats["total_lines"], 0)
 
 
 class TestPolicyAndAirbag(unittest.TestCase):

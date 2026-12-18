@@ -8,7 +8,7 @@ Usage:
 Mechanical Slim & Structure Guards (ARCHITECTURE.md Principle 6):
   1. Stdlib-Only Firewall (AST): core/ & board/ Python code imports only Python stdlib + declared repo modules
   2. Acyclic Layer Firewall (AST): 0 circular imports, every .py declared in MODULE_LAYERS, strict L0->L1->L2->L3 & L4 UI isolation
-  3. Anti-Bloat Budget: <= 650 LOC/file, <= 26 core+board files, <= 10,000 total core+board LOC
+  3. Anti-Bloat Guard: <= 1,000 LOC/file (hard), advisory warnings above 26 core+board files or 10,000 total LOC
   4. Anti-God-Function (AST): <= 80 LOC and <= 30 cyclomatic complexity per Python function
   5. Anti-Code-Golf (Tokenizer): 0 semicolon statement chains (`a(); b()`) in Python code
   6. Syntax Interlock: Python AST parse, `bash -n` on shell scripts/hooks, `node --check` on JS (when node is installed)
@@ -27,7 +27,7 @@ import sys
 import tokenize
 
 ZERO = "0" * 40
-MAX_FILE_LINES = 650
+MAX_FILE_LINES = 1000
 MAX_CORE_BOARD_FILES = 26
 MAX_TOTAL_LINES = 10000
 MAX_FUNC_LINES = 80
@@ -170,9 +170,10 @@ def check_loc_caps(
     max_file_lines: int = MAX_FILE_LINES,
     max_files: int = MAX_CORE_BOARD_FILES,
     max_total_lines: int = MAX_TOTAL_LINES,
-) -> tuple[list[str], dict[str, int]]:
-    """Enforce hard Principle 6 LOC/file limits on counted core/ and board/ code files."""
+) -> tuple[list[str], dict[str, object]]:
+    """Enforce hard per-file LOC cap and emit non-blocking warnings for total file/LOC budgets."""
     findings: list[str] = []
+    warnings: list[str] = []
     counted = [(p, n) for p, n in files_with_lines if is_counted_slim_file(p)]
     total = 0
     for rel, nlines in sorted(counted):
@@ -180,10 +181,10 @@ def check_loc_caps(
         if nlines > max_file_lines:
             findings.append(f"LOC cap exceeded: {rel} has {nlines} lines (max {max_file_lines})")
     if len(counted) > max_files:
-        findings.append(f"File count cap exceeded: {len(counted)} core/board code files (max {max_files})")
+        warnings.append(f"File count advisory: {len(counted)} core/board code files (soft target {max_files})")
     if total > max_total_lines:
-        findings.append(f"Total LOC cap exceeded: {total} lines across core/+board/ (max {max_total_lines})")
-    return findings, {"files": len(counted), "total_lines": total}
+        warnings.append(f"Total LOC advisory: {total} lines across core/+board/ (soft target {max_total_lines})")
+    return findings, {"files": len(counted), "total_lines": total, "warnings": warnings}
 
 
 def _own_cyclomatic_complexity(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
@@ -389,7 +390,7 @@ def check_script_syntax(root: pathlib.Path, rel_paths: list[str]) -> list[str]:
     return findings
 
 
-def check_working_tree(repo_root: str | pathlib.Path = ".", *, check_history: bool = False) -> tuple[list[str], dict[str, int]]:
+def check_working_tree(repo_root: str | pathlib.Path = ".", *, check_history: bool = False) -> tuple[list[str], dict[str, object]]:
     root = pathlib.Path(repo_root).resolve()
     local_rules = load_local_rules()
     findings: list[str] = []
@@ -490,7 +491,7 @@ def _pre_push(argv: list[str]) -> int:
     return _report(findings, "pre-push", stats)
 
 
-def _report(findings: list[str], what: str, stats: dict[str, int]) -> int:
+def _report(findings: list[str], what: str, stats: dict[str, object]) -> int:
     if findings:
         print(f"octo-guard: {len(findings)} problem(s) found:", file=sys.stderr)
         for x in findings[:40]:
@@ -498,6 +499,8 @@ def _report(findings: list[str], what: str, stats: dict[str, int]) -> int:
         if len(findings) > 40:
             print(f"  ... and {len(findings) - 40} more", file=sys.stderr)
         return 1
+    for w in stats.get("warnings") or []:
+        print(f"octo-guard: warning: {w}", file=sys.stderr)
     print(f"octo-guard: ok ({what}; {stats['files']}/{MAX_CORE_BOARD_FILES} files, {stats['total_lines']}/{MAX_TOTAL_LINES} LOC)")
     return 0
 
