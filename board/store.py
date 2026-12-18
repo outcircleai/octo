@@ -7,7 +7,8 @@ import json
 import os
 import re
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import secrets
 from typing import Any, Callable
 
 from octo_goals import clear_goal_queue_state, sync_red_health
@@ -134,12 +135,75 @@ def _normalize_run_after(raw: Any) -> tuple[str, str]:
     return (dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "") if dt.tzinfo is not None else ("", "invalid_run_after")
 
 
-def _approved_queue_doc(cid: str, canonical: dict[str, Any], scope: str, now_s: str, *, run_at: str = "") -> dict[str, Any]:
-    return {
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _safe_pace_int(raw: Any, default: int = 0) -> int:
+    try:
+        return int(raw) if raw is not None and raw != "" else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _compute_paced_run_at(conn: Any, card: dict[str, Any], now_s: str, base_run_at: str) -> tuple[str, str]:
+    res = str(card.get("resource") or "").strip().lower()
+    pmin = max(0, min(600, _safe_pace_int(card.get("pacing_min_s"), 0)))
+    pmax = max(pmin, min(600, _safe_pace_int(card.get("pacing_max_s"), pmin)))
+    if not res or pmin <= 0:
+        return base_run_at, res
+    now_dt = _parse_iso_utc(now_s) or datetime.now(timezone.utc)
+    base_dt = _parse_iso_utc(base_run_at) or now_dt
+    anchor: datetime | None = None
+    rows = conn.execute(
+        "SELECT data FROM docs WHERE col='queue' AND LOWER(COALESCE(json_extract(data, '$.resource'), '')) = ?",
+        (res,),
+    ).fetchall()
+    for (raw,) in rows:
+        try:
+            q = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(q, dict):
+            continue
+        st = str(q.get("status") or "").lower()
+        run_dt = _parse_iso_utc(q.get("run_at"))
+        upd_dt = _parse_iso_utc(q.get("updated_at"))
+        if st == "running":
+            cand = max(d for d in (now_dt, run_dt, upd_dt) if d is not None)
+        elif st == "queued":
+            cand = max(d for d in (now_dt, run_dt) if d is not None)
+        elif st == "green" and upd_dt is not None and (now_dt - upd_dt).total_seconds() <= pmax:
+            cand = upd_dt
+        else:
+            cand = None
+        if cand is not None and (anchor is None or cand > anchor):
+            anchor = cand
+    if anchor is None:
+        return base_run_at, res
+    jitter = pmin + (secrets.randbelow(pmax - pmin + 1) if pmax > pmin else 0)
+    eff = max(base_dt, anchor + timedelta(seconds=jitter))
+    return eff.strftime("%Y-%m-%dT%H:%M:%SZ"), res
+
+
+def _approved_queue_doc(
+    cid: str, canonical: dict[str, Any], scope: str, now_s: str, *, run_at: str = "", resource: str = "",
+) -> dict[str, Any]:
+    doc: dict[str, Any] = {
         "idempotency_key": f"card-{cid}", "type": "action", "status": "queued", "lane": "fast",
         "priority": 0, "run_at": run_at or now_s, "scope": scope, "card_id": cid, "action": canonical,
         "retry_mode": canonical["retry_mode"], "owner_approved": True, "in_flight": False, "attempt": 0, "updated_at": now_s,
     }
+    if resource:
+        doc["resource"] = resource
+    return doc
 
 
 class SQLiteBoardStore:
@@ -258,13 +322,14 @@ class SQLiteBoardStore:
                 return 423, {"error": "not_aus_active"}
             if conn.execute("SELECT 1 FROM docs WHERE col='queue' AND doc_id=?", (qid,)).fetchone():
                 return 409, {"error": "queue_job_exists"}
-            effective_run_at = sched_iso if (sched_iso and sched_iso > now_s) else now_s
+            base_run_at = sched_iso if (sched_iso and sched_iso > now_s) else now_s
+            effective_run_at, card_res = _compute_paced_run_at(conn, card, now_s, base_run_at)
             card.update({"status": "executing", "approved_by": user, "updated_at": now_s})
-            if sched_iso and sched_iso > now_s:
-                card["run_after"] = sched_iso
+            if effective_run_at > now_s:
+                card["run_after"] = effective_run_at
             else:
                 card.pop("run_after", None)
-            qdoc = _approved_queue_doc(cid, canonical, scope, now_s, run_at=effective_run_at)
+            qdoc = _approved_queue_doc(cid, canonical, scope, now_s, run_at=effective_run_at, resource=card_res)
             conn.execute("UPDATE docs SET data=?, updated_at=? WHERE col='cards' AND doc_id=?", (json.dumps(card, ensure_ascii=False, separators=(",", ":")), now_s, cid))
             conn.execute("INSERT INTO docs(col, doc_id, data, updated_at) VALUES ('queue', ?, ?, ?)", (qid, json.dumps(qdoc, ensure_ascii=False, separators=(",", ":")), now_s))
         return 200, {"ok": True, "card_id": cid, "queue_id": qid, "run_at": effective_run_at}

@@ -28,10 +28,13 @@ import tokenize
 
 ZERO = "0" * 40
 MAX_FILE_LINES = 1000
+MAX_GOAL_LINES = 150
 MAX_CORE_BOARD_FILES = 26
 MAX_TOTAL_LINES = 10000
 MAX_FUNC_LINES = 80
 MAX_FUNC_COMPLEXITY = 30
+WORKSPACE_DIRS = ("goals", "skills", "apps")
+WORKSPACE_SKIP_DIRS = frozenset({"__pycache__", ".git", "runs", "data", "node_modules", ".venv", "venv"})
 COUNTED_PREFIXES = ("core/", "board/")
 COUNTED_EXTS = (".py", ".js", ".html", ".css", ".webmanifest", ".sh")
 
@@ -89,6 +92,8 @@ BUILTIN = [
 SELF_EXEMPT = {"core/octo_guard.py", "core/octo-guard"}
 TEXT_OK_BINARY = (".png", ".ico")
 HEX_DIGEST_RX = re.compile(r"(?<![0-9a-fA-F])(?:[0-9a-f]{40}|[0-9a-f]{64})(?![0-9a-fA-F])")
+SECRET_RULES = [r for r in BUILTIN if r[0].startswith("secret:")]
+SKILL_PATH_RX = re.compile(r'''(?:skills[/\\]([a-z0-9][a-z0-9_-]*)|["']skills["']\s*(?:/|,)\s*["']([a-z0-9][a-z0-9_-]*)["'])''')
 
 
 def load_local_rules() -> list[tuple[str, re.Pattern[str]]]:
@@ -370,7 +375,7 @@ def _check_layer_edge(
         findings.append(f"Layer violation: {src}:{lineno} ({src_layer}) cannot import {target} ({tgt_layer})")
 
 
-def check_script_syntax(root: pathlib.Path, rel_paths: list[str]) -> list[str]:
+def check_script_syntax(root: pathlib.Path, rel_paths: list[str], *, any_js: bool = False) -> list[str]:
     """Run `bash -n` on shell scripts/hooks and `node --check` on JS when runtimes are available."""
     findings: list[str] = []
     bash_bin = shutil.which("bash")
@@ -383,7 +388,7 @@ def check_script_syntax(root: pathlib.Path, rel_paths: list[str]) -> list[str]:
             res = subprocess.run([bash_bin, "-n", str(full)], capture_output=True, text=True)
             if res.returncode != 0:
                 findings.append(f"Shell syntax error in {rel}: {(res.stderr or res.stdout).strip()[:160]}")
-        elif node_bin and rel.startswith("board/static/") and rel.endswith(".js"):
+        elif node_bin and rel.endswith(".js") and (any_js or rel.startswith("board/static/")):
             res = subprocess.run([node_bin, "--check", str(full)], capture_output=True, text=True)
             if res.returncode != 0:
                 findings.append(f"JS syntax error in {rel}: {(res.stderr or res.stdout).strip()[:160]}")
@@ -491,6 +496,128 @@ def _pre_push(argv: list[str]) -> int:
     return _report(findings, "pre-push", stats)
 
 
+def _load_skill_deps(ws_root: pathlib.Path) -> tuple[dict[str, set[str]], list[str]]:
+    import json
+
+    deps: dict[str, set[str]] = {}
+    findings: list[str] = []
+    skills_dir = ws_root / "skills"
+    if not skills_dir.is_dir():
+        return deps, findings
+    for child in sorted(skills_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith(".") or child.name in WORKSPACE_SKIP_DIRS:
+            continue
+        deps[child.name] = set()
+        meta_path = child / "skill.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            findings.append(f"Invalid JSON in skills/{child.name}/skill.json: {exc}")
+            continue
+        raw_deps = meta.get("depends_on") if isinstance(meta, dict) else None
+        if raw_deps is not None:
+            if not isinstance(raw_deps, list) or not all(isinstance(x, str) and x.strip() for x in raw_deps):
+                findings.append(f"Invalid depends_on in skills/{child.name}/skill.json (expected list[str])")
+            else:
+                deps[child.name] = {x.strip() for x in raw_deps}
+    return deps, findings
+
+
+def _check_workspace_py(
+    rel: str,
+    txt: str,
+    *,
+    all_skills: set[str],
+    skill_deps: dict[str, set[str]],
+) -> list[str]:
+    findings: list[str] = []
+    try:
+        tree = ast.parse(txt, filename=rel)
+    except SyntaxError as exc:
+        return [f"Python syntax error in {rel}:{exc.lineno}: {exc.msg}"]
+    is_test = "/tests/" in rel or rel.endswith("_test.py") or pathlib.Path(rel).name.startswith("test_")
+    if rel.startswith("goals/") and not is_test:
+        nlines = len(txt.splitlines())
+        if nlines > MAX_GOAL_LINES:
+            findings.append(f"Goal LOC cap exceeded: {rel} has {nlines} lines (max {MAX_GOAL_LINES})")
+        for lineno, full_mod, root_mod, _ in _extract_import_roots(tree):
+            if root_mod == "sqlite3":
+                findings.append(f"Goal direct sqlite3 import forbidden (delegate to skill): {rel}:{lineno} ({full_mod})")
+    if rel.startswith("skills/") and not is_test:
+        own = rel.split("/", 2)[1]
+        declared = skill_deps.get(own, set())
+        for lineno, full_mod, root_mod, _ in _extract_import_roots(tree):
+            if root_mod == "skills":
+                findings.append(f"Cross-skill direct import forbidden: {rel}:{lineno} imports {full_mod!r}")
+        for lineno, line in enumerate(txt.splitlines(), 1):
+            for match in SKILL_PATH_RX.finditer(line):
+                other = match.group(1) or match.group(2)
+                if other and other != own and other in all_skills and other not in declared:
+                    findings.append(
+                        f"Undeclared cross-skill reference: {rel}:{lineno} references skill {other!r} "
+                        f"(declare in skills/{own}/skill.json depends_on)"
+                    )
+    return findings
+
+
+def _walk_workspace_files(ws_root: pathlib.Path) -> list[str]:
+    rels: list[str] = []
+    for top in WORKSPACE_DIRS:
+        base = ws_root / top
+        if not base.is_dir():
+            continue
+        for cur, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in WORKSPACE_SKIP_DIRS and not d.startswith("."))
+            for fname in sorted(files):
+                full = pathlib.Path(cur) / fname
+                if full.is_symlink() or not full.is_file():
+                    continue
+                rels.append(full.relative_to(ws_root).as_posix())
+    return rels
+
+
+def _scan_secrets_only(label: str, text: str, findings: list[str]) -> None:
+    for n, line in enumerate(text.splitlines(), 1):
+        for name, rx in SECRET_RULES:
+            m = rx.search(line)
+            if m:
+                findings.append(f"{label}:{n}: {name}: <REDACTED len={len(m.group(0))}>")
+
+
+def check_workspace_tree(workspace_root: str | pathlib.Path) -> tuple[list[str], dict[str, object]]:
+    root = pathlib.Path(workspace_root).expanduser().resolve()
+    if not root.is_dir():
+        return [f"Workspace directory not found: {root}"], {"files": 0, "total_lines": 0}
+    skill_deps, findings = _load_skill_deps(root)
+    all_skills = set(skill_deps.keys())
+    for sk, targets in sorted(skill_deps.items()):
+        for tgt in sorted(targets):
+            if tgt not in all_skills:
+                findings.append(f"Unknown skill in skills/{sk}/skill.json depends_on: {tgt!r}")
+    findings.extend(_find_import_cycles(skill_deps))
+    rels = _walk_workspace_files(root)
+    total_lines = 0
+    code_files = 0
+    for rel in rels:
+        data = (root / rel).read_bytes()
+        if b"\x00" in data:
+            continue
+        txt = data.decode("utf-8", "replace")
+        _scan_secrets_only(rel, txt, findings)
+        if rel.endswith(COUNTED_EXTS):
+            nlines = len(txt.splitlines())
+            code_files += 1
+            total_lines += nlines
+            if nlines > MAX_FILE_LINES:
+                findings.append(f"LOC cap exceeded: {rel} has {nlines} lines (max {MAX_FILE_LINES})")
+        if rel.endswith(".py"):
+            findings.extend(_check_workspace_py(rel, txt, all_skills=all_skills, skill_deps=skill_deps))
+    findings.extend(check_script_syntax(root, rels, any_js=True))
+    return findings, {"files": code_files, "total_lines": total_lines, "skills": len(all_skills), "profile": "workspace"}
+
+
 def _report(findings: list[str], what: str, stats: dict[str, object]) -> int:
     if findings:
         print(f"octo-guard: {len(findings)} problem(s) found:", file=sys.stderr)
@@ -501,14 +628,45 @@ def _report(findings: list[str], what: str, stats: dict[str, object]) -> int:
         return 1
     for w in stats.get("warnings") or []:
         print(f"octo-guard: warning: {w}", file=sys.stderr)
+    if stats.get("profile") == "workspace":
+        print(f"octo-guard: ok ({what}; {stats['files']} code files, {stats['total_lines']} LOC, {stats.get('skills', 0)} skills)")
+        return 0
     print(f"octo-guard: ok ({what}; {stats['files']}/{MAX_CORE_BOARD_FILES} files, {stats['total_lines']}/{MAX_TOTAL_LINES} LOC)")
     return 0
+
+
+def _parse_profile_args(args: list[str]) -> tuple[str, str]:
+    profile = "core"
+    target = ""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--profile" and i + 1 < len(args):
+            profile = args[i + 1].strip().lower()
+            i += 2
+        elif a.startswith("--profile="):
+            profile = a.split("=", 1)[1].strip().lower()
+            i += 1
+        elif not a.startswith("-"):
+            target = a
+            i += 1
+        else:
+            i += 1
+    return profile, target
 
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if "--pre-push" in args:
         return _pre_push(args)
+    profile, target = _parse_profile_args(args)
+    if profile == "workspace":
+        ws = target or os.environ.get("OCTO_WORKSPACE") or os.path.expanduser("~/octo-workspace")
+        findings, stats = check_workspace_tree(ws)
+        return _report(findings, f"workspace {ws}", stats)
+    if profile != "core":
+        print(f"octo-guard: unknown profile {profile!r} (expected core or workspace)", file=sys.stderr)
+        return 2
     findings, stats = check_working_tree(".", check_history=("--history" in args))
     return _report(findings, "working tree + history" if "--history" in args else "working tree", stats)
 

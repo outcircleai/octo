@@ -143,5 +143,84 @@ class TestCalendarAndScheduling(unittest.TestCase):
         self.assertIn(b"/board-cal.js", html_bytes)
 
 
+
+    def test_approve_card_auto_staggers_paced_resource(self) -> None:
+        from datetime import datetime, timezone
+        from board.store import SQLiteBoardStore
+        from core.octo_policy import action_version, validate_action
+        from core.octo_store import OctoStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = OctoStore(db_path=str(pathlib.Path(tmp) / "octo.db"))
+            bst = SQLiteBoardStore(core_store=st)
+            now_s = "2026-12-18T10:00:00Z"
+            cids = []
+            for idx in (1, 2, 3):
+                raw = {
+                    "op": "mcp.call",
+                    "params": {"server": "demo", "tool": "send", "arguments": {"id": idx}},
+                    "action_class": 3,
+                    "retry_mode": "no_auto_retry",
+                    "idempotency_key": f"paced-{idx}",
+                }
+                can, err = validate_action(raw)
+                self.assertIsNone(err)
+                assert can is not None
+                cid = f"c-paced-{idx}"
+                st.set_doc(f"cards/{cid}", {
+                    "title": f"Paced {idx}", "summary": "s", "source": "demo", "scope": "demo",
+                    "action": can, "action_class": 3, "action_version": action_version(can),
+                    "resource": "demo-cdp", "pacing_min_s": 90, "pacing_max_s": 180,
+                    "status": "open", "created_at": now_s, "updated_at": now_s,
+                })
+                cids.append((cid, action_version(can)))
+            r1 = bst.approve_card_tx(cids[0][0], expected_version=cids[0][1], user="owner", now_s=now_s, stops=set())
+            r2 = bst.approve_card_tx(cids[1][0], expected_version=cids[1][1], user="owner", now_s=now_s, stops=set())
+            r3 = bst.approve_card_tx(cids[2][0], expected_version=cids[2][1], user="owner", now_s=now_s, stops=set())
+            self.assertEqual((r1[0], r2[0], r3[0]), (200, 200, 200))
+            self.assertEqual(r1[1]["run_at"], now_s)
+            t1 = datetime.fromisoformat(r1[1]["run_at"].replace("Z", "+00:00"))
+            t2 = datetime.fromisoformat(r2[1]["run_at"].replace("Z", "+00:00"))
+            t3 = datetime.fromisoformat(r3[1]["run_at"].replace("Z", "+00:00"))
+            d12 = (t2 - t1).total_seconds()
+            d23 = (t3 - t2).total_seconds()
+            self.assertTrue(90 <= d12 <= 180, f"d12={d12}")
+            self.assertTrue(90 <= d23 <= 180, f"d23={d23}")
+            q2 = st.get_doc(f"queue/card-{cids[1][0]}")
+            self.assertEqual(q2.get("resource"), "demo-cdp")
+
+
+
+    def test_stale_running_anchor_clamps_to_now(self) -> None:
+        from datetime import datetime
+        from board.store import SQLiteBoardStore
+        from core.octo_policy import action_version, validate_action
+        from core.octo_store import OctoStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = OctoStore(db_path=str(pathlib.Path(tmp) / "octo.db"))
+            bst = SQLiteBoardStore(core_store=st)
+            st.set_doc("queue/old-run", {
+                "idempotency_key": "old-run", "type": "action", "status": "running",
+                "resource": "demo-cdp", "run_at": "2026-12-18T09:00:00Z", "updated_at": "2026-12-18T09:01:00Z",
+            })
+            now_s = "2026-12-18T10:00:00Z"
+            raw = {"op": "mcp.call", "params": {"server": "demo", "tool": "send", "arguments": {"id": 9}}, "action_class": 3, "retry_mode": "no_auto_retry", "idempotency_key": "paced-9"}
+            can, _ = validate_action(raw)
+            assert can is not None
+            st.set_doc("cards/c-9", {
+                "title": "Paced 9", "summary": "s", "source": "demo", "scope": "demo",
+                "action": can, "action_class": 3, "action_version": action_version(can),
+                "resource": "demo-cdp", "pacing_min_s": 90, "pacing_max_s": 180,
+                "status": "open", "created_at": now_s, "updated_at": now_s,
+            })
+            code, body = bst.approve_card_tx("c-9", expected_version=action_version(can), user="owner", now_s=now_s, stops=set())
+            self.assertEqual(code, 200)
+            t_now = datetime.fromisoformat(now_s.replace("Z", "+00:00"))
+            t_run = datetime.fromisoformat(body["run_at"].replace("Z", "+00:00"))
+            delta = (t_run - t_now).total_seconds()
+            self.assertTrue(90 <= delta <= 180, f"delta={delta}")
+
+
 if __name__ == "__main__":
     unittest.main()

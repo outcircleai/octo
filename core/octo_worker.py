@@ -108,7 +108,7 @@ class SlimWorker:
             "scope": str(job.get("scope") or "all"), "retry_mode": str(job.get("retry_mode") or "no_auto_retry"),
             "attempt": int(job.get("attempt") or 0), "in_flight": False,
             "owner_approved": job.get("owner_approved") is True, "updated_at": self._now_iso(),
-            **{opt: job[opt] for opt in ("action", "cmd", "card_id", "matched_rule_id", "mail_context", "reason", "timeout_s", "source", "title", "summary", "goal_id", "failed_job_id", "heal_attempt", "repo_dir") if opt in job and job[opt] is not None},
+            **{opt: job[opt] for opt in ("action", "cmd", "card_id", "matched_rule_id", "mail_context", "reason", "timeout_s", "source", "title", "summary", "goal_id", "failed_job_id", "heal_attempt", "repo_dir", "pacing_min_s", "pacing_max_s") if opt in job and job[opt] is not None},
         })
         return key
 
@@ -217,14 +217,18 @@ class SlimWorker:
             cid = raw_id if is_safe_doc_id(raw_id) else f"card-{action_version(canonical_action)}"
         if self.store.get_doc(f"cards/{cid}") is None:
             now_s = self._now_iso()
-            self.store.set_doc(f"cards/{cid}", {
+            cdoc: dict[str, Any] = {
                 "title": str(job.get("title") or f"{canonical_action['op']}"),
                 "summary": str(job.get("summary") or reason)[:800],
                 "source": str(job.get("source") or job.get("scope") or "Octo"),
                 "source_context": job.get("mail_context") or {}, "action": canonical_action,
                 "action_class": canonical_action["action_class"], "action_version": action_version(canonical_action),
                 "card_reason": reason[:240], "status": "open", "created_at": now_s, "updated_at": now_s,
-            })
+            }
+            for k in ("resource", "pacing_min_s", "pacing_max_s"):
+                if job.get(k):
+                    cdoc[k] = job[k]
+            self.store.set_doc(f"cards/{cid}", cdoc)
         return cid
 
     def execute_job(self, job: dict[str, Any], lane: str) -> str:
