@@ -347,6 +347,56 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         for internal_step in ("user_input", "system_message", "ephemeral_message", "checkpoint"):
             self.assertEqual(octo_chat._format_step_label({"step_type": internal_step}), "")
 
+    def test_card_media_endpoint_security_and_etag(self) -> None:
+        import os, tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            runs = pathlib.Path(td) / "runs"
+            runs.mkdir()
+            img = runs / "slide.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            pdf = runs / "deck.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+            txt = runs / "note.txt"
+            txt.write_text("nope", encoding="utf-8")
+            outside = pathlib.Path(td) / "secret.png"
+            outside.write_bytes(b"\x89PNG\r\n\x1a\nsecret")
+            sym = runs / "link.png"
+            sym.symlink_to(outside)
+
+            def put_card(cid: str, mpath: str) -> None:
+                self.store.set_doc("cards", cid, {
+                    "title": cid, "status": "open", "action_class": 3,
+                    "action": {"op": "mcp.call", "params": {"server": "social", "tool": "social_publish_post", "arguments": {"channel": "linkedin", "mode": "publish", "media_path": mpath}}},
+                })
+
+            put_card("c-img", str(img))
+            put_card("c-pdf", str(pdf))
+            put_card("c-txt", str(txt))
+            put_card("c-out", str(outside))
+            put_card("c-sym", str(sym))
+            with mock.patch.dict(os.environ, {"OCTO_RUNS_ROOT": str(runs)}):
+                self.assertEqual(wsgi_call(self.app, "GET", "/api/cards/c-img/media")[0], 401)
+                c1, h1, b1 = wsgi_call(self.app, "GET", "/api/cards/c-img/media", cookie=self.cookie)
+                self.assertEqual(c1, 200)
+                self.assertEqual(h1["content-type"], "image/png")
+                self.assertEqual(b1, b"\x89PNG\r\n\x1a\nfake")
+                c_304, _, _ = wsgi_call(self.app, "GET", "/api/cards/c-img/media", headers={"If-None-Match": h1["etag"]}, cookie=self.cookie)
+                self.assertEqual(c_304, 304)
+                c_pdf, h_pdf, _ = wsgi_call(self.app, "GET", "/api/cards/c-pdf/media", cookie=self.cookie)
+                self.assertEqual(c_pdf, 200)
+                self.assertEqual(h_pdf["content-type"], "application/pdf")
+                self.assertEqual(wsgi_call(self.app, "GET", "/api/cards/c-txt/media", cookie=self.cookie)[0], 415)
+                self.assertEqual(wsgi_call(self.app, "GET", "/api/cards/c-out/media", cookie=self.cookie)[0], 403)
+                self.assertEqual(wsgi_call(self.app, "GET", "/api/cards/c-sym/media", cookie=self.cookie)[0], 403)
+                c_r, h_r, b_r = wsgi_call(self.app, "GET", "/api/cards/c-img/media", headers={"Range": "bytes=0-3"}, cookie=self.cookie)
+                self.assertEqual(c_r, 206)
+                self.assertEqual(h_r["accept-ranges"], "bytes")
+                self.assertEqual(h_r["content-range"], f"bytes 0-3/{len(b1)}")
+                self.assertEqual(b_r, b"\x89PNG")
+                self.assertEqual(wsgi_call(self.app, "GET", "/api/cards/c-img/media", headers={"Range": "bytes=999-1000"}, cookie=self.cookie)[0], 416)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -140,6 +140,60 @@
     stopBtn.textContent = stopped ? "▶ Weiter" : "⏸ Pause";
     stopBtn.classList.toggle("active", stopped);
   }
+  function cardMediaInfo(c) {
+    if (!c || !c.action || c.action.op !== "mcp.call") return null;
+    const a = c.action.params && c.action.params.arguments && typeof c.action.params.arguments === "object" ? c.action.params.arguments : {};
+    const raw = typeof a.media_path === "string" ? a.media_path.trim() : "";
+    if (!raw) return null;
+    const name = raw.split(/[\\/]/).pop() || raw;
+    const m = name.toLowerCase().match(/(\.[a-z0-9]+)$/);
+    const ext = m ? m[1] : "";
+    const kind = [".jpg", ".jpeg", ".png", ".webp", ".gif"].includes(ext) ? "image" : ext === ".pdf" ? "pdf" : ext === ".mp4" ? "video" : "file";
+    const url = `/api/cards/${encodeURIComponent(c.id)}/media?v=${encodeURIComponent(c.action_version || "1")}`;
+    return { name, ext, kind, url };
+  }
+  function describeCardAction(c, schedLbl, isFuture) {
+    const act = c && c.action && typeof c.action === "object" ? c.action : {};
+    const op = String(act.op || "");
+    const p = act.params && typeof act.params === "object" ? act.params : {};
+    const when = isFuture && schedLbl ? ` am ${schedLbl}` : " sofort";
+    if (op === "rule.upsert") {
+      const target = String(p.allowed_target || p.action_type || "").trim();
+      const auto = p.auto === true;
+      return { tone: auto ? "live" : "info", text: `${auto ? "Speichert Auto-Regel" : "Speichert 1-Klick-Regel"}${target ? ` für ${target}` : ""}.` };
+    }
+    if (op !== "mcp.call") return { tone: "info", text: op ? `Führt Aktion ${op}${when} aus.` : "Keine ausführbare Aktion definiert." };
+    const srv = String(p.server || "mcp");
+    const tool = String(p.tool || "tool");
+    const a = p.arguments && typeof p.arguments === "object" ? p.arguments : {};
+    const media = cardMediaInfo(c);
+    const mediaTag = media ? (media.kind === "pdf" ? ` + PDF (${media.name})` : media.kind === "image" ? ` + Bild (${media.name})` : media.kind === "video" ? ` + Video (${media.name})` : ` + Anhang (${media.name})`) : "";
+    if (tool === "social_publish_post") {
+      const ch = String(a.channel || "Social").toUpperCase();
+      const mode = String(a.mode || "draft").toLowerCase();
+      if (mode === "draft") {
+        return { tone: "warn", text: `Speichert${when} nur einen lokalen Draft für ${ch}${mediaTag} — postet NICHT live.` };
+      }
+      return { tone: "live", text: `Veröffentlicht${when} live auf ${ch}${mediaTag}.` };
+    }
+    const targetBits = [a.channel, a.to, a.subreddit ? `r/${a.subreddit}` : "", a.execution_mode, a.mode].filter(Boolean).map(String);
+    const suffix = targetBits.length ? ` (${targetBits.join(" · ")})` : "";
+    return { tone: Number(c.action_class || act.action_class || 3) === 3 ? "live" : "info", text: `Ruft${when} ${srv}:${tool}${suffix}${mediaTag} auf.` };
+  }
+  function renderCardMedia(c) {
+    const m = cardMediaInfo(c);
+    if (!m) return "";
+    if (m.kind === "image") {
+      return `<div class="card-media"><img class="card-media-img chat-img" src="${esc(m.url)}" alt="${esc(m.name)}" loading="lazy"><div class="card-media-cap"><span class="muted">🖼 ${esc(m.name)}</span><a href="${esc(m.url)}" target="_blank" rel="noopener noreferrer">Vollbild</a></div></div>`;
+    }
+    if (m.kind === "pdf") {
+      return `<div class="card-media card-media-file"><span class="muted">📄 PDF-Anhang: <strong>${esc(m.name)}</strong></span><a class="btn btn-sm btn-ghost" href="${esc(m.url)}" target="_blank" rel="noopener noreferrer">PDF ansehen</a></div>`;
+    }
+    if (m.kind === "video") {
+      return `<div class="card-media"><video class="card-media-video" controls preload="none" src="${esc(m.url)}"></video><div class="card-media-cap"><span class="muted">🎬 ${esc(m.name)}</span><a href="${esc(m.url)}" target="_blank" rel="noopener noreferrer">Öffnen</a></div></div>`;
+    }
+    return `<div class="card-media card-media-file"><span class="muted">📎 ${esc(m.name)}</span><a href="${esc(m.url)}" target="_blank" rel="noopener noreferrer">Öffnen</a></div>`;
+  }
   /* Single Card Format (ARCHITECTURE.md Principle 3) — zero legacy layout branches, zero Snooze */
   function renderCard(c) {
     const op = String((c.action && c.action.op) || "");
@@ -156,6 +210,8 @@
     const statusBadge = isOpen ? "" : `<span class="pill ${isFuture && status === "executing" ? "pill-ok" : "pill-muted"}">${esc(isFuture && status === "executing" ? "geplant" : status)}</span>`;
     const schedBadge = schedLbl ? `<span class="pill pill-muted">📅 ${esc(schedLbl)}</span>` : "";
     const receipt = safeHref(c.receipt_url);
+    const intent = describeCardAction(c, schedLbl, isFuture);
+    const mediaHtml = renderCardMedia(c);
     return `
       <article class="card" data-card-id="${esc(c.id)}">
         <div class="card-head">
@@ -167,6 +223,8 @@
           <span class="muted">v:${esc(c.action_version || "-")}</span>
         </div>
         <div class="card-title">${esc(c.title || c.id)}</div>
+        <div class="card-intent card-intent-${esc(intent.tone)}"><strong>Bei Freigabe:</strong> ${esc(intent.text)}</div>
+        ${mediaHtml}
         ${c.summary ? `<div class="card-summary">${formatSummary(c.summary)}</div>` : ""}
         <details class="card-tech"><summary class="muted">Technik-Details (${esc(op || "aktion")})</summary><div class="card-action">${esc(formatActionPreview(c.action))}${c.card_reason ? `\nGrund: ${esc(c.card_reason)}` : ""}</div></details>
         ${c.result_note ? `<div class="muted">${esc(c.result_note)}</div>` : ""}
@@ -306,7 +364,7 @@
               </div>
               <span class="muted">${esc(a.ts || "")}</span>
             </div>
-            <div>${esc(a.summary || "")}</div>
+            <div class="card-summary">${esc(a.summary || "")}</div>
             ${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">Beleg öffnen</a>` : ""}
           </article>`;
       })

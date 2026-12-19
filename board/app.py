@@ -55,6 +55,39 @@ BOOTSTRAP_TTL_S = 15.0
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 LOGIN_FAIL_LIMIT = 10
 LOGIN_FAIL_WINDOW_S = 60.0
+CARD_MEDIA_TYPES: dict[str, tuple[str, int]] = {
+    ".jpg": ("image/jpeg", 25 * 1024 * 1024),
+    ".jpeg": ("image/jpeg", 25 * 1024 * 1024),
+    ".png": ("image/png", 25 * 1024 * 1024),
+    ".webp": ("image/webp", 25 * 1024 * 1024),
+    ".gif": ("image/gif", 25 * 1024 * 1024),
+    ".pdf": ("application/pdf", 25 * 1024 * 1024),
+    ".mp4": ("video/mp4", 100 * 1024 * 1024),
+}
+MEDIA_FULL_READ_CAP = 25 * 1024 * 1024
+MEDIA_RANGE_CHUNK = 4 * 1024 * 1024
+
+
+def _parse_byte_range(hdr: str, total: int) -> tuple[int, int] | None:
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", hdr.strip())
+    if not m or (not m.group(1) and not m.group(2)):
+        return None
+    if not m.group(1):
+        length = min(int(m.group(2)), MEDIA_RANGE_CHUNK, total)
+        return (total - length, total - 1) if length > 0 else None
+    start = int(m.group(1))
+    if start >= total:
+        return None
+    raw_end = int(m.group(2)) if m.group(2) else (start + MEDIA_RANGE_CHUNK - 1)
+    end = min(raw_end, start + MEDIA_RANGE_CHUNK - 1, total - 1)
+    return (start, end) if end >= start else None
+
+
+def _runs_root_dir() -> pathlib.Path:
+    if raw := os.environ.get("OCTO_RUNS_ROOT", "").strip():
+        return pathlib.Path(raw).expanduser().resolve()
+    ws = pathlib.Path(os.environ.get("OCTO_WORKSPACE", "").strip() or (pathlib.Path.home() / "octo-workspace")).expanduser()
+    return (ws / "runs").resolve()
 
 
 class BoardApp:
@@ -183,6 +216,8 @@ class BoardApp:
         return self._json(*self.mcp.apply_update())
 
     def _route_resource_api(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:
+        if m := re.fullmatch(r"/api/cards/([^/]+)/media", req.path):
+            return self._require_method(req, "GET") or self._handle_card_media(req, m.group(1))
         if m := re.fullmatch(r"/api/cards/([^/]+)/(approve|reject)", req.path):
             return self._require_method(req, "POST") or self._handle_card_action(req, m.group(1), m.group(2), user)
         if m := re.fullmatch(r"/api/chat/([^/]+)/apply-patch", req.path):
@@ -298,6 +333,73 @@ class BoardApp:
         if is_stopped(stops, "all"):
             return None, self._json(423, {"error": "not_aus_active"})
         return stops, None
+
+    def _resolve_card_media_file(self, cid: str) -> tuple[pathlib.Path | None, tuple[int, dict[str, str], bytes] | None]:
+        if not is_safe_doc_id(cid):
+            return None, self._json(400, {"error": "invalid_card_id"})
+        card = self.store.get_doc("cards", cid)
+        if not isinstance(card, dict):
+            return None, self._json(404, {"error": "card_not_found"})
+        action = card.get("action") if isinstance(card.get("action"), dict) else {}
+        params = action.get("params") if isinstance(action.get("params"), dict) else {}
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        raw_path = str(args.get("media_path") or "").strip()
+        if not raw_path or "\x00" in raw_path:
+            return None, self._json(404 if not raw_path else 400, {"error": "no_media_attached" if not raw_path else "invalid_media_path"})
+        try:
+            p = pathlib.Path(raw_path).expanduser()
+            if p.is_symlink():
+                return None, self._json(403, {"error": "media_symlink_forbidden"})
+            resolved = p.resolve()
+            resolved.relative_to(_runs_root_dir())
+        except (OSError, ValueError):
+            return None, self._json(403, {"error": "media_outside_allowed_root"})
+        if not resolved.is_file():
+            return None, self._json(404, {"error": "media_not_found"})
+        return resolved, None
+
+    def _handle_card_media(self, req: Req, cid: str) -> tuple[int, dict[str, str], bytes]:
+        resolved, err = self._resolve_card_media_file(cid)
+        if err is not None or resolved is None:
+            return err or self._json(404, {"error": "media_not_found"})
+        spec = CARD_MEDIA_TYPES.get(resolved.suffix.lower())
+        if not spec:
+            return self._json(415, {"error": "media_type_not_allowed"})
+        ctype, max_bytes = spec
+        try:
+            st = resolved.stat()
+        except OSError:
+            return self._json(404, {"error": "media_not_found"})
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return self._json(413, {"error": "media_size_invalid"})
+        etag = etag_of(f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
+        if etag_matches(req.headers.get("if-none-match", ""), etag):
+            return 304, {"ETag": etag, "Cache-Control": "private, max-age=300", "Accept-Ranges": "bytes"}, b""
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", resolved.name)[:120] or "attachment"
+        hdrs = {
+            "Content-Type": ctype, "ETag": etag, "Cache-Control": "private, max-age=300",
+            "Accept-Ranges": "bytes", "Content-Disposition": f'inline; filename="{safe_name}"',
+        }
+        rng_hdr = req.headers.get("range", "").strip()
+        if rng_hdr:
+            bounds = _parse_byte_range(rng_hdr, st.st_size)
+            if bounds is None:
+                return 416, {"Content-Range": f"bytes */{st.st_size}", "Accept-Ranges": "bytes"}, b""
+            start, end = bounds
+            try:
+                with resolved.open("rb") as fh:
+                    fh.seek(start)
+                    data = fh.read(end - start + 1)
+            except OSError:
+                return self._json(404, {"error": "media_not_found"})
+            hdrs["Content-Range"] = f"bytes {start}-{start + len(data) - 1}/{st.st_size}"
+            return 206, hdrs, data
+        if st.st_size > MEDIA_FULL_READ_CAP:
+            return 413, {"Accept-Ranges": "bytes", "Content-Type": "application/json; charset=utf-8"}, b'{"error":"range_required_for_large_media"}'
+        try:
+            return 200, hdrs, resolved.read_bytes()
+        except OSError:
+            return self._json(404, {"error": "media_not_found"})
 
     def _handle_card_action(self, req: Req, cid: str, verb: str, user: str) -> tuple[int, dict[str, str], bytes]:
         if not is_safe_doc_id(cid) or not is_safe_doc_id(f"card-{cid}"):
