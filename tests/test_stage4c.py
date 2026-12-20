@@ -160,7 +160,7 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
         self.assertEqual(by_id["repo-demo-app"]["account"], "dev@example.com")
         self.assertEqual(by_id["repo-demo-app"]["target"], "https://github.com/octo-dev/demo-app")
         self.assertIn("Branch: main", by_id["repo-demo-app"]["scopes"])
-        self.assertIn("1 geändert", by_id["repo-demo-app"]["scopes"])
+        self.assertIn("1 dirty", by_id["repo-demo-app"]["scopes"])
         self.assertIn("Goals: deploy-demo", by_id["repo-demo-app"]["scopes"])
         # Separate per-domain Browser cards
         self.assertEqual(by_id["browser-analytics.example.com"]["kind"], "browser")
@@ -347,10 +347,10 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
             self.assertIn("mcp:drive", items_txt)
             self.assertIn("OCTO_MISSING_API_KEY", items_txt)
             self.assertIn("other.org", items_txt)
-            self.assertIn("1-Klick-Karte", items_txt)
+            self.assertIn("1-click card", items_txt)
             self.assertIn("stripe", items_txt)
             avail_txt = "\n".join(res["available"])
-            self.assertIn("MCP-Server 'gmail' bereit", avail_txt)
+            self.assertIn("MCP server 'gmail' ready", avail_txt)
             self.assertIn("OCTO_TEST_SECRET_VAR", avail_txt)
             self.assertIn("app.example.com", avail_txt)
 
@@ -371,14 +371,14 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
             self.assertEqual(rc3, 0)
             self.assertFalse(res3["ready"])
             t3 = "\n".join(r["item"] for r in res3["required_approvals"])
-            self.assertIn("pausiert", t3)
-            self.assertIn("NOT-AUS", t3)
+            self.assertIn("paused", t3)
+            self.assertIn("E-STOP", t3)
 
             rc4, res4 = octo_setup.cmd_check_goal(cfg, self.store, scope="web", cmd=[sys.executable, "~/.local/share/octo/goals/x.py"])
             self.assertEqual(rc4, 0)
-            self.assertTrue(any("ohne '~'" in r["item"] for r in res4["required_approvals"]))
+            self.assertTrue(any("without '~'" in r["item"] for r in res4["required_approvals"]))
 
-            # 4) Fail-closed on unknown/malformed prefix:value needs + need-implied NOT-AUS + set-password empty secret
+            # 4) Fail-closed on unknown/malformed prefix:value needs + need-implied E-STOP + set-password empty secret
             self.store.set_doc("stopps/all", {"scope": "all", "active": False})
             self.store.set_doc("stopps/mail", {"scope": "mail", "active": True})
             rc5, res5 = octo_setup.cmd_check_goal(
@@ -390,7 +390,7 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
             t5 = "\n".join(r["item"] for r in res5["required_approvals"])
             self.assertIn("mcp:demo-tool", t5)
             self.assertIn("env:BAD-VAR", t5)
-            self.assertIn("Pause/NOT-AUS aktiv (mail)", t5)
+            self.assertIn("Pause/E-STOP active (mail)", t5)
 
             cfg_empty_sec = self.tmp_dir / "cfg_empty.json"
             cfg_empty_sec.write_text(json.dumps({"auth": {"owner": "owner", "session_secret": "", "password_hash": ""}}), encoding="utf-8")
@@ -402,9 +402,9 @@ class TestStage4CLiveInventoryAndPromptGoals(unittest.TestCase):
                 # 5) Persona mandates check-goal, hard stop & standard chrome-devtools-mcp (control in Goal)
             persona = (REPO / "config" / "brain_persona.md").read_text(encoding="utf-8")
             self.assertIn("check-goal", persona)
-            self.assertIn("HARTE STOP-REGEL", persona)
+            self.assertIn("HARD STOP RULE", persona)
             self.assertIn("chrome-devtools-mcp", persona)
-            self.assertIn("Schnittstellen-Prinzip", persona)
+            self.assertIn("Interface principle", persona)
         finally:
             os.environ.pop("OCTO_TEST_SECRET_VAR", None)
 
@@ -550,7 +550,7 @@ console.log(JSON.stringify(out));
         self.assertIn("cli-colab", by_id)
         self.assertEqual(by_id["cli-colab"]["status"], "needs_auth")
         self.assertEqual(by_id["cli-colab"]["account"], "")
-        self.assertIn("Verbinden", by_id["cli-colab"]["detail"])
+        self.assertIn("Connect", by_id["cli-colab"]["detail"])
 
         node_bin = shutil.which("node")
         if node_bin:
@@ -560,7 +560,7 @@ const sb = { window: {}, document: { addEventListener() {} } };
 vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), sb);
 const { buildUnifiedSystemItems, renderUnifiedCard } = sb.window.OctoMcp;
 const items = buildUnifiedSystemItems({
-  inventoryItems: [{ id: "cli-colab", kind: "cli", name: "Google Colab (colab)", target: "v0.8.1", status: "needs_auth", detail: "Nicht eingeloggt" }],
+  inventoryItems: [{ id: "cli-colab", kind: "cli", name: "Google Colab (colab)", target: "v0.8.1", status: "needs_auth", detail: "Not logged in" }],
 });
 const esc = (v) => String(v || "");
 const safeHref = (u) => (String(u || "").startsWith("https://") ? String(u) : "");
@@ -571,7 +571,7 @@ const cardOpen = renderUnifiedCard(items[0], {
 });
 console.log(JSON.stringify({
   needsAttention: items[0].needsAttention,
-  hasWarnBadge: cardIdle.includes("Login nötig"),
+  hasWarnBadge: cardIdle.includes("Login required"),
   hasConnectBtn: cardIdle.includes('data-cli-login="colab"'),
   hasBrowserLink: cardOpen.includes("https://accounts.google.com/o/oauth2/auth?x=1"),
   hasMaskedInput: cardOpen.includes('type="password" name="code"'),
@@ -854,8 +854,8 @@ ctrl.handleClick({ dataset: { cliLogin: "colab" }, disabled: false, textContent:
         by_id = {it["id"]: it for it in inv["items"]}
         self.assertEqual(by_id["cli-gcloud"]["status"], "needs_auth")
         self.assertEqual(by_id["cli-gh"]["status"], "needs_auth")
-        self.assertIn("Verbinden", by_id["cli-gcloud"]["detail"])
-        self.assertIn("Verbinden", by_id["cli-gh"]["detail"])
+        self.assertIn("Connect", by_id["cli-gcloud"]["detail"])
+        self.assertIn("Connect", by_id["cli-gh"]["detail"])
 
         # 2) Headless keyring auto-bootstrap on colab start + split-chunk OAuth URL integrity
         with tempfile.TemporaryDirectory() as td:

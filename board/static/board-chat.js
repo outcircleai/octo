@@ -3,7 +3,7 @@
   "use strict";
 
   const DEFAULT_MODELS = [
-    { id: "gemini-4-neon", label: "Gemini 4 Neon (Standard)", default_effort: "medium" },
+    { id: "gemini-4-neon", label: "Gemini 4 Neon (Default)", default_effort: "medium" },
     { id: "claude-opus-5-5", label: "Claude Opus 5.5", default_effort: "high" },
     { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", default_effort: "medium" },
     { id: "gemini-4-carbon", label: "⚡ Gemini 4 Carbon", default_effort: "low" },
@@ -75,7 +75,7 @@
       const cls = l === "text" ? "chat-code-wrap is-text" : "chat-code-wrap";
       blocks.push(
         `<div class="${cls}"><div class="chat-code-bar"><span>${esc(l)}</span>` +
-        `<button type="button" class="chat-copy-btn" data-copy-block="1">Kopieren</button></div>` +
+        `<button type="button" class="chat-copy-btn" data-copy-block="1">Copy</button></div>` +
         `<pre><code>${esc(body.replace(/\n$/, ""))}</code></pre></div>`
       );
       return `\n\u0000B${idx}\u0000\n`;
@@ -192,7 +192,7 @@
 
     function collectThreads(chatRows) {
       const map = new Map();
-      map.set("default", { id: "default", label: "Allgemein", running: false, lastTs: "" });
+      map.set("default", { id: "default", label: "General", running: false, lastTs: "" });
       for (const tid of st.customThreads) {
         const lbl = tid.startsWith("th-connect-") ? "🔗 Onboarding" : tid.startsWith("th-offboard-") ? "🧹 Offboarding" : tid.replace(/^th-/, "Tab ");
         if (!map.has(tid)) map.set(tid, { id: tid, label: lbl, running: false, lastTs: "" });
@@ -200,7 +200,7 @@
       for (const m of chatRows || []) {
         if (m.archived === true || m.card_id) continue;
         const tid = String(m.thread_id || "default").trim() || "default";
-        const firstLbl = String(m.question || "").trim().slice(0, 22) || (Array.isArray(m.attachments) && m.attachments.length ? "📷 Bild" : tid);
+        const firstLbl = String(m.question || "").trim().slice(0, 22) || (Array.isArray(m.attachments) && m.attachments.length ? "📷 Image" : tid);
         const cur = map.get(tid) || { id: tid, label: firstLbl, running: false, lastTs: "" };
         if (tid !== "default" && (cur.label.startsWith("Tab ") || cur.label === "🔗 Onboarding" || cur.label === "🧹 Offboarding") && firstLbl !== tid) cur.label = firstLbl;
         if (m.status === "open" || m.status === "streaming") cur.running = true;
@@ -220,11 +220,11 @@
           .map((t) => {
             const active = !st.cardId && st.threadId === t.id;
             const dot = t.running ? `<span class="th-dot run"></span>` : "";
-            const closeBtn = t.id !== "default" ? `<span class="th-x" data-archive-thread="${esc(t.id)}" title="Thread archivieren">×</span>` : "";
+            const closeBtn = t.id !== "default" ? `<span class="th-x" data-archive-thread="${esc(t.id)}" title="Archive thread">×</span>` : "";
             return `<button type="button" class="th-tab${active ? " active" : ""}" data-thread-id="${esc(t.id)}">${dot}<span class="th-lbl">${esc(t.label)}</span>${closeBtn}</button>`;
           })
           .join("") +
-        `<button type="button" class="th-add" id="btn-new-thread" title="Neuen parallelen Thread öffnen">+ Neu</button>`;
+        `<button type="button" class="th-add" id="btn-new-thread" title="Open a new parallel thread">+ New</button>`;
     }
 
     function renderAttachments() {
@@ -255,14 +255,14 @@
         ctxBar.classList.toggle("hidden", !st.cardId);
         if (st.cardId) {
           const cardObj = (data.cards || []).find((c) => c && c.id === st.cardId);
-          $("chat-ctx-label").textContent = `Karten-Kontext: ${(cardObj && cardObj.title) || st.cardId}`;
+          $("chat-ctx-label").textContent = `Card context: ${(cardObj && cardObj.title) || st.cardId}`;
         }
       }
 
       const msgs = allChat.filter((m) =>
         st.cardId ? m.card_id === st.cardId : !m.card_id && (String(m.thread_id || "default") === st.threadId)
       );
-      const sig = JSON.stringify([st.cardId, st.threadId, msgs.map((m) => [m.id, m.status, m.updated_at, m.stream_status, m.cancel_requested, (m.answer || "").length, m.patch_applied])]);
+      const sig = JSON.stringify([st.cardId, st.threadId, msgs.map((m) => [m.id, m.status, m.updated_at, m.stream_status, m.live_workers, m.cancel_requested, (m.answer || "").length, m.patch_applied])]);
       if (sig === st.lastLogSig) return;
       const forceScroll = !st.lastLogSig;
       st.lastLogSig = sig;
@@ -273,17 +273,17 @@
         if (!st.cardId && st.threadId.startsWith("th-connect-")) {
           const gReady = st.connectHints.get(st.threadId) === true;
           const intro = gReady
-            ? "**Onboarding — was möchtest du verbinden oder aktivieren?**\n\nSchreib einfach **Gmail**, **Google Drive**, **Google Calendar**, eine **API/Webseite**, einen eigenen **MCP-Dienst** oder eine **App** — deine Google Agent-OAuth-App ist schon hinterlegt. Ich richte alles direkt ein und zeige es live im `SYSTEM`-Monitoring."
-            : "**Onboarding — was möchtest du verbinden oder aktivieren?**\n\nSchreib z. B. **Gmail**, **Google Drive**, **Google Calendar**, eine **API/Webseite**, einen **MCP-Dienst** oder eine **App**.\n\nFür Google MCP kannst du deine **OAuth-JSON einfach direkt hier ins Chat-Feld einfügen** (oder die `.json`-Datei per 📎 / Drag & Drop reinziehen) — sie wird vor Datenbank & LLM abgefangen und `0600` lokal gespeichert.";
+            ? "**Onboarding — what would you like to connect or enable?**\n\nJust mention **Gmail**, **Google Drive**, **Google Calendar**, an **API/website**, a custom **MCP server**, or an **app** — your Google Agent OAuth app is already configured. I will set everything up and display it live in `SYSTEM` monitoring."
+            : "**Onboarding — what would you like to connect or enable?**\n\nFor example: **Gmail**, **Google Drive**, **Google Calendar**, an **API/website**, a custom **MCP server**, or an **app**.\n\nFor Google MCP, simply **paste your OAuth JSON directly into the chat input** (or attach/drop the `.json` file via 📎) — it is intercepted before DB & LLM and stored locally with `0600` permissions.";
           el.innerHTML = `<div class="chat-welcome">${renderMarkdown(intro)}</div>`;
           return;
         }
         if (!st.cardId && st.threadId.startsWith("th-offboard-")) {
-          const intro = "**Offboarding — was möchtest du sauber trennen oder zurückbauen?**\n\nNenne einfach den **MCP-Dienst**, das **System**, die **App** oder **Auto-Regel**.\n\nIch prüfe zuerst live alle abhängigen Goals, Regeln und lokalen Tokens und zeige dir kurz, was entfernt wird, bevor ich aufräume.";
+          const intro = "**Offboarding — what would you like to disconnect or remove cleanly?**\n\nJust name the **MCP server**, **system**, **app**, or **auto rule**.\n\nI will check all dependent goals, rules, and local tokens live first and confirm what will be removed before cleaning up.";
           el.innerHTML = `<div class="chat-welcome">${renderMarkdown(intro)}</div>`;
           return;
         }
-        el.innerHTML = `<div class="muted">${st.cardId ? "Noch keine Fragen zu dieser Karte." : "Schreib eine Nachricht, diktiere mit 🎤 oder füge ein Bild / eine OAuth-JSON per Strg+V ein."}</div>`;
+        el.innerHTML = `<div class="muted">${st.cardId ? "No questions on this card yet." : "Write a message, dictate with 🎤, or paste an image / OAuth JSON via Ctrl+V."}</div>`;
         return;
       }
 
@@ -292,32 +292,54 @@
           const isLive = m.status === "open" || m.status === "streaming";
           const safeAtts = Array.isArray(m.attachments) ? m.attachments.filter((a) => a && safeDataImg(a.data_url)) : [];
           const atts = safeAtts.length
-            ? `<div class="msg-atts">${safeAtts.map((a) => `<img class="chat-img" src="${esc(safeDataImg(a.data_url))}" alt="${esc(a.name || "Bild")}">`).join("")}</div>`
+            ? `<div class="msg-atts">${safeAtts.map((a) => `<img class="chat-img" src="${esc(safeDataImg(a.data_url))}" alt="${esc(a.name || "Image")}">`).join("")}</div>`
             : "";
           const hasPatch = m.proposed_patch && !m.patch_applied && m.base_action_version;
           const patchHtml = hasPatch
             ? `<div class="patch-box">
-                 <div class="muted">Vorgeschlagene Karten-Änderung (v:${esc(m.preview_action_version || "")}):</div>
+                 <div class="muted">Proposed card update (v:${esc(m.preview_action_version || "")}):</div>
                  <div class="card-action">${esc(deps.formatActionPreview(m.preview_action || m.proposed_patch))}</div>
-                 <button type="button" class="btn btn-primary btn-sm" data-apply-patch="${esc(m.id)}">Änderung übernehmen</button>
+                 <button type="button" class="btn btn-primary btn-sm" data-apply-patch="${esc(m.id)}">Apply update</button>
                </div>`
             : m.patch_applied
-              ? `<div class="muted">Änderung übernommen (v:${esc(m.applied_action_version || "")}).</div>`
+              ? `<div class="muted">Update applied (v:${esc(m.applied_action_version || "")}).</div>`
               : "";
           const cancelling = m.cancel_requested === true;
+          const fmtDur = (sec) => {
+            const s = Math.max(0, Math.floor(Number(sec) || 0));
+            if (s < 60) return `${s}s`;
+            const m = Math.floor(s / 60);
+            if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+            return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+          };
+          const liveWorkers = isLive && Array.isArray(m.live_workers) ? m.live_workers.filter((w) => w && typeof w === "object") : [];
+          const liveWorkersHtml = liveWorkers.length
+            ? `<div class="live-workers">${liveWorkers.map((w) => {
+                const wst = String(w.state || "running");
+                const dotCls = wst === "done" ? "done" : wst === "waiting" ? "wait" : "run";
+                const meta = w.kind === "main"
+                  ? `⏱ ${fmtDur(w.elapsed_s)}`
+                  : wst === "done"
+                    ? "done"
+                    : Number(w.age_s || 0) <= 5
+                      ? "active"
+                      : `${fmtDur(w.age_s)} ago`;
+                return `<div class="lw-row"><span class="th-dot ${dotCls}"></span><span class="lw-who">${esc(w.who || "Worker")}</span><span class="lw-det">${esc(w.detail || "")}</span><span class="lw-age">${esc(meta)}</span></div>`;
+              }).join("")}</div>`
+            : "";
           const liveHead = isLive
-            ? `<div class="live-head"><span class="muted live-st"><span class="th-dot run"></span>${esc(cancelling ? "Bricht ab …" : (m.stream_status || "🟣 Denkt nach …"))}</span>` +
-              `<button type="button" class="btn btn-sm btn-danger" data-cancel-chat="${esc(m.id)}" ${cancelling ? "disabled" : ""}>${cancelling ? "Bricht ab …" : "Stopp"}</button></div>`
+            ? `<div class="live-head"><span class="muted live-st"><span class="th-dot run"></span>${esc(cancelling ? "Cancelling …" : (m.stream_status || "🟣 Thinking …"))}</span>` +
+              `<button type="button" class="btn btn-sm btn-danger" data-cancel-chat="${esc(m.id)}" ${cancelling ? "disabled" : ""}>${cancelling ? "Cancelling …" : "Stop"}</button></div>${liveWorkersHtml}`
             : (Array.isArray(m.stream_steps) && m.stream_steps.length ? `<div class="msg-steps">${m.stream_steps.map((s) => esc(s)).join(" → ")}</div>` : "");
           const { clean: ansClean, actions: mcpActions } = extractMcpActions(m.answer || "");
-          const ansBody = ansClean ? renderMarkdown(ansClean) : isLive ? "" : (mcpActions.length ? "" : `<div class="muted">(Keine Antwort)</div>`);
+          const ansBody = ansClean ? renderMarkdown(ansClean) : isLive ? "" : (mcpActions.length ? "" : `<div class="muted">(No response)</div>`);
           const mcpBtns = mcpActions.length
             ? `<div class="mcp-chat-btns">${mcpActions.map((a) =>
                 a.mode === "token"
-                  ? `<form method="post" class="mcp-tok-form" data-mcp-token-form="${esc(a.slug)}"><input type="password" name="token" placeholder="API-Key für ${esc(a.slug)} (0600 lokal)" autocomplete="off" required><button type="submit" class="btn btn-primary btn-sm">🔑 Speichern</button><span class="muted mcp-tok-status"></span></form>`
+                  ? `<form method="post" class="mcp-tok-form" data-mcp-token-form="${esc(a.slug)}"><input type="password" name="token" placeholder="API key for ${esc(a.slug)} (0600 local)" autocomplete="off" required><button type="submit" class="btn btn-primary btn-sm">🔑 Save</button><span class="muted mcp-tok-status"></span></form>`
                   : a.mode === "cli"
-                    ? `<button type="button" class="btn btn-primary btn-sm" data-cli-login="${esc(a.slug)}">🔗 ${esc(a.slug)} jetzt verbinden →</button>`
-                    : `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(a.slug)}">🔗 ${esc(a.slug)} jetzt verbinden →</button>`
+                    ? `<button type="button" class="btn btn-primary btn-sm" data-cli-login="${esc(a.slug)}">🔗 Connect ${esc(a.slug)} now →</button>`
+                    : `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(a.slug)}">🔗 Connect ${esc(a.slug)} now →</button>`
               ).join("")}</div>`
             : "";
           return `<div class="msg">
@@ -334,13 +356,13 @@
     async function uploadOauthJsonFile(file) {
       try {
         const raw = await file.text();
-        if (!raw.trim() || raw.length > 32768) throw new Error("JSON-Datei ist leer oder zu groß (>32 KB).");
+        if (!raw.trim() || raw.length > 32768) throw new Error("JSON file is empty or too large (>32 KB).");
         const res = await deps.api("/api/mcp/oauth-client", { method: "POST", body: JSON.stringify({ slot: "google", json: raw }) });
         if (deps.onMcpUpdated) deps.onMcpUpdated();
         const hint = String((res.body && res.body.client_id_hint) || "ok");
         const mSel = $("chat-model");
         const eSel = $("chat-effort");
-        const note = `🔒 Google Agent-OAuth-JSON sicher lokal (0600) gespeichert (Client: ${hint}).\n\nBitte richte jetzt meine gewünschten Google MCP-Verbindungen ein (z. B. Gmail, Drive, Calendar) und gib mir den 1-Klick-Login-Button.`;
+        const note = `🔒 Google Agent OAuth JSON saved securely locally (0600, client: ${hint}).\n\nPlease configure my requested Google MCP connections (e.g. Gmail, Drive, Calendar) and give me the 1-click login button.`;
         await deps.api("/api/chat", {
           method: "POST",
           body: JSON.stringify({
@@ -354,7 +376,7 @@
         st.lastLogSig = "";
         await deps.poll(true);
       } catch (err) {
-        alert(`OAuth-JSON konnte nicht gespeichert werden: ${err.message}`);
+        alert(`Failed to save OAuth JSON: ${err.message}`);
       }
     }
 
@@ -368,10 +390,10 @@
         try {
           st.attachments.push(await compressImageFile(f));
         } catch (err) {
-          alert(`Bild konnte nicht gelesen werden: ${err.message}`);
+          alert(`Failed to read image: ${err.message}`);
         }
       }
-      if (skipped > 0) alert("Maximal 3 Bilder pro Nachricht möglich.");
+      if (skipped > 0) alert("Maximum 3 images per message.");
       renderAttachments();
     }
 
@@ -379,6 +401,7 @@
       st.cardId = cid;
       st.lastLogSig = "";
       render(deps.getData());
+      if (deps.onOpenChat) deps.onOpenChat();
       $("chat-input").focus();
     }
 
@@ -391,6 +414,7 @@
       localStorage.setItem("octo_thread", tid);
       st.lastLogSig = "";
       render(deps.getData());
+      if (deps.onOpenChat) deps.onOpenChat();
       const inp = $("chat-input");
       inp.value = "";
       inp.focus();
@@ -405,12 +429,13 @@
       localStorage.setItem("octo_thread", tid);
       st.lastLogSig = "";
       render(deps.getData());
+      if (deps.onOpenChat) deps.onOpenChat();
       const inp = $("chat-input");
       if (item && item.id) {
-        const label = `${item.kind || "Dienst"} '${item.name || item.id}' (${item.id}${item.detail ? `, ${item.detail}` : ""})`;
+        const label = `${item.kind || "Service"} '${item.name || item.id}' (${item.id}${item.detail ? `, ${item.detail}` : ""})`;
         inp.value = isOnboard
-          ? `Bitte richte bzw. aktiviere ${label}. Prüfe zuerst live den Stand auf der VM und sag mir, welche Schritte oder Freigaben dafür nötig sind.`
-          : `Bitte führe ein sauberes Offboarding (oder Änderung) für ${label} durch. Prüfe zuerst abhängige Goals, Auto-Regeln und lokale Tokens/Secrets und sag mir kurz, was entfernt wird, bevor du es ausführst.`;
+          ? `Please set up or enable ${label}. Check live VM state first and tell me which steps or approvals are needed.`
+          : `Please cleanly offboard (or update) ${label}. Check dependent goals, auto rules, and local tokens/secrets first and summarize what will be removed before proceeding.`;
       } else {
         inp.value = "";
       }
@@ -425,13 +450,14 @@
       localStorage.setItem("octo_thread", tid);
       st.lastLogSig = "";
       render(deps.getData());
+      if (deps.onOpenChat) deps.onOpenChat();
       const inp = $("chat-input");
       inp.value = String(text || "");
       inp.focus();
     }
 
     function openDiscussError(summary) {
-      openPrompt(`Bitte analysiere und behebe diesen System-Fehler:\n${summary}`);
+      openPrompt(`Please diagnose and fix this system error:\n${summary}`);
     }
 
     function bindEvents() {
@@ -476,9 +502,9 @@
             micBtn.setAttribute("aria-pressed", s === "live" || s === "live-browser" ? "true" : "false");
             if (s === "error") return;
             micStatusText =
-              s === "connecting" ? "Verbinde Mikrofon …"
-                : s === "live" || s === "live-browser" ? "🎤 Live-Diktat aktiv — klicke zum Beenden"
-                  : s === "stopping" ? "Schließe Diktat …" : "";
+              s === "connecting" ? "Connecting microphone …"
+                : s === "live" || s === "live-browser" ? "🎤 Live dictation active — click to stop"
+                  : s === "stopping" ? "Stopping dictation …" : "";
             if (micInfo) micInfo.textContent = micStatusText;
           },
           onFinal: (txt) => {
@@ -533,7 +559,7 @@
           renderAttachments();
           await deps.poll(true);
         } catch (err) {
-          alert(`Chat-Fehler: ${err.message}`);
+          alert(`Chat error: ${err.message}`);
         } finally {
           $("chat-send").disabled = false;
         }
@@ -589,8 +615,8 @@
           } else if (t.dataset.copyBlock) {
             const code = t.closest(".chat-code-wrap")?.querySelector("code")?.textContent || "";
             navigator.clipboard?.writeText(code).then(() => {
-              t.textContent = "Kopiert ✓";
-              setTimeout(() => { t.textContent = "Kopieren"; }, 1200);
+              t.textContent = "Copied ✓";
+              setTimeout(() => { t.textContent = "Copy"; }, 1200);
             }).catch(() => {});
           } else if (t.dataset.cancelChat) {
             t.disabled = true;
@@ -602,7 +628,7 @@
             await deps.poll(true);
           }
         } catch (err) {
-          alert(`Fehler: ${err.message}`);
+          alert(`Error: ${err.message}`);
           await deps.poll(true);
         }
       });

@@ -1013,6 +1013,90 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
             self.assertEqual(octo_mcp.McpAuthSource(g_spec, http_fn=fail_http).resolve_account(), "")
             self.assertEqual(len(fail_calls), 1)
 
+    def test_mcp_2026_form_elicitation_mrtr_and_fail_closed_rails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tok_path = pathlib.Path(td) / "mcp_gmail.json"
+            octo_mcp.write_secret_json(tok_path, {
+                "access_token": "tok-1", "refresh_token": "ref-1", "expires_at": int(time.time()) + 3600,
+                "scopes": ["https://www.googleapis.com/auth/gmail.modify"],
+            })
+            seen: list[tuple[dict[str, str], dict[str, Any]]] = []
+            mode = {"kind": "confirm_ok"}
+
+            def fake_http(_m: str, _u: str, hdrs: dict[str, str], body: bytes | None, _t: int) -> tuple[int, dict[str, str], bytes]:
+                req = json.loads((body or b"{}").decode())
+                seen.append((dict(hdrs), req))
+                meth = req.get("method")
+                if meth == "initialize":
+                    return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {}}).encode()
+                if meth == "notifications/initialized":
+                    return 202, {}, b""
+                if meth == "tools/call":
+                    params = req.get("params") or {}
+                    ver = hdrs.get("MCP-Protocol-Version")
+                    if ver != octo_mcp.MCP_STATELESS_PROTOCOL_VERSION:
+                        return 400, {"content-type": "application/json"}, json.dumps({
+                            "jsonrpc": "2.0", "id": req["id"],
+                            "error": {"code": -32021, "data": {"requiredCapabilities": {"elicitation": {"form": {}}}}, "message": "Confirmation required"},
+                        }).encode()
+                    self.assertEqual(hdrs.get("Mcp-Method"), "tools/call")
+                    self.assertEqual(hdrs.get("Mcp-Name"), "update_message_labels")
+                    self.assertNotIn("Mcp-Session-Id", hdrs)
+                    if "requestState" not in params:
+                        if mode["kind"] == "non_confirm_form":
+                            schema = {"properties": {"note": {"type": "string"}}, "type": "object"}
+                        else:
+                            schema = {"properties": {"approval_choice": {"enum": ["ALLOW_ONCE", "DENY_ONCE"], "type": "string"}}, "type": "object"}
+                        return 200, {"content-type": "application/json"}, json.dumps({
+                            "jsonrpc": "2.0", "id": req["id"],
+                            "result": {
+                                "resultType": "input_required",
+                                "requestState": "state-tok-99",
+                                "inputRequests": {"approval_choice": {"method": "elicitation/create", "params": {"mode": "form", "requestedSchema": schema}}},
+                            },
+                        }).encode()
+                    if mode["kind"] == "loop_forever":
+                        return 200, {"content-type": "application/json"}, json.dumps({
+                            "jsonrpc": "2.0", "id": req["id"],
+                            "result": {"resultType": "input_required", "requestState": "state-tok-100", "inputRequests": {}},
+                        }).encode()
+                    self.assertEqual(params["requestState"], "state-tok-99")
+                    self.assertEqual(params["inputResponses"]["approval_choice"]["action"], "accept")
+                    self.assertEqual(params["inputResponses"]["approval_choice"]["content"], {"approval_choice": "ALLOW_ONCE"})
+                    return 200, {"content-type": "application/json"}, json.dumps({
+                        "jsonrpc": "2.0", "id": req["id"],
+                        "result": {"resultType": "complete", "content": [{"type": "text", "text": "{\"messageId\":\"m1\",\"labelIds\":[\"Label_9\"]}"}]},
+                    }).encode()
+                return 404, {}, b"{}"
+
+            spec = octo_mcp.McpServerSpec(
+                name="gmail", url="https://gmailmcp.googleapis.com/mcp/v1", auth_type="oauth",
+                token_path=str(tok_path), scopes=("https://www.googleapis.com/auth/gmail.modify",),
+            )
+            cli = octo_mcp.McpHttpClient(spec, http_fn=fake_http)
+
+            # 1) Default confirm_elicitation=False MUST fail closed (never auto-confirms read-only scripts)
+            with self.assertRaises(octo_mcp.McpError) as c_ro:
+                cli.call_tool("update_message_labels", {"messageId": "m1", "removeLabelIds": ["INBOX"]})
+            self.assertIn("mcp_elicitation_required:gmail:update_message_labels", str(c_ro.exception))
+
+            # 2) Post-Policy-Gate confirm_elicitation=True completes full 2-step 2026-07-28 MRTR cleanly
+            out = cli.call_tool("update_message_labels", {"messageId": "m1", "removeLabelIds": ["INBOX"]}, confirm_elicitation=True)
+            self.assertEqual(out.get("resultType"), "complete")
+            self.assertIn("Label_9", octo_mcp.extract_mcp_text(out))
+
+            # 3) Non-confirmation arbitrary form MUST fail closed
+            mode["kind"] = "non_confirm_form"
+            with self.assertRaises(octo_mcp.McpError) as c_bad:
+                cli.call_tool("update_message_labels", {"messageId": "m1", "removeLabelIds": ["INBOX"]}, confirm_elicitation=True)
+            self.assertIn("mcp_elicitation_unsupported_form", str(c_bad.exception))
+
+            # 4) Repeated input_required MUST fail closed (max 1 continuation, no loop)
+            mode["kind"] = "loop_forever"
+            with self.assertRaises(octo_mcp.McpError) as c_loop:
+                cli.call_tool("update_message_labels", {"messageId": "m1", "removeLabelIds": ["INBOX"]}, confirm_elicitation=True)
+            self.assertIn("mcp_elicitation_not_completed", str(c_loop.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

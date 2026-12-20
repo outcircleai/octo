@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hard OSS-Cleanliness, 650-LOC/file & Stage Verification interlock.
+# Hard OSS-Cleanliness, 1000-LOC/file & Stage Verification interlock.
 set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"

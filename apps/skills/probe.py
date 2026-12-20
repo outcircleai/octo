@@ -1160,9 +1160,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--workspace", default=str(DEFAULT_WORKSPACE))
     ap.add_argument("--db", default=str(DEFAULT_DB_PATH))
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--publish", action="store_true", help="Publish read-only skill summary to octo.db system/skills")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("init")
-    sub.add_parser("probe")
+    p_pr = sub.add_parser("probe")
+    p_pr.add_argument("--publish", action="store_true", default=argparse.SUPPRESS, help="Publish read-only skill summary to octo.db system/skills")
     p_hash = sub.add_parser("skill-hash")
     p_hash.add_argument("skill")
     p_chk = sub.add_parser("onboard-check")
@@ -1195,6 +1197,46 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument("goal")
     p_gc.add_argument("--strict", action="store_true")
     return ap
+
+
+def publish_skills_catalog(rep: dict[str, Any], db_path: pathlib.Path | None) -> dict[str, Any]:
+    """Publish a compact, secret-free read-only skill catalog snapshot into `system/skills`."""
+    items: list[dict[str, Any]] = []
+    for s in (rep.get("skills") or [])[:120]:
+        if not isinstance(s, dict):
+            continue
+        name = str(s.get("name") or "").strip()[:64]
+        if not name:
+            continue
+        health = str(s.get("health") or "YELLOW").upper()
+        if health not in ("GREEN", "YELLOW", "RED"):
+            health = "YELLOW"
+        vtypes = (s.get("verifier") or {}).get("types") if isinstance(s.get("verifier"), dict) else []
+        items.append({
+            "name": name,
+            "health": health,
+            "declared_status": str(s.get("declared_status") or "")[:24],
+            "runtime": str(s.get("runtime") or "")[:24],
+            "verifier_types": [str(x)[:32] for x in (vtypes if isinstance(vtypes, list) else [])[:6]],
+            "verified_models": [str(x)[:48] for x in (s.get("verified_models") or [])[:8]],
+            "used_by_goals": [str(x)[:64] for x in (s.get("used_by_goals") or [])[:12]],
+            "issues": [str(x)[:140] for x in (s.get("issues") or [])[:6]],
+            "warnings": [str(x)[:140] for x in (s.get("warnings") or [])[:6]],
+        })
+    doc = {
+        "updated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "summary": {
+            "total": len(items),
+            "green": sum(1 for x in items if x["health"] == "GREEN"),
+            "yellow": sum(1 for x in items if x["health"] == "YELLOW"),
+            "red": sum(1 for x in items if x["health"] == "RED"),
+            "verified": int((rep.get("summary") or {}).get("skills_verified") or 0),
+        },
+        "items": items,
+    }
+    store = OctoStore(db_path=str(db_path)) if db_path is not None else OctoStore()
+    store.set_doc("system/skills", doc)
+    return doc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1270,6 +1312,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2) if args.json else _format_report({"workspace": str(ws), "skills": [res], "goals": [], "summary": summary}))
         return 0 if res["onboarding_ready"] else 1
     rep = probe_workspace(ws, db)
+    if getattr(args, "publish", False):
+        try:
+            publish_skills_catalog(rep, db)
+        except (OSError, StoreError) as exc:
+            print(f"[skills-probe] publish failed: {exc}", file=sys.stderr)
+            return 1
     print(json.dumps(rep, indent=2) if args.json else _format_report(rep))
     return 0 if (rep["summary"]["skills_red"] == 0 and rep["summary"]["goals_red"] == 0) else 1
 

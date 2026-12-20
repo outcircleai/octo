@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""octo_policy.py: Closed 2-action MCP-first schema, fail-closed NOT-AUS, 4-step Policy Gate & post-LLM airbag.
+"""octo_policy.py: Closed 2-action MCP-first schema, fail-closed E-STOP, 4-step Policy Gate & post-LLM airbag.
 
 Single source of truth for action validation (`mcp.call` & `rule.upsert`), action_version hashing,
 rule binding (action_type + allowed_target), and deterministic mail safety airbags (ARCHITECTURE.md P3 & P5).
@@ -40,6 +40,8 @@ MCP_SERVER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 MCP_TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
 MCP_TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}:[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
 BLIND_SENDER_RULE_RE = re.compile(r"^\s*(?:absender|sender|from)\s*[:=]\s*\S+\s*$", re.I)
+FORBIDDEN_MAIL_LABELS = frozenset({"TRASH", "SPAM"})
+MAIL_LABEL_ARG_KEYS = ("addLabelIds", "labelIds", "labelId", "add_label_ids", "label_ids", "label_id")
 
 # Deterministic Post-LLM Safety Airbag (asymmetric: can ONLY downgrade AUTO -> CARD)
 CRITICAL_AIRBAG_RE = re.compile(
@@ -57,14 +59,6 @@ MANUAL_PAYMENT_REQUIRED_RE = re.compile(
     r"bitte\s+(?:ü|ue)berweisen\s+sie|(?:ü|ue)berweisen\s+sie\s+(?:den\s+)?(?:offenen\s+)?betrag|"
     r"bitte\s+begleichen\s+sie|zahlung\s+per\s+(?:ü|ue)berweisung\s+erbeten|"
     r"please\s+transfer\s+the\s+amount|please\s+remit\s+payment|manual\s+bank\s+transfer\s+required"
-    r")",
-    re.I,
-)
-AUTOPAY_OR_PAID_RE = re.compile(
-    r"(?:"
-    r"sepa[\s-]*lastschrift|lastschrifteinzug|wird\s+(?:automatisch\s+)?(?:abgebucht|eingezogen)|"
-    r"direct\s+debit|auto[\s-]*pay|bereits\s+(?:bezahlt|beglichen)|"
-    r"paid\s+in\s+full|payment\s+received|already\s+paid|betrag\s+(?:wurde\s+)?erhalten"
     r")",
     re.I,
 )
@@ -157,6 +151,17 @@ def _validate_rule_upsert_params(params: dict[str, Any]) -> str | None:
     return None
 
 
+def _has_forbidden_mail_label(server: str, arguments: dict[str, Any]) -> bool:
+    if server.strip().lower() not in ("gmail", "mail"):
+        return False
+    for key in MAIL_LABEL_ARG_KEYS:
+        val = arguments.get(key)
+        items = [val] if isinstance(val, str) else (val if isinstance(val, list) else [])
+        if any(str(v).strip().upper() in FORBIDDEN_MAIL_LABELS for v in items):
+            return True
+    return False
+
+
 def _validate_mcp_call_params(params: dict[str, Any]) -> str | None:
     srv = params.get("server")
     tool = params.get("tool")
@@ -171,6 +176,8 @@ def _validate_mcp_call_params(params: dict[str, Any]) -> str | None:
             json.dumps(params["arguments"], ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError):
             return "invalid_mcp_arguments_json"
+        if _has_forbidden_mail_label(srv, params["arguments"]):
+            return "forbidden_mail_label_trash_or_spam"
     return None
 
 
@@ -194,6 +201,10 @@ def validate_action_patch(
     """Validate a Chat <ACTION_PATCH> against the existing card action (never switches op or MCP target)."""
     if not isinstance(patch, dict):
         return None, "patch_not_dict"
+    if not isinstance(current_action, dict):
+        return None, "action_not_dict"
+    if str(current_action.get("op") or "") == "rule.upsert":
+        return None, "patch_forbidden_for_rule_upsert"
     if "op" in patch and str(patch["op"]) != str(current_action.get("op")):
         return None, "patch_cannot_change_op"
     param_updates = patch.get("params")
@@ -241,7 +252,7 @@ def is_stopped(stops: set[str] | None, scope: str = "all") -> bool:
 
 
 def required_scopes_for_action(canonical: dict[str, Any]) -> tuple[str, ...]:
-    """Derive all NOT-AUS scopes implicated by a canonical action op."""
+    """Derive all E-STOP scopes implicated by a canonical action op."""
     op = str(canonical.get("op") or "")
     if op == "rule.upsert":
         sc = str((canonical.get("params") or {}).get("scope") or "all").strip().lower()
@@ -327,14 +338,21 @@ def _collect_read_and_truncated(
     for a in atts:
         fn = str(a.get("filename") or "").strip()
         if bool(a.get("truncated")) or bool(a.get("pages_truncated")):
-            truncated.append(fn or "Anhang")
+            truncated.append(fn or "Attachment")
     return read_counts, truncated
 
 
-def _check_airbag_attachments(atts: list[dict[str, Any]], att_texts: list[dict[str, Any]]) -> str | None:
+def _check_airbag_attachments(
+    atts: list[dict[str, Any]],
+    att_texts: list[dict[str, Any]],
+    *,
+    allow_unread: bool = False,
+) -> str | None:
     read_counts, truncated = _collect_read_and_truncated(atts, att_texts)
     if truncated:
-        return f"Dokument-Anhang gekürzt/unvollständig gelesen ({', '.join(truncated[:3])})"
+        return f"Document attachment truncated/incompletely read ({', '.join(truncated[:3])})"
+    if allow_unread:
+        return None
     unread: list[str] = []
     for a in atts:
         fn = str(a.get("filename") or "").strip()
@@ -346,7 +364,7 @@ def _check_airbag_attachments(atts: list[dict[str, Any]], att_texts: list[dict[s
             continue
         read_counts[fn] -= 1
     if unread:
-        return f"Nicht vollständig ausgelesener Dokument-Anhang ({', '.join(unread[:3])})"
+        return f"Document attachment not fully read ({', '.join(unread[:3])})"
     return None
 
 
@@ -355,39 +373,53 @@ def check_mail_airbag(
     reason: str,
     *,
     now_ts: float | None = None,
+    allow_unread_attachments: bool = False,
 ) -> str | None:
     """Deterministic post-LLM safety airbag for ALL mail-triggered Auto Class 2 MCP actions."""
     if not str(reason or "").strip():
-        return "Fehlende Begründung für Auto-Aktion"
+        return "Missing reason for auto action"
     subj = str(mail.get("subject") or "").strip()
     body = str(mail.get("body") or mail.get("snippet") or "").strip()
     if not subj and not body:
-        return "Unvollständiger Mail-Kontext (Betreff und Inhalt fehlen)"
+        return "Incomplete email context (subject and body missing)"
     raw_atts, raw_texts = mail.get("attachments"), mail.get("attachment_texts")
     if (raw_atts is not None and not isinstance(raw_atts, list)) or (raw_texts is not None and not isinstance(raw_texts, list)):
-        return "Ungültige Anhang-Metadaten"
+        return "Invalid attachment metadata"
     atts, att_texts = raw_atts or [], raw_texts or []
     if any(not isinstance(a, dict) for a in atts) or any(not isinstance(t, dict) for t in att_texts):
-        return "Ungültige Anhang-Einträge"
+        return "Invalid attachment entries"
     att_names = " ".join(str(a.get("filename") or "") for a in atts)
     pdf_joined = "\n".join(str(t.get("text") or "") for t in att_texts if str(t.get("text") or "").strip())
     haystack = f"{subj}\n{att_names}\n{body}\n{pdf_joined}"
     if m := CRITICAL_AIRBAG_RE.search(haystack):
-        return f"Kritischer Inhalt erkannt ({m.group(0)})"
-    if (pm := MANUAL_PAYMENT_REQUIRED_RE.search(haystack)) and not AUTOPAY_OR_PAID_RE.search(haystack):
-        return f"Manuelle Überweisung erforderlich ({pm.group(0)})"
+        return f"Critical content detected ({m.group(0)})"
+    if pm := MANUAL_PAYMENT_REQUIRED_RE.search(haystack):
+        return f"Manual payment required ({pm.group(0)})"
     if vm := FRESH_VERIFICATION_SUBJECT_RE.search(subj):
         cur = time.time() if now_ts is None else float(now_ts)
         mts = _parse_mail_ts(str(mail.get("date") or ""))
         if mts is None or (cur - mts) < FRESH_VERIFICATION_MAX_AGE_S:
-            return f"Frische Verifizierungsmail <24h ({vm.group(0)})"
-    return _check_airbag_attachments(atts, att_texts)
+            return f"Fresh verification email <24h ({vm.group(0)})"
+    return _check_airbag_attachments(atts, att_texts, allow_unread=allow_unread_attachments)
 
 
 def _needs_mail_airbag(canonical: dict[str, Any], scope: str, mail_context: dict[str, Any] | None) -> bool:
     op = str(canonical.get("op") or "")
     mcp_srv = str((canonical.get("params") or {}).get("server") or "").strip().lower() if op == "mcp.call" else ""
     return scope.strip().lower() == "mail" or mcp_srv in ("gmail", "mail") or mail_context is not None
+
+
+def _is_additive_mail_label_action(canonical: dict[str, Any]) -> bool:
+    """Return True only for strictly additive Gmail label tools that can never remove INBOX."""
+    if str(canonical.get("op") or "") != "mcp.call":
+        return False
+    params = canonical.get("params") or {}
+    srv = str(params.get("server") or "").strip().lower()
+    tool = str(params.get("tool") or "").strip()
+    args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    if any(k in args for k in ("removeLabelIds", "remove_label_ids")):
+        return False
+    return srv in ("gmail", "mail") and tool in ("label_thread", "label_message")
 
 
 def evaluate_policy(
@@ -429,6 +461,7 @@ def evaluate_policy(
     if _needs_mail_airbag(canonical, scope, mail_context):
         if not isinstance(mail_context, dict) or not mail_context:
             return PolicyDecision("CARD", "airbag:missing_mail_context")
-        if block := check_mail_airbag(mail_context, reason, now_ts=now_ts):
+        allow_unread = _is_additive_mail_label_action(canonical)
+        if block := check_mail_airbag(mail_context, reason, now_ts=now_ts, allow_unread_attachments=allow_unread):
             return PolicyDecision("CARD", f"airbag:{block}")
     return PolicyDecision("AUTO", "matched_auto_rule", rule_id=str(candidates[0].get("id") or ""))

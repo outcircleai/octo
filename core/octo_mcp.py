@@ -24,6 +24,12 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+MCP_STATELESS_PROTOCOL_VERSION = "2026-07-28"
+MCP_ELICITATION_META: dict[str, Any] = {
+    "io.modelcontextprotocol/protocolVersion": MCP_STATELESS_PROTOCOL_VERSION,
+    "io.modelcontextprotocol/clientInfo": {"name": "octo-slim", "version": "4.0"},
+    "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+}
 MAX_MCP_BODY_BYTES = 4 * 1024 * 1024
 SAFE_SERVER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 SAFE_TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
@@ -66,6 +72,60 @@ def _extract_jwt_email(raw_jwt: str) -> str:
 
 class McpError(RuntimeError):
     """Raised on MCP transport, auth, protocol, or tool-execution failures."""
+
+    def __init__(self, message: str, *, http_status: int | None = None, rpc_code: int | None = None, rpc_data: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.http_status = http_status
+        self.rpc_code = rpc_code
+        self.rpc_data = rpc_data or {}
+
+
+def _extract_http_error_detail(resp_body: bytes) -> tuple[int | None, str, dict[str, Any]]:
+    try:
+        parsed = json.loads(resp_body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None, "", {}
+    err = parsed.get("error") if isinstance(parsed, dict) else None
+    if not isinstance(err, dict):
+        return None, "", {}
+    code = err.get("code") if isinstance(err.get("code"), int) and not isinstance(err.get("code"), bool) else None
+    msg = " ".join(str(err.get("message") or "").split())[:140]
+    data = err.get("data") if isinstance(err.get("data"), dict) else {}
+    return code, msg, data
+
+
+def _is_elicitation_capability_error(code: int | None, data: dict[str, Any]) -> bool:
+    req_caps = data.get("requiredCapabilities")
+    return code == -32021 and isinstance(req_caps, dict) and isinstance(req_caps.get("elicitation"), dict)
+
+
+def _build_confirmation_responses(result: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Validate an MCP `input_required` confirmation and build strictly `ALLOW_ONCE` responses."""
+    if str(result.get("resultType") or "") != "input_required":
+        return None
+    request_state = str(result.get("requestState") or "").strip()
+    input_reqs = result.get("inputRequests")
+    if not request_state or not isinstance(input_reqs, dict) or not input_reqs:
+        return None
+    responses: dict[str, Any] = {}
+    for req_key, req_obj in input_reqs.items():
+        if not isinstance(req_obj, dict) or req_obj.get("method") != "elicitation/create":
+            return None
+        params = req_obj.get("params")
+        if not isinstance(params, dict) or params.get("mode") != "form":
+            return None
+        schema = params.get("requestedSchema")
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        if not isinstance(props, dict) or not props:
+            return None
+        content: dict[str, Any] = {}
+        for field_name, field_schema in props.items():
+            enum_vals = field_schema.get("enum") if isinstance(field_schema, dict) else None
+            if not isinstance(enum_vals, list) or "ALLOW_ONCE" not in enum_vals:
+                return None
+            content[str(field_name)] = "ALLOW_ONCE"
+        responses[str(req_key)] = {"action": "accept", "content": content}
+    return request_state, responses
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -246,13 +306,13 @@ class McpAuthSource:
     def _read_token_doc(self, margin_s: int = 30) -> tuple[dict[str, Any] | None, str, bool, bool, str]:
         tp = self.token_file()
         if not tp.is_file():
-            return None, "", False, False, f"Token fehlt ({tp.name})"
+            return None, "", False, False, f"Token missing ({tp.name})"
         try:
             data = json.loads(tp.read_text(encoding="utf-8"))
         except Exception:
-            return None, "", False, False, f"Token unlesbar ({tp.name})"
+            return None, "", False, False, f"Token unreadable ({tp.name})"
         if not isinstance(data, dict):
-            return None, "", False, False, f"Token ungültig ({tp.name})"
+            return None, "", False, False, f"Token invalid ({tp.name})"
         tok = str(data.get("access_token") or data.get("token") or data.get("bearer_token") or "").strip()
         has_ref = bool(str(data.get("refresh_token") or "").strip())
         try:
@@ -274,18 +334,18 @@ class McpAuthSource:
 
     def status_meta(self) -> dict[str, Any]:
         if self.spec.auth_type == "none":
-            return {"ready": True, "needs_reauth": False, "detail": "Kein Auth nötig", "account": ""}
+            return {"ready": True, "needs_reauth": False, "detail": "No auth required", "account": ""}
         if self.spec.token_env and os.environ.get(self.spec.token_env, "").strip():
-            return {"ready": True, "needs_reauth": False, "detail": f"Env {self.spec.token_env} gesetzt", "account": ""}
+            return {"ready": True, "needs_reauth": False, "detail": f"Env {self.spec.token_env} set", "account": ""}
         data, tok, has_ref, expired, err = self._read_token_doc(margin_s=30)
         if err or data is None:
             return {"ready": False, "needs_reauth": False, "detail": err, "account": ""}
         acc = str(data.get("account") or "").strip()[:120]
         if (not tok and not has_ref) or (expired and not has_ref):
-            return {"ready": False, "needs_reauth": False, "detail": f"Token abgelaufen/leer ({self.token_file().name})", "account": acc}
+            return {"ready": False, "needs_reauth": False, "detail": f"Token expired/empty ({self.token_file().name})", "account": acc}
         if self._token_scopes_mismatch(data):
-            return {"ready": False, "needs_reauth": True, "detail": "Google-Freigabe nötig (Rechte geändert)", "account": acc}
-        return {"ready": True, "needs_reauth": False, "detail": "OAuth aktiv" if self.spec.auth_type == "oauth" else "Bearer aktiv", "account": acc}
+            return {"ready": False, "needs_reauth": True, "detail": "Google re-auth required (permissions changed)", "account": acc}
+        return {"ready": True, "needs_reauth": False, "detail": "OAuth active" if self.spec.auth_type == "oauth" else "Bearer active", "account": acc}
 
     def resolve_account(self) -> str:
         """Resolve & persist Google OAuth account once for legacy tokens missing `account`."""
@@ -363,7 +423,9 @@ class McpAuthSource:
 
 
 class McpHttpClient:
-    """Stdlib Streamable HTTP MCP client (JSON-RPC 2.0 + SSE + Mcp-Session-Id)."""
+    """Stdlib Streamable HTTP MCP client (JSON-RPC 2.0 + SSE + Mcp-Session-Id + MRTR elicitation)."""
+
+    supports_elicitation = True
 
     def __init__(self, spec: McpServerSpec, *, http_fn: HttpCallFn = default_mcp_http):
         self.spec, self.http_fn = spec, http_fn
@@ -371,7 +433,15 @@ class McpHttpClient:
         self._lock = threading.Lock()
         self._session_id, self._initialized, self._req_id = "", False, 0
 
-    def _rpc(self, method: str, params: dict[str, Any] | None = None, *, is_notification: bool = False) -> dict[str, Any]:
+    def _rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        is_notification: bool = False,
+        protocol_version: str = MCP_PROTOCOL_VERSION,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         url, uerr = validate_mcp_url(self.spec.url)
         if uerr:
             raise McpError(uerr)
@@ -383,35 +453,65 @@ class McpHttpClient:
         if params is not None:
             payload["params"] = params
         raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        stateless = protocol_version == MCP_STATELESS_PROTOCOL_VERSION
         for attempt in range(2):
             token = self.auth.get_bearer_token(force_refresh=(attempt == 1))
-            headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION}
+            headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": protocol_version}
+            if extra_headers:
+                headers.update(extra_headers)
             if token:
                 headers["Authorization"] = f"Bearer {token}"
-            with self._lock:
-                sid = self._session_id
-            if sid:
-                headers["Mcp-Session-Id"] = sid
+            sid = ""
+            if not stateless:
+                with self._lock:
+                    sid = self._session_id
+                if sid:
+                    headers["Mcp-Session-Id"] = sid
             st, resp_hdrs, resp_body = self.http_fn("POST", url, headers, raw_body, max(5, min(300, int(self.spec.timeout_s or 30))))
-            if resp_hdrs.get("mcp-session-id"):
+            if not stateless and resp_hdrs.get("mcp-session-id"):
                 with self._lock:
                     self._session_id = resp_hdrs["mcp-session-id"].strip()
             if st == 401 and attempt == 0 and self.spec.auth_type == "oauth":
                 continue
-            if st == 404 and sid:
+            if not stateless and st == 404 and sid:
                 with self._lock:
                     self._session_id, self._initialized = "", False
             if st >= 300:
-                raise McpError(f"mcp_http_{st}:{self.spec.name}")
+                code, msg, data = _extract_http_error_detail(resp_body)
+                detail = f"mcp_http_{st}:{self.spec.name}" + (f":{code}:{msg}" if code is not None else "")
+                raise McpError(detail, http_status=st, rpc_code=code, rpc_data=data)
             if is_notification or st == 202:
                 return {}
             parsed = _parse_jsonrpc_body(resp_body, resp_hdrs.get("content-type", ""))
             if isinstance(parsed.get("error"), dict):
                 e = parsed["error"]
-                raise McpError(f"mcp_rpc_error:{e.get('code')}:{str(e.get('message') or '')[:140]}")
+                ec = e.get("code") if isinstance(e.get("code"), int) and not isinstance(e.get("code"), bool) else None
+                ed = e.get("data") if isinstance(e.get("data"), dict) else {}
+                raise McpError(f"mcp_rpc_error:{e.get('code')}:{str(e.get('message') or '')[:140]}", rpc_code=ec, rpc_data=ed)
             res = parsed.get("result")
             return res if isinstance(res, dict) else {"value": res}
         raise McpError(f"mcp_auth_failed:{self.spec.name}")
+
+    def _call_tool_with_elicitation(self, clean_tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Execute an already-Policy-Gate-approved tool via MCP 2026-07-28 stateless MRTR confirmation."""
+        route_hdrs = {"Mcp-Method": "tools/call", "Mcp-Name": clean_tool}
+        base_params: dict[str, Any] = {"_meta": MCP_ELICITATION_META, "name": clean_tool, "arguments": arguments}
+        out = self._rpc("tools/call", base_params, protocol_version=MCP_STATELESS_PROTOCOL_VERSION, extra_headers=route_hdrs)
+        if str(out.get("resultType") or "") != "input_required":
+            return out
+        built = _build_confirmation_responses(out)
+        if built is None:
+            raise McpError(f"mcp_elicitation_unsupported_form:{self.spec.name}:{clean_tool}")
+        request_state, input_responses = built
+        out2 = self._rpc(
+            "tools/call",
+            {**base_params, "requestState": request_state, "inputResponses": input_responses},
+            protocol_version=MCP_STATELESS_PROTOCOL_VERSION,
+            extra_headers=route_hdrs,
+        )
+        if str(out2.get("resultType") or "") == "input_required":
+            raise McpError(f"mcp_elicitation_not_completed:{self.spec.name}:{clean_tool}")
+        return out2
 
     def initialize(self) -> dict[str, Any]:
         with self._lock:
@@ -431,14 +531,33 @@ class McpHttpClient:
         tools = self._rpc("tools/list", {}).get("tools")
         return [t for t in tools if isinstance(t, dict)] if isinstance(tools, list) else []
 
-    def call_tool(self, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    def call_tool(self, tool: str, arguments: dict[str, Any] | None = None, *, confirm_elicitation: bool = False) -> dict[str, Any]:
         clean_tool = str(tool or "").strip()
         if not SAFE_TOOL_RE.fullmatch(clean_tool):
             raise McpError("invalid_mcp_tool")
         if clean_tool in self.spec.blocked_tools:
             raise McpError(f"mcp_tool_blocked:{self.spec.name}:{clean_tool}")
+        clean_args = dict(arguments or {})
         self.initialize()
-        out = self._rpc("tools/call", {"name": clean_tool, "arguments": dict(arguments or {})})
+        try:
+            out = self._rpc("tools/call", {"name": clean_tool, "arguments": clean_args})
+        except McpError as exc:
+            if _is_elicitation_capability_error(exc.rpc_code, exc.rpc_data):
+                if not confirm_elicitation:
+                    raise McpError(f"mcp_elicitation_required:{self.spec.name}:{clean_tool}") from exc
+                out = self._call_tool_with_elicitation(clean_tool, clean_args)
+            else:
+                raise
+        if str(out.get("resultType") or "") == "input_required":
+            if not confirm_elicitation:
+                raise McpError(f"mcp_elicitation_required:{self.spec.name}:{clean_tool}")
+            built = _build_confirmation_responses(out)
+            if built is None:
+                raise McpError(f"mcp_elicitation_unsupported_form:{self.spec.name}:{clean_tool}")
+            request_state, input_responses = built
+            out = self._rpc("tools/call", {"name": clean_tool, "arguments": clean_args, "requestState": request_state, "inputResponses": input_responses})
+            if str(out.get("resultType") or "") == "input_required":
+                raise McpError(f"mcp_elicitation_not_completed:{self.spec.name}:{clean_tool}")
         if out.get("isError") is True:
             raise McpError(f"mcp_tool_error:{extract_mcp_text(out)[:180]}")
         return out
@@ -548,8 +667,10 @@ class McpConnectorRegistry:
     def list_tools(self, server: str) -> list[dict[str, Any]]:
         return self._client(server).list_tools()
 
-    def call_tool(self, server: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        return self._client(server).call_tool(tool, arguments)
+    supports_elicitation = True
+
+    def call_tool(self, server: str, tool: str, arguments: dict[str, Any] | None = None, *, confirm_elicitation: bool = False) -> dict[str, Any]:
+        return self._client(server).call_tool(tool, arguments, confirm_elicitation=confirm_elicitation)
 
 
 def parse_mcp_servers(cfg: dict[str, Any] | None) -> dict[str, McpServerSpec]:

@@ -3,34 +3,34 @@
   "use strict";
 
   const FILTER_DEFS = [
-    { key: "all", label: "Alle" },
+    { key: "all", label: "All" },
     { key: "mcp", label: "MCP" },
     { key: "cli", label: "CLI" },
     { key: "repo", label: "Repos" },
     { key: "browser", label: "Browser" },
-    { key: "system", label: "Systeme" },
+    { key: "system", label: "Systems" },
     { key: "app", label: "Apps" },
-    { key: "suggestion", label: "Vorschläge" },
-    { key: "attention", label: "Handlungsbedarf", warn: true },
+    { key: "suggestion", label: "Suggestions" },
+    { key: "attention", label: "Needs Attention", warn: true },
   ];
   const INV_CATS = { mcp: "mcp", cli: "cli", repo: "repo", browser: "browser", suggestion: "suggestion" };
-  const INV_KIND_LABELS = { cli: "Offizielle CLI", repo: "Git-Repo", browser: "VM Chrome", suggestion: "Vorschlag", mcp: "MCP" };
+  const INV_KIND_LABELS = { cli: "Official CLI", repo: "Git Repo", browser: "VM Chrome", suggestion: "Suggestion", mcp: "MCP" };
   const CLI_LOGIN_TOOLS = new Set(["colab", "gcloud", "gh"]);
 
   function explainErr(slug, code) {
-    const c = String(code || "fehler");
-    if (c.includes("mcp_http_401")) return `Token für ${slug} gespeichert, aber der Server meldet 401. Bei Google MCP muss die OAuth-App mit „☑ Use this client for an AI-powered agent“ erstellt sein — füge ggf. die neue JSON im Chat ein und klicke erneut „Verbinden“.`;
-    if (c.includes("oauth_requires_localhost_or_https")) return "OAuth-Rücksprung braucht http://127.0.0.1:8787, http://localhost:8787 oder https:// im Browser.";
-    if (c.includes("mcp_oauth_client_missing")) return "Noch keine Google Agent-OAuth-JSON hinterlegt — füge sie einfach direkt in den Chat ein.";
-    if (c.includes("mcp_oauth_scope_mismatch")) return `Rechte für ${slug} wurden geändert — klicke kurz auf „Mit Google verbinden“, um sie bei Google zu bestätigen.`;
-    if (c.includes("oauth_state_expired")) return "OAuth-Sitzung abgelaufen (>15 Min). Bitte erneut auf „Verbinden“ klicken.";
-    if (c.includes("oauth_state_mismatch")) return "OAuth-Sicherheitsprüfung fehlgeschlagen. Bitte erneut auf „Verbinden“ klicken.";
-    if (c.includes("cli_keyring_ready_retry")) return `${slug}: Headless-Keyring (0600) wurde automatisch eingerichtet — bitte einmal erneut auf „Verbinden“ klicken.`;
-    if (c.includes("cli_keyring_unavailable")) return `${slug}: OS-Keyring auf der VM gesperrt/nicht verfügbar — Token konnte nicht dauerhaft gespeichert werden.`;
-    if (c.includes("cli_login_expired")) return `${slug}: Login-Sitzung abgelaufen (>5 Min) — bitte erneut auf „Verbinden“ klicken.`;
-    if (c.includes("cli_not_installed")) return `${slug}: Offizielle CLI ist auf dieser VM noch nicht installiert.`;
-    if (c.includes("cli_device_login_pending")) return `${slug}: Anmeldung im Browser noch offen — bitte zuerst auf GitHub bestätigen und dann erneut prüfen.`;
-    if (c.includes("chrome_cdp_offline")) return `${slug}: VM-Chrome (CDP) ist nicht erreichbar — Browser auf der VM starten.`;
+    const c = String(code || "error");
+    if (c.includes("mcp_http_401")) return `Token saved for ${slug}, but the server returned 401. For Google MCP, ensure the OAuth client was created with "Use this client for an AI-powered agent" — paste the new JSON in Chat if needed and click Connect again.`;
+    if (c.includes("oauth_requires_localhost_or_https")) return "OAuth redirect requires http://127.0.0.1:8787, http://localhost:8787, or https:// in the browser.";
+    if (c.includes("mcp_oauth_client_missing")) return "No Google Agent OAuth JSON configured yet — simply paste it directly into Chat.";
+    if (c.includes("mcp_oauth_scope_mismatch")) return `Permissions changed for ${slug} — click "Connect with Google" to confirm them with Google.`;
+    if (c.includes("oauth_state_expired")) return "OAuth session expired (>15 min). Please click Connect again.";
+    if (c.includes("oauth_state_mismatch")) return "OAuth security state check failed. Please click Connect again.";
+    if (c.includes("cli_keyring_ready_retry")) return `${slug}: Headless keyring (0600) was initialized automatically — please click Connect once more.`;
+    if (c.includes("cli_keyring_unavailable")) return `${slug}: OS keyring on the VM is locked/unavailable — token could not be persisted.`;
+    if (c.includes("cli_login_expired")) return `${slug}: Login session expired (>5 min) — please click Connect again.`;
+    if (c.includes("cli_not_installed")) return `${slug}: Official CLI is not installed on this VM yet.`;
+    if (c.includes("cli_device_login_pending")) return `${slug}: Browser sign-in still pending — confirm on GitHub first, then check again.`;
+    if (c.includes("chrome_cdp_offline")) return `${slug}: VM Chrome (CDP) is unreachable — start the browser on the VM.`;
     return `${slug}: ${c}`;
   }
 
@@ -61,8 +61,8 @@
       };
       item.searchText = makeSearchText([
         "mcp", s.auth_type, s.name, s.url, s.account, s.detail,
-        ready ? "bereit aktiv" : "login nötig",
-        mode === "read" ? "nur lesen read only" : mode === "write" ? "lesen schreiben write" : "",
+        ready ? "ready active" : "login required",
+        mode === "read" ? "read only" : mode === "write" ? "read write" : "",
         ...scopes,
       ]);
       out.push(item);
@@ -109,7 +109,7 @@
       };
       item.searchText = makeSearchText([
         kind, item.category, item.id, item.name, item.target, item.account, item.detail,
-        statusGroup === "ok" ? "aktiv" : statusGroup === "warn" ? "login nötig" : statusGroup === "red" ? "fehler red" : statusGroup === "suggest" ? "vorschlag emp" : "aus", ...scopes,
+        statusGroup === "ok" ? "active" : statusGroup === "warn" ? "login required" : statusGroup === "red" ? "error red" : statusGroup === "suggest" ? "suggestion recommended" : "off", ...scopes,
       ]);
       out.push(item);
       addKeys(byKey, keys, item);
@@ -134,7 +134,7 @@
       };
       item.searchText = makeSearchText([
         "system", item.kind, item.id, item.name, item.target, item.detail, s.secret_env,
-        statusGroup === "ok" ? "verbunden aktiv" : statusGroup === "red" ? "fehler red" : "ungeprüft",
+        statusGroup === "ok" ? "connected active" : statusGroup === "red" ? "error red" : "unchecked",
       ]);
       out.push(item);
       addKeys(byKey, keys, item);
@@ -155,7 +155,7 @@
         target: String(a.url || ""), detail: String(a.description || ""), account: "", chips: [], raw: a,
       };
       item.searchText = makeSearchText([
-        "app", item.id, item.name, item.target, item.detail, on ? "aktiv" : "inaktiv",
+        "app", item.id, item.name, item.target, item.detail, on ? "active" : "inactive",
       ]);
       out.push(item);
       addKeys(byKey, keys, item);
@@ -189,12 +189,12 @@
     const mode = s.access_mode === "read" || s.access_mode === "write" ? s.access_mode : "";
     if (!mode) return "";
     const note = s.needs_reauth === true
-      ? `<div class="mcp-reauth-note">🟡 Rechte geändert — kurz über „Mit Google verbinden“ bestätigen.</div>`
+      ? `<div class="mcp-reauth-note">🟡 Permissions changed — confirm via "Connect with Google".</div>`
       : "";
     return `<div class="mcp-access-wrap">` +
-      `<div class="mcp-access-bar" role="group" aria-label="Zugriffsrechte ${esc(s.name)}">` +
-        `<button type="button" class="mcp-mode-btn${mode === "read" ? " active" : ""}" data-mcp-access="read" data-mcp-server="${esc(s.name)}" aria-pressed="${mode === "read"}">🔒 Nur Lesen</button>` +
-        `<button type="button" class="mcp-mode-btn${mode === "write" ? " active is-write" : ""}" data-mcp-access="write" data-mcp-server="${esc(s.name)}" aria-pressed="${mode === "write"}">🔓 Lesen &amp; Schreiben</button>` +
+      `<div class="mcp-access-bar" role="group" aria-label="Access permissions ${esc(s.name)}">` +
+        `<button type="button" class="mcp-mode-btn${mode === "read" ? " active" : ""}" data-mcp-access="read" data-mcp-server="${esc(s.name)}" aria-pressed="${mode === "read"}">🔒 Read-Only</button>` +
+        `<button type="button" class="mcp-mode-btn${mode === "write" ? " active is-write" : ""}" data-mcp-access="write" data-mcp-server="${esc(s.name)}" aria-pressed="${mode === "write"}">🔓 Read &amp; Write</button>` +
       `</div>${note}</div>`;
   }
 
@@ -202,16 +202,16 @@
     if (!c || !c.session_id) return "";
     const href = safeHref(c.auth_url);
     const step1 = href
-      ? `<a class="btn btn-primary btn-sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">1. Login im Browser öffnen ↗</a>`
+      ? `<a class="btn btn-primary btn-sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">1. Open login in browser ↗</a>`
       : "";
     const step2 = c.mode === "device"
-      ? `<div class="muted">2. Einmalcode im Browser eingeben: <code>${esc(c.device_code || "")}</code> <button type="button" class="btn btn-ghost btn-sm" data-cli-copy-code="${esc(c.device_code || "")}">Kopieren</button></div>` +
-        `<div class="card-btns"><button type="button" class="btn btn-primary btn-sm" data-cli-device-finish="${esc(c.tool)}" data-cli-sid="${esc(c.session_id)}">✅ Anmeldung prüfen</button>` +
-        `<button type="button" class="btn btn-ghost btn-sm" data-cli-cancel="1">Abbrechen</button></div>`
+      ? `<div class="muted">2. Enter one-time code in browser: <code>${esc(c.device_code || "")}</code> <button type="button" class="btn btn-ghost btn-sm" data-cli-copy-code="${esc(c.device_code || "")}">Copy</button></div>` +
+        `<div class="card-btns"><button type="button" class="btn btn-primary btn-sm" data-cli-device-finish="${esc(c.tool)}" data-cli-sid="${esc(c.session_id)}">✅ Verify login</button>` +
+        `<button type="button" class="btn btn-ghost btn-sm" data-cli-cancel="1">Cancel</button></div>`
       : `<form method="post" class="mcp-tok-form" data-cli-code-form="${esc(c.tool)}" data-cli-sid="${esc(c.session_id)}">` +
-        `<input type="password" name="code" placeholder="2. Bestätigungscode aus Browser einfügen" autocomplete="off" required>` +
-        `<button type="submit" class="btn btn-primary btn-sm">🔑 Verbinden</button>` +
-        `<button type="button" class="btn btn-ghost btn-sm" data-cli-cancel="1">Abbrechen</button></form>`;
+        `<input type="password" name="code" placeholder="2. Paste verification code from browser" autocomplete="off" required>` +
+        `<button type="submit" class="btn btn-primary btn-sm">🔑 Connect</button>` +
+        `<button type="button" class="btn btn-ghost btn-sm" data-cli-cancel="1">Cancel</button></form>`;
     return `<div class="cli-login-box"><div class="card-btns">${step1}</div>${step2}</div>`;
   }
 
@@ -221,18 +221,18 @@
       const ready = s.ready === true;
       const href = safeHref(s.url);
       const loginBtn = !ready && s.auth_type === "oauth"
-        ? `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(s.name)}">Mit Google verbinden</button>`
+        ? `<button type="button" class="btn btn-primary btn-sm" data-mcp-oauth="${esc(s.name)}">Connect with Google</button>`
         : "";
       const accLine = it.account ? `<div><strong>Account:</strong> <code>${esc(it.account)}</code></div>` : "";
-      const statusLbl = ready ? "🟢 Bereit" : (s.needs_reauth ? "🟡 Bestätigung nötig" : "🟡 Login nötig");
-      return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">MCP · ${esc(String(s.auth_type || "none").toUpperCase())}</span> <span class="pill ${ready ? "pill-ok" : "pill-warn"}">${statusLbl}</span></div><span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(s.url || "")}</span></div><div class="card-title">${esc(s.name)}</div>${accLine}${s.detail && !s.needs_reauth ? `<div class="muted">${esc(s.detail)}</div>` : ""}${renderMcpAccess(s, esc)}<div class="card-btns">${loginBtn}<button type="button" class="btn btn-sm" data-mcp-test="${esc(s.name)}">Live testen</button><button type="button" class="btn btn-ghost btn-sm" data-mcp-offboard="${esc(s.name)}">Offboarding / Chat</button></div></article>`;
+      const statusLbl = ready ? "🟢 Ready" : (s.needs_reauth ? "🟡 Re-auth needed" : "🟡 Login required");
+      return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">MCP · ${esc(String(s.auth_type || "none").toUpperCase())}</span> <span class="pill ${ready ? "pill-ok" : "pill-warn"}">${statusLbl}</span></div><span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(s.url || "")}</span></div><div class="card-title">${esc(s.name)}</div>${accLine}${s.detail && !s.needs_reauth ? `<div class="muted">${esc(s.detail)}</div>` : ""}${renderMcpAccess(s, esc)}<div class="card-btns">${loginBtn}<button type="button" class="btn btn-sm" data-mcp-test="${esc(s.name)}">Test live</button><button type="button" class="btn btn-ghost btn-sm" data-mcp-offboard="${esc(s.name)}">Offboarding / Chat</button></div></article>`;
     }
 
     if (it.source === "inventory") {
       const raw = it.raw;
       const st = normKey(raw.status || "connected");
       const stCls = st === "connected" ? "pill-ok" : st === "needs_auth" || st === "suggestion" ? "pill-warn" : st === "red" ? "pill-danger" : "pill-muted";
-      const stTxt = st === "connected" ? "🟢 Aktiv" : st === "needs_auth" ? "🟡 Login nötig" : st === "on_demand" ? "⚪ Bei Bedarf" : st === "red" ? "🔴 Fehler" : st === "suggestion" ? "💡 Vorschlag" : "⏸ Aus";
+      const stTxt = st === "connected" ? "🟢 Active" : st === "needs_auth" ? "🟡 Login required" : st === "on_demand" ? "⚪ On demand" : st === "red" ? "🔴 Error" : st === "suggestion" ? "💡 Suggestion" : "⏸ Off";
       const kindLbl = INV_KIND_LABELS[it.kind] || String(raw.kind || "sys").toUpperCase();
       const href = safeHref(raw.target);
       const scopes = it.chips || [];
@@ -241,19 +241,19 @@
       const activeCli = canCliLogin && cliLogin && cliLogin.tool === cliTool ? cliLogin : null;
       const brSite = it.kind === "browser" ? String(raw.site_id || "") : "";
       const brBox = brSite && browserOpen && browserOpen.site === brSite
-        ? `<div class="cli-login-box"><div class="muted">Tab im VM-Chrome geöffnet:</div><div class="card-btns">${safeHref(browserOpen.rdpUrl) ? `<a class="btn btn-primary btn-sm" href="${esc(safeHref(browserOpen.rdpUrl))}" target="_blank" rel="noopener noreferrer">1. Remote Desktop öffnen ↗</a>` : ""}<button type="button" class="btn btn-sm" data-browser-probe="${esc(brSite)}">2. ✅ Login prüfen</button></div></div>`
+        ? `<div class="cli-login-box"><div class="muted">Tab opened in VM Chrome:</div><div class="card-btns">${safeHref(browserOpen.rdpUrl) ? `<a class="btn btn-primary btn-sm" href="${esc(safeHref(browserOpen.rdpUrl))}" target="_blank" rel="noopener noreferrer">1. Open Remote Desktop ↗</a>` : ""}<button type="button" class="btn btn-sm" data-browser-probe="${esc(brSite)}">2. ✅ Check login</button></div></div>`
         : "";
-      const accLine = raw.account ? `<div><strong>Account:</strong> <code>${esc(raw.account)}</code></div>` : (it.kind === "oauth" ? `<div class="muted">🚩 Account nicht aufgelöst</div>` : "");
-      const cliBtn = canCliLogin && !activeCli ? `<button type="button" class="btn btn-primary btn-sm" data-cli-login="${esc(cliTool)}">Verbinden</button> ` : "";
+      const accLine = raw.account ? `<div><strong>Account:</strong> <code>${esc(raw.account)}</code></div>` : (it.kind === "oauth" ? `<div class="muted">🚩 Account not resolved</div>` : "");
+      const cliBtn = canCliLogin && !activeCli ? `<button type="button" class="btn btn-primary btn-sm" data-cli-login="${esc(cliTool)}">Connect</button> ` : "";
       const brBtns = brSite && st !== "red"
-        ? `<button type="button" class="btn ${st === "connected" ? "btn-sm" : "btn-primary btn-sm"}" data-browser-open="${esc(brSite)}">In VM Chrome öffnen</button><button type="button" class="btn btn-sm" data-browser-probe="${esc(brSite)}">Prüfen</button>`
+        ? `<button type="button" class="btn ${st === "connected" ? "btn-sm" : "btn-primary btn-sm"}" data-browser-open="${esc(brSite)}">Open in VM Chrome</button><button type="button" class="btn btn-sm" data-browser-probe="${esc(brSite)}">Check</button>`
         : "";
       const btnHtml = st === "suggestion"
-        ? `<button type="button" class="btn btn-primary btn-sm" data-inv-onboard="${esc(raw.id)}">Im Chat einrichten</button>`
+        ? `<button type="button" class="btn btn-primary btn-sm" data-inv-onboard="${esc(raw.id)}">Set up in Chat</button>`
         : brBtns
           ? `${brBtns}<button type="button" class="btn btn-ghost btn-sm" data-inv-offboard="${esc(raw.id)}">Chat</button>`
           : st === "red" || st === "needs_auth"
-            ? `${cliBtn}<button type="button" class="btn ${cliBtn ? "btn-ghost" : "btn-primary"} btn-sm" data-inv-discuss="${esc(raw.id)}">Im Chat klären</button>`
+            ? `${cliBtn}<button type="button" class="btn ${cliBtn ? "btn-ghost" : "btn-primary"} btn-sm" data-inv-discuss="${esc(raw.id)}">Resolve in Chat</button>`
             : `<button type="button" class="btn btn-ghost btn-sm" data-inv-offboard="${esc(raw.id)}">Offboarding / Chat</button>`;
       return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">${esc(kindLbl)}</span> <span class="pill ${stCls}">${stTxt}</span></div><span class="muted">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : esc(raw.target || "")}</span></div><div class="card-title">${esc(raw.name || raw.id)}</div>${accLine}${scopes.length ? `<div class="inv-scopes">${scopes.map((sc) => `<span class="chip">${esc(sc)}</span>`).join("")}</div>` : ""}${raw.detail ? `<div class="${st === "red" ? "goal-diag" : "muted"}">${esc(raw.detail)}</div>` : ""}${activeCli ? renderCliLoginBox(activeCli, { esc, safeHref }) : ""}${brBox}<div class="card-btns">${btnHtml}</div></article>`;
     }
@@ -262,15 +262,15 @@
       const s = it.raw;
       const st = normKey(s.status || "unchecked");
       const stCls = st === "connected" ? "pill-ok" : st === "red" ? "pill-danger" : "pill-muted";
-      const stTxt = st === "connected" ? "🟢 Verbunden" : st === "red" ? "🔴 Fehler" : "⚪ Ungeprüft";
+      const stTxt = st === "connected" ? "🟢 Connected" : st === "red" ? "🔴 Error" : "⚪ Unchecked";
       const href = safeHref(s.target);
-      return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">${esc(String(s.kind || "api").toUpperCase())}</span> <span class="pill ${stCls}">${stTxt}</span>${s.secret_env ? ` <span class="pill pill-muted">Env: ${esc(s.secret_env)}</span>` : ""}</div><span class="muted">${esc(s.updated_at || "")}</span></div><div class="card-title">${esc(s.name || s.id)}</div><div>${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : `<code>${esc(s.target || "")}</code>`}</div>${s.note ? `<div class="muted">${esc(s.note)}</div>` : ""}<div class="card-btns">${st === "red" ? `<button type="button" class="btn btn-primary btn-sm" data-sys-discuss="${esc(s.id)}">Im Chat klären</button>` : ""}<button type="button" class="btn btn-ghost btn-sm" data-sys-offboard="${esc(s.id)}">Offboarding / Chat</button></div></article>`;
+      return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">${esc(String(s.kind || "api").toUpperCase())}</span> <span class="pill ${stCls}">${stTxt}</span>${s.secret_env ? ` <span class="pill pill-muted">Env: ${esc(s.secret_env)}</span>` : ""}</div><span class="muted">${esc(s.updated_at || "")}</span></div><div class="card-title">${esc(s.name || s.id)}</div><div>${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : `<code>${esc(s.target || "")}</code>`}</div>${s.note ? `<div class="muted">${esc(s.note)}</div>` : ""}<div class="card-btns">${st === "red" ? `<button type="button" class="btn btn-primary btn-sm" data-sys-discuss="${esc(s.id)}">Resolve in Chat</button>` : ""}<button type="button" class="btn btn-ghost btn-sm" data-sys-offboard="${esc(s.id)}">Offboarding / Chat</button></div></article>`;
     }
 
     const a = it.raw;
     const on = a.enabled === true;
     const href = safeHref(a.url);
-    return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">APP</span> <span class="pill ${on ? "pill-ok" : "pill-muted"}">${on ? "🟢 Aktiv" : "⏸ Inaktiv"}</span> <span class="pill pill-muted">${a.builtin ? "Octo App" : "Eigene App"}</span></div>${on && href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">Öffnen ↗</a>` : ""}</div><div class="card-title">${esc(a.name || a.id)}</div>${a.description ? `<div class="muted">${esc(a.description)}</div>` : ""}<div class="card-btns"><button type="button" class="btn btn-ghost btn-sm" data-app-chat="${esc(a.id)}" data-app-mode="${on ? "offboard" : "onboard"}">${on ? "Offboarding / Chat" : "Onboarding / Chat"}</button></div></article>`;
+    return `<article class="card"><div class="card-head"><div><span class="pill pill-muted">APP</span> <span class="pill ${on ? "pill-ok" : "pill-muted"}">${on ? "🟢 Active" : "⏸ Inactive"}</span> <span class="pill pill-muted">${a.builtin ? "Octo App" : "Custom App"}</span></div>${on && href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : ""}</div><div class="card-title">${esc(a.name || a.id)}</div>${a.description ? `<div class="muted">${esc(a.description)}</div>` : ""}<div class="card-btns"><button type="button" class="btn btn-ghost btn-sm" data-app-chat="${esc(a.id)}" data-app-mode="${on ? "offboard" : "onboard"}">${on ? "Offboarding / Chat" : "Onboarding / Chat"}</button></div></article>`;
   }
 
   function createMcpController({ api, poll, setTab, esc, safeHref, getData, openConnectChat, openOffboardChat }) {
@@ -295,12 +295,12 @@
       const data = bootData || (getData ? getData() : {}) || {};
       const pill = $("mcp-client-pill");
       if (pill) {
-        pill.textContent = st.googleReady ? "🟢 OAuth-App bereit" : "🟡 OAuth-JSON fehlt";
+        pill.textContent = st.googleReady ? "🟢 OAuth App ready" : "🟡 OAuth JSON missing";
         pill.className = `pill ${st.googleReady ? "pill-ok" : "pill-warn"}`;
       }
       const inv = data.inventory || { updated_at: "", items: [] };
       const upd = $("inv-updated");
-      if (upd) upd.textContent = inv.updated_at ? `VM-Stand: ${inv.updated_at}` : "MCP · CLI · Repos · Browser · Vorschläge";
+      if (upd) upd.textContent = inv.updated_at ? `VM snapshot: ${inv.updated_at}` : "MCP · CLI · Repos · Browser · Suggestions";
 
       const items = buildUnifiedSystemItems({
         mcpServers: st.servers,
@@ -330,14 +330,14 @@
       const visible = items.length ? filterSystemItems(items, { filter: st.filter, query: st.query }) : [];
       const hasCliCard = st.cliLogin && visible.some((it) => it.source === "inventory" && it.kind === "cli" && normKey(it.id) === `cli-${st.cliLogin.tool}` && normKey(it.raw.status) !== "connected");
       const fallbackCli = st.cliLogin && !hasCliCard
-        ? `<article class="card"><div class="card-title">CLI-Login: ${esc(st.cliLogin.tool)}</div>${renderCliLoginBox(st.cliLogin, { esc, safeHref })}</article>`
+        ? `<article class="card"><div class="card-title">CLI Login: ${esc(st.cliLogin.tool)}</div>${renderCliLoginBox(st.cliLogin, { esc, safeHref })}</article>`
         : "";
       if (!items.length) {
-        listEl.innerHTML = fallbackCli + `<div class="card mcp-empty"><div class="muted">Noch keine Verbindungen, VM-Tools oder Apps aktiv.</div>` +
-          `<button type="button" class="btn btn-primary btn-sm" data-mcp-connect-chat="1">+ Onboarding im Chat</button></div>`;
+        listEl.innerHTML = fallbackCli + `<div class="card mcp-empty"><div class="muted">No connections, VM tools, or apps active yet.</div>` +
+          `<button type="button" class="btn btn-primary btn-sm" data-mcp-connect-chat="1">+ Onboarding in Chat</button></div>`;
       } else if (!visible.length) {
-        listEl.innerHTML = fallbackCli + `<div class="card mcp-empty"><div class="muted">Keine Einträge für diesen Filter.</div>` +
-          `<button type="button" class="btn btn-sm" data-sys-filter-reset="1">Filter zurücksetzen</button></div>`;
+        listEl.innerHTML = fallbackCli + `<div class="card mcp-empty"><div class="muted">No entries match this filter.</div>` +
+          `<button type="button" class="btn btn-sm" data-sys-filter-reset="1">Reset filters</button></div>`;
       } else {
         listEl.innerHTML = fallbackCli + visible.map((it) => renderUnifiedCard(it, { esc, safeHref, cliLogin: st.cliLogin, browserOpen: st.browserOpen })).join("");
       }
@@ -359,7 +359,7 @@
           renderSystem();
         }
       } catch (err) {
-        flash("err", `MCP-Status nicht ladbar: ${err.message}`);
+        flash("err", `Failed to load MCP status: ${err.message}`);
       }
     }
 
@@ -373,11 +373,11 @@
       try { window.history.replaceState(null, "", window.location.pathname + window.location.search); } catch (_) {}
       setTab("system");
       if (kind === "ok") {
-        flash("ok", `🟢 ${slug} erfolgreich verbunden & live getestet (${detail || "0"} Tools verfügbar).`);
+        flash("ok", `🟢 ${slug} connected & verified live (${detail || "0"} tools available).`);
       } else if (kind === "warn") {
         flash("warn", `🟡 ${explainErr(slug, detail)}`);
       } else {
-        flash("err", `🔴 Verbindung fehlgeschlagen — ${explainErr(slug, detail)}`);
+        flash("err", `🔴 Connection failed — ${explainErr(slug, detail)}`);
       }
     }
 
@@ -392,7 +392,7 @@
           return;
         }
         st.cliLogin = null;
-        flash("ok", `🟢 ${tool} erfolgreich verbunden.`);
+        flash("ok", `🟢 ${tool} connected successfully.`);
         await poll(true);
       } catch (err) {
         const msg = String(err.message || "");
@@ -426,7 +426,7 @@
         const slug = t.dataset.mcpOffboard;
         const srv = st.servers.find((x) => x && x.name === slug) || { name: slug };
         if (openOffboardChat) {
-          openOffboardChat({ kind: "MCP-Server", id: slug, name: slug, detail: srv.url || "" });
+          openOffboardChat({ kind: "MCP Server", id: slug, name: slug, detail: srv.url || "" });
         }
         return true;
       }
@@ -446,13 +446,13 @@
         if (!CLI_LOGIN_TOOLS.has(tool)) return true;
         t.disabled = true;
         const prev = t.textContent;
-        t.textContent = "Starte …";
+        t.textContent = "Starting …";
         try {
           const res = await api(`/api/cli/${encodeURIComponent(tool)}/login/start`, { method: "POST", body: "{}" });
           setTab("system");
           if (res.body && res.body.already_connected) {
             st.cliLogin = null;
-            flash("ok", `🟢 ${tool} ist bereits verbunden.`);
+            flash("ok", `🟢 ${tool} is already connected.`);
             await poll(true);
           } else {
             st.cliLogin = res.body;
@@ -473,7 +473,7 @@
       if (t.dataset.cliCopyCode) {
         const dc = String(t.dataset.cliCopyCode || "");
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(dc).then(() => flash("ok", `Einmalcode ${dc} kopiert.`)).catch(() => {});
+          navigator.clipboard.writeText(dc).then(() => flash("ok", `One-time code ${dc} copied.`)).catch(() => {});
         }
         return true;
       }
@@ -487,7 +487,7 @@
         try {
           const res = await api(`/api/mcp/${encodeURIComponent(slug)}/oauth/start`, { method: "POST", body: "{}" });
           const authUrl = String((res.body && res.body.auth_url) || "");
-          if (!authUrl.startsWith("https://")) throw new Error("Ungültige OAuth-URL");
+          if (!authUrl.startsWith("https://")) throw new Error("Invalid OAuth URL");
           window.location.assign(authUrl);
         } catch (err) {
           t.disabled = false;
@@ -516,11 +516,11 @@
             window.location.assign(authUrl);
             return true;
           }
-          const lbl = mode === "write" ? "Lesen & Schreiben" : "Nur Lesen";
+          const lbl = mode === "write" ? "Read & Write" : "Read-Only";
           const isReady = Boolean(res.body && res.body.ready);
           flash(isReady ? "ok" : "warn", isReady
-            ? `🟢 ${srv}: ${lbl} aktiv.`
-            : `🟡 ${srv}: ${lbl} gewählt — bitte noch kurz über „Mit Google verbinden“ bestätigen.`);
+            ? `🟢 ${srv}: ${lbl} active.`
+            : `🟡 ${srv}: ${lbl} selected — confirm via "Connect with Google".`);
           await refresh();
           await poll(true);
         } catch (err) {
@@ -538,13 +538,13 @@
           const res = await api(`/api/browser/${encodeURIComponent(site)}/${isOpen ? "open" : "probe"}`, { method: "POST", body: "{}" });
           if (isOpen) {
             st.browserOpen = { site, name: (res.body && res.body.name) || site, rdpUrl: (res.body && res.body.remote_desktop_url) || "" };
-            flash("ok", `Tab für ${st.browserOpen.name} im VM-Chrome geöffnet — jetzt über Remote Desktop anmelden und „Prüfen“ klicken.`);
+            flash("ok", `Opened tab for ${st.browserOpen.name} in VM Chrome — sign in via Remote Desktop and click "Check".`);
             renderSystem();
           } else {
             st.browserOpen = null;
             const r = (res.body && res.body.result) || {};
             const ok = r.status === "connected";
-            flash(ok ? "ok" : "warn", ok ? `🟢 ${site}: Session aktiv.` : `🟡 ${site}: ${r.detail || "Login nötig"}`);
+            flash(ok ? "ok" : "warn", ok ? `🟢 ${site}: Session active.` : `🟡 ${site}: ${r.detail || "Login required"}`);
             await poll(true);
           }
         } catch (err) {
@@ -557,11 +557,11 @@
         const slug = t.dataset.mcpTest;
         t.disabled = true;
         const prev = t.textContent;
-        t.textContent = "Teste …";
+        t.textContent = "Testing …";
         try {
           const res = await api(`/api/mcp/${encodeURIComponent(slug)}/test`, { method: "POST", body: "{}" });
           const tools = Array.isArray(res.body && res.body.tools) ? res.body.tools : [];
-          flash("ok", `🟢 ${slug} live erreichbar (${(res.body && res.body.tool_count) || tools.length} Tools).`);
+          flash("ok", `🟢 ${slug} reachable live (${(res.body && res.body.tool_count) || tools.length} tools).`);
           await refresh();
           await poll(true);
         } catch (err) {
@@ -612,14 +612,14 @@
         });
         const ok = Boolean(res.body && res.body.test_ok);
         const msg = ok
-          ? `🟢 ${slug} verbunden (${(res.body.test && res.body.test.tool_count) || 0} Tools live geprüft).`
-          : `🟡 Token für ${slug} gespeichert (0600 lokal), Live-Test meldet: ${(res.body && res.body.test && res.body.test.error) || "Fehler"}`;
+          ? `🟢 ${slug} connected (${(res.body.test && res.body.test.tool_count) || 0} tools verified live).`
+          : `🟡 Token saved for ${slug} (0600 local), live test returned: ${(res.body && res.body.test && res.body.test.error) || "error"}`;
         flash(ok ? "ok" : "warn", msg);
-        if (statusEl) statusEl.textContent = ok ? "🟢 Gespeichert & getestet" : "🟡 Gespeichert (Test prüfen)";
+        if (statusEl) statusEl.textContent = ok ? "🟢 Saved & verified" : "🟡 Saved (check test)";
         await refresh();
         await poll(true);
       } catch (err) {
-        if (statusEl) statusEl.textContent = "🔴 Fehler";
+        if (statusEl) statusEl.textContent = "🔴 Error";
         reportErr(explainErr(slug, err.message));
       } finally {
         if (btn) btn.disabled = false;

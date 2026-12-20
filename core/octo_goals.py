@@ -20,6 +20,7 @@ from octo_store import StoreError, is_safe_doc_id
 
 MAX_HEAL_CAP = 2
 DAILY_AT_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+DATE_KEY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SAFE_SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 VALID_OUTCOMES = frozenset({"GREEN", "NEEDS_OWNER", "RED"})
 WEEKDAY_MAP = {"mon": 0, "monday": 0, "tue": 1, "tuesday": 1, "wed": 2, "wednesday": 2, "thu": 3, "thursday": 3, "fri": 4, "friday": 4, "sat": 5, "saturday": 5, "sun": 6, "sunday": 6}
@@ -92,6 +93,22 @@ def _validate_goal_fields(gid: str, raw: dict[str, Any]) -> tuple[dict[str, Any]
     return ({**out, "resource": res} if res else out), ""
 
 
+def _sanitize_planned_titles(raw_val: Any) -> dict[str, str]:
+    if not isinstance(raw_val, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k in sorted(raw_val):
+        dk = str(k or "").strip()
+        if not DATE_KEY_RE.fullmatch(dk):
+            continue
+        title = str(raw_val[k] or "").strip()[:140]
+        if title:
+            out[dk] = title
+            if len(out) >= 31:
+                break
+    return out
+
+
 def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[dict[str, Any] | None, str]:
     """Validate and normalize a `goals/<gid>` document before writing."""
     base, err = _validate_goal_fields(gid, raw)
@@ -121,6 +138,8 @@ def sanitize_goal_doc(gid: str, raw: dict[str, Any], *, now_iso: str) -> tuple[d
         doc["interval_s"] = clean_interval
     if weekdays:
         doc["weekdays"] = weekdays
+    if planned := _sanitize_planned_titles(raw.get("planned_titles")):
+        doc["planned_titles"] = planned
     if raw.get("timeout_s"):
         try:
             doc["timeout_s"] = max(10, min(1800, int(raw["timeout_s"])))
@@ -423,8 +442,8 @@ def _verify_and_record_heal(
             done_s, fix_note = worker._now_iso(), (diag or verify_summary)[:220]
             extra = {"heal_status": "auto_fixed", "heal_summary": fix_note, "heal_attempts": 0, "active_heal_job_id": ""}
             sync_goal_outcome(worker.store, gid, outcome="GREEN", summary=verify_summary, job_id=jid, now_iso=done_s, extra=extra)
-            worker.store.set_doc(f"activity/heal-{jid[:80]}", {"ts": done_s, "mode": "HEAL", "op": "goal.heal", "summary": f"Auto-gefixt ({gid}): {fix_note}"[:240]})
-            worker.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": f"Auto-gefixt: {fix_note}"[:240], "updated_at": done_s})
+            worker.store.set_doc(f"activity/heal-{jid[:80]}", {"ts": done_s, "mode": "HEAL", "op": "goal.heal", "summary": f"Auto-fixed ({gid}): {fix_note}"[:240]})
+            worker.store.update_doc(f"queue/{jid}", {"status": "GREEN", "summary": f"Auto-fixed: {fix_note}"[:240], "updated_at": done_s})
             return "GREEN"
         if rc == 0 and verify_outcome == "NEEDS_OWNER":
             done_s = worker._now_iso()
@@ -432,12 +451,12 @@ def _verify_and_record_heal(
             sync_goal_outcome(worker.store, gid, outcome="NEEDS_OWNER", summary=verify_summary, job_id=jid, now_iso=done_s, extra=extra, resolve_red=True)
             worker.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "summary": verify_summary, "updated_at": done_s})
             return "NEEDS_OWNER"
-        diag = f"Fix-Check noch {verify_outcome or f'rc={rc}'}: {verify_summary}"[:240]
-    done_s, esc_note = worker._now_iso(), (diag or "Self-Heal konnte Fehler nicht beheben.")[:240]
+        diag = f"Fix check still {verify_outcome or f'rc={rc}'}: {verify_summary}"[:240]
+    done_s, esc_note = worker._now_iso(), (diag or "Self-heal could not resolve the error.")[:240]
     extra = {"heal_status": "escalated", "heal_summary": esc_note, "active_heal_job_id": ""}
     sync_goal_outcome(worker.store, gid, outcome="RED", summary=esc_note, job_id=jid, now_iso=done_s, extra=extra)
     worker.store.update_doc(f"queue/{jid}", {"status": "RED", "reason": esc_note, "updated_at": done_s})
-    worker.store.notify(f"Goal RED nach Self-Heal: {gid}", esc_note[:200])
+    worker.store.notify(f"Goal RED after self-heal: {gid}", esc_note[:200])
     return "RED"
 
 
@@ -492,12 +511,12 @@ def execute_heal_job(
                 raise
             ok_run, diag = runner(prompt, cwd=cwd, check_blocked=_blocked)
     except Exception as exc:
-        ok_run, diag = False, f"Heal-Runner Fehler: {exc}"
+        ok_run, diag = False, f"Heal runner error: {exc}"
     if _blocked():
         done_s = worker._now_iso()
         worker.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"not_aus:{scope}", "updated_at": done_s})
-        extra = {"heal_status": "escalated", "heal_summary": "Self-Heal durch Pause gestoppt.", "active_heal_job_id": ""}
-        sync_goal_outcome(worker.store, gid, outcome="RED", summary="Self-Heal durch Pause gestoppt.", job_id=jid, now_iso=done_s, extra=extra)
+        extra = {"heal_status": "escalated", "heal_summary": "Self-heal stopped by pause.", "active_heal_job_id": ""}
+        sync_goal_outcome(worker.store, gid, outcome="RED", summary="Self-heal stopped by pause.", job_id=jid, now_iso=done_s, extra=extra)
         return "DENY"
     return _verify_and_record_heal(
         worker, job, lane, jid=jid, gid=gid, cmd=cmd, ok_run=ok_run, diag=diag, parse_last_json_fn=parse_last_json_fn,

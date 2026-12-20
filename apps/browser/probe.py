@@ -371,13 +371,13 @@ def _has_required_cookie(site: dict[str, Any], cookies: list[dict[str, Any]] | N
 
 def _evaluate_tab_url(site: dict[str, Any], final_url: str) -> tuple[str, str]:
     if not final_url or final_url == "about:blank":
-        return "needs_auth", "Seite konnte nicht geladen werden — erneut prüfen"
+        return "needs_auth", "Page could not be loaded — check again"
     if _is_login_url(final_url, site.get("login_url_patterns") or []):
-        return "needs_auth", "Login erforderlich — über „In VM Chrome öffnen“ anmelden"
+        return "needs_auth", "Login required — sign in via Open in VM Chrome"
     ready_pats = site.get("ready_url_patterns") or []
     if ready_pats and not any(pat in final_url.lower() for pat in ready_pats):
-        return "needs_auth", "Kein aktiver App-Status erkannt — in VM Chrome prüfen"
-    return "connected", "Session aktiv im VM-Chrome"
+        return "needs_auth", "No active app state detected — check in VM Chrome"
+    return "connected", "Active session in VM Chrome"
 
 
 def _probe_single_site(
@@ -401,18 +401,18 @@ def _probe_single_site(
             if st == "connected":
                 acc = _sanitize_account(extract_acc(str(t.get("webSocketDebuggerUrl") or "")))
                 return {
-                    "status": "connected", "detail": "Aktive Kurzzeit-Session im VM-Chrome",
+                    "status": "connected", "detail": "Active short-lived session in VM Chrome",
                     "account": acc, "target": safe_target_url(str(t.get("url") or site["url"])), "checked_at": checked_at,
                 }
         return {
-            "status": "on_demand", "detail": "Kurzzeit-Session — bei Bedarf im VM-Chrome anmelden",
+            "status": "on_demand", "detail": "Short-lived session — sign in via VM Chrome when needed",
             "account": "", "target": safe_target_url(site["url"]), "checked_at": checked_at,
         }
 
     cookie_ok = _has_required_cookie(site, cookies, now_ts)
     if cookie_ok is False:
         return {
-            "status": "needs_auth", "detail": "Nicht eingeloggt (keine aktive Browser-Session)",
+            "status": "needs_auth", "detail": "Not logged in (no active browser session)",
             "account": "", "target": safe_target_url(site["url"]), "checked_at": checked_at,
         }
 
@@ -422,8 +422,8 @@ def _probe_single_site(
             acc = _sanitize_account(extract_acc(str(matching[0].get("webSocketDebuggerUrl") or "")) or prev_account) if st == "connected" else ""
             return {"status": st, "detail": det, "account": acc, "target": safe_target_url(site["url"]), "checked_at": checked_at}
         if cookie_ok is True:
-            return {"status": "connected", "detail": "Browser-Session vorhanden", "account": _sanitize_account(prev_account), "target": safe_target_url(site["url"]), "checked_at": checked_at}
-        return {"status": "needs_auth", "detail": "Noch nicht geprüft — „Prüfen“ klicken", "account": "", "target": safe_target_url(site["url"]), "checked_at": checked_at}
+            return {"status": "connected", "detail": "Browser session present", "account": _sanitize_account(prev_account), "target": safe_target_url(site["url"]), "checked_at": checked_at}
+        return {"status": "needs_auth", "detail": "Not checked yet — click Check", "account": "", "target": safe_target_url(site["url"]), "checked_at": checked_at}
 
     tid = ""
     try:
@@ -464,7 +464,7 @@ def _probe_single_site(
                 acc = _sanitize_account(extract_acc(tab_ws))
         return {"status": st, "detail": det, "account": acc, "target": safe_target_url(site["url"]), "checked_at": checked_at}
     except Exception as exc:
-        return {"status": "red", "detail": f"Probe-Fehler: {scrub_secret(exc, 80)}", "account": "", "target": safe_target_url(site["url"]), "checked_at": checked_at}
+        return {"status": "red", "detail": f"Probe error: {scrub_secret(exc, 80)}", "account": "", "target": safe_target_url(site["url"]), "checked_at": checked_at}
     finally:
         if tid:
             try:
@@ -605,16 +605,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.goal_output:
         if not out.get("cdp_ready"):
-            g = {"outcome": "RED", "summary": "Chrome/CDP nicht erreichbar — Browser auf der VM prüfen"}
+            g = {"outcome": "RED", "summary": "Chrome/CDP unreachable — check browser on VM"}
         else:
             sites_m = out.get("sites") if isinstance(out.get("sites"), dict) else {}
             need = [k for k, v in sites_m.items() if isinstance(v, dict) and v.get("status") in ("needs_auth", "red")]
             ok_cnt = sum(1 for v in sites_m.values() if isinstance(v, dict) and v.get("status") == "connected")
             od_cnt = sum(1 for v in sites_m.values() if isinstance(v, dict) and v.get("status") == "on_demand")
             if need:
-                g = {"outcome": "NEEDS_OWNER", "summary": f"Login nötig: {', '.join(sorted(need))} ({ok_cnt} bereit, {od_cnt} bei Bedarf)"}
+                g = {"outcome": "NEEDS_OWNER", "summary": f"Login required: {', '.join(sorted(need))} ({ok_cnt} ready, {od_cnt} on demand)"}
             else:
-                g = {"outcome": "GREEN", "summary": f"{ok_cnt} Dauer-Sessions bereit" + (f" · {od_cnt} bei Bedarf" if od_cnt else "")}
+                g = {"outcome": "GREEN", "summary": f"{ok_cnt} persistent session(s) ready" + (f" · {od_cnt} on demand" if od_cnt else "")}
         print(json.dumps(g, ensure_ascii=False))
         return 0 if g["outcome"] != "RED" else 1
     print(json.dumps(out, ensure_ascii=False))

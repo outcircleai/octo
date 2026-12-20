@@ -5,7 +5,7 @@ Implements ARCHITECTURE.md Principles 1, 2, 4, 5:
 - Single continuous Type=simple daemon with fast (<90s) and slow (1 slot) lanes
 - Priority-tiered claim (0 -> 1 -> 2) with atomic in-memory resource lock
 - 60s lease_until heartbeat + lease reaper (in_flight == True -> immediate NEEDS_OWNER, 0 retries)
-- Fail-closed NOT-AUS (stopps/*) + 4-step Policy Gate + typed action execution via octo_actions
+- Fail-closed E-STOP (stopps/*) + 4-step Policy Gate + typed action execution via octo_actions
 - Wall-clock daily slot scheduling (e.g. 07:30 Europe/Berlin) + interval scheduling + terminal GC
 """
 from __future__ import annotations
@@ -129,10 +129,10 @@ class SlimWorker:
             reaped += 1
             if bool(job.get("in_flight")):
                 self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": "lease_expired_in_flight", "updated_at": now_s})
-                self._mark_card_terminal(job, "failed", "Abgebrochen während Ausführung (in_flight) — bitte prüfen.")
+                self._mark_card_terminal(job, "failed", "Aborted during execution (in_flight) — please check.")
                 if job.get("goal_id"):
-                    sync_goal_outcome(self.store, str(job["goal_id"]), outcome="NEEDS_OWNER", summary="Lease abgelaufen (in_flight)", job_id=jid, now_iso=now_s)
-                self.store.notify(f"Abbruch (in_flight): {jid}", "Ausführung wurde unterbrochen — 0 Auto-Retries.")
+                    sync_goal_outcome(self.store, str(job["goal_id"]), outcome="NEEDS_OWNER", summary="Lease expired (in_flight)", job_id=jid, now_iso=now_s)
+                self.store.notify(f"Aborted (in_flight): {jid}", "Execution was interrupted — 0 auto-retries.")
                 continue
             rm = str(job.get("retry_mode") or "no_auto_retry")
             att = int(job.get("attempt") or 0)
@@ -141,10 +141,10 @@ class SlimWorker:
                 self.store.update_doc(f"queue/{jid}", {"status": "queued", "attempt": att + 1, "lease_until": "", "run_at": backoff, "updated_at": now_s})
             else:
                 self.store.update_doc(f"queue/{jid}", {"status": "RED", "reason": "lease_expired", "updated_at": now_s})
-                self._mark_card_terminal(job, "failed", "Timeout nach Retry-Limit.")
+                self._mark_card_terminal(job, "failed", "Timed out after retry limit.")
                 if job.get("goal_id"):
-                    sync_goal_outcome(self.store, str(job["goal_id"]), outcome="RED", summary="Job-Lease nach Retry-Limit abgelaufen", job_id=jid, now_iso=now_s)
-                self.store.notify(f"Fehler (RED): {jid}", "Job-Lease nach Retry-Limit abgelaufen.")
+                    sync_goal_outcome(self.store, str(job["goal_id"]), outcome="RED", summary="Job lease expired after retry limit", job_id=jid, now_iso=now_s)
+                self.store.notify(f"Error (RED): {jid}", "Job lease expired after retry limit.")
         return reaped
 
     def claim_next(self, lane: str) -> dict[str, Any] | None:
@@ -225,7 +225,7 @@ class SlimWorker:
                 "action_class": canonical_action["action_class"], "action_version": action_version(canonical_action),
                 "card_reason": reason[:240], "status": "open", "created_at": now_s, "updated_at": now_s,
             }
-            for k in ("resource", "pacing_min_s", "pacing_max_s"):
+            for k in ("resource", "pacing_min_s", "pacing_max_s", "run_after"):
                 if job.get(k):
                     cdoc[k] = job[k]
             self.store.set_doc(f"cards/{cid}", cdoc)
@@ -245,7 +245,7 @@ class SlimWorker:
                 return "DENY"
             if is_stopped(stops, scope):
                 self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"not_aus:{scope}", "updated_at": self._now_iso()})
-                self._mark_card_terminal(job, "failed", "NOT-AUS aktiv — nicht ausgeführt.")
+                self._mark_card_terminal(job, "failed", "E-STOP active — not executed.")
                 return "DENY"
             jtype = str(job.get("type") or "action")
             if jtype == "goal":
@@ -279,7 +279,7 @@ class SlimWorker:
             except StoreError:
                 pass
             if mark_card:
-                self._mark_card_terminal(job, "failed", "in_flight Pre-Commit fehlgeschlagen.")
+                self._mark_card_terminal(job, "failed", "in_flight pre-commit failed.")
             return False
 
     def _execute_action_job(self, job: dict[str, Any], stops: set[str]) -> str:
@@ -287,7 +287,7 @@ class SlimWorker:
         canonical, err = validate_action(job.get("action"), mcp_safe_auto_tools=self.mcp_safe_auto_tools)
         if err or canonical is None:
             self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": f"invalid_action:{err}", "updated_at": self._now_iso()})
-            self._mark_card_terminal(job, "failed", f"Ungültige Aktion: {err}")
+            self._mark_card_terminal(job, "failed", f"Invalid action: {err}")
             return "DENY"
 
         approved = self._verify_owner_approval(job, canonical)
@@ -342,8 +342,8 @@ class SlimWorker:
         jid, now_s, att = str(job.get("id") or ""), self._now_iso(), int(job.get("attempt") or 0)
         if bool(job.get("in_flight")):
             self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": f"failed_in_flight:{summary[:180]}", "updated_at": now_s})
-            self._mark_card_terminal(job, "failed", f"Fehler während Ausführung (in_flight): {summary[:180]}")
-            self.store.notify(f"Abbruch (in_flight): {jid}", summary[:200])
+            self._mark_card_terminal(job, "failed", f"Error during execution (in_flight): {summary[:180]}")
+            self.store.notify(f"Aborted (in_flight): {jid}", summary[:200])
             return "NEEDS_OWNER"
         if retry_mode == "safe_auto" and att < MAX_SAFE_RETRIES:
             backoff = iso_utc(self.clock() + timedelta(seconds=60 * (att + 1)))
@@ -351,7 +351,7 @@ class SlimWorker:
             return "RETRY"
         self.store.update_doc(f"queue/{jid}", {"status": "RED", "in_flight": False, "reason": summary[:240], "updated_at": now_s})
         self._mark_card_terminal(job, "failed", summary[:240])
-        self.store.notify(f"Fehler (RED): {jid}", summary[:200])
+        self.store.notify(f"Error (RED): {jid}", summary[:200])
         return "RED"
 
     def _execute_goal_job(self, job: dict[str, Any], lane: str) -> str:
@@ -362,7 +362,7 @@ class SlimWorker:
             now_s = self._now_iso()
             self.store.update_doc(f"queue/{jid}", {"status": "denied", "reason": "disallowed_cmd", "updated_at": now_s})
             if gid:
-                sync_goal_outcome(self.store, gid, outcome="RED", summary="Befehl nicht erlaubt (allowed_cmd_prefixes).", job_id=jid, now_iso=now_s)
+                sync_goal_outcome(self.store, gid, outcome="RED", summary="Command not allowed (allowed_cmd_prefixes).", job_id=jid, now_iso=now_s)
             return "DENY"
         rm = str(job.get("retry_mode") or "no_auto_retry")
         if rm == "no_auto_retry" and not self._precommit_in_flight(jid, job):

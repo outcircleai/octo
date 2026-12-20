@@ -159,7 +159,7 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         self.assertEqual(daemon.poll_once(), ["DONE"])
         self.assertEqual(seen_calls[2]["session_id"], "")
         self.assertIn("NEUE PERSONA V2", seen_calls[2]["prompt"])
-        self.assertIn("BISHERIGER VERLAUF:", seen_calls[2]["prompt"])
+        self.assertIn("PRIOR HISTORY:", seen_calls[2]["prompt"])
 
         # Recover orphaned streaming message on daemon restart
         self.store.set_doc("chat", "m-orphan", {"question": "Hi", "thread_id": "default", "status": "streaming", "created_at": "2026-12-16T12:02:40Z"})
@@ -246,7 +246,7 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         persona_txt = persona_file.read_text(encoding="utf-8")
         self.assertIn("{{REPO_DIR}}", persona_txt)
         self.assertIn("add-goal", persona_txt)
-        self.assertIn("Jetzt laufen", persona_txt)
+        self.assertIn("Run now", persona_txt)
         self.assertIn("urllib.request", persona_txt)
         # Verify build_agy_runner passes default --settings when unset
         import os, stat, tempfile
@@ -334,16 +334,25 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         c2, _, b2 = wsgi_call(self.app, "GET", "/api/bootstrap", headers={"If-None-Match": h1["etag"]}, cookie=self.cookie)
         self.assertEqual(c2, 200)
         self.assertIn("config.json", b2.decode("utf-8"))
-        # Daemon persists tool-only stream_steps on done
+        # Daemon persists live_workers during streaming and clears them on done
         self.store.set_doc("chat", "m-steps", {"question": "Run", "thread_id": "default", "status": "open", "created_at": "2026-12-16T12:11:00Z"})
-        daemon = octo_chat.SlimChatDaemon(
-            self.store,
-            runner=lambda p, **kw: {"text": "Fertig", "session_id": "s1", "steps": ["🟣 Denkt nach …", "⚙️ Check", "✍️ Antwortet …"], "cancelled": False, "blocked": None},
-            cfg={"mode": "agent"},
-        )
+        seen_live: list[dict[str, object]] = []
+
+        def _live_runner(p: str, **kw: object) -> dict[str, object]:
+            on_live = kw.get("on_live")
+            if callable(on_live):
+                on_live({"stream_status": "⏱ 12s · 1 aktiv", "live_workers": [{"who": "Reviewer", "kind": "subagent", "state": "running", "detail": "🔎 app.py", "age_s": 1}]})
+            mid_doc = self.store.get_doc("chat", "m-steps") or {}
+            seen_live.extend(mid_doc.get("live_workers") or [])
+            return {"text": "Fertig", "session_id": "s1", "steps": ["🟣 Denkt nach …", "⚙️ Check", "✍️ Antwortet …"], "cancelled": False, "blocked": None}
+
+        daemon = octo_chat.SlimChatDaemon(self.store, runner=_live_runner, cfg={"mode": "agent"})
         self.assertEqual(daemon.poll_once(), ["DONE"])
+        self.assertEqual(len(seen_live), 1)
+        self.assertEqual(seen_live[0]["who"], "Reviewer")
         doc = self.store.get_doc("chat", "m-steps")
         self.assertEqual(doc["stream_steps"], ["⚙️ Check"])
+        self.assertEqual(doc["live_workers"], [])
         for internal_step in ("user_input", "system_message", "ephemeral_message", "checkpoint"):
             self.assertEqual(octo_chat._format_step_label({"step_type": internal_step}), "")
 
@@ -396,6 +405,197 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
                 self.assertEqual(h_r["content-range"], f"bytes 0-3/{len(b1)}")
                 self.assertEqual(b_r, b"\x89PNG")
                 self.assertEqual(wsgi_call(self.app, "GET", "/api/cards/c-img/media", headers={"Range": "bytes=999-1000"}, cookie=self.cookie)[0], 416)
+
+    def test_card_inline_edit_tx_and_version_guard(self) -> None:
+        import tempfile
+        from app import BoardApp
+        from http_utils import COOKIE_NAME
+        from octo_policy import action_version
+        from store import SQLiteBoardStore
+
+        with tempfile.TemporaryDirectory() as td:
+            sq_store = SQLiteBoardStore(db_path=str(pathlib.Path(td) / "octo.db"))
+            sq_app = BoardApp(sq_store, secret=b"x" * 32, owner="owner@example.com")
+            cookie = sq_app.sign_session("owner@example.com")
+            act = {
+                "op": "mcp.call",
+                "params": {"server": "social", "tool": "social_publish_post", "arguments": {"channel": "linkedin", "mode": "publish", "text": "Old post body", "title": "Old Deck", "idempotency_key": "k-edit-1"}},
+                "action_class": 3, "retry_mode": "no_auto_retry", "idempotency_key": "k-edit-1",
+            }
+            v1 = action_version(act)
+            sq_store.set_doc("cards", "c-edit", {
+                "title": "Post", "summary": "Intro line.\n\n---\nOld post body",
+                "status": "open", "action": act, "action_class": 3, "action_version": v1,
+            })
+            hdrs = self.csrf
+            self.assertEqual(wsgi_call(sq_app, "POST", "/api/cards/c-edit/edit", body={"action_version": v1, "text": "New"}, headers=hdrs)[0], 401)
+            self.assertEqual(wsgi_call(sq_app, "POST", "/api/cards/c-edit/edit", body={"action_version": "stale", "text": "New"}, headers=hdrs, cookie=cookie)[0], 409)
+            self.assertEqual(wsgi_call(sq_app, "POST", "/api/cards/c-edit/edit", body={"action_version": v1, "text": "   "}, headers=hdrs, cookie=cookie)[0], 400)
+            code, _, raw = wsgi_call(sq_app, "POST", "/api/cards/c-edit/edit", body={"action_version": v1, "text": "Updated line 1\n\nUpdated line 2", "title": "New Deck"}, headers=hdrs, cookie=cookie)
+            self.assertEqual(code, 200)
+            res = json.loads(raw.decode("utf-8"))
+            self.assertTrue(res["ok"])
+            self.assertNotEqual(res["action_version"], v1)
+            saved = sq_store.get_doc("cards", "c-edit")
+            self.assertEqual(saved["action"]["params"]["arguments"]["text"], "Updated line 1\n\nUpdated line 2")
+            self.assertEqual(saved["action"]["params"]["arguments"]["title"], "New Deck")
+            self.assertEqual(saved["action"]["params"]["server"], "social")
+            self.assertEqual(saved["action"]["params"]["tool"], "social_publish_post")
+            self.assertEqual(saved["summary"], "Intro line.\n\n---\nUpdated line 1\n\nUpdated line 2")
+            self.assertEqual(saved["action_version"], res["action_version"])
+            sq_store.update_doc("cards", "c-edit", {"status": "executing"})
+            self.assertEqual(wsgi_call(sq_app, "POST", "/api/cards/c-edit/edit", body={"action_version": res["action_version"], "text": "Late"}, headers=hdrs, cookie=cookie)[0], 409)
+
+    def test_agy_idle_timeout_resets_on_stdout_and_kills_silent_hang(self) -> None:
+        import os, tempfile
+        from octo_agy import AGENT_IDLE_TIMEOUT_S, AGENT_TIMEOUT_S, build_agy_runner, collect_live_workers, format_step_label
+
+        self.assertEqual(AGENT_TIMEOUT_S, 0)
+        self.assertEqual(AGENT_IDLE_TIMEOUT_S, 0)
+        self.assertEqual(
+            format_step_label({"step_type": "tool", "tool_name": "invoke_subagent", "tool_info": {"parameters": {"Role": "Blind Reviewer"}}}),
+            "🤖 Launching Blind Reviewer",
+        )
+        self.assertEqual(
+            format_step_label({"step_type": "tool", "tool_name": "call_mcp_tool", "tool_info": {"parameters": {"ServerName": "gmail", "ToolName": "search"}}}),
+            "🔌 gmail:search",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            sp = pathlib.Path(td) / "settings.json"
+            sp.write_text("{}", encoding="utf-8")
+            brain = pathlib.Path(td) / "brain"
+            # Active script: emits stdout every 0.15s for 0.6s -> must survive idle_timeout_s=0.35
+            ok_bin = pathlib.Path(td) / "fake_agy_active.py"
+            ok_bin.write_text(
+                "#!/usr/bin/env python3\nimport json, sys, time\n"
+                "assert '--print-timeout' in sys.argv and '0s' in sys.argv\n"
+                "for i in range(4):\n"
+                "    print(json.dumps({'type':'step_update','step_type':'agent_response'}), flush=True)\n"
+                "    time.sleep(0.15)\n"
+                "print(json.dumps({'type':'result','result':'OK-ACTIVE'}), flush=True)\n",
+                encoding="utf-8",
+            )
+            os.chmod(ok_bin, 0o755)
+            runner_ok = build_agy_runner({
+                "agy_bin": str(ok_bin), "settings_path": str(sp), "brain_dir": str(brain),
+                "idle_timeout_s": 0.35, "watchdog_interval_s": 0.05,
+            })
+            self.assertEqual(runner_ok("hi")["text"], "OK-ACTIVE")
+
+            # Silent hang script: produces no stdout and no subagent activity -> killed by explicit idle_timeout_s=0.25
+            hang_bin = pathlib.Path(td) / "fake_agy_hang.py"
+            hang_bin.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+            os.chmod(hang_bin, 0o755)
+            runner_hang = build_agy_runner({
+                "agy_bin": str(hang_bin), "settings_path": str(sp), "brain_dir": str(brain),
+                "timeout_s": 10, "idle_timeout_s": 0.25, "watchdog_interval_s": 0.05,
+            })
+            with self.assertRaises(RuntimeError) as ctx:
+                runner_hang("hi")
+            self.assertIn("agy_idle_timeout_", str(ctx.exception))
+
+            # Silent parent waiting on active subagent -> subagent transcript progress keeps run alive & emits live_workers!
+            sub_bin = pathlib.Path(td) / "fake_agy_subagent.py"
+            sub_bin.write_text(
+                "#!/usr/bin/env python3\nimport json, os, pathlib, time\n"
+                "brain = pathlib.Path(os.environ['FAKE_BRAIN'])\n"
+                "psid, csid = 'parent-conv-1', 'child-sub-1'\n"
+                "p_log = brain / psid / '.system_generated' / 'logs' / 'transcript.jsonl'\n"
+                "c_log = brain / csid / '.system_generated' / 'logs' / 'transcript.jsonl'\n"
+                "p_log.parent.mkdir(parents=True, exist_ok=True)\n"
+                "c_log.parent.mkdir(parents=True, exist_ok=True)\n"
+                "now_iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())\n"
+                "p_lines = [\n"
+                "    json.dumps({'type':'USER_INPUT','created_at':'2020-01-01T00:00:00Z'}),\n"
+                "    json.dumps({'type':'GENERIC','created_at':'2020-01-01T00:00:01Z','content':'Created the following subagent: {\"conversationId\": \"old-stale-sub\"}'}),\n"
+                "    json.dumps({'type':'USER_INPUT','created_at':now_iso}),\n"
+                "    json.dumps({'type':'PLANNER_RESPONSE','created_at':now_iso,'tool_calls':[{'name':'invoke_subagent','args':{'Role':'\"Frontend Migrator\"'}}]}),\n"
+                "    json.dumps({'type':'GENERIC','created_at':now_iso,'content':'Created the following subagent:\\n{\"conversationId\": \"child-sub-1\"}'}),\n"
+                "]\n"
+                "p_log.write_text('\\n'.join(p_lines) + '\\n', encoding='utf-8')\n"
+                "print(json.dumps({'type':'step_update','conversation_id':psid,'step_type':'tool','tool_name':'invoke_subagent','tool_info':{'parameters':{'Role':'Frontend Migrator'}}}), flush=True)\n"
+                "for step in range(4):\n"
+                "    time.sleep(0.14)\n"
+                "    with c_log.open('a', encoding='utf-8') as fh:\n"
+                "        fh.write(json.dumps({'type':'PLANNER_RESPONSE','tool_calls':[{'name':'edit_file','args':{'Path':f'\"/tmp/mod_{step}.js\"'}}]}) + '\\n')\n"
+                "print(json.dumps({'type':'result','conversation_id':psid,'result':'SUBAGENT-DONE'}), flush=True)\n",
+                encoding="utf-8",
+            )
+            os.chmod(sub_bin, 0o755)
+            live_snaps: list[dict[str, object]] = []
+            prev_env = os.environ.get("FAKE_BRAIN")
+            os.environ["FAKE_BRAIN"] = str(brain)
+            try:
+                runner_sub = build_agy_runner({
+                    "agy_bin": str(sub_bin), "settings_path": str(sp), "brain_dir": str(brain),
+                    "timeout_s": 10, "idle_timeout_s": 0.35, "watchdog_interval_s": 0.05,
+                })
+                res_sub = runner_sub("run sub", on_live=lambda snap: live_snaps.append(snap))
+            finally:
+                if prev_env is None:
+                    os.environ.pop("FAKE_BRAIN", None)
+                else:
+                    os.environ["FAKE_BRAIN"] = prev_env
+            self.assertEqual(res_sub["text"], "SUBAGENT-DONE")
+            all_workers = [w for snap in live_snaps for w in (snap.get("live_workers") or [])]
+            self.assertTrue(any(w.get("who") == "Frontend Migrator" and "mod_" in str(w.get("detail", "")) for w in all_workers))
+            self.assertFalse(any(w.get("who") == "old-stale-sub" for w in all_workers))
+
+            # Direct check: subagent completion via SYSTEM_MESSAGE marks state=done
+            p_log = brain / "parent-conv-1" / ".system_generated" / "logs" / "transcript.jsonl"
+            with p_log.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "SYSTEM_MESSAGE", "content": "[Message] sender=child-sub-1 done"}) + "\n")
+            workers_done, _, _ = collect_live_workers(
+                brain, "parent-conv-1", turn_iso="2025-01-01T00:00:00Z", elapsed_s=12, main_step="✍️ Antwortet …",
+            )
+            sub_rows = [w for w in workers_done if w.get("kind") == "subagent"]
+            self.assertEqual(len(sub_rows), 1)
+            self.assertEqual(sub_rows[0]["state"], "done")
+
+    def test_chat_parallel_threads_and_in_flight_dedup(self) -> None:
+        import tempfile, threading
+        from concurrent.futures import ThreadPoolExecutor
+        from octo_chat import SlimChatDaemon
+        from octo_store import OctoStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = OctoStore(db_path=str(pathlib.Path(td) / "octo.db"))
+            store.set_doc("chat/m-a1", {"id": "m-a1", "thread_id": "th-a", "question": "q-a1", "status": "open", "created_at": "2026-01-01T00:00:01Z"})
+            store.set_doc("chat/m-a2", {"id": "m-a2", "thread_id": "th-a", "question": "q-a2", "status": "open", "created_at": "2026-01-01T00:00:02Z"})
+            store.set_doc("chat/m-b1", {"id": "m-b1", "thread_id": "th-b", "question": "q-b1", "status": "open", "created_at": "2026-01-01T00:00:03Z"})
+
+            barrier = threading.Barrier(2, timeout=3.0)
+            order: list[str] = []
+            order_lock = threading.Lock()
+            calls: dict[str, int] = {}
+
+            def _runner(prompt: str) -> str:
+                last_line = prompt.strip().splitlines()[-1]
+                tag = "a2" if "q-a2" in last_line else ("a1" if "q-a1" in last_line else "b1")
+                with order_lock:
+                    calls[tag] = calls.get(tag, 0) + 1
+                    order.append(f"start:{tag}")
+                if tag in ("a1", "b1"):
+                    barrier.wait()  # proves th-a and th-b run genuinely in parallel
+                with order_lock:
+                    order.append(f"end:{tag}")
+                return f"ans-{tag}"
+
+            daemon = SlimChatDaemon(store, runner=_runner, cfg={"mode": "readonly", "max_workers": 2})
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                n1 = daemon.dispatch_open(pool)
+                self.assertEqual(n1, 2)  # m-a1 + m-b1 dispatched; m-a2 held back (same thread th-a)
+                n2 = daemon.dispatch_open(pool)
+                self.assertEqual(n2, 0)  # in_flight prevents double-dispatch on fast re-poll
+            # Pool drained -> m-a1 and m-b1 finished, now dispatch m-a2
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                n3 = daemon.dispatch_open(pool)
+                self.assertEqual(n3, 1)
+            self.assertEqual(calls, {"a1": 1, "b1": 1, "a2": 1})
+            self.assertLess(order.index("end:a1"), order.index("start:a2"))
+            self.assertEqual(store.get_doc("chat/m-a1")["status"], "done")
+            self.assertEqual(store.get_doc("chat/m-b1")["status"], "done")
+            self.assertEqual(store.get_doc("chat/m-a2")["status"], "done")
 
 
 if __name__ == "__main__":

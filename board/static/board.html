@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="de" data-theme="swiss">
+<html lang="en" data-theme="swiss">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -13,29 +13,30 @@
     <div class="cockpit">
       <div id="error-banner" class="banner hidden" role="alert">
         <span id="error-banner-text"></span>
-        <button type="button" id="btn-discuss-error" class="btn btn-sm banner-btn hidden">Im Chat besprechen</button>
+        <button type="button" id="btn-discuss-error" class="btn btn-sm banner-btn hidden">Discuss in Chat</button>
       </div>
 
       <header class="topbar">
         <div class="brand">
           <h1>Octo<span class="dot-red">.</span><span class="sub">BOARD</span></h1>
-          <span id="health-pill" class="pill pill-muted">Lade …</span>
+          <span id="health-pill" class="pill pill-muted">Loading …</span>
         </div>
         <div class="controls">
-          <button type="button" id="btn-top-connect" class="btn btn-primary btn-sm" data-mcp-connect-chat="1" title="Neuen Dienst oder MCP im Chat verbinden">+ Verbinden</button>
-          <button type="button" id="btn-push" class="btn btn-ghost btn-sm hidden">Push an</button>
-          <button type="button" id="btn-stop" class="stop-btn" title="Alle Hintergrund-Jobs & Auto-Aktionen pausieren">⏸ Pause</button>
-          <button type="button" id="btn-logout" class="btn btn-ghost btn-sm">Abmelden</button>
+          <button type="button" id="btn-top-connect" class="btn btn-primary btn-sm" data-mcp-connect-chat="1" title="Connect a new service or MCP server in Chat">+ Connect</button>
+          <button type="button" id="btn-push" class="btn btn-ghost btn-sm hidden">Enable Push</button>
+          <button type="button" id="btn-stop" class="stop-btn" title="Pause all background jobs & auto actions">⏸ Pause</button>
+          <button type="button" id="btn-logout" class="btn btn-ghost btn-sm">Sign Out</button>
         </div>
       </header>
 
       <main class="layout">
         <section class="main-col">
-          <nav class="tabs" aria-label="Bereiche">
-            <button type="button" class="tab active" data-tab="cards">AKTIONEN <span id="cnt-cards" class="badge">0</span></button>
-            <button type="button" class="tab" data-tab="calendar">KALENDER <span id="cnt-cal" class="badge">0</span></button>
+          <nav class="tabs" aria-label="Sections">
+            <button type="button" class="tab active" data-tab="cards">ACTIONS <span id="cnt-cards" class="badge">0</span></button>
+            <button type="button" class="tab" data-tab="calendar">CALENDAR <span id="cnt-cal" class="badge">0</span></button>
             <button type="button" class="tab" data-tab="goals">GOALS <span id="cnt-goals" class="badge">0</span></button>
             <button type="button" class="tab" data-tab="system">SYSTEM</button>
+            <button type="button" class="tab tab-mobile-only" data-tab="chat">CHAT</button>
           </nav>
           <div class="panels-scroll">
             <div id="panel-cards" class="panel"></div>
@@ -46,11 +47,11 @@
             <div id="panel-system" class="panel hidden">
               <div class="goal-bar">
                 <div class="card-btns">
-                  <span id="mcp-client-pill" class="pill pill-muted">Prüfe …</span>
-                  <span class="muted">Status &amp; Monitoring · Ein- &amp; Ausbau läuft über den Chat</span>
+                  <span id="mcp-client-pill" class="pill pill-muted">Checking …</span>
+                  <span class="muted">Status &amp; Monitoring · Onboarding &amp; Offboarding run via Chat</span>
                 </div>
                 <div class="card-btns">
-                  <button type="button" id="btn-sys-update-check" class="btn btn-sm" title="Nach Octo-Updates suchen und per 1-Klick installieren">↻ Update</button>
+                  <button type="button" id="btn-sys-update-check" class="btn btn-sm" title="Check for Octo updates and install with 1 click">↻ Update</button>
                   <button type="button" id="btn-mcp-connect-chat" class="btn btn-primary btn-sm" data-mcp-connect-chat="1">+ Onboarding</button>
                   <button type="button" id="btn-sys-offboard-chat" class="btn btn-sm" data-sys-offboard-chat="1">Offboarding</button>
                 </div>
@@ -60,48 +61,52 @@
 
               <section class="sys-section" id="sec-system-catalog">
                 <div class="sec-head">
-                  <strong>System-Katalog</strong>
-                  <span id="inv-updated" class="muted">MCP · CLI · Repos · Browser · Vorschläge</span>
+                  <strong>System Catalog</strong>
+                  <span id="inv-updated" class="muted">MCP · CLI · Repos · Browser · Suggestions</span>
                 </div>
                 <div class="sys-toolbar">
-                  <div id="sys-filters" class="sys-filters" role="group" aria-label="System-Filter"></div>
-                  <input id="sys-search" class="sys-search" type="search" placeholder="Filtern …" aria-label="Systeme filtern">
+                  <div id="sys-filters" class="sys-filters" role="group" aria-label="System filters"></div>
+                  <input id="sys-search" class="sys-search" type="search" placeholder="Filter …" aria-label="Filter systems">
                 </div>
                 <div id="panel-system-list" class="panel"></div>
               </section>
 
               <details class="sys-box" id="sec-activity">
-                <summary>Aktivitäten (<span id="cnt-activity">0</span>)</summary>
+                <summary>Activity (<span id="cnt-activity">0</span>)</summary>
                 <div id="panel-activity" class="panel" style="margin-top:10px"></div>
               </details>
               <details class="sys-box" id="sec-rules">
-                <summary>Auto-Regeln (<span id="cnt-rules">0</span> aktiv)</summary>
+                <summary>Auto Rules (<span id="cnt-rules">0</span> active)</summary>
                 <div id="panel-rules" class="panel" style="margin-top:10px"></div>
+              </details>
+              <details class="sys-box" id="sec-skills">
+                <summary>Skills (<span id="cnt-skills">0</span>)</summary>
+                <div id="panel-skills" class="panel" style="margin-top:10px"></div>
               </details>
             </div>
           </div>
         </section>
 
-        <aside class="chat-col" aria-label="Brain-Chat">
+        <aside class="chat-col" aria-label="Brain Chat">
           <div class="chat-head">
             <div class="chat-ctrl">
-              <select id="chat-model" aria-label="Modell"></select>
-              <select id="chat-effort" aria-label="Thinking-Level"></select>
+              <select id="chat-model" aria-label="Model"></select>
+              <select id="chat-effort" aria-label="Thinking Level"></select>
             </div>
           </div>
-          <div id="chat-threads" class="chat-threads" aria-label="Chat-Threads"></div>
+          <div id="chat-threads" class="chat-threads" aria-label="Chat Threads"></div>
           <div id="chat-ctx-bar" class="chat-ctx-bar hidden">
             <span id="chat-ctx-label"></span>
-            <button type="button" id="btn-chat-clear-card" class="btn-x" title="Karten-Kontext schließen">×</button>
+            <button type="button" id="btn-chat-clear-card" class="btn-x" title="Close card context">×</button>
           </div>
           <div id="chat-log" class="chat-log"></div>
           <div id="chat-att-bar" class="chat-att-bar hidden"></div>
           <form id="chat-form" class="chat-form">
             <input id="chat-file" type="file" accept="image/png,image/jpeg,image/webp,.json,application/json" multiple hidden>
-            <button type="button" id="chat-att-btn" class="btn btn-ghost btn-icon" title="Bild oder OAuth-JSON anhängen (oder per Drag &amp; Drop)">📎</button>
-            <textarea id="chat-input" rows="2" placeholder="Nachricht an Brain … (Enter senden · Strg+V Bild oder OAuth-JSON)"></textarea>
-            <button type="button" id="chat-mic" class="btn btn-ghost btn-icon" aria-pressed="false" title="Live diktieren">🎤</button>
-            <button type="submit" id="chat-send" class="btn btn-primary">Senden</button>
+            <button type="button" id="chat-att-btn" class="btn btn-ghost btn-icon" title="Attach image or OAuth JSON (or Drag &amp; Drop)">📎</button>
+            <textarea id="chat-input" rows="2" placeholder="Message Brain … (Enter to send · Ctrl+V image or OAuth JSON)"></textarea>
+            <button type="button" id="chat-mic" class="btn btn-ghost btn-icon" aria-pressed="false" title="Live dictation">🎤</button>
+            <button type="submit" id="chat-send" class="btn btn-primary">Send</button>
           </form>
           <div id="chat-mic-info" class="mic-info"></div>
         </aside>
@@ -110,7 +115,7 @@
   </div>
 
   <div id="img-lightbox" class="img-lightbox hidden">
-    <img id="img-lightbox-src" alt="Vorschau">
+    <img id="img-lightbox-src" alt="Preview">
   </div>
 
   <script src="/stt.js" defer></script>

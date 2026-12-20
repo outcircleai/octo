@@ -3,7 +3,7 @@
 
 Implements ARCHITECTURE.md Principles 1, 2, 3, 5:
 - Polls local SQLite `chat/*` with server-side `status=open` filter (zero unbounded scans)
-- Fail-closed Pause/`NOT-AUS` check before AND during every turn (watchdog thread, throttled 2s)
+- Fail-closed Pause/`E-STOP` check before AND during every turn (watchdog thread, throttled 2s)
 - Supports explicit `readonly` mode (card review) and `agent` mode (local CLI e.g. `agy` with
   per-thread sessions in `system/chat_sessions`, model/effort routing, streaming status, cancel & images)
 - Validates `<ACTION_PATCH>{...}</ACTION_PATCH>` via `octo_policy.validate_action_patch`
@@ -22,6 +22,7 @@ import signal
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -52,20 +53,20 @@ ACTION_PATCH_RE = re.compile(r"<ACTION_PATCH>\s*(\{.*?\})\s*</ACTION_PATCH>", re
 DATA_IMG_B64_RE = re.compile(r"^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$")
 
 READONLY_SYSTEM_PROMPT = (
-    "Du bist Octo Brain im strikten Read-Only-Chat-Modus.\n"
-    "- Du darfst KEINE externen Aktionen ausführen (kein Mail-Versand, kein Drive-Upload, kein Kalender-Schreiben).\n"
-    "- Antworte kurz, konkret und ehrlich.\n"
-    "- Wenn du im Karten-Chat eine konkrete Änderung an den Parametern der Karten-Aktion vorschlägst, "
-    "hänge genau einen JSON-Block an: <ACTION_PATCH>{\"params\":{...}}</ACTION_PATCH>.\n"
-    "- Wechsle NIEMALS den Aktionstyp (op) — nur Parameter der bestehenden Aktion dürfen angepasst werden.\n"
+    "You are Octo Brain in strict read-only chat mode.\n"
+    "- You MUST NOT execute external actions (no sending mail, no Drive upload, no Calendar writes).\n"
+    "- Reply concisely, concretely, and honestly.\n"
+    "- When proposing a concrete parameter edit to a card action in Card Chat, "
+    "append exactly one JSON block: <ACTION_PATCH>{\"params\":{...}}</ACTION_PATCH>.\n"
+    "- NEVER switch the action type (op) — only parameters of the existing action may be updated.\n"
 )
 
 AGENT_SYSTEM_PROMPT = (
-    "Du bist Octo Brain — der pragmatische Co-Pilot auf dieser VM.\n"
-    "- Antworte kurz, konkret, ehrlich und sauber in Markdown (Tabellen/Code-Blöcke direkt im Chat).\n"
-    "- Harte Grenzen: Niemals Secrets/Passwörter ausgeben; niemals ungefragt externe Mails/DMs senden, zahlen oder Daten löschen.\n"
-    "- Bei Karten-Rückfragen: Wenn du Parameter einer offenen Karte ändern willst, hänge genau einen Block an: "
-    "<ACTION_PATCH>{\"params\":{...}}</ACTION_PATCH> (ohne den op-Typ zu wechseln).\n"
+    "You are Octo Brain — the pragmatic co-pilot on this VM.\n"
+    "- Reply concisely, concretely, honestly, and cleanly in Markdown (tables/code blocks directly in chat).\n"
+    "- Hard boundaries: never output secrets/passwords; never send external emails/DMs, spend money, or delete data without approval.\n"
+    "- In Card Chat: to propose parameter updates for an open card, append exactly one block: "
+    "<ACTION_PATCH>{\"params\":{...}}</ACTION_PATCH> (without changing op).\n"
 )
 
 
@@ -124,6 +125,10 @@ class SlimChatDaemon:
         self.store, self.runner, self.cfg, self.clock = store, runner, dict(cfg or {}), clock
         m = str(self.cfg.get("mode") or "readonly").strip().lower()
         self.mode, self._stop = (m if m in ("readonly", "agent") else "readonly"), threading.Event()
+        self._state_lock, self._session_lock = threading.Lock(), threading.Lock()
+        self._in_flight: set[str] = set()
+        self._active_threads: set[str] = set()
+        self._max_workers = max(1, min(4, int(self.cfg.get("max_workers") or 2)))
 
     def publish_chat_config(self) -> None:
         try:
@@ -178,17 +183,19 @@ class SlimChatDaemon:
         if self.mode != "agent" or not sid or not is_safe_doc_id(sid):
             return
         try:
-            sessions = dict((self.store.get_doc("system/chat_sessions") or {}).get("sessions") or {})
-            sessions[tid] = {"sid": sid, "persona_hash": persona_hash} if persona_hash else sid
-            self.store.set_doc("system/chat_sessions", {"sessions": sessions, "updated_at": self.clock()})
+            with self._session_lock:
+                sessions = dict((self.store.get_doc("system/chat_sessions") or {}).get("sessions") or {})
+                sessions[tid] = {"sid": sid, "persona_hash": persona_hash} if persona_hash else sid
+                self.store.set_doc("system/chat_sessions", {"sessions": sessions, "updated_at": self.clock()})
         except StoreError:
             pass
 
     def _clear_thread_session(self, tid: str) -> None:
         try:
-            sessions = dict((self.store.get_doc("system/chat_sessions") or {}).get("sessions") or {})
-            if sessions.pop(tid, None) is not None:
-                self.store.set_doc("system/chat_sessions", {"sessions": sessions, "updated_at": self.clock()})
+            with self._session_lock:
+                sessions = dict((self.store.get_doc("system/chat_sessions") or {}).get("sessions") or {})
+                if sessions.pop(tid, None) is not None:
+                    self.store.set_doc("system/chat_sessions", {"sessions": sessions, "updated_at": self.clock()})
         except StoreError:
             pass
 
@@ -228,16 +235,16 @@ class SlimChatDaemon:
                 "status": card.get("status"), "card_reason": card.get("card_reason"),
                 "action_version": card.get("action_version"), "action": card.get("action"),
             }
-            parts.append("KARTEN-KONTEXT (nur lesend):\n" + json.dumps(card_ctx, ensure_ascii=False, indent=2))
+            parts.append("CARD CONTEXT (read-only):\n" + json.dumps(card_ctx, ensure_ascii=False, indent=2))
         if history and not has_session:
-            lines = [f"Nutzer: {str(h.get('question') or '')[:600]}\nOcto: {str(h.get('answer') or '')[:800]}" for h in history]
-            parts.append("BISHERIGER VERLAUF:\n" + "\n".join(lines))
+            lines = [f"User: {str(h.get('question') or '')[:600]}\nOcto: {str(h.get('answer') or '')[:800]}" for h in history]
+            parts.append("PRIOR HISTORY:\n" + "\n".join(lines))
         stops = self._read_stops()
         if stops:
-            parts.append("AKTIVE TEIL-STOPPS (NOT-AUS — strikt respektieren, keine Aktionen in diesen Scopes): " + ", ".join(sorted(stops)))
+            parts.append("ACTIVE SCOPED STOPS (E-STOP — strictly respect, no actions in these scopes): " + ", ".join(sorted(stops)))
         if att_paths:
-            parts.append("ANGEHÄNGTE BILDER (lokale Pfade zum Lesen):\n" + "\n".join(f"- {p}" for p in att_paths))
-        parts.append("AKTUELLE FRAGE:\n" + str(msg.get("question") or "(siehe Bildanhang)").strip()[:8000])
+            parts.append("ATTACHED IMAGES (local paths to read):\n" + "\n".join(f"- {p}" for p in att_paths))
+        parts.append("CURRENT QUESTION:\n" + str(msg.get("question") or "(see image attachment)").strip()[:8000])
         out = "\n\n".join(parts)
         return out.encode("utf-8")[:110_000].decode("utf-8", "ignore")
 
@@ -272,20 +279,39 @@ class SlimChatDaemon:
                 self.store.update_doc(f"chat/{mid}", {"stream_status": lbl[:180], "updated_at": self.clock()})
             except StoreError:
                 pass
+        def _on_live(snap: dict[str, Any]) -> None:
+            if not isinstance(snap, dict):
+                return
+            upd: dict[str, Any] = {"updated_at": self.clock()}
+            if isinstance(snap.get("stream_status"), str) and snap["stream_status"]:
+                upd["stream_status"] = snap["stream_status"][:180]
+            if isinstance(snap.get("live_workers"), list):
+                upd["live_workers"] = snap["live_workers"][:8]
+            try:
+                self.store.update_doc(f"chat/{mid}", upd)
+            except StoreError:
+                pass
         kwargs: dict[str, Any] = {
             "model": str(msg.get("model") or self.cfg.get("default_model") or "gemini-4-neon"),
             "effort": str(msg.get("effort") or self.cfg.get("default_effort") or "medium"),
-            "session_id": sid, "on_status": _on_status,
+            "session_id": sid, "on_status": _on_status, "on_live": _on_live,
             "is_cancelled": lambda: self._is_cancel_requested(mid),
             "check_blocked": lambda: self._blocked_scopes(self._read_stops(), card),
         }
-        try:
-            res = self.runner(prompt, **kwargs)
-        except TypeError as exc:
-            if "check_blocked" not in str(exc):
-                raise
-            kwargs.pop("check_blocked", None)
-            res = self.runner(prompt, **kwargs)
+        res = None
+        for _ in range(3):
+            try:
+                res = self.runner(prompt, **kwargs)
+                break
+            except TypeError as exc:
+                err_s = str(exc)
+                dropped = False
+                for opt in ("on_live", "check_blocked"):
+                    if opt in err_s and opt in kwargs:
+                        kwargs.pop(opt, None)
+                        dropped = True
+                if not dropped:
+                    raise
         return res if isinstance(res, dict) else {"text": str(res or ""), "session_id": sid, "cancelled": False, "blocked": None}
 
     def _run_with_session_retry(
@@ -304,7 +330,7 @@ class SlimChatDaemon:
             return self._invoke_runner(mid, prompt, msg, sid, card)
         except Exception as first_exc:
             err_s = str(first_exc)
-            if not sid or "agy_timeout_" in err_s or "agy_settings_missing" in err_s:
+            if not sid or "agy_timeout_" in err_s or "agy_idle_timeout_" in err_s or "agy_settings_missing" in err_s:
                 raise
             self._clear_thread_session(thread_id)
             if self._is_cancel_requested(mid) or self._blocked_scopes(self._read_stops(), card):
@@ -317,7 +343,7 @@ class SlimChatDaemon:
         if not is_safe_doc_id(mid):
             return "INVALID"
         if msg.get("cancel_requested") is True:
-            self.store.update_doc(f"chat/{mid}", {"status": "cancelled", "answer": "Abgebrochen.", "updated_at": self.clock()})
+            self.store.update_doc(f"chat/{mid}", {"status": "cancelled", "answer": "Cancelled.", "updated_at": self.clock()})
             return "CANCELLED"
         card_id = str(msg.get("card_id") or "").strip()
         thread_id = f"card-{card_id}" if card_id else (str(msg.get("thread_id") or "default").strip() or "default")
@@ -326,16 +352,19 @@ class SlimChatDaemon:
         except StoreError:
             self.store.update_doc(
                 f"chat/{mid}",
-                {"status": "blocked", "answer": "Karten-Kontext nicht lesbar (fail-closed) — Chat pausiert.", "updated_at": self.clock()},
+                {"status": "blocked", "answer": "Card context unreadable (fail-closed) — chat paused.", "updated_at": self.clock()},
             )
             return "BLOCKED"
         if blocked := self._blocked_scopes(self._read_stops(), card):
             self.store.update_doc(
                 f"chat/{mid}",
-                {"status": "blocked", "answer": f"NOT-AUS aktiv ({blocked}) — Chat pausiert.", "updated_at": self.clock()},
+                {"status": "blocked", "answer": f"E-STOP active ({blocked}) — chat paused.", "updated_at": self.clock()},
             )
             return "BLOCKED"
-        self.store.update_doc(f"chat/{mid}", {"status": "streaming", "stream_status": "🟣 Denkt nach …", "updated_at": self.clock()})
+        self.store.update_doc(
+            f"chat/{mid}",
+            {"status": "streaming", "stream_status": "🟣 Thinking …", "live_workers": [], "updated_at": self.clock()},
+        )
         sys_prompt, persona_hash = self._persona_text_and_hash()
         sid = self._load_thread_session(thread_id, persona_hash)
         history = self._recent_thread(card_id, thread_id, mid)
@@ -346,7 +375,7 @@ class SlimChatDaemon:
         except Exception as exc:
             self.store.update_doc(
                 f"chat/{mid}",
-                {"status": "error", "answer": f"Chat-Fehler: {str(exc)[:240]}", "stream_status": "", "updated_at": self.clock()},
+                {"status": "error", "answer": f"Chat error: {str(exc)[:240]}", "stream_status": "", "live_workers": [], "updated_at": self.clock()},
             )
             return "ERROR"
         finally:
@@ -365,13 +394,13 @@ class SlimChatDaemon:
         if res.get("blocked"):
             self.store.update_doc(
                 f"chat/{mid}",
-                {"status": "blocked", "answer": f"NOT-AUS aktiv ({res['blocked']}) — Chat abgebrochen.", "stream_status": "", "updated_at": self.clock()},
+                {"status": "blocked", "answer": f"E-STOP active ({res['blocked']}) — chat aborted.", "stream_status": "", "live_workers": [], "updated_at": self.clock()},
             )
             return "BLOCKED"
         if res.get("cancelled"):
             self.store.update_doc(
                 f"chat/{mid}",
-                {"status": "cancelled", "answer": "Vom Owner abgebrochen.", "stream_status": "", "updated_at": self.clock()},
+                {"status": "cancelled", "answer": "Cancelled by owner.", "stream_status": "", "live_workers": [], "updated_at": self.clock()},
             )
             return "CANCELLED"
         if res.get("session_id"):
@@ -379,8 +408,8 @@ class SlimChatDaemon:
         answer, patch_obj, parse_err = extract_action_patch(str(res.get("text") or ""))
         tool_steps = [str(s)[:64] for s in (res.get("steps") or []) if isinstance(s, str) and not s.startswith(("🟣", "✍️"))][-6:]
         update: dict[str, Any] = {
-            "status": "done", "answer": answer or "(Keine Antwort)", "stream_status": "",
-            "stream_steps": tool_steps, "updated_at": self.clock(),
+            "status": "done", "answer": answer or "(No response)", "stream_status": "",
+            "live_workers": [], "stream_steps": tool_steps, "updated_at": self.clock(),
         }
         if parse_err:
             update["patch_rejected"] = parse_err
@@ -403,12 +432,54 @@ class SlimChatDaemon:
         patched, err = validate_action_patch(cur_action, patch_obj)
         if err or patched is None:
             update["patch_rejected"] = str(err or "invalid_patch")
-            update["answer"] = (update["answer"] + f"\n\n[Vorschlag abgelehnt: {update['patch_rejected']}]").strip()[:MAX_ANSWER_CHARS]
+            update["answer"] = (update["answer"] + f"\n\n[Proposal rejected: {update['patch_rejected']}]").strip()[:MAX_ANSWER_CHARS]
             return
         update.update({
             "proposed_patch": {"params": dict(patch_obj["params"])}, "base_action_version": base_ver,
             "preview_action": patched, "preview_action_version": action_version(patched), "patch_applied": False,
         })
+
+    @staticmethod
+    def _thread_key(msg: dict[str, Any]) -> str:
+        card_id = str(msg.get("card_id") or "").strip()
+        return f"card-{card_id}" if card_id else (str(msg.get("thread_id") or "default").strip() or "default")
+
+    def _run_pooled_message(self, msg: dict[str, Any], mid: str, tid: str) -> str:
+        try:
+            return self.process_message(msg)
+        except Exception as exc:
+            print(f"[octo_chat] worker err ({mid}): {exc}", file=sys.stderr)
+            return "ERROR"
+        finally:
+            with self._state_lock:
+                self._in_flight.discard(mid)
+                self._active_threads.discard(tid)
+
+    def dispatch_open(self, pool: ThreadPoolExecutor) -> int:
+        try:
+            open_msgs = self.store.list_col("chat", "status=open", limit=20)
+        except StoreError:
+            return 0
+        open_msgs.sort(key=lambda d: str(d.get("created_at") or ""))
+        dispatched = 0
+        for msg in open_msgs:
+            mid = str(msg.get("id") or "").strip()
+            if not is_safe_doc_id(mid):
+                continue
+            tid = self._thread_key(msg)
+            with self._state_lock:
+                if mid in self._in_flight or tid in self._active_threads or len(self._in_flight) >= self._max_workers:
+                    continue
+                self._in_flight.add(mid)
+                self._active_threads.add(tid)
+            try:
+                pool.submit(self._run_pooled_message, msg, mid, tid)
+                dispatched += 1
+            except Exception:
+                with self._state_lock:
+                    self._in_flight.discard(mid)
+                    self._active_threads.discard(tid)
+        return dispatched
 
     def poll_once(self) -> list[str]:
         try:
@@ -424,7 +495,10 @@ class SlimChatDaemon:
             for d in self.store.list_col("chat", "status=streaming", limit=50):
                 mid = str(d.get("id") or "").strip()
                 if is_safe_doc_id(mid):
-                    self.store.update_doc(f"chat/{mid}", {"status": "error", "answer": "Chat-Daemon wurde während der Antwort neu gestartet — bitte erneut senden.", "stream_status": "", "updated_at": self.clock()})
+                    self.store.update_doc(
+                        f"chat/{mid}",
+                        {"status": "error", "answer": "Chat daemon restarted during response — please send again.", "stream_status": "", "live_workers": [], "updated_at": self.clock()},
+                    )
                     n += 1
         except StoreError:
             pass
@@ -435,13 +509,14 @@ class SlimChatDaemon:
         signal.signal(signal.SIGINT, lambda *_: self._stop.set())
         self.recover_orphaned_streaming()
         self.publish_chat_config()
-        while not self._stop.is_set():
-            try:
-                if not self.poll_once():
-                    self._stop.wait(POLL_INTERVAL_S)
-            except Exception as exc:
-                print(f"[octo_chat] err: {exc}", file=sys.stderr)
-                self._stop.wait(POLL_INTERVAL_S)
+        with ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="octo-chat") as pool:
+            while not self._stop.is_set():
+                try:
+                    dispatched = self.dispatch_open(pool)
+                except Exception as exc:
+                    print(f"[octo_chat] err: {exc}", file=sys.stderr)
+                    dispatched = 0
+                self._stop.wait(0.2 if dispatched else POLL_INTERVAL_S)
         return 0
 
 

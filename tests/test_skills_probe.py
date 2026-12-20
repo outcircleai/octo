@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "core"))
 sys.path.insert(0, str(REPO / "apps" / "skills"))
 
@@ -452,6 +453,52 @@ class TestSkillsOnboardingAndProbe(unittest.TestCase):
         self.assertIn("symlink_goal.json", by_g["sym-goal-json"]["issues"])
         self.assertEqual(by_g["alias-goal"]["health"], "RED")
         self.assertIn("symlink_goal_dir", by_g["alias-goal"]["issues"])
+
+    def test_publish_skills_catalog_and_board_bootstrap(self) -> None:
+        from board.app import BoardApp
+        from board.store import SQLiteBoardStore
+
+        self._make_skill("demo-pub", {
+            "name": "demo-pub",
+            "status": "experimental",
+            "runtime": "local_bins",
+            "local_bins": ["python3"],
+            "verifier": {"types": ["deterministic"], "gate_cmd": ["python3", "gates/verify.py"], "green_criterion": "ok"},
+        })
+        rc = skills_probe.main(["--workspace", str(self.ws), "--db", str(self.db_path), "--publish", "probe"])
+        self.assertEqual(rc, 0)
+        doc = self.store.get_doc("system/skills")
+        self.assertIsNotNone(doc)
+        assert doc is not None
+        self.assertEqual(doc["summary"]["total"], 1)
+        self.assertEqual(doc["items"][0]["name"], "demo-pub")
+        self.assertEqual(doc["items"][0]["health"], "YELLOW")
+        # Also verify `--publish` without subcommand and `probe --publish`
+        self.store.delete_doc("system/skills")
+        self.assertEqual(skills_probe.main(["--workspace", str(self.ws), "--db", str(self.db_path), "--publish"]), 0)
+        self.assertIsNotNone(self.store.get_doc("system/skills"))
+        self.store.delete_doc("system/skills")
+        self.assertEqual(skills_probe.main(["--workspace", str(self.ws), "--db", str(self.db_path), "probe", "--publish"]), 0)
+        self.assertIsNotNone(self.store.get_doc("system/skills"))
+
+        app = BoardApp(SQLiteBoardStore(core_store=self.store), secret=b"test-secret")
+        tok = app.sign_session("owner")
+        captured: dict[str, object] = {}
+
+        def _sr(status: str, headers: list[tuple[str, str]]) -> None:
+            captured["status"] = status
+
+        raw = b"".join(app({
+            "REQUEST_METHOD": "GET", "PATH_INFO": "/api/bootstrap", "wsgi.url_scheme": "https",
+            "HTTP_HOST": "example.test", "HTTP_COOKIE": f"octo_sess={tok}",
+        }, _sr))
+        self.assertEqual(captured["status"], "200 OK")
+        boot = json.loads(raw.decode("utf-8"))
+        self.assertEqual(len(boot["skills"]["items"]), 1)
+        self.assertEqual(boot["skills"]["items"][0]["name"], "demo-pub")
+        html_txt = (REPO / "board" / "static" / "board.html").read_text(encoding="utf-8")
+        self.assertIn('id="sec-skills"', html_txt)
+        self.assertIn('id="panel-skills"', html_txt)
 
 
 if __name__ == "__main__":

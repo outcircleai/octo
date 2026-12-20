@@ -138,9 +138,35 @@ class TestCalendarAndScheduling(unittest.TestCase):
         code, _, data = app._handle(Req("GET", "/board-cal.js", "", {}, {}, b"", "http", "127.0.0.1:8787"))
         self.assertEqual(code, 200)
         self.assertIn(b"OctoCal", data)
+        self.assertIn(b"planned_titles", data)
         html_bytes = (ROOT / "board" / "static" / "board.html").read_bytes()
         self.assertIn(b'data-tab="calendar"', html_bytes)
         self.assertIn(b"/board-cal.js", html_bytes)
+
+    def test_goal_planned_titles_sanitization(self) -> None:
+        raw_titles = {f"2026-12-{d:02d}": f"Item {d}" for d in range(1, 32)}
+        raw_titles["2027-01-01"] = "Over-cap item"
+        raw_titles["not-a-date"] = "Invalid key"
+        raw_titles["2026-12-20"] = "  " + ("X" * 200)
+        doc, err = octo_goals.sanitize_goal_doc(
+            "planned-goal",
+            {
+                "name": "Planned Goal",
+                "scope": "content",
+                "cmd": ["/usr/bin/python3", "-c", "print('{}')"],
+                "daily_at": "09:00",
+                "planned_titles": raw_titles,
+            },
+            now_iso="2026-12-19T08:00:00Z",
+        )
+        self.assertEqual(err, "")
+        assert doc is not None
+        pt = doc.get("planned_titles")
+        self.assertIsInstance(pt, dict)
+        self.assertEqual(len(pt), 31)
+        self.assertNotIn("not-a-date", pt)
+        self.assertNotIn("2027-01-01", pt)
+        self.assertEqual(len(pt["2026-12-20"]), 140)
 
 
 
@@ -220,6 +246,144 @@ class TestCalendarAndScheduling(unittest.TestCase):
             t_run = datetime.fromisoformat(body["run_at"].replace("Z", "+00:00"))
             delta = (t_run - t_now).total_seconds()
             self.assertTrue(90 <= delta <= 180, f"delta={delta}")
+
+    def test_manifest_page_served_with_etag_and_csp(self) -> None:
+        from board.app import BoardApp
+        from board.store import SQLiteBoardStore
+        from core.octo_store import OctoStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = OctoStore(db_path=str(pathlib.Path(tmp) / "octo.db"))
+            app = BoardApp(SQLiteBoardStore(core_store=st), secret=b"test-secret")
+            for path in ("/manifest", "/manifest/"):
+                captured: dict[str, object] = {}
+
+                def _sr(status: str, headers: list[tuple[str, str]]) -> None:
+                    captured["status"] = status
+                    captured["headers"] = dict(headers)
+
+                body = b"".join(app({"REQUEST_METHOD": "GET", "PATH_INFO": path, "wsgi.url_scheme": "https", "HTTP_HOST": "example.test"}, _sr))
+                self.assertEqual(captured["status"], "200 OK")
+                hdrs = captured["headers"]
+                assert isinstance(hdrs, dict)
+                self.assertIn("text/html", hdrs.get("Content-Type", ""))
+                self.assertIn("ETag", hdrs)
+                self.assertIn("Content-Security-Policy", hdrs)
+                self.assertIn(b"Octo<span class=\"dot\">.</span><span class=\"sub\">MANIFESTO</span>", body)
+
+                # ETag 304 roundtrip
+                captured2: dict[str, object] = {}
+
+                def _sr2(status: str, headers: list[tuple[str, str]]) -> None:
+                    captured2["status"] = status
+
+                body2 = b"".join(app({
+                    "REQUEST_METHOD": "GET", "PATH_INFO": path, "wsgi.url_scheme": "https",
+                    "HTTP_HOST": "example.test", "HTTP_IF_NONE_MATCH": hdrs["ETag"],
+                }, _sr2))
+                self.assertEqual(captured2["status"], "304 Not Modified")
+                self.assertEqual(body2, b"")
+
+            # Authenticated GET / must keep Cache-Control: no-store and no ETag
+            tok = app.sign_session("owner")
+            captured_root: dict[str, object] = {}
+
+            def _sr_root(status: str, headers: list[tuple[str, str]]) -> None:
+                captured_root["status"] = status
+                captured_root["headers"] = dict(headers)
+
+            b"".join(app({
+                "REQUEST_METHOD": "GET", "PATH_INFO": "/", "wsgi.url_scheme": "https",
+                "HTTP_HOST": "example.test", "HTTP_COOKIE": f"octo_sess={tok}",
+            }, _sr_root))
+            self.assertEqual(captured_root["status"], "200 OK")
+            rhdrs = captured_root["headers"]
+            assert isinstance(rhdrs, dict)
+            self.assertEqual(rhdrs.get("Cache-Control"), "no-store")
+            self.assertNotIn("ETag", rhdrs)
+
+    def test_approve_replace_failed_queue_job_only_when_terminal(self) -> None:
+        from board.store import SQLiteBoardStore
+        from core.octo_store import OctoStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = OctoStore(db_path=str(pathlib.Path(tmp) / "octo.db"))
+            bst = SQLiteBoardStore(core_store=st)
+            now_s = "2026-12-20T14:00:00Z"
+            raw = {"op": "mcp.call", "params": {"server": "video-studio", "tool": "social_publish_post", "arguments": {"channel": "reddit"}}, "action_class": 3, "retry_mode": "no_auto_retry", "idempotency_key": "r-1"}
+            can, _ = validate_action(raw)
+            assert can is not None
+            ver = action_version(can)
+            st.set_doc("cards/r-1", {
+                "title": "Reddit", "summary": "s", "source": "demo-social", "scope": "social",
+                "action": can, "action_class": 3, "action_version": ver,
+                "status": "open", "created_at": now_s, "updated_at": now_s,
+            })
+            # 1) Stale NEEDS_OWNER queue doc blocks default approve with structured info
+            st.set_doc("queue/card-r-1", {
+                "idempotency_key": "card-r-1", "type": "action", "status": "NEEDS_OWNER",
+                "reason": "browser_session_not_ready:reddit", "run_at": "2026-12-20T13:40:00Z",
+            })
+            code, body = bst.approve_card_tx("r-1", expected_version=ver, user="owner", now_s=now_s, stops=set())
+            self.assertEqual(code, 409)
+            self.assertEqual(body["error"], "queue_job_exists")
+            self.assertTrue(body["can_replace"])
+            self.assertEqual(body["existing_status"], "NEEDS_OWNER")
+            # 2) Explicit replace_failed=True replaces NEEDS_OWNER cleanly
+            code2, body2 = bst.approve_card_tx("r-1", expected_version=ver, user="owner", now_s=now_s, stops=set(), replace_failed=True)
+            self.assertEqual(code2, 200)
+            self.assertTrue(body2["ok"])
+            qdoc = st.get_doc("queue/card-r-1")
+            assert qdoc is not None
+            self.assertEqual(qdoc["status"], "queued")
+            # 3) Active pending/GREEN queue doc MUST NOT be replaced even with replace_failed=True
+            st.update_doc("cards/r-1", {"status": "open"})
+            code3, body3 = bst.approve_card_tx("r-1", expected_version=ver, user="owner", now_s=now_s, stops=set(), replace_failed=True)
+            self.assertEqual(code3, 409)
+            self.assertEqual(body3["error"], "queue_job_exists")
+            self.assertFalse(body3["can_replace"])
+
+    def test_reschedule_open_and_planned_cards_and_reject_in_flight(self) -> None:
+        from board.store import SQLiteBoardStore
+        from core.octo_store import OctoStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = OctoStore(db_path=str(pathlib.Path(tmp) / "octo.db"))
+            bst = SQLiteBoardStore(core_store=st)
+            now_s = "2026-12-20T14:00:00Z"
+            raw = {"op": "mcp.call", "params": {"server": "video-studio", "tool": "social_publish_post", "arguments": {"channel": "reddit"}}, "action_class": 3, "retry_mode": "no_auto_retry", "idempotency_key": "r-2"}
+            can, _ = validate_action(raw)
+            assert can is not None
+            ver = action_version(can)
+            st.set_doc("cards/r-2", {
+                "title": "Reddit 2", "summary": "s", "source": "demo-social", "scope": "social",
+                "action": can, "action_class": 3, "action_version": ver,
+                "status": "open", "created_at": now_s, "updated_at": now_s,
+            })
+            # Past timestamp rejected
+            self.assertEqual(bst.reschedule_card_tx("r-2", run_after="2026-12-20T13:00:00Z", now_s=now_s, stops=set())[0], 400)
+            # Scoped E-STOP (mcp:<server>) blocks reschedule fail-closed
+            self.assertEqual(bst.reschedule_card_tx("r-2", run_after="2026-12-21T08:00:00Z", now_s=now_s, stops={"mcp:video-studio"})[0], 423)
+            # Open card rescheduled without approving
+            c1, b1 = bst.reschedule_card_tx("r-2", run_after="2026-12-21T08:00:00Z", now_s=now_s, stops=set())
+            self.assertEqual(c1, 200)
+            self.assertEqual(b1["run_after"], "2026-12-21T08:00:00Z")
+            self.assertEqual(st.get_doc("cards/r-2")["status"], "open")
+            # Approve for that future slot, then reschedule both card and pending queue job
+            self.assertEqual(bst.approve_card_tx("r-2", expected_version=ver, user="owner", now_s=now_s, stops=set())[0], 200)
+            c2, _ = bst.reschedule_card_tx("r-2", run_after="2026-12-22T09:30:00Z", now_s=now_s, stops=set())
+            self.assertEqual(c2, 200)
+            self.assertEqual(st.get_doc("cards/r-2")["run_after"], "2026-12-22T09:30:00Z")
+            self.assertEqual(st.get_doc("queue/card-r-2")["run_at"], "2026-12-22T09:30:00Z")
+            # Once in_flight, rescheduling must be rejected
+            st.update_doc("queue/card-r-2", {"in_flight": True})
+            c3, b3 = bst.reschedule_card_tx("r-2", run_after="2026-12-23T09:30:00Z", now_s=now_s, stops=set())
+            self.assertEqual(c3, 409)
+            self.assertEqual(b3["error"], "card_already_running")
+
+    def test_board_js_has_no_native_alert(self) -> None:
+        js = (ROOT / "board" / "static" / "board.js").read_text(encoding="utf-8")
+        self.assertNotIn("alert(", js)
 
 
 if __name__ == "__main__":

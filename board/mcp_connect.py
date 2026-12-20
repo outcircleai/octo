@@ -399,11 +399,11 @@ class McpConnectBridge:
         raw_proj = str(node.get("project_id") or "").strip()
         proj = _safe_err_code(raw_proj) if raw_proj else ""
         hint = str(out.get("client_id_hint") or "").strip()
-        meta = ", ".join(p for p in (f"Projekt: {proj}" if proj else "", f"Client: {hint}" if hint else "") if p)
-        badge = f"🔒 Google Agent-OAuth-JSON sicher lokal (0600) gespeichert{f' ({meta})' if meta else ''}."
+        meta = ", ".join(p for p in (f"Project: {proj}" if proj else "", f"Client: {hint}" if hint else "") if p)
+        badge = f"🔒 Google Agent OAuth JSON saved securely locally (0600){f' ({meta})' if meta else ''}."
         parts = [p for p in (rest_before, badge, rest_after) if p]
         if not rest_before and not rest_after:
-            parts.append("Bitte richte jetzt meine gewünschten Google MCP-Verbindungen ein (z. B. Gmail, Drive, Calendar) und gib mir den 1-Klick-Login-Button.")
+            parts.append("Please configure my requested Google MCP connections (e.g. Gmail, Drive, Calendar) and provide the 1-click login button.")
         return 200, {"question": "\n\n".join(parts), "oauth_client_saved": True, "client_id_hint": hint}
 
     def set_bearer_token(self, slug: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:

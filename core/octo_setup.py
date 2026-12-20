@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""octo_setup.py: Zero-Cloud onboarding, doctor, live inventory, NOT-AUS & systemd CLI for Octo Slim.
+"""octo_setup.py: Zero-Cloud onboarding, doctor, live inventory, E-STOP & systemd CLI for Octo Slim.
 
 Layer 3 CLI entrypoint (depends only on Layer 0-2 — zero dependency on `octo_worker`).
 """
@@ -444,7 +444,7 @@ def cmd_mcp_login(
         return 0, {
             "ok": True, "server": slug, "step": "open_browser_and_finish", "auth_url": pkce["auth_url"],
             "redirect_uri": pkce["redirect_uri"],
-            "next_cmd": f"octo_setup.py mcp-login --name {slug} --code '<redirect-url-oder-code>'",
+            "next_cmd": f"octo_setup.py mcp-login --name {slug} --code '<redirect-url-or-code>'",
         }
     return _finish_mcp_oauth(spec, pending_path, code=code, state=state, redirect_uri=redirect_uri, http_fn=http_fn)
 

@@ -34,7 +34,7 @@ for _cand in (HERE, HERE.parent / "core", HERE / "core"):
 
 from http_utils import (
     COOKIE_NAME, CSP_HEADER, DATA_IMG_RE, LOGIN_FORM, LOGIN_HTML, MAX_ATTACHMENTS,
-    MAX_ATTACHMENT_TOTAL_CHARS, MAX_BODY_BYTES, SESSION_TTL_S, STATIC_ASSETS, STATUS_TEXT,
+    MAX_ATTACHMENT_TOTAL_CHARS, MAX_BODY_BYTES, PUBLIC_PAGES, SESSION_TTL_S, STATIC_ASSETS, STATUS_TEXT,
     Req, check_csrf, cookie_attrs, decode_json_body, etag_matches, etag_of, json_response,
     now_iso, parse_wsgi_request, render_login_html, same_origin, sanitize_attachments,
     sanitize_text, security_headers,
@@ -47,7 +47,7 @@ from octo_store import StoreError, is_safe_doc_id, load_config, verify_password
 from store import (
     SQLiteBoardStore, _approved_queue_doc,
     delete_goal_entry, enqueue_goal_run, list_systems_from_doc,
-    make_webpush_sender, merge_apps_catalog, normalize_inventory_doc,
+    make_webpush_sender, merge_apps_catalog, normalize_inventory_doc, normalize_skills_doc,
     toggle_goal_paused,
 )
 
@@ -161,11 +161,13 @@ class BoardApp:
             return self._handle_push_notify(req)
         if req.method == "GET" and req.path in STATIC_ASSETS:
             return self._serve_static(req.path.lstrip("/"), req.headers.get("if-none-match", ""))
+        if req.method == "GET" and (page := PUBLIC_PAGES.get(req.path)):
+            return self._serve_static(page, req.headers.get("if-none-match", ""))
         user = self.verify_session(req.cookies.get(COOKIE_NAME, ""))
         if req.path == "/" and req.method == "GET":
             if not user:
                 return 200, {"Content-Type": "text/html; charset=utf-8"}, self._render_login()
-            code, hdrs, data = self._serve_static("board.html")
+            code, hdrs, data = self._serve_static("board.html", cacheable=False)
             hdrs["X-Octo-Page"] = "1"
             return code, hdrs, data
         if req.method in ("POST", "PUT", "PATCH", "DELETE") and (req.path.startswith("/api/") or req.path == "/logout"):
@@ -218,7 +220,9 @@ class BoardApp:
     def _route_resource_api(self, req: Req, user: str) -> tuple[int, dict[str, str], bytes]:
         if m := re.fullmatch(r"/api/cards/([^/]+)/media", req.path):
             return self._require_method(req, "GET") or self._handle_card_media(req, m.group(1))
-        if m := re.fullmatch(r"/api/cards/([^/]+)/(approve|reject)", req.path):
+        if m := re.fullmatch(r"/api/cards/([^/]+)/edit", req.path):
+            return self._require_method(req, "POST") or self._handle_card_edit(req, m.group(1))
+        if m := re.fullmatch(r"/api/cards/([^/]+)/(approve|reject|reschedule)", req.path):
             return self._require_method(req, "POST") or self._handle_card_action(req, m.group(1), m.group(2), user)
         if m := re.fullmatch(r"/api/chat/([^/]+)/apply-patch", req.path):
             return self._require_method(req, "POST") or self._handle_apply_patch(m.group(1))
@@ -288,7 +292,7 @@ class BoardApp:
             with self._cache_lock:
                 self._login_fails.append(now_m)
             if "text/html" in req.headers.get("accept", "").lower():
-                return 403, {"Content-Type": "text/html; charset=utf-8"}, self._render_login("Passwort ungültig.")
+                return 403, {"Content-Type": "text/html; charset=utf-8"}, self._render_login("Invalid password.")
             return self._json(403, {"error": "invalid_password"})
         cookie = f"{COOKIE_NAME}={self.sign_session(self.owner)}; {self._cookie_attrs(req, max_age=SESSION_TTL_S)}"
         return 302, {"Location": "/", "Set-Cookie": cookie}, b""
@@ -305,7 +309,7 @@ class BoardApp:
                 return self._json(503, {"error": f"store_unavailable:{str(exc)[:120]}"})
             payload = {
                 "goals": [], "systems": list_systems_from_doc(None), "apps": merge_apps_catalog(None),
-                "inventory": normalize_inventory_doc(None), **data,
+                "inventory": normalize_inventory_doc(None), "skills": normalize_skills_doc(None), **data,
                 "vapid_public_key": self.vapid_public_key,
             }
             raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -401,6 +405,21 @@ class BoardApp:
         except OSError:
             return self._json(404, {"error": "media_not_found"})
 
+    def _handle_card_edit(self, req: Req, cid: str) -> tuple[int, dict[str, str], bytes]:
+        if not is_safe_doc_id(cid):
+            return self._json(400, {"error": "invalid_card_id"})
+        if (body := self._json_body(req)) is None:
+            return self._json(400, {"error": "invalid_json"})
+        expected_ver = str(body.get("action_version") or "").strip()
+        if not expected_ver:
+            return self._json(400, {"error": "missing_action_version"})
+        raw_text = body.get("text")
+        if not isinstance(raw_text, str):
+            return self._json(400, {"error": "missing_text"})
+        text = sanitize_text(raw_text.replace("\r\n", "\n").replace("\r", "\n"), 40000)
+        title = sanitize_text(body.get("title"), 300) if isinstance(body.get("title"), str) else None
+        return self._json(*self.store.edit_card_tx(cid, expected_version=expected_ver, text=text, title=title, now_s=self.clock()))
+
     def _handle_card_action(self, req: Req, cid: str, verb: str, user: str) -> tuple[int, dict[str, str], bytes]:
         if not is_safe_doc_id(cid) or not is_safe_doc_id(f"card-{cid}"):
             return self._json(400, {"error": "invalid_card_id"})
@@ -411,11 +430,17 @@ class BoardApp:
         stops, stop_err = self._check_global_stop()
         if stop_err or stops is None:
             return stop_err or self._json(503, {"error": "stopps_unreadable_fail_closed"})
+        if verb == "reschedule":
+            return self._json(*self.store.reschedule_card_tx(
+                cid, run_after=str(body.get("run_after") or "").strip(), now_s=self.clock(), stops=stops,
+            ))
         expected_ver = str(body.get("action_version") or "").strip()
         if not expected_ver:
             return self._json(400, {"error": "missing_action_version"})
         run_after = str(body.get("run_after") or "").strip()
-        kw = {"run_after": run_after} if run_after else {}
+        kw: dict[str, Any] = {"run_after": run_after} if run_after else {}
+        if body.get("replace_failed") is True:
+            kw["replace_failed"] = True
         return self._json(*self.store.approve_card_tx(
             cid, expected_version=expected_ver, user=user, now_s=self.clock(), stops=stops, **kw,
         ))
@@ -586,17 +611,17 @@ class BoardApp:
                 self.store.set_doc("system", "push_subs", {"subs": subs, "updated_at": self.clock()})
         return self._json(200, {"ok": True, "sent": sent, "pruned": len(pruned)})
 
-    def _serve_static(self, rel: str, inm: str = "") -> tuple[int, dict[str, str], bytes]:
+    def _serve_static(self, rel: str, inm: str = "", *, cacheable: bool = True) -> tuple[int, dict[str, str], bytes]:
         target = (self.static_dir / rel).resolve()
         if not str(target).startswith(str(self.static_dir.resolve()) + os.sep) or not target.is_file():
             return self._json(404, {"error": "asset_not_found"})
-        ctype = "application/manifest+json" if target.suffix == ".webmanifest" else (mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+        ctype = "application/manifest+json" if target.suffix == ".webmanifest" else ("text/html; charset=utf-8" if target.suffix == ".html" else (mimetypes.guess_type(target.name)[0] or "application/octet-stream"))
         data = target.read_bytes()
         hdrs = {"Content-Type": ctype}
-        if target.suffix in (".css", ".js", ".png", ".webmanifest"):
+        if cacheable and target.suffix in (".css", ".js", ".png", ".webmanifest", ".html"):
             etag = etag_of(data)
             hdrs["ETag"] = etag
-            hdrs["Cache-Control"] = "no-cache" if target.suffix in (".css", ".js") else "public, max-age=300"
+            hdrs["Cache-Control"] = "no-cache" if target.suffix in (".css", ".js", ".html") else "public, max-age=300"
             if inm and etag_matches(inm, etag):
                 return 304, hdrs, b""
         return 200, hdrs, data

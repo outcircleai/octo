@@ -142,7 +142,7 @@ class TestStage4BGoalsAndSelfHeal(unittest.TestCase):
         self.assertEqual(g1["last_status"], "RED")
         self.assertEqual(g1["heal_status"], "escalated")
         self.assertEqual(g1["heal_attempts"], 1)
-        self.assertIn("Fix-Check noch RED", g1["heal_summary"])
+        self.assertIn("Fix check still RED", g1["heal_summary"])
 
         # 2) Attempt 2: real fix creates flag -> real verification passes -> GREEN + audit receipt + reset attempts
         def _fake_real_fix(prompt: str, **kwargs: Any) -> tuple[bool, str]:
@@ -166,7 +166,7 @@ class TestStage4BGoalsAndSelfHeal(unittest.TestCase):
         self.assertEqual(g2["heal_status"], "auto_fixed")
         self.assertEqual(g2["heal_attempts"], 0)
         acts = self.store.list_col("activity")
-        self.assertTrue(any(a.get("mode") == "HEAL" and "Auto-gefixt (parser-goal)" in a.get("summary", "") for a in acts))
+        self.assertTrue(any(a.get("mode") == "HEAL" and "Auto-fixed (parser-goal)" in a.get("summary", "") for a in acts))
         # Blocker 2 regression: system/health MUST return to red_count == 0 after verified GREEN heal
         worker.publish_health()
         h_clean = self.store.get_doc("system/health")
@@ -212,7 +212,7 @@ class TestStage4BGoalsAndSelfHeal(unittest.TestCase):
         runner = octo_goals.build_agy_heal_runner({"bin": fake_bin, "timeout_s": 30, "cwd": str(self.tmp_dir)})
         ok, msg = runner("fix", check_blocked=lambda: (time.monotonic() - t0) > 0.25)
         self.assertFalse(ok)
-        self.assertIn("Pause/NOT-AUS", msg)
+        self.assertIn("Pause/E-STOP", msg)
         self.assertLess(time.monotonic() - t0, 5.0)
 
     def test_agy_heal_runner_applies_heal_settings_and_stream_json_flags(self) -> None:

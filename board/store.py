@@ -64,6 +64,29 @@ def normalize_inventory_doc(raw_doc: dict[str, Any] | None) -> dict[str, Any]:
     return {"updated_at": str(raw_doc.get("updated_at") or ""), "items": items}
 
 
+def normalize_skills_doc(raw_doc: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw_doc, dict):
+        return {"updated_at": "", "items": []}
+    raw_items = raw_doc.get("items") if isinstance(raw_doc.get("items"), list) else []
+    items: list[dict[str, Any]] = []
+    for x in raw_items[:120]:
+        if not isinstance(x, dict) or not str(x.get("name") or "").strip():
+            continue
+        health = str(x.get("health") or "YELLOW").upper()
+        items.append({
+            "name": str(x.get("name") or "").strip()[:64],
+            "health": health if health in ("GREEN", "YELLOW", "RED") else "YELLOW",
+            "declared_status": str(x.get("declared_status") or "")[:24],
+            "runtime": str(x.get("runtime") or "")[:24],
+            "verifier_types": [str(v)[:32] for v in (x.get("verifier_types") if isinstance(x.get("verifier_types"), list) else [])[:6]],
+            "verified_models": [str(v)[:48] for v in (x.get("verified_models") if isinstance(x.get("verified_models"), list) else [])[:8]],
+            "used_by_goals": [str(v)[:64] for v in (x.get("used_by_goals") if isinstance(x.get("used_by_goals"), list) else [])[:12]],
+            "issues": [str(v)[:140] for v in (x.get("issues") if isinstance(x.get("issues"), list) else [])[:6]],
+            "warnings": [str(v)[:140] for v in (x.get("warnings") if isinstance(x.get("warnings"), list) else [])[:6]],
+        })
+    return {"updated_at": str(raw_doc.get("updated_at") or ""), "items": items}
+
+
 def enqueue_goal_run(store: Any, gid: str, *, stops: set[str], now_s: str, user: str) -> tuple[int, dict[str, Any]]:
     if not is_safe_doc_id(gid):
         return 400, {"error": "invalid_goal_id"}
@@ -244,6 +267,7 @@ class SQLiteBoardStore:
             "systems": list_systems_from_doc(self.core.get_doc("system/systems")),
             "apps": merge_apps_catalog(self.core.get_doc("system/apps")),
             "inventory": normalize_inventory_doc(self.core.get_doc("system/inventory")),
+            "skills": normalize_skills_doc(self.core.get_doc("system/skills")),
         }
 
     def list_stopps(self) -> list[dict[str, Any]]:
@@ -296,7 +320,7 @@ class SQLiteBoardStore:
 
     def approve_card_tx(
         self, cid: str, *, expected_version: str, user: str, now_s: str,
-        stops: set[str], run_after: str = "",
+        stops: set[str], run_after: str = "", replace_failed: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         qid = f"card-{cid}"
         with self.core.transaction() as conn:
@@ -320,8 +344,19 @@ class SQLiteBoardStore:
             src_scope = str(card.get("source") or "").strip().lower()
             if is_stopped(stops, scope) or (src_scope and is_stopped(stops, src_scope)) or any(is_stopped(stops, sc) for sc in required_scopes_for_action(canonical)):
                 return 423, {"error": "not_aus_active"}
-            if conn.execute("SELECT 1 FROM docs WHERE col='queue' AND doc_id=?", (qid,)).fetchone():
-                return 409, {"error": "queue_job_exists"}
+            qrow = conn.execute("SELECT data FROM docs WHERE col='queue' AND doc_id=?", (qid,)).fetchone()
+            if qrow:
+                existing = json.loads(qrow[0])
+                ex_status = str(existing.get("status") or "")
+                can_replace = ex_status in ("NEEDS_OWNER", "dismissed", "RED")
+                if not (replace_failed and can_replace):
+                    return 409, {
+                        "error": "queue_job_exists",
+                        "existing_status": ex_status,
+                        "existing_reason": str(existing.get("reason") or "")[:240],
+                        "existing_run_at": str(existing.get("run_at") or ""),
+                        "can_replace": can_replace,
+                    }
             base_run_at = sched_iso if (sched_iso and sched_iso > now_s) else now_s
             effective_run_at, card_res = _compute_paced_run_at(conn, card, now_s, base_run_at)
             card.update({"status": "executing", "approved_by": user, "updated_at": now_s})
@@ -331,8 +366,40 @@ class SQLiteBoardStore:
                 card.pop("run_after", None)
             qdoc = _approved_queue_doc(cid, canonical, scope, now_s, run_at=effective_run_at, resource=card_res)
             conn.execute("UPDATE docs SET data=?, updated_at=? WHERE col='cards' AND doc_id=?", (json.dumps(card, ensure_ascii=False, separators=(",", ":")), now_s, cid))
-            conn.execute("INSERT INTO docs(col, doc_id, data, updated_at) VALUES ('queue', ?, ?, ?)", (qid, json.dumps(qdoc, ensure_ascii=False, separators=(",", ":")), now_s))
+            conn.execute("INSERT OR REPLACE INTO docs(col, doc_id, data, updated_at) VALUES ('queue', ?, ?, ?)", (qid, json.dumps(qdoc, ensure_ascii=False, separators=(",", ":")), now_s))
         return 200, {"ok": True, "card_id": cid, "queue_id": qid, "run_at": effective_run_at}
+
+    def reschedule_card_tx(
+        self, cid: str, *, run_after: str, now_s: str, stops: set[str],
+    ) -> tuple[int, dict[str, Any]]:
+        sched_iso, sched_err = _normalize_run_after(run_after)
+        if sched_err or not sched_iso or sched_iso <= now_s:
+            return 400, {"error": sched_err or "run_after_must_be_future"}
+        qid = f"card-{cid}"
+        with self.core.transaction() as conn:
+            row = conn.execute("SELECT data FROM docs WHERE col='cards' AND doc_id=?", (cid,)).fetchone()
+            if not row:
+                return 404, {"error": "card_not_found"}
+            card = json.loads(row[0])
+            status = str(card.get("status") or "")
+            if status not in ("open", "executing"):
+                return 409, {"error": f"card_not_reschedulable:{status}"}
+            scope = str(card.get("scope") or card.get("source") or "all").strip().lower() or "all"
+            src_scope = str(card.get("source") or "").strip().lower()
+            if is_stopped(stops, scope) or (src_scope and is_stopped(stops, src_scope)) or any(is_stopped(stops, sc) for sc in required_scopes_for_action(card.get("action") or {})):
+                return 423, {"error": "not_aus_active"}
+            if status == "executing":
+                qrow = conn.execute("SELECT data FROM docs WHERE col='queue' AND doc_id=?", (qid,)).fetchone()
+                if not qrow:
+                    return 409, {"error": "queue_job_missing"}
+                qdoc = json.loads(qrow[0])
+                if str(qdoc.get("status") or "") not in ("pending", "queued") or bool(qdoc.get("in_flight")):
+                    return 409, {"error": "card_already_running"}
+                qdoc["run_at"], qdoc["updated_at"] = sched_iso, now_s
+                conn.execute("UPDATE docs SET data=?, updated_at=? WHERE col='queue' AND doc_id=?", (json.dumps(qdoc, ensure_ascii=False, separators=(",", ":")), now_s, qid))
+            card["run_after"], card["updated_at"] = sched_iso, now_s
+            conn.execute("UPDATE docs SET data=?, updated_at=? WHERE col='cards' AND doc_id=?", (json.dumps(card, ensure_ascii=False, separators=(",", ":")), now_s, cid))
+        return 200, {"ok": True, "card_id": cid, "run_after": sched_iso}
 
     def reject_card_tx(self, cid: str, *, user: str, note: str, now_s: str) -> tuple[int, dict[str, Any]]:
         with self.core.transaction() as conn:
@@ -345,6 +412,44 @@ class SQLiteBoardStore:
             card.update({"status": "rejected", "rejected_by": user, "result_note": note[:240], "updated_at": now_s})
             conn.execute("UPDATE docs SET data=?, updated_at=? WHERE col='cards' AND doc_id=?", (json.dumps(card, ensure_ascii=False, separators=(",", ":")), now_s, cid))
         return 200, {"ok": True, "card_id": cid}
+
+    def edit_card_tx(
+        self, cid: str, *, expected_version: str, text: str, title: str | None = None, now_s: str,
+    ) -> tuple[int, dict[str, Any]]:
+        clean_text = text.strip()
+        if not clean_text:
+            return 400, {"error": "empty_text"}
+        with self.core.transaction() as conn:
+            row = conn.execute("SELECT data FROM docs WHERE col='cards' AND doc_id=?", (cid,)).fetchone()
+            if not row:
+                return 404, {"error": "card_not_found"}
+            card = json.loads(row[0])
+            if str(card.get("status") or "") != "open":
+                return 409, {"error": f"card_not_open:{card.get('status')}"}
+            if not expected_version or str(card.get("action_version") or "") != expected_version:
+                return 409, {"error": "action_version_mismatch"}
+            action = card.get("action") if isinstance(card.get("action"), dict) else {}
+            params = action.get("params") if isinstance(action.get("params"), dict) else {}
+            args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            field = "text" if isinstance(args.get("text"), str) else ("body" if isinstance(args.get("body"), str) else "")
+            if action.get("op") != "mcp.call" or not field:
+                return 400, {"error": "card_not_editable"}
+            new_args = dict(args)
+            new_args[field] = clean_text
+            if title is not None and isinstance(args.get("title"), str):
+                clean_title = title.strip()[:300]
+                if clean_title:
+                    new_args["title"] = clean_title
+            patched, err = validate_action_patch(action, {"params": {"arguments": new_args}})
+            if err or patched is None:
+                return 400, {"error": f"invalid_patch:{err}"}
+            new_ver = action_version(patched)
+            summary = str(card.get("summary") or "")
+            if "\n\n---\n" in summary:
+                summary = summary.split("\n\n---\n", 1)[0] + "\n\n---\n" + clean_text
+            card.update({"action": patched, "action_version": new_ver, "summary": summary, "updated_at": now_s})
+            conn.execute("UPDATE docs SET data=?, updated_at=? WHERE col='cards' AND doc_id=?", (json.dumps(card, ensure_ascii=False, separators=(",", ":")), now_s, cid))
+        return 200, {"ok": True, "card_id": cid, "action_version": new_ver, "action": patched}
 
     def apply_patch_tx(self, mid: str, *, now_s: str) -> tuple[int, dict[str, Any]]:
         with self.core.transaction() as conn:

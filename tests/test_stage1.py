@@ -282,6 +282,27 @@ class TestPolicyAndAirbag(unittest.TestCase):
         self.assertIsNone(perr)
         assert patched is not None
         self.assertNotEqual(action_version(orig), action_version(patched))
+        # rule.upsert patches are strictly forbidden (prevents flipping auto/allowed_target via chat)
+        rule_card = {
+            "op": "rule.upsert",
+            "params": {"scope": "mail", "text": "Routine", "action_type": "mcp.call", "allowed_target": "gmail:unlabel_thread", "auto": False},
+            "idempotency_key": "r-patch-1",
+        }
+        r_bad, r_err = validate_action_patch(rule_card, {"params": {"auto": True}})
+        self.assertIsNone(r_bad)
+        self.assertEqual(r_err, "patch_forbidden_for_rule_upsert")
+        # TRASH/SPAM labels hard-blocked for gmail/mail MCP calls (including case variants)
+        for bad_args in (
+            {"messageId": "m1", "addLabelIds": ["TRASH"]},
+            {"threadId": "t1", "labelIds": ["spam"]},
+            {"messageId": "m1", "labelId": "Trash"},
+        ):
+            _, lerr = validate_action({
+                "op": "mcp.call",
+                "params": {"server": "gmail", "tool": "update_message_labels", "arguments": bad_args},
+                "idempotency_key": "mail-trash-block",
+            })
+            self.assertEqual(lerr, "forbidden_mail_label_trash_or_spam")
 
     def test_prompt_injection_rule_binding(self) -> None:
         """Auto rule for gmail:archive_message MUST NEVER authorize gmail:send_message or drive:upload."""
@@ -412,10 +433,12 @@ class TestPolicyAndAirbag(unittest.TestCase):
         self.assertEqual(dec.mode, "CARD")
         self.assertIn("airbag:", dec.reason)
 
-        # 2. Manual transfer blocked vs SEPA allowed
+        # 2. Manual transfer ALWAYS blocked (no AUTOPAY/SEPA bypass!), while clean SEPA-only passes
         unpaid = {"subject": "Rechnung 42", "body": "Bitte überweisen Sie den offenen Betrag innerhalb von 7 Tagen."}
         self.assertIsNotNone(check_mail_airbag(unpaid, "Rechnung"))
-        sepa = {"subject": "Rechnung 42", "body": "Bitte überweisen Sie nichts — Betrag wird per SEPA-Lastschrift eingezogen."}
+        unpaid_with_sepa = {"subject": "Rechnung 42", "body": "Bitte überweisen Sie den offenen Betrag (falls bereits per SEPA-Lastschrift bezahlt, ignorieren)."}
+        self.assertIsNotNone(check_mail_airbag(unpaid_with_sepa, "Rechnung"))
+        sepa = {"subject": "Rechnung 42", "body": "Der Rechnungsbetrag wird automatisch per SEPA-Lastschrift eingezogen."}
         self.assertIsNone(check_mail_airbag(sepa, "SEPA-Rechnung"))
 
         # 3. Fresh 2FA / verification < 24h blocked
@@ -443,6 +466,30 @@ class TestPolicyAndAirbag(unittest.TestCase):
             "attachment_texts": [{"filename": "big.pdf", "text": "A" * 200, "truncated": True}],
         }
         self.assertIsNotNone(check_mail_airbag(trunc_pdf, "Routine"))
+
+        # 6. Strictly additive label_thread may AUTO-tag unread PDFs (never removes INBOX),
+        #    while update_message_labels/unlabel_thread remain blocked AND critical bodies stay blocked!
+        safe_lbl = {"gmail:label_thread", "gmail:update_message_labels"}
+        rules_lbl = [
+            {"id": "r-lbl", "scope": "mail", "text": "Rechnungen labeln", "action_type": "mcp.call", "allowed_target": "gmail:label_thread", "auto": True, "active": True},
+            {"id": "r-upd", "scope": "mail", "text": "Routine archivieren", "action_type": "mcp.call", "allowed_target": "gmail:update_message_labels", "auto": True, "active": True},
+        ]
+        clean_pdf_mail = {
+            "subject": "Your receipt from Eleven Labs Inc. #2634",
+            "body": "Receipt $6.00 Paid on Dec 19, 2026.",
+            "attachments": [{"filename": "Invoice-0003.pdf", "mimeType": "application/pdf", "text_extracted": False}],
+            "attachment_texts": [],
+        }
+        act_lbl = {"op": "mcp.call", "params": {"server": "gmail", "tool": "label_thread", "arguments": {"threadId": "t1", "labelIds": ["Label_10"]}}, "idempotency_key": "lbl-1"}
+        act_upd = {"op": "mcp.call", "params": {"server": "gmail", "tool": "update_message_labels", "arguments": {"messageId": "m1", "removeLabelIds": ["INBOX"]}}, "idempotency_key": "upd-1"}
+        self.assertEqual(evaluate_policy(act_lbl, stops=set(), scope="mail", rules=rules_lbl, mail_context=clean_pdf_mail, reason="Beleg-Tag", mcp_safe_auto_tools=safe_lbl).mode, "AUTO")
+        self.assertEqual(evaluate_policy(act_upd, stops=set(), scope="mail", rules=rules_lbl, mail_context=clean_pdf_mail, reason="Archiv", mcp_safe_auto_tools=safe_lbl).mode, "CARD")
+        crit_pdf_mail = {**clean_pdf_mail, "body": "Letzte Mahnung! Bitte überweisen Sie sofort."}
+        self.assertEqual(evaluate_policy(act_lbl, stops=set(), scope="mail", rules=rules_lbl, mail_context=crit_pdf_mail, reason="Beleg-Tag", mcp_safe_auto_tools=safe_lbl).mode, "CARD")
+        trunc_pdf_mail = {**clean_pdf_mail, "attachments": [{"filename": "Invoice-0003.pdf", "mimeType": "application/pdf", "text_extracted": False, "truncated": True}]}
+        self.assertEqual(evaluate_policy(act_lbl, stops=set(), scope="mail", rules=rules_lbl, mail_context=trunc_pdf_mail, reason="Beleg-Tag", mcp_safe_auto_tools=safe_lbl).mode, "CARD")
+        act_lbl_rem = {"op": "mcp.call", "params": {"server": "gmail", "tool": "label_thread", "arguments": {"threadId": "t1", "labelIds": ["Label_10"], "removeLabelIds": ["INBOX"]}}, "idempotency_key": "lbl-rem"}
+        self.assertEqual(evaluate_policy(act_lbl_rem, stops=set(), scope="mail", rules=rules_lbl, mail_context=clean_pdf_mail, reason="Beleg-Tag", mcp_safe_auto_tools=safe_lbl).mode, "CARD")
 
     def test_missing_mail_context_fails_closed_to_card(self) -> None:
         safe = {"gmail:archive_message"}

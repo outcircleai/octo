@@ -4,7 +4,7 @@
 Layer 2 module (stdlib + L0 `octo_store` / `octo_policy` only):
 - Never overwrites dirty working trees, never force-resets away local commits (`--ff-only` only).
 - Verifies pulled code with `core/octo_guard.py` before restarting any daemon; rolls back automatically on failure.
-- Fail-closed on active `NOT-AUS` (`stopps/all`) and records an audit receipt in `activity/*`.
+- Fail-closed on active `E-STOP` (`stopps/all`) and records an audit receipt in `activity/*`.
 - Uses `systemctl --user restart` directly (never `systemd-run` side channels).
 """
 from __future__ import annotations
@@ -188,7 +188,7 @@ def _record_update_activity(
     try:
         doc_id = f"update-{int(time.time())}-{new_sha[:7]}"
         status = "NEEDS_OWNER" if restart_failed else "GREEN"
-        fail_note = f" — Neustart fehlgeschlagen: {', '.join(restart_failed)}" if restart_failed else ""
+        fail_note = f" — restart failed: {', '.join(restart_failed)}" if restart_failed else ""
         now_s = _now_iso()
         store.set_doc(f"activity/{doc_id}", {
             "kind": "system_update",
@@ -200,7 +200,7 @@ def _record_update_activity(
             "new_sha": new_sha[:7],
             "commits_pulled": count,
             "restart_failed": list(restart_failed),
-            "summary": f"Octo Slim aktualisiert ({branch}: {old_sha[:7]} -> {new_sha[:7]}, {count} Commit(s)){fail_note}",
+            "summary": f"Octo Slim updated ({branch}: {old_sha[:7]} -> {new_sha[:7]}, {count} commit(s)){fail_note}",
             "ts": now_s,
             "created_at": now_s,
         })

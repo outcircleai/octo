@@ -99,7 +99,7 @@ def _exec_rule_upsert(params: dict[str, Any], store: Any, now_iso: str) -> Actio
         if existing is None:
             return ActionResult(ok=False, summary=f"rule_not_found:{rid}")
         store.delete_doc(f"rules/{rid}")
-        return ActionResult(ok=True, summary=f"Regel gelöscht: {rid}", undo_hint="Regel neu anlegen.")
+        return ActionResult(ok=True, summary=f"Rule deleted: {rid}", undo_hint="Recreate the rule if needed.")
     doc = {
         "scope": str(params["scope"]),
         "text": str(params["text"]).strip(),
@@ -112,11 +112,11 @@ def _exec_rule_upsert(params: dict[str, Any], store: Any, now_iso: str) -> Actio
         "updated_at": now_iso,
     }
     store.set_doc(f"rules/{rid}", doc)
-    verb = "aktualisiert" if existing else "angelegt"
+    verb = "updated" if existing else "created"
     return ActionResult(
         ok=True,
-        summary=f"Regel {verb} ({doc['action_type']}, Auto={'AN' if doc['auto'] else 'AUS'}): {doc['text'][:80]}",
-        undo_hint="Schalter im Tab 'SYSTEM' unter 'Auto-Regeln' umstellen oder Regel löschen.",
+        summary=f"Rule {verb} ({doc['action_type']}, Auto={'ON' if doc['auto'] else 'OFF'}): {doc['text'][:80]}",
+        undo_hint="Toggle under 'SYSTEM' -> 'Auto Rules' or delete the rule.",
         details={"rule_id": rid, "auto": doc["auto"]},
     )
 
@@ -127,7 +127,10 @@ def _exec_mcp_call(params: dict[str, Any], connectors: Any) -> ActionResult:
     server = str(params["server"]).strip().lower()
     tool = str(params["tool"]).strip()
     arguments = dict(params.get("arguments") or {})
-    out = mcp.call_tool(server, tool, arguments)
+    if getattr(mcp, "supports_elicitation", False):
+        out = mcp.call_tool(server, tool, arguments, confirm_elicitation=True)
+    else:
+        out = mcp.call_tool(server, tool, arguments)
     snippet = extract_mcp_text(out if isinstance(out, dict) else {"value": out}).strip()
     obj: Any = None
     try:
@@ -139,4 +142,4 @@ def _exec_mcp_call(params: dict[str, Any], connectors: Any) -> ActionResult:
         pass
     summary = f"MCP {server}:{tool} OK" + (f" — {snippet[:180]}" if snippet else "")
     rurl = str((obj.get("receipt_url") or obj.get("studio_url") or obj.get("url") if isinstance(obj, dict) else "") or ((out or {}).get("url") if isinstance(out, dict) else "") or "")
-    return ActionResult(ok=True, summary=summary[:240], receipt_url=rurl, undo_hint=f"MCP-Aktion auf '{server}' ({tool}) prüfen.", details={"server": server, "tool": tool})
+    return ActionResult(ok=True, summary=summary[:240], receipt_url=rurl, undo_hint=f"Inspect MCP action on '{server}' ({tool}).", details={"server": server, "tool": tool})

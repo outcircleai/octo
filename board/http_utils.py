@@ -26,6 +26,10 @@ STATIC_ASSETS = frozenset({
     "/manifest.webmanifest", "/sw.js", "/board.css", "/board.js", "/board-cal.js", "/board-chat.js", "/board-mcp.js", "/stt.js",
     "/icon-192.png", "/icon-512.png",
 })
+PUBLIC_PAGES: dict[str, str] = {
+    "/manifest": "manifest.html",
+    "/manifest/": "manifest.html",
+}
 STATUS_TEXT = {
     200: "200 OK", 206: "206 Partial Content", 302: "302 Found", 304: "304 Not Modified",
     400: "400 Bad Request", 401: "401 Unauthorized", 403: "403 Forbidden", 404: "404 Not Found",
@@ -35,18 +39,18 @@ STATUS_TEXT = {
     502: "502 Bad Gateway", 503: "503 Service Unavailable",
 }
 LOGIN_HTML = (
-    '<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     "<title>Octo. BOARD — Login</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f5f4f0;color:#111;"
     "font:15px/1.5 system-ui,-apple-system,sans-serif}.box{background:#fff;border:2px solid #111;box-shadow:6px 6px 0 #111;padding:28px 32px;"
     "text-align:center;max-width:360px;width:90%%}h1{font-size:22px;font-weight:900;letter-spacing:-.03em;margin:0 0 6px}h1 span{color:#e30613}"
     "p{color:#52525b;font-size:13px;margin:0 0 18px}form{display:grid;gap:10px}input{padding:10px 12px;border:2px solid #111;font:inherit}"
     "button{padding:10px 14px;border:2px solid #111;background:#111;color:#fff;font:700 14px/1 system-ui;cursor:pointer}.err{color:#b91c1c;font-weight:700}</style>"
-    '<div class="box"><h1>Octo<span>.</span> BOARD</h1><p>Lokaler Owner-Login.</p>%s</div></html>'
+    '<div class="box"><h1>Octo<span>.</span> BOARD</h1><p>Local Owner Login.</p>%s</div></html>'
 )
 LOGIN_FORM = (
     '%s<form method="POST" action="/auth/login">'
-    '<input type="password" name="password" placeholder="Owner-Passwort" autocomplete="current-password" autofocus required>'
-    '<button type="submit">Anmelden</button></form>'
+    '<input type="password" name="password" placeholder="Owner Password" autocomplete="current-password" autofocus required>'
+    '<button type="submit">Sign In</button></form>'
 )
 CSP_HEADER = (
     "default-src 'self'; script-src 'self' 'unsafe-inline'; "
@@ -187,7 +191,7 @@ def cookie_attrs(req: Req, *, max_age: int) -> str:
 
 def render_login_html(password_hash: str, err_msg: str = "") -> bytes:
     if not password_hash:
-        msg = "<p class='err'>Kein Owner-Passwort gesetzt. Bitte <code>python3 core/octo_setup.py init</code> ausführen.</p>"
+        msg = "<p class='err'>No owner password configured. Run <code>python3 core/octo_setup.py init</code>.</p>"
         return (LOGIN_HTML % msg).encode("utf-8")
     err_html = f"<p class='err'>{html.escape(err_msg)}</p>" if err_msg else ""
     return (LOGIN_HTML % (LOGIN_FORM % err_html)).encode("utf-8")

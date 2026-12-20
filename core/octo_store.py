@@ -217,7 +217,7 @@ class OctoStore:
             existed = conn.execute("SELECT 1 FROM docs WHERE col=? AND doc_id=?", (col, did)).fetchone() is not None
             conn.execute("INSERT OR REPLACE INTO docs(col, doc_id, data, updated_at) VALUES (?, ?, ?, ?)", (col, did, _dumps(payload), upd))
             if not existed and col == "cards" and payload.get("status") == "open":
-                should_push = (f"{' '.join(str(payload.get('source') or 'Octo').split())[:40]}: Neue Karte", " ".join(str(payload.get("title") or did).split())[:100])
+                should_push = (f"{' '.join(str(payload.get('source') or 'Octo').split())[:40]}: New Card", " ".join(str(payload.get("title") or did).split())[:100])
         if should_push:
             self.notify(*should_push)
 

@@ -4,7 +4,10 @@
     "allow": [
       "read_file",
       "read_file(*)",
-      "command(*)"
+      "command(*)",
+      "mcp(chrome-devtools/*)",
+      "read_url(*)",
+      "execute_url(*)"
     ],
     "deny": [
       "read_file(~/.config/octo/secrets/*)",

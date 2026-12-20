@@ -36,11 +36,11 @@
       const SR = root.SpeechRecognition || root.webkitSpeechRecognition;
       if (!SR) {
         cleanup("error");
-        onError("Spracherkennung in diesem Browser nicht verfügbar.");
+        onError("Speech recognition is not available in this browser.");
         return;
       }
       recog = new SR();
-      recog.lang = "de-DE";
+      recog.lang = (root.navigator && root.navigator.language) || "en-US";
       recog.continuous = true;
       recog.interimResults = true;
       recog.onresult = (ev) => {
@@ -57,7 +57,7 @@
       recog.onerror = (ev) => {
         if (myGen !== gen) return;
         cleanup("error");
-        onError(`Spracherkennung: ${ev.error || "Fehler"}`);
+        onError(`Speech recognition: ${ev.error || "error"}`);
       };
       recog.onend = () => {
         if (myGen === gen && active && !stopping) cleanup("idle");
@@ -69,7 +69,7 @@
         onState("live-browser");
       } catch (err) {
         cleanup("error");
-        onError(`Spracherkennung-Start fehlgeschlagen: ${err.message}`);
+        onError(`Failed to start speech recognition: ${err.message}`);
       }
     }
 
