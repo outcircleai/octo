@@ -1097,6 +1097,56 @@ class TestStage5McpPolicyAndClient(unittest.TestCase):
                 cli.call_tool("update_message_labels", {"messageId": "m1", "removeLabelIds": ["INBOX"]}, confirm_elicitation=True)
             self.assertIn("mcp_elicitation_not_completed", str(c_loop.exception))
 
+    def test_mcp_call_independent_outcome_check_blocks_exit_zero_lies(self) -> None:
+        import octo_actions
+        class _StubMcp:
+            supports_elicitation = False
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self._payload = payload
+            def call_tool(self, server: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+                return self._payload
+
+        def _run(args: dict[str, Any], payload: dict[str, Any]) -> octo_actions.ActionResult:
+            act = _mcp_action(server="pub", tool="publish_post", arguments=args, idem="idem-check-1")
+            return octo_actions.execute_action(
+                act, store=None, connectors=octo_actions.ActionConnectors(mcp=_StubMcp(payload)),
+                mode="1-CLICK", now_iso="2026-12-21T08:30:00Z",
+            )
+
+        # 1) Explicit ok:false or error or status:failed -> MUST fail
+        r_okf = _run({"text": "hi"}, {"content": [{"type": "text", "text": json.dumps({"ok": False, "detail": "nope"})}]})
+        self.assertFalse(r_okf.ok)
+        self.assertIn("result_ok_false", r_okf.summary)
+        r_st = _run({"text": "hi"}, {"content": [{"type": "text", "text": json.dumps({"status": "failed", "msg": "denied"})}]})
+        self.assertFalse(r_st.ok)
+        self.assertIn("result_status_failed", r_st.summary)
+
+        # 2) Ordered publish returning draft / published:false / root URL / non-JSON -> MUST fail with receipt in summary
+        r_draft = _run({"mode": "publish"}, {"content": [{"type": "text", "text": json.dumps({"ok": True, "mode": "draft", "receipt_url": "https://example.com/"})}]})
+        self.assertFalse(r_draft.ok)
+        self.assertIn("publish_unverified:mode_draft", r_draft.summary)
+        self.assertIn("receipt=https://example.com/", r_draft.summary)
+
+        r_pubf = _run({"mode": "publish"}, {"content": [{"type": "text", "text": json.dumps({"ok": True, "mode": "publish", "published": False, "receipt_url": "https://example.com/posts/1"})}]})
+        self.assertFalse(r_pubf.ok)
+        self.assertIn("publish_unverified:published_false", r_pubf.summary)
+
+        r_root = _run({"mode": "publish"}, {"content": [{"type": "text", "text": json.dumps({"ok": True, "mode": "publish", "receipt_url": "https://example.com/"})}]})
+        self.assertFalse(r_root.ok)
+        self.assertIn("publish_unverified:missing_permalink", r_root.summary)
+
+        r_txt = _run({"mode": "publish"}, {"content": [{"type": "text", "text": "plain text ok"}]})
+        self.assertFalse(r_txt.ok)
+        self.assertIn("publish_unverified:non_json_response", r_txt.summary)
+
+        # 3) Honest publish with real permalink (even without echoing mode) AND x_draft -> MUST succeed
+        r_good = _run({"mode": "publish"}, {"content": [{"type": "text", "text": json.dumps({"ok": True, "receipt_url": "https://example.com/posts/42"})}]})
+        self.assertTrue(r_good.ok)
+        self.assertEqual(r_good.receipt_url, "https://example.com/posts/42")
+
+        r_xdraft = _run({"mode": "x_draft"}, {"content": [{"type": "text", "text": json.dumps({"ok": True, "mode": "draft", "receipt_url": "https://example.com/drafts"})}]})
+        self.assertTrue(r_xdraft.ok)
+
 
 if __name__ == "__main__":
     unittest.main()

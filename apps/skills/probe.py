@@ -595,8 +595,10 @@ def probe_skill(
     if proof_summary["corrupt_files"]:
         issues.extend(f"corrupt_proof:{c}" for c in proof_summary["corrupt_files"])
     if status == "verified" and not proof_summary["ok"]:
-        reason = "stale_proofs" if proof_summary["stale_models"] else "missing_or_invalid_proof"
-        issues.append(f"unverified_claim:{reason}")
+        if proof_summary["stale_models"]:
+            warnings.append("stale_proofs")
+        else:
+            issues.append("unverified_claim:missing_or_invalid_proof")
     if model_independent and proof_summary["ok"]:
         model_ok, m_issues, m_warnings = True, [], []
     else:
@@ -945,8 +947,8 @@ def _exec_cmd(argv: list[str], *, cwd: pathlib.Path, timeout_s: int, env: dict[s
         return 127, str(exc)[:240]
 
 
-def _is_run_gate_proof(entry: dict[str, Any] | None) -> bool:
-    if not isinstance(entry, dict) or not entry.get("ok"):
+def _is_run_gate_proof(entry: dict[str, Any] | None, *, allow_stale: bool = False) -> bool:
+    if not isinstance(entry, dict) or not (entry.get("ok") or (allow_stale and entry.get("stale"))):
         return False
     return (
         entry.get("gate_runner") == "probe.run_gate"
@@ -1092,8 +1094,14 @@ def run_skill_gate(
     return True, {"ok": True, "proof_path": msg, "skill_sha256": sha_before, "artifact_sha256": sub["art_sha"], "gate_exit_code": 0, "known_bad_exit_code": sub["kb_rc"], "empty_input_exit_code": sub["empty_rc"]}
 
 
-def check_goal_strict(workspace: pathlib.Path, goal_slug: str, db_path: pathlib.Path | None = None) -> tuple[bool, dict[str, Any]]:
-    """Strict pre-flight check for a goal: GREEN only, real run.py, and real probe.run_gate proofs for deterministic skills."""
+def check_goal_strict(
+    workspace: pathlib.Path,
+    goal_slug: str,
+    db_path: pathlib.Path | None = None,
+    *,
+    require_fresh_proofs: bool = True,
+) -> tuple[bool, dict[str, Any]]:
+    """Strict pre-flight check for a goal: real run.py and real probe.run_gate proofs for deterministic skills."""
     if not SAFE_SLUG_RE.fullmatch(goal_slug):
         return False, {"ok": False, "name": goal_slug, "health": "RED", "issues": ["invalid_slug"], "warnings": []}
     gdir = workspace / "goals" / goal_slug
@@ -1109,6 +1117,7 @@ def check_goal_strict(workspace: pathlib.Path, goal_slug: str, db_path: pathlib.
     router = gdir / "run.py"
     if router.is_symlink() or not router.is_file() or not _is_within(gdir, router):
         issues.append("missing_goal_router")
+    allow_stale = not require_fresh_proofs
     for st in goal.get("stages") or []:
         sname = str(st.get("skill") or "")
         sinfo = skills_by_name.get(sname)
@@ -1119,13 +1128,13 @@ def check_goal_strict(workspace: pathlib.Path, goal_slug: str, db_path: pathlib.
         by_model = (sinfo.get("model_proofs") or {}).get("by_model") or {}
         compat = str(st.get("model_compat") or "")
         if compat == "model_independent:deterministic":
-            if not any(_is_run_gate_proof(e) for e in by_model.values()):
+            if not any(_is_run_gate_proof(e, allow_stale=allow_stale) for e in by_model.values()):
                 issues.append(f"skill_missing_run_gate_proof:{sname}")
-        elif compat.startswith("verified:"):
+        elif compat.startswith("verified:") or (allow_stale and compat.startswith("stale:")):
             mk = compat.split(":", 1)[1]
-            if not _is_run_gate_proof(by_model.get(mk)):
+            if not _is_run_gate_proof(by_model.get(mk), allow_stale=allow_stale):
                 issues.append(f"skill_missing_run_gate_proof:{sname}:{mk}")
-    strict_ok = (goal.get("health") == "GREEN") and (not issues) and (not warnings)
+    strict_ok = (not issues) and (not require_fresh_proofs or (goal.get("health") == "GREEN" and not warnings))
     out = dict(goal, ok=strict_ok, issues=issues, warnings=warnings, health="GREEN" if strict_ok else ("RED" if issues else "YELLOW"))
     return strict_ok, out
 

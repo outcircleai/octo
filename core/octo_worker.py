@@ -338,11 +338,24 @@ class SlimWorker:
         except StoreError:
             pass
 
+    def _surface_orphan_action_failure(self, job: dict[str, Any], outcome: str, summary: str, now_s: str) -> None:
+        """Never let a cardless AUTO action die silently in queue/: surface onto its source goal if present."""
+        if str(job.get("card_id") or "").strip():
+            return
+        gid = str(job.get("goal_id") or job.get("source") or "").strip()
+        if gid and is_safe_doc_id(gid) and self.store.get_doc(f"goals/{gid}") is not None:
+            sync_goal_outcome(
+                self.store, gid, outcome=outcome,
+                summary=f"Action {job.get('id')}: {summary}"[:240],
+                job_id=str(job.get("id") or ""), now_iso=now_s, resolve_red=False,
+            )
+
     def _handle_exec_failure(self, job: dict[str, Any], retry_mode: str, summary: str) -> str:
         jid, now_s, att = str(job.get("id") or ""), self._now_iso(), int(job.get("attempt") or 0)
         if bool(job.get("in_flight")):
             self.store.update_doc(f"queue/{jid}", {"status": "NEEDS_OWNER", "reason": f"failed_in_flight:{summary[:180]}", "updated_at": now_s})
             self._mark_card_terminal(job, "failed", f"Error during execution (in_flight): {summary[:180]}")
+            self._surface_orphan_action_failure(job, "NEEDS_OWNER", f"failed_in_flight:{summary}", now_s)
             self.store.notify(f"Aborted (in_flight): {jid}", summary[:200])
             return "NEEDS_OWNER"
         if retry_mode == "safe_auto" and att < MAX_SAFE_RETRIES:
@@ -351,6 +364,7 @@ class SlimWorker:
             return "RETRY"
         self.store.update_doc(f"queue/{jid}", {"status": "RED", "in_flight": False, "reason": summary[:240], "updated_at": now_s})
         self._mark_card_terminal(job, "failed", summary[:240])
+        self._surface_orphan_action_failure(job, "RED", summary, now_s)
         self.store.notify(f"Error (RED): {jid}", summary[:200])
         return "RED"
 

@@ -46,9 +46,10 @@ def _resolve_runtime_gates(
     workspace: pathlib.Path,
     goal_dir: pathlib.Path,
     goal_info: dict[str, Any],
-) -> tuple[list[tuple[list[str], pathlib.Path]], str]:
-    """Return proven stage skill gate_cmd (mandatory) plus optional additive goal verify_cmd."""
+) -> tuple[list[tuple[list[str], pathlib.Path]], tuple[str, pathlib.Path, list[str], str] | None, str]:
+    """Return proven stage skill gate_cmd (mandatory) plus primary gate metadata and optional additive goal verify_cmd."""
     gates: list[tuple[list[str], pathlib.Path]] = []
+    primary_gate: tuple[str, pathlib.Path, list[str], str] | None = None
     stages = goal_info.get("stages") or []
     for st in reversed(stages):
         sname = str(st.get("skill") or "").strip()
@@ -60,14 +61,38 @@ def _resolve_runtime_gates(
             continue
         verifier, v_errs = skills_probe._validate_verifier(sdir, meta.get("verifier"))
         if not v_errs and "deterministic" in verifier["types"] and verifier["gate_cmd"]:
-            gates.append((skills_probe.resolve_local_cmd(sdir, verifier["gate_cmd"]), sdir))
+            argv = skills_probe.resolve_local_cmd(sdir, verifier["gate_cmd"])
+            golden, _ = skills_probe._validate_golden_test(sdir, meta.get("golden_test"))
+            gates.append((argv, sdir))
+            primary_gate = (sname, sdir, argv, str(golden.get("known_bad_fixture") or ""))
             break
-    if not gates:
-        return [], "missing_proven_skill_gate_cmd"
+    if not gates or primary_gate is None:
+        return [], None, "missing_proven_skill_gate_cmd"
     verify_cmd = goal_info.get("verify_cmd") or []
     if verify_cmd:
         gates.append((skills_probe.resolve_local_cmd(goal_dir, list(verify_cmd)), goal_dir))
-    return gates, ""
+    return gates, primary_gate, ""
+
+
+def _verify_gate_rejects_bad_inputs(
+    primary_gate: tuple[str, pathlib.Path, list[str], str],
+    timeout_s: int,
+) -> str:
+    """Live anti-hallucination check: primary runtime gate must reject known_bad and empty inputs."""
+    sname, sdir, gate_argv, kb_rel = primary_gate
+    kb_path = skills_probe._safe_hashed_skill_path(sdir, kb_rel) if kb_rel else None
+    if kb_path is None:
+        return f"missing_known_bad_fixture:{sname}"
+    kb_rc, _ = skills_probe._exec_cmd([*gate_argv, str(kb_path)], cwd=sdir, timeout_s=min(timeout_s, 30))
+    if kb_rc in (0, 124):
+        return f"verifier_accepts_known_bad:{sname}"
+    with tempfile.TemporaryDirectory(prefix="octo-gatecheck-") as td:
+        empty_f = pathlib.Path(td) / "empty.tmp"
+        empty_f.write_bytes(b"")
+        emp_rc, _ = skills_probe._exec_cmd([*gate_argv, str(empty_f)], cwd=sdir, timeout_s=min(timeout_s, 30))
+    if emp_rc in (0, 124):
+        return f"verifier_accepts_empty_input:{sname}"
+    return ""
 
 
 def _stage_skill_hashes(workspace: pathlib.Path, goal_info: dict[str, Any]) -> dict[str, str]:
@@ -123,14 +148,17 @@ def run_gated_goal(
 ) -> tuple[int, dict[str, Any]]:
     in_worker = bool(os.environ.get("OCTO_JOB_JSON")) if worker_mode is None else bool(worker_mode)
     eff_timeout = max(1, _effective_timeout(timeout_s))
-    ok, goal_info = skills_probe.check_goal_strict(workspace, goal_slug, db_path)
+    ok, goal_info = skills_probe.check_goal_strict(workspace, goal_slug, db_path, require_fresh_proofs=False)
     if not ok:
-        reasons = list(goal_info.get("issues") or []) + list(goal_info.get("warnings") or [])
+        reasons = list(goal_info.get("issues") or []) or list(goal_info.get("warnings") or [])
         return (0 if in_worker else 1), {"outcome": "RED", "summary": f"gaterun_blocked:{','.join(reasons) or 'strict_check_failed'}"[:240]}
     goal_dir = workspace / "goals" / goal_slug
-    gates, gate_err = _resolve_runtime_gates(workspace, goal_dir, goal_info)
-    if gate_err or not gates:
+    gates, primary_gate, gate_err = _resolve_runtime_gates(workspace, goal_dir, goal_info)
+    if gate_err or not gates or primary_gate is None:
         return (0 if in_worker else 1), {"outcome": "RED", "summary": f"gaterun_blocked:{gate_err or 'missing_proven_skill_gate_cmd'}"[:240]}
+    gate_sanity_err = _verify_gate_rejects_bad_inputs(primary_gate, eff_timeout)
+    if gate_sanity_err:
+        return (0 if in_worker else 1), {"outcome": "RED", "summary": f"gaterun_blocked:{gate_sanity_err}"[:240]}
     goal_sha_before = skills_probe.compute_goal_sha256(goal_dir)
     skill_shas_before = _stage_skill_hashes(workspace, goal_info)
     with tempfile.TemporaryDirectory(prefix="octo-gaterun-") as td:

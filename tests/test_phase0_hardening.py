@@ -226,6 +226,35 @@ class TestPhase0Hardening(unittest.TestCase):
             self.assertEqual(res["health"], "GREEN", res)
             self.assertTrue(res["model_independent"])
 
+    def test_cardless_auto_action_failure_surfaces_on_source_goal(self) -> None:
+        class _FailMcp:
+            supports_elicitation = False
+            def safe_auto_tools(self) -> set[str]:
+                return {"studio:gen_clip"}
+            def call_tool(self, server: str, tool: str, arguments: dict) -> dict:
+                raise RuntimeError("flow_session_not_ready")
+
+        with tempfile.TemporaryDirectory() as td:
+            store = OctoStore(db_path=str(pathlib.Path(td) / "octo.db"))
+            store.set_doc("goals/video-goal", {"id": "video-goal", "name": "Video", "scope": "video", "last_status": "GREEN"})
+            store.set_doc("rules/r-auto-vid", {
+                "id": "r-auto-vid", "scope": "mcp", "action_type": "mcp.call",
+                "allowed_target": "studio:gen_clip", "text": "Auto gen", "auto": True, "active": True,
+            })
+            store.set_doc("queue/act-1", {
+                "id": "act-1", "type": "action", "lane": "fast", "scope": "mcp", "status": "queued",
+                "source": "video-goal", "retry_mode": "no_auto_retry", "idempotency_key": "k-1",
+                "action": {
+                    "op": "mcp.call", "action_class": 3, "retry_mode": "no_auto_retry", "idempotency_key": "k-1",
+                    "params": {"server": "studio", "tool": "gen_clip", "arguments": {"slug": "s1"}},
+                },
+            })
+            worker = SlimWorker(store, connectors=ActionConnectors(mcp=_FailMcp()))
+            self.assertEqual(worker.step_lane("fast"), "NEEDS_OWNER")
+            gdoc = store.get_doc("goals/video-goal")
+            self.assertEqual(gdoc["last_status"], "NEEDS_OWNER")
+            self.assertIn("flow_session_not_ready", gdoc["last_summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

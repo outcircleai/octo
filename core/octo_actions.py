@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import sys
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
@@ -120,6 +121,33 @@ def _exec_rule_upsert(params: dict[str, Any], store: Any, now_iso: str) -> Actio
         details={"rule_id": rid, "auto": doc["auto"]},
     )
 
+def _result_contradiction(arguments: dict[str, Any], obj: Any, out: Any, rurl: str) -> str:
+    """Generic independent outcome check against exit-zero lies in MCP tool responses."""
+    if isinstance(out, dict) and out.get("isError") is True:
+        return "mcp_is_error"
+    if isinstance(obj, dict):
+        if obj.get("ok") is False:
+            return "result_ok_false"
+        err_val = obj.get("error")
+        if err_val not in (None, "", False):
+            return f"result_error:{str(err_val)[:60]}"
+        st = str(obj.get("status") or "").strip().lower()
+        if st in ("error", "failed", "denied", "blocked"):
+            return f"result_status_{st}"
+    if str(arguments.get("mode") or "").strip().lower() == "publish":
+        if not isinstance(obj, dict):
+            return "publish_unverified:non_json_response"
+        if obj.get("published") is False:
+            return "publish_unverified:published_false"
+        if "mode" in obj and str(obj.get("mode") or "").strip().lower() != "publish":
+            got_m = str(obj.get("mode") or "").strip().lower() or "empty"
+            return f"publish_unverified:mode_{got_m}"
+        parts = urllib.parse.urlsplit(rurl)
+        if parts.scheme not in ("http", "https") or not parts.netloc or not parts.path.strip("/"):
+            return "publish_unverified:missing_permalink"
+    return ""
+
+
 def _exec_mcp_call(params: dict[str, Any], connectors: Any) -> ActionResult:
     mcp = getattr(connectors, "mcp", None)
     if mcp is None:
@@ -140,6 +168,16 @@ def _exec_mcp_call(params: dict[str, Any], connectors: Any) -> ActionResult:
             snippet = json.dumps({k: obj[k] for k in pri if k in obj} | {k: v for k, v in obj.items() if k not in pri}, ensure_ascii=False, separators=(",", ":"))
     except ValueError:
         pass
-    summary = f"MCP {server}:{tool} OK" + (f" — {snippet[:180]}" if snippet else "")
     rurl = str((obj.get("receipt_url") or obj.get("studio_url") or obj.get("url") if isinstance(obj, dict) else "") or ((out or {}).get("url") if isinstance(out, dict) else "") or "")
+    contradiction = _result_contradiction(arguments, obj, out, rurl)
+    if contradiction:
+        r_bit = f" receipt={rurl}" if rurl else ""
+        s_bit = f" — {snippet[:120]}" if snippet else ""
+        return ActionResult(
+            ok=False,
+            summary=f"MCP {server}:{tool} FAILED ({contradiction}){r_bit}{s_bit}"[:240],
+            receipt_url=rurl,
+            details={"server": server, "tool": tool, "reason": contradiction},
+        )
+    summary = f"MCP {server}:{tool} OK" + (f" — {snippet[:180]}" if snippet else "")
     return ActionResult(ok=True, summary=summary[:240], receipt_url=rurl, undo_hint=f"Inspect MCP action on '{server}' ({tool}).", details={"server": server, "tool": tool})

@@ -352,16 +352,41 @@ class TestStage05GateRunAndRunGate(unittest.TestCase):
         self.assertEqual(worker.step_lane("fast"), "NEEDS_OWNER")
         self.assertEqual(self.store.get_doc("queue/mut-safe-job")["summary"], "goal_mutated_during_run")
 
-        # Editing skill file after approval MUST immediately surface honest RED (not failed_in_flight!) in worker + goals/*
-        (sdir / "gates" / "verify.py").write_text(VERIFY_STRICT_PY + "# drift\n", encoding="utf-8")
+        # Harmless skill code edit after approval MUST keep running GREEN (clockwork mode, no stale-hash bureaucracy)
+        (sdir / "gates" / "verify.py").write_text(VERIFY_STRICT_PY + "# harmless edit\n", encoding="utf-8")
         self.store.set_doc("queue/drift-job", {
             "id": "drift-job", "type": "goal", "goal_id": "g-real", "lane": "fast", "status": "queued",
             "retry_mode": "no_auto_retry",
             "cmd": [gaterun_exe, "g-real", "--workspace", str(self.ws), "--db", str(self.db_path)],
         })
+        self.assertEqual(worker.step_lane("fast"), "GREEN")
+        self.assertEqual(self.store.get_doc("goals/g-real")["last_status"], "GREEN")
+
+        # Defanged verifier (exit 0 on known_bad) MUST immediately surface honest RED via live known_bad check
+        (sdir / "gates" / "verify.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        self.store.set_doc("queue/defanged-job", {
+            "id": "defanged-job", "type": "goal", "goal_id": "g-real", "lane": "fast", "status": "queued",
+            "retry_mode": "no_auto_retry",
+            "cmd": [gaterun_exe, "g-real", "--workspace", str(self.ws), "--db", str(self.db_path)],
+        })
         self.assertEqual(worker.step_lane("fast"), "RED")
-        self.assertIn("gaterun_blocked:", self.store.get_doc("queue/drift-job")["summary"])
+        self.assertIn("gaterun_blocked:verifier_accepts_known_bad", self.store.get_doc("queue/defanged-job")["summary"])
         self.assertEqual(self.store.get_doc("goals/g-real")["last_status"], "RED")
+
+        # Verifier rejecting known_bad but accepting empty 0-byte input MUST also block RED live
+        (sdir / "gates" / "verify.py").write_text(
+            "import pathlib, sys\n"
+            "txt = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')\n"
+            "sys.exit(1 if txt.strip() else 0)\n",
+            encoding="utf-8",
+        )
+        self.store.set_doc("queue/empty-accept-job", {
+            "id": "empty-accept-job", "type": "goal", "goal_id": "g-real", "lane": "fast", "status": "queued",
+            "retry_mode": "no_auto_retry",
+            "cmd": [gaterun_exe, "g-real", "--workspace", str(self.ws), "--db", str(self.db_path)],
+        })
+        self.assertEqual(worker.step_lane("fast"), "RED")
+        self.assertIn("gaterun_blocked:verifier_accepts_empty_input", self.store.get_doc("queue/empty-accept-job")["summary"])
 
 
 if __name__ == "__main__":

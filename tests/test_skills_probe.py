@@ -121,12 +121,13 @@ class TestSkillsOnboardingAndProbe(unittest.TestCase):
         v_no_db = {s["name"]: s for s in rep_no_db["skills"]}["video-qc"]
         self.assertEqual(v_no_db["health"], "RED")
         self.assertIn("auth_inventory_unavailable:cli-colab", v_no_db["issues"])
-        # Editing SKILL.md invalidates skill_sha256 -> proof becomes STALE and verified claim turns RED
+        # Editing SKILL.md invalidates skill_sha256 -> proof becomes STALE (YELLOW warning, not RED blocker)
         (sdir.parent / "video-qc" / "SKILL.md").write_text("# video-qc updated\n", encoding="utf-8")
         self.assertEqual(skills_probe.main(["--workspace", str(self.ws), "--db", str(self.db_path), "onboard-check", "video-qc", "--model", "model-a"]), 1)
         rep_stale = skills_probe.probe_workspace(self.ws, self.db_path)
         v_stale = {s["name"]: s for s in rep_stale["skills"]}["video-qc"]
-        self.assertEqual(v_stale["health"], "RED")
+        self.assertEqual(v_stale["health"], "YELLOW")
+        self.assertIn("stale_proofs", v_stale["warnings"])
         self.assertIn("model-a@high", v_stale["stale_models"])
 
     def test_venv_package_check_and_gate_cmd_and_golden_validation(self) -> None:
