@@ -192,17 +192,18 @@
 
     function collectThreads(chatRows) {
       const map = new Map();
-      map.set("default", { id: "default", label: "General", running: false, lastTs: "" });
+      map.set("default", { id: "default", label: "General", running: false, lastTs: "", count: 0 });
       for (const tid of st.customThreads) {
         const lbl = tid.startsWith("th-connect-") ? "🔗 Onboarding" : tid.startsWith("th-offboard-") ? "🧹 Offboarding" : tid.replace(/^th-/, "Tab ");
-        if (!map.has(tid)) map.set(tid, { id: tid, label: lbl, running: false, lastTs: "" });
+        if (!map.has(tid)) map.set(tid, { id: tid, label: lbl, running: false, lastTs: "", count: 0 });
       }
       for (const m of chatRows || []) {
         if (m.archived === true || m.card_id) continue;
         const tid = String(m.thread_id || "default").trim() || "default";
         const firstLbl = String(m.question || "").trim().slice(0, 22) || (Array.isArray(m.attachments) && m.attachments.length ? "📷 Image" : tid);
-        const cur = map.get(tid) || { id: tid, label: firstLbl, running: false, lastTs: "" };
+        const cur = map.get(tid) || { id: tid, label: firstLbl, running: false, lastTs: "", count: 0 };
         if (tid !== "default" && (cur.label.startsWith("Tab ") || cur.label === "🔗 Onboarding" || cur.label === "🧹 Offboarding") && firstLbl !== tid) cur.label = firstLbl;
+        cur.count = (cur.count || 0) + 1;
         if (m.status === "open" || m.status === "streaming") cur.running = true;
         if (String(m.created_at || "") > cur.lastTs) cur.lastTs = String(m.created_at || "");
         map.set(tid, cur);
@@ -220,7 +221,9 @@
           .map((t) => {
             const active = !st.cardId && st.threadId === t.id;
             const dot = t.running ? `<span class="th-dot run"></span>` : "";
-            const closeBtn = t.id !== "default" ? `<span class="th-x" data-archive-thread="${esc(t.id)}" title="Archive thread">×</span>` : "";
+            const canClear = t.id !== "default" || (t.count || 0) > 0;
+            const clearTitle = t.id === "default" ? "Clear General chat & reset context" : "Archive thread";
+            const closeBtn = canClear ? `<span class="th-x" data-archive-thread="${esc(t.id)}" title="${clearTitle}">×</span>` : "";
             return `<button type="button" class="th-tab${active ? " active" : ""}" data-thread-id="${esc(t.id)}">${dot}<span class="th-lbl">${esc(t.label)}</span>${closeBtn}</button>`;
           })
           .join("") +

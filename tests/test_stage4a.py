@@ -92,6 +92,18 @@ class TestStage4ABrainChatAndSTT(unittest.TestCase):
         self.assertEqual(json.loads(araw)["archived"], 1)
         self.assertIs(self.store.get_doc("chat", mid)["archived"], True)
 
+        # Archiving default ("General") clears messages and UI exposes Clear button
+        c_def, _, draw = wsgi_call(self.app, "POST", "/api/chat", body={"question": "General msg", "thread_id": "default"}, headers=self.csrf, cookie=self.cookie)
+        self.assertEqual(c_def, 200)
+        dmid = json.loads(draw)["id"]
+        c_da, _, daraw = wsgi_call(self.app, "POST", "/api/chat/thread/default/archive", body={}, headers=self.csrf, cookie=self.cookie)
+        self.assertEqual(c_da, 200)
+        self.assertEqual(json.loads(daraw)["archived"], 1)
+        self.assertIs(self.store.get_doc("chat", dmid)["archived"], True)
+        c_js, _, jsraw = wsgi_call(self.app, "GET", "/board-chat.js", cookie=self.cookie)
+        self.assertEqual(c_js, 200)
+        self.assertIn(b"Clear General chat & reset context", jsraw)
+
     def test_legacy_deepgram_route_removed_and_csp_strict(self) -> None:
         c_404, hdrs, _ = wsgi_call(self.app, "POST", "/api/dg-token", body={}, headers=self.csrf, cookie=self.cookie)
         self.assertEqual(c_404, 404)
