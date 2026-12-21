@@ -303,6 +303,7 @@ def cdp_extract_account(ws_url: str, *, timeout: float = 2.5) -> str:
 
 def normalize_sites(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     inv = cfg.get("inventory") if isinstance(cfg.get("inventory"), dict) else {}
+    default_cdp = _safe_cdp_url(str(inv.get("cdp_url") or DEFAULT_CDP_URL)) or DEFAULT_CDP_URL
     raw_sites = inv.get("browser_sites") if isinstance(inv.get("browser_sites"), list) else []
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -320,6 +321,7 @@ def normalize_sites(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         seen.add(sid)
         mode = "on_demand" if str(item.get("mode") or "").strip().lower() == "on_demand" else "persistent"
         login_url = _safe_https_url(str(item.get("login_url") or "")) or url
+        site_cdp = _safe_cdp_url(str(item.get("cdp_url") or "")) if item.get("cdp_url") else default_cdp
         out.append({
             "id": sid,
             "name": scrub_secret(item.get("name") or host, 80),
@@ -327,6 +329,8 @@ def normalize_sites(cfg: dict[str, Any]) -> list[dict[str, Any]]:
             "login_url": login_url,
             "host": host,
             "mode": mode,
+            "cdp_url": site_cdp or default_cdp,
+            "profile": scrub_secret(item.get("profile") or "", 40),
             "account": scrub_secret(item.get("account") or "", 120),
             "login_url_patterns": [str(x).lower() for x in (item.get("login_url_patterns") or []) if isinstance(x, str) and x.strip()],
             "ready_url_patterns": [str(x).lower() for x in (item.get("ready_url_patterns") or []) if isinstance(x, str) and x.strip()],
@@ -494,39 +498,61 @@ def run_probe(
     prev_doc = store.get_doc("system/browser_status") if store is not None else None
     merged_sites = dict(prev_doc.get("sites") or {}) if isinstance(prev_doc, dict) and isinstance(prev_doc.get("sites"), dict) else {}
 
-    try:
-        ver = _cdp_http(cdp_url, "/json/version", timeout=2.0)
-        ws_url = str((ver or {}).get("webSocketDebuggerUrl") or "") if isinstance(ver, dict) else ""
-        browser_ver = scrub_secret((ver or {}).get("Browser") or "", 60) if isinstance(ver, dict) else ""
-        tabs_raw = _cdp_http(cdp_url, "/json/list", timeout=2.5)
-        open_tabs = tabs_raw if isinstance(tabs_raw, list) else []
-    except Exception:
-        for s in target_sites:
-            merged_sites[s["id"]] = {"status": "red", "detail": "Chrome/CDP offline", "account": "", "target": safe_target_url(s["url"]), "checked_at": checked_at}
-        doc = {"cdp_ready": False, "cdp_url": cdp_url, "browser": "", "updated_at": checked_at, "sites": merged_sites}
-        if store is not None and publish:
-            store.set_doc("system/browser_status", doc)
-            publish_inventory(store, cfg)
-        return 1, {"ok": False, "error": "chrome_cdp_offline", **doc}
+    cdp_endpoints: list[str] = []
+    for s in target_sites:
+        u = str(s.get("cdp_url") or cdp_url)
+        if u not in cdp_endpoints:
+            cdp_endpoints.append(u)
+    if not cdp_endpoints:
+        cdp_endpoints = [cdp_url]
 
-    cookies = cdp_get_cookie_meta(ws_url) if ws_url else None
+    cdp_cache: dict[str, dict[str, Any]] = {}
+    browser_ver = ""
+    for ep in cdp_endpoints:
+        try:
+            ver = _cdp_http(ep, "/json/version", timeout=2.0)
+            ws_url = str((ver or {}).get("webSocketDebuggerUrl") or "") if isinstance(ver, dict) else ""
+            bver = scrub_secret((ver or {}).get("Browser") or "", 60) if isinstance(ver, dict) else ""
+            tabs_raw = _cdp_http(ep, "/json/list", timeout=2.5)
+            cdp_cache[ep] = {
+                "ok": True,
+                "open_tabs": tabs_raw if isinstance(tabs_raw, list) else [],
+                "cookies": cdp_get_cookie_meta(ws_url) if ws_url else None,
+                "browser": bver,
+            }
+            if bver and not browser_ver:
+                browser_ver = bver
+        except Exception:
+            cdp_cache[ep] = {"ok": False, "open_tabs": [], "cookies": None, "browser": ""}
+
+    any_ready = any(c["ok"] for c in cdp_cache.values())
+    all_ready = all(c["ok"] for c in cdp_cache.values())
     now_ts = time.time()
     for s in target_sites:
+        ep = str(s.get("cdp_url") or cdp_url)
+        ci = cdp_cache.get(ep) or {"ok": False}
+        if not ci["ok"]:
+            merged_sites[s["id"]] = {"status": "red", "detail": f"Chrome/CDP offline ({ep})", "account": "", "target": safe_target_url(s["url"]), "checked_at": checked_at}
+            continue
         prev_s = merged_sites.get(s["id"]) if isinstance(merged_sites.get(s["id"]), dict) else {}
         prev_acc = str(prev_s.get("account") or "") if prev_s.get("status") == "connected" else ""
         merged_sites[s["id"]] = _probe_single_site(
-            s, cdp_url=cdp_url, open_tabs=open_tabs, cookies=cookies, passive=passive, now_ts=now_ts,
+            s, cdp_url=ep, open_tabs=ci["open_tabs"], cookies=ci["cookies"], passive=passive, now_ts=now_ts,
             checked_at=checked_at, prev_account=prev_acc, account_extractor=account_extractor,
         )
-    doc = {"cdp_ready": True, "cdp_url": cdp_url, "browser": browser_ver, "updated_at": checked_at, "sites": merged_sites}
+    doc = {"cdp_ready": any_ready, "cdp_url": cdp_url, "browser": browser_ver, "updated_at": checked_at, "sites": merged_sites}
     if store is not None and publish:
         store.set_doc("system/browser_status", doc)
         publish_inventory(store, cfg)
-    res: dict[str, Any] = {"ok": True, **doc}
+    if not any_ready:
+        return 1, {"ok": False, "error": "chrome_cdp_offline", **doc}
+    res: dict[str, Any] = {"ok": all_ready, **doc}
+    if not all_ready:
+        res["error"] = "chrome_cdp_partial_offline"
     if site_id:
         res["site"] = site_id
         res["result"] = merged_sites.get(site_id) or {}
-    return 0, res
+    return (0 if all_ready else 1), res
 
 
 def run_open(cfg: dict[str, Any], *, site_id: str) -> tuple[int, dict[str, Any]]:
@@ -537,6 +563,7 @@ def run_open(cfg: dict[str, Any], *, site_id: str) -> tuple[int, dict[str, Any]]
     site = next((s for s in normalize_sites(cfg) if s["id"] == site_id), None)
     if not site:
         return 1, {"ok": False, "error": "browser_site_not_found"}
+    cdp_url = str(site.get("cdp_url") or cdp_url)
     try:
         _cdp_http(cdp_url, "/json/version", timeout=2.0)
         tabs_raw = _cdp_http(cdp_url, "/json/list", timeout=2.5)
@@ -604,7 +631,7 @@ def main(argv: list[str] | None = None) -> int:
         passive=bool(args.passive), publish=bool(args.publish),
     )
     if args.goal_output:
-        if not out.get("cdp_ready"):
+        if not out.get("cdp_ready") or not out.get("ok"):
             g = {"outcome": "RED", "summary": "Chrome/CDP unreachable — check browser on VM"}
         else:
             sites_m = out.get("sites") if isinstance(out.get("sites"), dict) else {}

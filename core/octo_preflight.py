@@ -401,7 +401,13 @@ def _discover_repo_items(inv_cfg: dict[str, Any], store: Any | None, run_cmd: Ca
     return items
 
 
-def _browser_site_item(raw: dict[str, Any], site_states: dict[str, Any], cdp_ready: bool | None) -> tuple[str, dict[str, Any]] | None:
+def _browser_site_item(
+    raw: dict[str, Any],
+    site_states: dict[str, Any],
+    cdp_ready: bool | None,
+    *,
+    default_cdp: str = "",
+) -> tuple[str, dict[str, Any]] | None:
     target = safe_target_url(str(raw.get("url") or ""))
     if not target:
         return None
@@ -410,7 +416,9 @@ def _browser_site_item(raw: dict[str, Any], site_states: dict[str, Any], cdp_rea
     mode = "on_demand" if str(raw.get("mode") or "").lower() == "on_demand" else "persistent"
     probe = site_states.get(sid) if isinstance(site_states.get(sid), dict) else {}
     p_st = str(probe.get("status") or "").lower()
-    if cdp_ready is False:
+    site_cdp = _safe_loopback_cdp_url(str(raw.get("cdp_url") or "")) if raw.get("cdp_url") else ""
+    uses_custom_cdp = bool(site_cdp and default_cdp and site_cdp != default_cdp)
+    if cdp_ready is False and not uses_custom_cdp:
         st, det = "red", "Chrome/CDP offline"
     elif p_st in ("connected", "needs_auth", "on_demand", "red"):
         ts = str(probe.get("checked_at") or "")
@@ -420,15 +428,17 @@ def _browser_site_item(raw: dict[str, Any], site_states: dict[str, Any], cdp_rea
     else:
         st, det = "needs_auth", "Not checked yet — click Check"
     acc = scrub_secret((probe.get("account") if st == "connected" else "") or raw.get("account") or "", 120)
-    return host, {"id": f"browser-{sid}"[:48], "site_id": sid, "mode": mode, "kind": "browser", "name": scrub_secret(raw.get("name") or host, 80), "account": acc, "target": target, "scopes": ["VM Chrome", "On demand" if mode == "on_demand" else "Persistent"], "status": st, "detail": det}
+    prof = scrub_secret(raw.get("profile") or "", 40) or "VM Chrome"
+    return host, {"id": f"browser-{sid}"[:48], "site_id": sid, "mode": mode, "kind": "browser", "name": scrub_secret(raw.get("name") or host, 80), "account": acc, "target": target, "scopes": [prof, "On demand" if mode == "on_demand" else "Persistent"], "status": st, "detail": det}
 
 
 def _discover_browser_items(inv_cfg: dict[str, Any], store: Any | None = None, cdp_ready: bool | None = None) -> list[dict[str, Any]]:
     st_doc = store.get_doc("system/browser_status") if store is not None else None
     site_states = st_doc.get("sites") if isinstance(st_doc, dict) and isinstance(st_doc.get("sites"), dict) else {}
+    default_cdp = _safe_loopback_cdp_url(str(inv_cfg.get("cdp_url") or ""))
     items, seen_hosts = [], set()
     for raw in (inv_cfg.get("browser_sites") if isinstance(inv_cfg.get("browser_sites"), list) else [])[:16]:
-        if isinstance(raw, dict) and (built := _browser_site_item(raw, site_states, cdp_ready)):
+        if isinstance(raw, dict) and (built := _browser_site_item(raw, site_states, cdp_ready, default_cdp=default_cdp)):
             seen_hosts.add(built[0])
             items.append(built[1])
     _, clean_doms = read_allowlist(inv_cfg)
