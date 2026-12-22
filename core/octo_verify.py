@@ -2,7 +2,7 @@
 """octo_verify.py: Mechanical verification runner for Octo Slim.
 
 Runs:
-  1. core/octo_guard.py (stdlib-only, acyclic layers, <=650 LOC/file, <=26 files, <=9,000 LOC, <=80 LOC/fn, CC<=30, 0 semicolons, syntax & secrets)
+  1. core/octo_guard.py (stdlib-only, acyclic layers, <=1,000 LOC/file, CC<=30, 0 semicolons, advisory file/LOC/fn-length caps, syntax & secrets)
   2. Unit/security/airbag/worker test suite under tests/
   3. Optional live SQLite health check when --live is passed
 """

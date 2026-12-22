@@ -46,7 +46,11 @@ MAIL_LABEL_ARG_KEYS = ("addLabelIds", "labelIds", "labelId", "add_label_ids", "l
 # Deterministic Post-LLM Safety Airbag (asymmetric: can ONLY downgrade AUTO -> CARD)
 CRITICAL_AIRBAG_RE = re.compile(
     r"(?:"
-    r"kündigungsbestätigung|kündigung\b|vertragsende|widerruf(?:sbelehrung|srecht)?|"
+    r"kündigungsbestätigung|vertragsende|"
+    r"(?<!an)kündigung\s+(?:bestätigt|eingegangen|erhalten|(?:zum|vom)\s+\d|ihre[rs]|deine[rs]|des\s+vertrags)|"
+    r"(?:ihre[rn]?|deine[rn]?|ordentliche[rn]?|fristlose[rn]?)\s+kündigung|hiermit\s+kündigen\s+wir|\bwir\s+kündigen\b|"
+    r"widerrufsbestätigung|(?:ihr(?:en|es)?|dein(?:en|es)?)\s+widerruf(?:s)?\b|"
+    r"widerruf\s+(?:bestätigt|eingegangen|erhalten|ihre[rs]|deine[rs])|hiermit\s+widerruf(?:e\s+ich|en\s+wir)\b|"
     r"mahnung\b|inkasso|vollstreckung|steuerbescheid|abmahnung|"
     r"cancellation\s+confirmation|notice\s+of\s+cancellation|contract\s+termination|"
     r"final\s+notice|overdue\s+invoice|debt\s+collection|tax\s+assessment|"

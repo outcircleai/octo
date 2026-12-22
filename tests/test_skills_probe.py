@@ -501,6 +501,37 @@ class TestSkillsOnboardingAndProbe(unittest.TestCase):
         self.assertIn('id="sec-skills"', html_txt)
         self.assertIn('id="panel-skills"', html_txt)
 
+    def test_bloated_skill_total_is_advisory_warning_not_red_blocker(self) -> None:
+        sdir = self._make_skill("big-skill", {
+            "name": "big-skill",
+            "status": "experimental",
+            "runtime": "local_bins",
+            "local_bins": ["python3"],
+            "verifier": {"types": ["deterministic"], "gate_cmd": ["gates/verify.py"], "green_criterion": "exit 0"},
+        })
+        big_py = sdir / "scripts" / "big.py"
+        big_py.parent.mkdir(parents=True, exist_ok=True)
+        big_py.write_text("\n".join(f"X_{i} = {i}" for i in range(skills_probe.MAX_SKILL_TOTAL_LOC + 10)) + "\n", encoding="utf-8")
+        rep = skills_probe.probe_workspace(self.ws, self.db_path)
+        sk = next(s for s in rep["skills"] if s["name"] == "big-skill")
+        self.assertEqual(sk["health"], "YELLOW")
+        self.assertFalse(any("bloated_skill_total" in i for i in sk["issues"]), sk["issues"])
+        self.assertTrue(any("bloated_skill_total" in w for w in sk["warnings"]), sk["warnings"])
+
+    def test_standalone_goal_without_skill_stages_requires_router(self) -> None:
+        gdir = self.ws / "goals" / "direct-check"
+        gdir.mkdir(parents=True, exist_ok=True)
+        (gdir / "goal.json").write_text(json.dumps({"name": "direct-check", "standalone": True, "stages": []}), encoding="utf-8")
+        rep_missing = skills_probe.probe_workspace(self.ws, self.db_path)
+        g1 = next(g for g in rep_missing["goals"] if g["name"] == "direct-check")
+        self.assertEqual(g1["health"], "RED")
+        self.assertIn("missing_goal_router", g1["issues"])
+        (gdir / "run.py").write_text("print('ok')\n", encoding="utf-8")
+        rep_ok = skills_probe.probe_workspace(self.ws, self.db_path)
+        g2 = next(g for g in rep_ok["goals"] if g["name"] == "direct-check")
+        self.assertEqual(g2["health"], "GREEN")
+        self.assertEqual(g2["issues"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

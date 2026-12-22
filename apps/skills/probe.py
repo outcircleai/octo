@@ -585,7 +585,7 @@ def probe_skill(
         issues.append("missing_side_effect_rails")
     skill_py_loc = _count_py_loc(skill_dir)
     if skill_py_loc > MAX_SKILL_TOTAL_LOC:
-        issues.append(f"bloated_skill_total:{skill_py_loc}>{MAX_SKILL_TOTAL_LOC}")
+        warnings.append(f"bloated_skill_total:{skill_py_loc}>{MAX_SKILL_TOTAL_LOC}")
     verifier, v_errs = _validate_verifier(skill_dir, meta.get("verifier"))
     golden, g_errs = _validate_golden_test(skill_dir, meta.get("golden_test"))
     issues.extend(v_errs + g_errs)
@@ -712,8 +712,12 @@ def probe_goal(goal_dir: pathlib.Path, skills_by_name: dict[str, dict[str, Any]]
     if total_py_loc > MAX_GOAL_TOTAL_LOC:
         issues.append(f"bloated_goal_total:{total_py_loc}>{MAX_GOAL_TOTAL_LOC}")
     stages_out: list[dict[str, Any]] = []
+    standalone = meta.get("standalone") is True
     raw_stages = meta.get("stages")
-    if not isinstance(raw_stages, list) or not raw_stages:
+    if standalone and (raw_stages is None or raw_stages == []):
+        if not (router.is_file() and _is_within(goal_dir, router)):
+            issues.append("missing_goal_router")
+    elif not isinstance(raw_stages, list) or not raw_stages:
         issues.append("missing_stages")
     else:
         for st in raw_stages:

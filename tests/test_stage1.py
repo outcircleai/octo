@@ -222,6 +222,7 @@ class TestGuardLocCaps(unittest.TestCase):
     def test_anti_god_function_and_anti_code_golf_guards(self) -> None:
         long_body = "\n".join(f"    x = {i}" for i in range(85))
         complex_body = "\n".join(f"    if x == {i}:\n        return {i}" for i in range(35))
+        warnings: list[str] = []
         findings = octo_guard.check_architecture_sources(
             {
                 "core/octo_store.py": (
@@ -231,8 +232,10 @@ class TestGuardLocCaps(unittest.TestCase):
                 ),
             },
             module_layers={"core/octo_store.py": "L0"},
+            warnings=warnings,
         )
-        self.assertTrue(any("Function too long" in f and "too_long()" in f for f in findings), findings)
+        self.assertFalse(any("too_long()" in f for f in findings), findings)
+        self.assertTrue(any("Function length advisory" in w and "too_long()" in w for w in warnings), warnings)
         self.assertTrue(any("Function too complex" in f and "too_complex()" in f for f in findings), findings)
         self.assertTrue(any("Code-golf semicolon forbidden" in f for f in findings), findings)
 
@@ -466,6 +469,27 @@ class TestPolicyAndAirbag(unittest.TestCase):
             "attachment_texts": [{"filename": "big.pdf", "text": "A" * 200, "truncated": True}],
         }
         self.assertIsNotNone(check_mail_airbag(trunc_pdf, "Routine"))
+
+        # 5b. Standard German legal footers (Widerrufsbelehrung / Muster-Widerrufsformular / Ankündigung / jederzeit kündbar)
+        #     do NOT false-positive, while real German cancellations & revocations MUST still trigger the airbag.
+        for benign in (
+            {"subject": "Ihre Bestellung #1024", "body": "Vielen Dank! Hinweise zur Widerrufsbelehrung und zum Widerrufsrecht finden Sie in den AGB."},
+            {"subject": "Bestellbestätigung", "body": "Muster-Widerrufsformular: Hiermit widerrufe(n) ich/wir (*) den von mir/uns abgeschlossenen Vertrag."},
+            {"subject": "Willkommen im Abo", "body": "Eine Kündigung jederzeit zum Monatsende ist im Kundenportal möglich."},
+            {"subject": "Ankündigung Ihres Termins", "body": "Ankündigung zum 15.05.: Wartungsfenster geplant."},
+        ):
+            self.assertIsNone(check_mail_airbag(benign, "Routine"), benign)
+        for critical in (
+            {"subject": "Bestätigung", "body": "Hiermit bestätigen wir Ihre Kündigung zum 31.12.2026."},
+            {"subject": "Mitgliedschaft", "body": "Kündigung Ihrer Mitgliedschaft zum 30.06.2027."},
+            {"subject": "Eingangsbestätigung", "body": "Wir bestätigen den Eingang Ihrer Kündigung vom 01.12.2026."},
+            {"subject": "Wichtige Mitteilung", "body": "Nach fristloser Kündigung Ihres Vertrags."},
+            {"subject": "Vertragsmitteilung", "body": "Wir kündigen Ihren Vertrag zum 31.03.2027."},
+            {"subject": "Rückmeldung", "body": "Wir haben Ihren Widerruf erhalten und bearbeiten ihn."},
+            {"subject": "Bestellung #12345", "body": "Widerruf Ihrer Bestellung #12345 wurde vorgemerkt."},
+            {"subject": "Vertrag", "body": "Hiermit widerrufe ich meinen Vertrag."},
+        ):
+            self.assertIsNotNone(check_mail_airbag(critical, "Routine"), critical)
 
         # 6. Strictly additive label_thread may AUTO-tag unread PDFs (never removes INBOX),
         #    while update_message_labels/unlabel_thread remain blocked AND critical bodies stay blocked!

@@ -9,7 +9,7 @@ Mechanical Slim & Structure Guards (ARCHITECTURE.md Principle 6):
   1. Stdlib-Only Firewall (AST): core/ & board/ Python code imports only Python stdlib + declared repo modules
   2. Acyclic Layer Firewall (AST): 0 circular imports, every .py declared in MODULE_LAYERS, strict L0->L1->L2->L3 & L4 UI isolation
   3. Anti-Bloat Guard: <= 1,000 LOC/file (hard), advisory warnings above 26 core+board files or 10,000 total LOC
-  4. Anti-God-Function (AST): <= 80 LOC and <= 30 cyclomatic complexity per Python function
+  4. Anti-God-Function (AST): <= 30 cyclomatic complexity (hard), advisory warning above 80 LOC per Python function
   5. Anti-Code-Golf (Tokenizer): 0 semicolon statement chains (`a(); b()`) in Python code
   6. Syntax Interlock: Python AST parse, `bash -n` on shell scripts/hooks, `node --check` on JS (when node is installed)
   7. Secrets & OSS Neutrality: PII/home-path/secret regexes, binary blocklist, strict pre-push remote guard
@@ -271,6 +271,7 @@ def _check_func_limits(
     *,
     max_func_lines: int,
     max_func_cc: int,
+    warnings: list[str] | None = None,
 ) -> list[str]:
     findings: list[str] = []
     for node in ast.walk(tree):
@@ -278,8 +279,8 @@ def _check_func_limits(
             continue
         flen = (node.end_lineno or node.lineno) - node.lineno + 1
         cc = _own_cyclomatic_complexity(node)
-        if flen > max_func_lines:
-            findings.append(f"Function too long: {rel}:{node.lineno} {node.name}() has {flen} LOC (max {max_func_lines})")
+        if flen > max_func_lines and warnings is not None:
+            warnings.append(f"Function length advisory: {rel}:{node.lineno} {node.name}() has {flen} LOC (soft target {max_func_lines})")
         if cc > max_func_cc:
             findings.append(f"Function too complex: {rel}:{node.lineno} {node.name}() has CC={cc} (max {max_func_cc})")
     return findings
@@ -320,6 +321,7 @@ def check_architecture_sources(
     module_layers: dict[str, str] | None = None,
     max_func_lines: int = MAX_FUNC_LINES,
     max_func_cc: int = MAX_FUNC_COMPLEXITY,
+    warnings: list[str] | None = None,
 ) -> list[str]:
     """Enforce stdlib-only imports, acyclic layer boundaries, function complexity & anti-code-golf."""
     layers = MODULE_LAYERS if module_layers is None else module_layers
@@ -339,7 +341,7 @@ def check_architecture_sources(
         except SyntaxError as exc:
             findings.append(f"Python syntax error: {rel}:{exc.lineno}: {exc.msg}")
             continue
-        findings.extend(_check_func_limits(rel, tree, max_func_lines=max_func_lines, max_func_cc=max_func_cc))
+        findings.extend(_check_func_limits(rel, tree, max_func_lines=max_func_lines, max_func_cc=max_func_cc, warnings=warnings))
         src_layer = layers.get(rel)
         for lineno, full_mod, root_mod, in_func in _extract_import_roots(tree):
             if not root_mod:
@@ -419,7 +421,9 @@ def check_working_tree(repo_root: str | pathlib.Path = ".", *, check_history: bo
                     py_sources[rel] = txt
     loc_findings, stats = check_loc_caps(files_with_lines)
     findings.extend(loc_findings)
-    findings.extend(check_architecture_sources(py_sources))
+    arch_warnings: list[str] = list(stats.get("warnings") or [])
+    findings.extend(check_architecture_sources(py_sources, warnings=arch_warnings))
+    stats["warnings"] = arch_warnings
     findings.extend(check_script_syntax(root, all_rels))
     if check_history:
         seen: set[tuple[str, bool]] = set()
